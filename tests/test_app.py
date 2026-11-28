@@ -25,10 +25,17 @@ def chart():
 # Samples saved by another Org Plus edition, and what the program converts in them (Notes.md §6.1)
 CONVERTED = {"3DGOLD.OPS": "Change the size of some boxes"}
 
+# Samples the program wrote but refuses to open again: their picture chunks are 32 768 bytes or more,
+# and the reader takes a chunk's length as signed (Notes.md, 0x0085 PictureData)
+REFUSED = {"PasteLarge.opx", "PasteScaled.opx"}
+
 
 @pytest.mark.parametrize("path", sample_files(), ids=os.path.basename)
 def test_program_opens_every_sample(chart, path):
     verdict = chart.open(read(path))
+    if os.path.basename(path) in REFUSED:
+        assert verdict.code == 13
+        return
     assert verdict.accepted, str(verdict)
     change = CONVERTED.get(os.path.basename(path))
     if change is None:

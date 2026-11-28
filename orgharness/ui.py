@@ -194,6 +194,10 @@ class UI:
         """Answer dialog `template` (its resource name or "#id") with script(dialog)."""
         self.emu.state.setdefault("dialog_scripts", {})[template.upper()] = script
 
+    def set_clipboard(self, fmt: int, data: bytes) -> None:
+        """Put data on the clipboard, as another application would (fmt 8 is CF_DIB)."""
+        self.emu.state.setdefault("clipboard", {})[fmt] = bytes(data)
+
     def choose_font(self, **choice) -> None:
         """Answer the common Font dialog: face, points, bold, italic, underline, strikeout, colour."""
         self.answer("CHOOSEFONT", lambda current: dict(choice))

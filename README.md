@@ -28,6 +28,8 @@ python3 -m venv .venv
 
 The program is not committed as its own file. The first run extracts `ORGCHART.EXE` and `TEMPLATE.MSO` from `../Samples/msoc2.exe` into `.cache/`.
 
+`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size and pasted pictures. Run it after a change to the emulation to check the findings still hold.
+
 ## Mutating files
 
 ```bash
@@ -115,20 +117,23 @@ A dialog with no script is cancelled without running.
 .venv/bin/python -m orgharness.diff out/generated/Style/Style5.opx out/generated/Style/Style22.opx
 ```
 
-`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command or a mouse action. 182 charts take about 45 s:
+`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command, a mouse action or a clipboard paste. 190 charts take about 50 s:
 
 - **menus:** every layout style, shadow, border style and border line style; line thickness and line style; text alignment and zoom;
 - **colours:** every swatch of the colour dialog, for text, box fill, border, line and background. The dialog's picker is the program's own control, clicked like a mouse would;
 - **fonts:** faces, sizes and styles, through the common Font dialog (`ui.choose_font`);
 - **structure:** the palette's box tools (subordinate, co-workers, manager, assistant), several boxes, and co-managers;
 - **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools;
-- **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. A same-side connector only runs outward: left to left towards a box further left, right to right towards a box further right. Two recipes draw them the other way and record the program's refusal.
+- **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. A same-side connector only runs outward: left to left towards a box further left, right to right towards a box further right. Two recipes draw them the other way and record the program's refusal;
+- **pictures:** bitmaps of 1, 4, 8 and 24 bits pasted onto the chart, one large enough to need two chunks and one the program scales down.
 
 The mouse actions are:
 - `ui.tool(id)`: press a palette button (3001–3012);
 - `ui.click(hwnd, x, y)` and `ui.drag(hwnd, start, end)`;
 - `ui.connect(box, box, edge, edge)`: draw a connector;
 - `ui.box_rects()` and `ui.box_centres()`: where the boxes are.
+
+The clipboard is real: `ui.set_clipboard(format, data)` puts data on it for Edit > Paste (205), and what the program copies is kept in `emu.state["clipboard"]`.
 
 Mouse work happens at View > Actual Size, because zoomed out to fit the window the painter draws some boxes as outlines only. `ui.restore_view()` puts the view back, and recipes do this before saving.
 
@@ -150,7 +155,7 @@ For a connector, the program takes each end's anchor from where in the box the b
 
 `svg` replays a phase's drawing calls as an SVG: the program's own picture of the chart, a reference to compare a renderer of our own against. `--metafile` draws the metafile, which is the picture an OLE host prints. It is drawn over the whole page (1224 × 1584 view units), so no box is clipped, and in the program's logical units. Without `--metafile`, the screen paint is drawn in the chart window's pixels. That is zoomed to fit the window, and some boxes are only redrawn from the program's cached image, so the metafile is the complete picture.
 
-Pens (colour, width, dash style), brushes, rectangles, polygons, lines and text (face, size, weight, alignment) are drawn as GDI would draw them. Bitmap copies and selection feedback aren't drawn.
+Pens (colour, width, dash style), brushes, rectangles, polygons, lines and text (face, size, weight, alignment) are drawn as GDI would draw them. Bitmaps the program stretches onto the page (pictures) are embedded as images. Other bitmap copies and selection feedback aren't drawn.
 
 ## Searching for new code
 

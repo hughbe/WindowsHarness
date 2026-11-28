@@ -1045,14 +1045,50 @@ def GetScrollInfo(emu, hwnd, bar, p):
 
 # ----- clipboard -----------------------------------------------------------
 
+# The clipboard: emu.state["clipboard"] maps a format to its data (bytes). A driver
+# puts data there (ui.UI.set_clipboard), and the program reads it with GetClipboardData
+# as a fresh global block; what the program puts there is kept too.
+CF_BITMAP, CF_DIB = 2, 8
+
+
+def _clipboard(emu) -> dict:
+    return emu.state.setdefault("clipboard", {})
+
+
 const("OpenClipboard", 1, 1)
 const("CloseClipboard", 0, 1)
-const("EmptyClipboard", 0, 1)
-const("IsClipboardFormatAvailable", 1, 0)
-const("GetClipboardData", 1, 0)
+
+
+@api("EmptyClipboard", 0)
+def EmptyClipboard(emu):
+    _clipboard(emu).clear()
+    return 1
+
+
+@api("IsClipboardFormatAvailable", 1)
+def IsClipboardFormatAvailable(emu, fmt):
+    return 1 if fmt in _clipboard(emu) else 0
+
+
+@api("GetClipboardData", 1)
+def GetClipboardData(emu, fmt):
+    data = _clipboard(emu).get(fmt)
+    if data is None:
+        return 0
+    emu.events.append(("GetClipboardData", fmt))
+    handle = HANDLERS["GlobalAlloc"][0](emu, 0x42, len(data))  # GMEM_MOVEABLE | GMEM_ZEROINIT
+    emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
+    HANDLERS["GlobalUnlock"][0](emu, handle)
+    return handle
+
+
 @api("SetClipboardData", 2)
 def SetClipboardData(emu, fmt, handle):
     emu.events.append(("SetClipboardData", (fmt, handle)))
+    size = HANDLERS["GlobalSize"][0](emu, handle) if handle else 0
+    if size:
+        ptr = HANDLERS["GlobalLock"][0](emu, handle)
+        _clipboard(emu)[fmt] = emu.read(ptr, size)
     return handle or 1
 const("GetClipboardOwner", 0, 0)
 

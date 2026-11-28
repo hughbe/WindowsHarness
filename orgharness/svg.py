@@ -9,8 +9,9 @@ metafile, the picture an OLE host prints. It is a reference rendering to
 compare a renderer of our own against. The shapes are drawn as GDI would
 draw them (pens, brushes, text alignment), not prettied up.
 
-Not drawn: BitBlt and StretchDIBits (copies of bitmaps; shown as an outline
-when a picture is drawn), and selection feedback (InvertRect, DrawFocusRect).
+Pictures (StretchDIBits) are embedded as images. Not drawn: BitBlt (the
+program copying its own cached bitmaps) and selection feedback (InvertRect,
+DrawFocusRect).
 """
 
 from __future__ import annotations
@@ -118,10 +119,18 @@ def elements(calls: Iterable[tuple]) -> List[str]:
                        f'fill="{colour(font.get("colour", 0))}" text-anchor="{anchor}" dominant-baseline="{baseline}">'
                        f'{html.escape(text.decode("cp1252", "replace"))}</text>')
         elif name == "StretchDIBits":
-            (x, y, w, h), rop = args
+            (x, y, w, h), rop = args[:2]
+            bmp = args[2] if len(args) > 2 else b""
             x, y, w, h = _rect(transform, x, y, x + w, y + h)
-            out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#999" '
-                       f'stroke-dasharray="2,2"><title>picture</title></rect>')
+            if bmp:
+                import base64
+
+                data = base64.b64encode(bmp).decode()
+                out.append(f'<image x="{x}" y="{y}" width="{w}" height="{h}" preserveAspectRatio="none" '
+                           f'href="data:image/bmp;base64,{data}"/>')
+            else:
+                out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#999" '
+                           f'stroke-dasharray="2,2"><title>picture</title></rect>')
     return out
 
 

@@ -763,4 +763,18 @@ def BitBlt(emu, hdc, x, y, w, h, src, sx, sy, rop):
 
 @api("StretchDIBits", 13)
 def StretchDIBits(emu, hdc, x, y, w, h, sx, sy, sw, sh, bits, info, usage, rop):
-    return _log(emu, "StretchDIBits", hdc, tuple(_signed(v) for v in (x, y, w, h)), rop)
+    return _log(emu, "StretchDIBits", hdc, tuple(_signed(v) for v in (x, y, w, h)), rop, _bmp(emu, info, bits))
+
+
+def _bmp(emu, info, bits) -> bytes:
+    """The bitmap being drawn, as a .BMP file (so it can be shown as it is)."""
+    try:
+        size, width, height, planes, bpp, compression, image = struct.unpack("<IiiHHII", emu.read(info, 24))
+        colours = struct.unpack("<I", emu.read(info + 32, 4))[0] or (1 << bpp if bpp <= 8 else 0)
+        header = emu.read(info, size + 4 * colours)
+        image = image or ((abs(width) * bpp + 31) // 32) * 4 * abs(height)
+        pixels = emu.read(bits, image)
+    except Exception:
+        return b""
+    offset = 14 + len(header)
+    return struct.pack("<2sIHHI", b"BM", offset + len(pixels), 0, 0, offset) + header + pixels

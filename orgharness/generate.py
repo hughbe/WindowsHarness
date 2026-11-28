@@ -225,7 +225,53 @@ def _structure_recipes() -> List[Recipe]:
     return out
 
 
-RECIPES: List[Recipe] = _menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
+def _dib(width: int, height: int, bpp: int = 24) -> bytes:
+    """A packed bitmap (CF_DIB) with a recognisable pattern: stripes of the colour table, or of red, green, blue."""
+    import struct
+
+    row = ((width * bpp + 31) // 32) * 4
+    colours = {1: 2, 4: 16, 8: 256}.get(bpp, 0)
+    header = struct.pack("<IiiHHIIiiII", 40, width, height, 1, bpp, 0, row * height, 2835, 2835, colours, 0)
+    table = b"".join(bytes([(i * 37) % 256, (i * 91) % 256, (i * 151) % 256, 0]) for i in range(colours))
+    pixels = bytearray()
+    for y in range(height):
+        line = bytearray(row)
+        for x in range(width):
+            index = (x * 3 // width) if bpp == 24 else (x * colours // width)
+            if bpp == 24:
+                line[3 * x:3 * x + 3] = (b"\x00\x00\xff", b"\x00\xff\x00", b"\xff\x00\x00")[index]
+            elif bpp == 8:
+                line[x] = index
+            elif bpp == 4:
+                line[x // 2] |= index << (4 if x % 2 == 0 else 0)
+            elif index:
+                line[x // 8] |= 0x80 >> (x % 8)
+        pixels += line
+    return header + table + bytes(pixels)
+
+
+def _paste(width: int, height: int, bpp: int = 24):
+    def step(ui):
+        ui.set_clipboard(8, _dib(width, height, bpp))  # CF_DIB
+        ui.command(205)  # Edit > Paste, with nothing selected
+    step.__doc__ = f"paste a {width} x {height} {bpp}-bit bitmap"
+    return step
+
+
+def _picture_recipes() -> List[Recipe]:
+    one = "Samples/Layout/OneBox.opx"
+    return [
+        Recipe("Picture/Paste24Bit", one, [_paste(64, 32, 24)], note="a 64 x 32 24-bit bitmap pasted"),
+        Recipe("Picture/Paste8Bit", one, [_paste(64, 32, 8)], note="a 64 x 32 8-bit bitmap pasted"),
+        Recipe("Picture/Paste4Bit", one, [_paste(64, 32, 4)], note="a 64 x 32 4-bit bitmap pasted"),
+        Recipe("Picture/Paste1Bit", one, [_paste(64, 32, 1)], note="a 64 x 32 1-bit bitmap pasted"),
+        Recipe("Picture/PasteLarge", one, [_paste(400, 100, 24)], note="a 400 x 100 bitmap, stored in two chunks"),
+        Recipe("Picture/PasteScaled", one, [_paste(1000, 800, 8)], note="a 1000 x 800 bitmap, scaled to fit 720 x 576"),
+    ]
+
+
+RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
+                         + _picture_recipes())
 
 
 def make(chart: OrgChart, recipe: Recipe) -> dict:
