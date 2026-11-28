@@ -840,7 +840,10 @@ const("CloseClipboard", 0, 1)
 const("EmptyClipboard", 0, 1)
 const("IsClipboardFormatAvailable", 1, 0)
 const("GetClipboardData", 1, 0)
-const("SetClipboardData", 2, 0)
+@api("SetClipboardData", 2)
+def SetClipboardData(emu, fmt, handle):
+    emu.events.append(("SetClipboardData", (fmt, handle)))
+    return handle or 1
 const("GetClipboardOwner", 0, 0)
 
 

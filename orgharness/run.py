@@ -69,7 +69,7 @@ def _trace_file(path: str):
     with open(path, "rb") as f:
         data = f.read()
     trace = ReadTrace()
-    verdict = _worker_chart.open(data, probes=[trace], paint=True)
+    verdict = _worker_chart.open(data, probes=[trace], paint=True, metafile=True, save=True)
     return path, None if verdict.accepted else describe(verdict), trace.record_reads(data)
 
 
@@ -117,11 +117,13 @@ def main(argv: Sequence[str] = None) -> int:
     if args.cmd == "trace":
         data = read(args.file)
         trace = ReadTrace()
-        print(describe(chart.open(data, probes=[trace], paint=True)))
+        print(describe(chart.open(data, probes=[trace], paint=True, metafile=True, save=True)))
         for r in trace.record_reads(data):
             readers = ", ".join(f"{f:06X}" for f in sorted(r.readers()))
             copied = f"  copied {ranges(r.copied_only())}" if r.copied_only() else ""
             painted = f"  painted {ranges(r.painted)}" if r.painted else ""
+            painted += f"  printed {ranges(r.printed)}" if r.printed else ""
+            painted += f"  saved {ranges(r.saved)}" if r.saved else ""
             calls = sorted(set().union(*r.calls.values())) if r.calls else []
             calls_text = f"  calls {', '.join(calls)}" if calls else ""
             print(f"{r.offset:06X} 0x{r.id:04X} {r.path:24} len {r.length:<4} used {ranges(r.read):20} "
@@ -134,14 +136,15 @@ def main(argv: Sequence[str] = None) -> int:
                 if verdict:
                     print(f"{path}: {verdict}", file=sys.stderr)
                 traces.append(records)
-        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'used':24} {'painted':14} "
-              f"{'copied':12} never read")
+        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'used':22} {'painted':14} {'printed':14} "
+              f"{'saved':14} {'kept':12} never read")
         for (rid, section), use in summarise(traces).items():
             lengths = ",".join(str(n) for n in sorted(use.lengths))
             if len(lengths) > 12:
                 lengths = lengths[:11] + "…"
-            print(f"0x{rid:04X} {section:24} {use.seen:5}  {lengths:12} {ranges(use.read):24} "
-                  f"{ranges(use.painted):14} {ranges(use.copied_only()):12} {ranges(use.never_read())}")
+            print(f"0x{rid:04X} {section:24} {use.seen:5}  {lengths:12} {ranges(use.read):22} "
+                  f"{ranges(use.painted):14} {ranges(use.printed):14} {ranges(use.saved):14} "
+                  f"{ranges(use.copied_only()):12} {ranges(use.never_read())}")
         return 0
     if args.cmd == "effects":
         ids = set(args.id or ())

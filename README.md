@@ -57,6 +57,9 @@ from orgharness.app import OrgChart
 chart = OrgChart()            # boots the program once, about 0.3 s
 verdict = chart.open(data)    # about 0.15 s per file
 verdict.accepted, verdict.code, verdict.message, verdict.shown
+
+verdict = chart.open(data, paint=True, metafile=True, save=True)
+verdict.drawing["paint"], verdict.drawing["metafile"], verdict.saved
 ```
 
 How it works:
@@ -64,13 +67,18 @@ How it works:
 1. **Boot.** The program runs from its entry point. The C runtime starts, the program registers its window classes, builds the frame, the MDI client, the palette and the status bar, and creates its object store (a paged file in `C:\TEMP` on the virtual disk). It asks for a file (the stub cancels the dialog), and the run stops when it waits for input. That state is saved.
 2. **Open.** Each `open` restores the saved state, puts the file at `C:\CHART.OPX` on the virtual disk and calls the exported `OEMOpenChart(path)`. That creates the document and chart windows and runs the OPX loader at `0x48B920`.
 3. **Verdict.** The loader's return value is captured where it returns to its callers: 0 for accepted, otherwise the id of the string resource the program shows (`0x5DD`–`0x60E`). `shown` lists every message box, which includes the list of changes when a chart from another Org Plus edition is converted (Notes.md §6.1).
+4. **Phases.** An accepted chart can then go through three more phases, in order. Each phase's drawing calls are in `verdict.drawing`:
+   - **paint:** `WM_PAINT` to the chart window, as on screen;
+   - **metafile:** the chart drawn into a metafile by `0x4CF20C`. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
+   - **save:** `OEMSaveChart` writes the chart to `C:\SAVED.OPX`, returned as `verdict.saved`. Saving a saved chart again gives the same bytes.
 
 Things the stubs do on purpose:
 
 - **Moveable memory works as on Windows.** `GlobalAlloc(GMEM_MOVEABLE)` returns a handle separate from the block, `GlobalReAlloc` keeps the handle, and a size-0 reallocation discards the block. The program's object store depends on all of this.
 - **Window messages are delivered synchronously.** `SendMessage` and window creation run the window procedure as a nested emulated call.
 - **Results are reproducible.** Memory is zeroed, and the time, tick count and font metrics are fixed.
-- **Modal dialogs are answered with Cancel.** Common dialogs are cancelled too, and the registry is empty. OLE objects can't be created, but registering a class succeeds. What was asked for is in `emu.events`.
+- **Modal dialogs are answered with Cancel.** Common dialogs are cancelled too, and the registry is empty. What was asked for is in `emu.events`.
+- **OLE gives just enough.** Registering a class succeeds. File and item monikers, the running object table and `IMalloc` are real objects: the program needs a moniker to open or save a file. Their methods do nothing, except `IMalloc`, which allocates from the emulated heap. Other OLE objects can't be created, and a failed create sets its out-pointer to NULL. Any unimplemented method that gets called is recorded in `emu.events`.
 
 ## Which bytes does the program read?
 
@@ -79,22 +87,23 @@ Things the stubs do on purpose:
 .venv/bin/python -m orgharness.run fields $(find ../Samples -iname "*.opx" -o -iname "*.ops")
 ```
 
-`trace` opens and paints a file. For every record it lists:
+`trace` opens a file, then paints it, draws the metafile and saves it. For every record it lists:
 - the payload offsets the program used, and the functions that used them (addresses to look up with `orgharness.disasm`);
+- the offsets used while painting, and while drawing the metafile;
+- the offsets written back to the saved file;
 - the offsets it only kept;
-- the offsets used while painting;
 - the Win32 calls that received a value derived from them.
 
-`fields` combines many files by record id and section, so an offset that no file used or kept is one the program ignores. It runs one process per CPU, and takes about 40 s for all the samples on 10 cores.
+`fields` combines many files by record id and section, so an offset that no file used, kept or saved is one the program ignores. It runs one process per CPU, and takes about 2 minutes for all the samples on 10 cores.
 
 ```
-id     section                  count  lengths      used                     painted        copied       never read
-0x0051 4002/4003/4006/4007        134  36           2-3, 6-15, 18-23, 28-33  10-15, 18-23, 28-30, 32-33 24-27        0-1, 4-5, 16-17, 34-35
-0x0092 4002/4003/4006/4007        134  16           2-10, 12-14              2-10, 12-14    -            0-1, 11, 15
+id     section                  count  lengths  used                    painted              printed              saved                kept    never read
+0x0051 4002/4003/4006/4007        134  36       2-3, 6-15, 18-23, 28-33 2-3, 6-7, 10-15, …   2-3, 6-7, 10-15, …   2-3, 6-7, 10-11, 20-33 -     0-1, 4-5, 16-17, 34-35
+0x0FFD 4002/4005                  109  34       2-7, 12-15, 18-21, 30-33 2-7, 12-13          2-7, 12-13           2-7, 12-13, 16-17, 20-21 8-11 0-1, 22-29
 ```
 
 ```
-00049D 0x0092 4002/4003/4006/4007  len 16  used 2-10  by 425F90, … 49607A, …  copied 12-14  painted 2-10  calls ExcludeClipRect, ExtCreatePen, LineTo, MoveToEx, OffsetRect, Polygon, SetRect
+00049D 0x0092 4002/4003/4006/4007  len 16  used 2-10  by 425F90, … 49607A, …  painted 2-10  printed 2-10  saved 2-10, 12-14  calls CreatePen, ExtCreatePen, LineTo, MoveToEx, Polygon, …
 ```
 
 How it works: this is taint tracking. Every `_lread` from the chart marks the bytes it fills with the file offsets they came from. A hook on every instruction, and on every memory access, passes the marks on:
@@ -102,43 +111,63 @@ How it works: this is taint tracking. Every `_lread` from the chart marks the by
 - **Moves** (`mov`, `movzx`, `push`, `pop`, `movs`, `stos`, `lods`, `xchg`) carry the marks byte for byte.
 - **Everything else** gives what it writes the union of its inputs' marks. That covers arithmetic, shifts, logic, `lea` and the flags. So a unit conversion, or a colour rebuilt from three bytes, stays connected to the file bytes.
 - **Constants and `xor r, r`** clear what they write.
-- **Stubs:** copies the Python stubs make (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`) keep their marks, and so do bytes paged out to the program's temporary files.
-- **Flag words are tracked bit by bit.** The program's two flag helpers (`0x4E43FC`, `0x4E443E`) turn a value into a bit with a branch. The trace records which bit each value set, and a `test` or `and` with a constant mask takes only the marks of the bits it selects.
+- **Branches mark what they control.** After a forward conditional branch on marked flags, writes in that function's frame take the condition's marks until the paths join. The join is the branch target, or the end of the `else` when the target follows a forward `jmp`. So a box type that a `switch` turns into the box's state stays connected to its byte. To keep the marks meaningful, these regions are left out:
+  - regions longer than 256 bytes of code;
+  - branches decided by more than 8 file bytes, such as record id tests in a reading loop or string compares;
+  - loop exits.
+- **Flag words are tracked bit by bit.** The program's two flag helpers (`0x4E43FC`, `0x4E443E`) turn a value into a bit with a branch. The trace records which bit each value set. An `or`, `and` or `xor` of a constant into the word changes only the bits it touches. A `test` or `and` with a constant mask takes only the marks of the bits it selects.
+- **Stubs:** copies the Python stubs make (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`) keep their marks, and so do bytes paged out to the program's temporary files. The trace also records where each file byte lands in the saved file.
 
-An offset is **used** when a value derived from it decides something:
+An offset is **used** when a value derived from it decides something during the open, the paint or the metafile:
 - a branch, `setcc`, `cmovcc` or `adc` consumes flags computed from it (`cmp [x], 3; jne …` uses x);
 - it forms part of a memory address (an index, or a pointer);
 - it is passed to a Win32 call, or a stub reads it (`lstrcmpA`, `TextOutA`).
 
-It is **copied** (kept) when it was only moved or converted, during both the open and the paint. Notes.md §7 lists values the program stores but never uses, and the trace agrees: `0x0051` offset 24, `0x0020` offset 20, `0x0042` offset 2, and the flag from `0x0FFD` offset 6 are all kept and not used. `0x009B` offsets 4–9 are kept for printing.
+The save phase's tests don't count: the saver testing a flag in order to write it back isn't a use of it. An offset is **saved** when it reaches the saved file, and **kept** when it was only moved or converted, and neither used nor saved.
 
-Checked against `effects` on every byte of `ShadowBottom.opx` and `Lots.opx`, for the group, box, border, shadow, line and global records: each byte that changes the drawing is used, apart from the control-flow cases below.
+Notes.md §7 lists values the program stores but never uses, and the trace agrees. `0x0051` offset 24, `0x0020` offset 20, `0x0042` offset 2 and the `0x0FFD` offset 6 flag are all saved but not used. `0x0FFD` offsets 8–11 are kept and dropped on save.
+
+Checked against `effects` on every byte of `ShadowBottom.opx`, for the group, box, border, shadow, line and global records (552 runs):
+- every byte that changes the screen or the metafile is traced as used;
+- every byte that changes the saved file is traced to it, or as used.
 
 Limits:
 
-- **Control flow isn't followed.** A value tested by a branch is used, but whatever the branch then stores carries no marks. For example, `0x0022` offset 8 sets a flag that the open path branches on, and the drawing changes as a result. Its mark never reaches the painter, so it shows as used but not painted. `effects` shows such cases.
+- **Long-range control flow isn't followed.** Branches over more than 256 bytes of code, loop exits and branches decided by many bytes at once don't mark what they control. `effects` still shows the outcome.
 - **Addresses don't pass marks on.** `mov eax, [ebx]` with a marked ebx is a use of ebx, and gives eax only the marks of the bytes it loads.
-- **Flag words written directly** lose their bit-by-bit marks and fall back to marks for the whole word. That is, words changed by something other than the two helpers, as when converting a chart from another edition. This happens in `3DGOLD.OPS`.
-- **Speed:** a traced open and paint takes about 4 s, against 0.16 s without the trace.
+- **A direct write other than a constant `or`, `and` or `xor`** gives a flag word marks for the whole word again.
+- **Speed:** a traced run through all the phases takes about 5–9 s, against 0.2 s without the trace.
 
 ## What does each byte do?
 
 ```bash
-.venv/bin/python -m orgharness.run effects ../Samples/Layout/OneBox.opx --id 0x0053 --section 4007 --details
+.venv/bin/python -m orgharness.run effects ../Samples/Layout/OneBox.opx --id 0x0FFD --details
 ```
 
 ```
-0x0053 4002/4003/4006/4007
-    drawn    2, 4, 10-12
-    same     0-1, 3, 5-9, 13-15
-         2 drawn: call 38 Polygon: ((1, 1), (75, 1), …) -> ((0, 0), (72, 0), …)
-         4 drawn: call 38: Polygon became PaintRgn
-        10 drawn: call 43 Line: {… 'colour': 33554432} -> {… 'colour': 33554433}
+0x0FFD 4002/4005
+    drawn    4-5, 12-13, 30-33
+    saved    2-3, 6-7, 14, 16-21
+    same     0-1, 8-11, 15, 22-29
+         4 drawn: call 1: Text became Line
+         6 saved: saved bytes differ at 0x298
 ```
 
-`effects` changes each payload byte of the chosen records (XOR 0x01 and 0x80 by default; `--flip` picks others), fixes the footer, opens and paints the chart, and compares the result with the unchanged file. Each byte is reported as `refused`, `failed` (the program crashed or looped), `shown` (a different message, such as a conversion), `drawn` (with the first drawing call that changed) or `same`. Each run takes about 0.13 s.
+`effects` changes each payload byte of the chosen records, then opens, paints, draws the metafile and saves each mutant, and compares the result with the unchanged file. By default it XORs each byte with 0x01 and with 0x80; `--flip` picks other masks, and the footer is fixed each time. Each byte is reported as the first of these that applies:
 
-"same" means nothing on screen changed for this file. A byte can still matter for printing, saving or editing, or in combination with other values, and a flip tries only one other value.
+| Outcome | Meaning |
+|---|---|
+| `refused` | the program refused the file |
+| `failed` | the program crashed or looped |
+| `shown` | a different message, such as a conversion |
+| `drawn` | the screen drawing changed (with the first drawing call that changed) |
+| `printed` | the metafile changed |
+| `saved` | the saved file changed |
+| `same` | nothing changed: the program ignores the byte, or drops or recomputes it when it saves |
+
+Each run takes about 0.35 s.
+
+"same" is strong evidence that the program ignores a byte. A byte could still matter in combination with other values, or for editing, and a flip tries only one other value.
 
 ## Lower level
 
@@ -167,6 +196,5 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 ## Next steps
 
 1. Diff the in-memory document after loading a baseline and a mutant.
-2. Run open and then save (`OEMSaveChart`), and diff the output with the input.
-3. Replay `emu.gdi_log` as SVG, to see what a drawing difference looks like.
-4. Sweep values, and keep the mutants that reach code no earlier run reached.
+2. Replay `verdict.drawing` as SVG, to see what a drawing difference looks like.
+3. Sweep values, and keep the mutants that reach code no earlier run reached.

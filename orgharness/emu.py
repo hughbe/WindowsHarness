@@ -52,6 +52,8 @@ HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000
 TEB_BASE = 0x7FFD0000
 GDT_BASE = 0x7FFC0000
+COM_BASE = 0x7F100000  # vtables and objects of the fake COM objects
+COM_SIZE = 0x1000
 STUB_BASE = 0x7F000000
 STUB_SIZE = 0x2000
 RETURN_ADDR = STUB_BASE + STUB_SIZE - 0x10  # a call returning here ends the run
@@ -125,6 +127,12 @@ class Emulator:
 
         self.imports: Dict[int, Tuple[str, str]] = {}
         self._bind_imports()
+        self.uc.mem_map(COM_BASE, COM_SIZE, UC_PROT_ALL)
+        self.com_top = COM_BASE
+        self.com_objects: Dict[str, int] = {}
+        from . import other
+
+        other.make_com_objects(self)
 
         self._error: Optional[EmuError] = None
         self.depth = 0
@@ -175,6 +183,16 @@ class Emulator:
             self.uc.reg_write(reg, 3 << 3)
         self.uc.reg_write(UC_X86_REG_FS, (1 << 3) | 3)
 
+    def add_stub(self, dll: str, name: str, fn: Callable, nargs: Optional[int]) -> int:
+        """A new stub address, for code the program calls through a pointer (COM methods)."""
+        slot = self.next_slot
+        if slot >= RETURN_FLOOR:
+            raise MemoryError("no stub slots left")
+        self.next_slot += 4
+        self.imports[slot] = (dll, name)
+        self.handlers[name] = (fn, nargs)
+        return slot
+
     def _bind_imports(self) -> None:
         slot = STUB_BASE
         for dll in self.pe.DIRECTORY_ENTRY_IMPORT:
@@ -185,6 +203,7 @@ class Emulator:
                 self.uc.mem_write(imp.address, struct.pack("<I", slot))
                 slot += 4
         assert slot < RETURN_FLOOR
+        self.next_slot = slot
 
     def _load_strings(self) -> Dict[int, str]:
         strings: Dict[int, str] = {}

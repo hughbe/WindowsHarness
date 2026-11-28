@@ -19,7 +19,7 @@ or another error code.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from .emu import EmuError, Emulator
 
@@ -28,7 +28,12 @@ OPX_LOADER = 0x48B920
 # The three calls to the OPX loader; execution reaches each address right after one returns.
 LOADER_RETURNS = (0x4B3AEA + 5, 0x4B7A0A + 5, 0x4B854E + 5)
 CHART_PATH = "C:\\CHART.OPX"
+SAVE_PATH = "C:\\SAVED.OPX"
 WM_PAINT = 0x000F
+OEM_SAVE_CHART = 0x4B620F
+RENDER_METAFILE = 0x4CF20C  # (chart window, RECT *area): the picture an OLE host prints or pastes
+METAFILE_AREA = (0, 0, 576, 864)
+PHASES = ("paint", "metafile", "save")
 
 
 @dataclass
@@ -38,6 +43,8 @@ class Verdict:
     shown: List[str] = field(default_factory=list)  # every message box during the open
     error: Optional[EmuError] = None  # the run itself failed (a missing stub, a crash, a loop)
     events: List[tuple] = field(default_factory=list)
+    drawing: Dict[str, List[tuple]] = field(default_factory=dict)  # phase -> drawing calls made in it
+    saved: Optional[bytes] = None  # the file the program wrote in the save phase
 
     @property
     def accepted(self) -> bool:
@@ -77,29 +84,51 @@ class OrgChart:
             return exc
         raise RuntimeError("Org Chart exited during start-up")
 
-    def open(self, data: bytes, probes: Sequence = (), paint: bool = False) -> Verdict:
+    def open(self, data: bytes, probes: Sequence = (), paint: bool = False, metafile: bool = False,
+             save: bool = False) -> Verdict:
         """Open data as C:\\CHART.OPX and return the program's verdict.
 
         Each probe gets start(emu) just before the open and stop(emu) after it
-        (see orgharness.probes). With paint, an accepted chart is then painted
-        (WM_PAINT to each chart window, drawing into emu.gdi_log), and each
-        probe with a phase() method is told phase("paint") first.
+        (see orgharness.probes). An accepted chart can then go through more
+        phases, in this order; each probe with a phase() method is told the
+        phase's name as it starts:
+
+        - paint: WM_PAINT to each chart window, as on screen;
+        - metafile: the chart drawn into a metafile, the picture an OLE host
+          (Word, PowerPoint) prints and pastes. This edition has no Print
+          command of its own;
+        - save: OEMSaveChart writes the chart to C:\\SAVED.OPX (Verdict.saved).
+
+        The drawing calls of each phase are in Verdict.drawing.
         """
         emu = self.emu
         emu.restore(self.booted)
         self._results = []
         emu.files[CHART_PATH] = bytearray(data)
         path = emu.alloc_bytes(CHART_PATH.encode() + b"\0")
+        wanted = {"paint": paint, "metafile": metafile, "save": save}
+        drawing: Dict[str, List[tuple]] = {}
+        saved = None
         error = None
         for probe in probes:
             probe.start(emu)
         try:
             emu.call(OEM_OPEN_CHART, path, budget=self.budget)
-            if paint and self._results[:1] == [0]:
-                for probe in probes:
-                    if hasattr(probe, "phase"):
-                        probe.phase("paint")
-                self.paint()
+            if self._results[:1] == [0]:
+                for phase in PHASES:
+                    if not wanted[phase]:
+                        continue
+                    for probe in probes:
+                        if hasattr(probe, "phase"):
+                            probe.phase(phase)
+                    start = len(emu.gdi_log)
+                    if phase == "paint":
+                        self.paint()
+                    elif phase == "metafile":
+                        self.render_metafile()
+                    else:
+                        saved = self.save()
+                    drawing[phase] = emu.gdi_log[start:]
         except EmuError as exc:
             error = exc
         finally:
@@ -111,12 +140,32 @@ class OrgChart:
         message = emu.strings.get(code) if code else None
         if code is None and error is None and emu.messages:
             message = emu.messages[0]  # refused before the loader ran
-        return Verdict(code, message, list(emu.messages), error, list(emu.events))
+        return Verdict(code, message, list(emu.messages), error, list(emu.events), drawing, saved)
+
+    def _chart_windows(self) -> List[int]:
+        from . import user32
+
+        return [h for h, w in user32.windows(self.emu).items() if w.cls.name == "OPWCHARTCLASS"]
+
+    def render_metafile(self, area=METAFILE_AREA) -> None:
+        """Draw each chart into a metafile; the calls go to emu.gdi_log."""
+        import struct
+
+        for hwnd in self._chart_windows():
+            rect = self.emu.alloc_bytes(struct.pack("<4i", *area))
+            self.emu.call(RENDER_METAFILE, hwnd, rect, budget=self.budget)
+
+    def save(self) -> Optional[bytes]:
+        """Save the active chart with OEMSaveChart and return the file it wrote."""
+        emu = self.emu
+        emu.files.pop(SAVE_PATH, None)
+        emu.call(OEM_SAVE_CHART, emu.alloc_bytes(SAVE_PATH.encode() + b"\0"), budget=self.budget)
+        out = emu.files.get(SAVE_PATH)
+        return bytes(out) if out is not None else None
 
     def paint(self) -> None:
         """Paint every chart window; the drawing calls go to emu.gdi_log."""
         from . import user32
 
-        for hwnd, win in list(user32.windows(self.emu).items()):
-            if win.cls.name == "OPWCHARTCLASS":
-                user32.send(self.emu, hwnd, WM_PAINT)
+        for hwnd in self._chart_windows():
+            user32.send(self.emu, hwnd, WM_PAINT)

@@ -41,3 +41,16 @@ def test_border_style_and_shape_change_the_drawing(border):
 def test_length_word_and_padding_change_nothing(border):
     for offset in (0, 1, 13, 14, 15):
         assert border[offset][0] == "same"
+
+
+@pytest.fixture(scope="module")
+def global_info():
+    chart = OrgChart()
+    found = effects.run(chart, read(ONE_BOX), keep=lambda item, path: item.id == 0x0FFD, flips=(0x01,))
+    return {offset: outcome for _, _, offset, outcome, _ in effects.by_offset(found)}
+
+
+def test_saved_and_dropped_bytes(global_info):
+    assert global_info[6] == "saved"  # the property-only flag: kept and written back
+    for offset in range(22, 30):  # rewritten when saving (Notes.md §6: leftover bytes)
+        assert global_info[offset] == "same"

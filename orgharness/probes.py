@@ -43,6 +43,8 @@ they change takes on the value's marks.
     trace.copied[offset]   # functions that only moved it
     trace.calls[offset]    # Win32 calls that received a value derived from it
     trace.painted          # offsets used while the chart was painted
+    trace.printed          # offsets used drawing the metafile (what an OLE host prints)
+    trace.saved[offset]    # where the program wrote it back in the saved file
 """
 
 from __future__ import annotations
@@ -64,6 +66,8 @@ CHECKSUM = 0x4C0880  # the footer checksum reads every byte; reported apart from
 FLAG_HELPERS = {0x4E43FC: 4, 0x4E443E: 2}
 EMPTY: FrozenSet[int] = frozenset()
 MAX_MARKS = 256  # a byte derived from more file bytes than this keeps only the first ones
+MAX_REGION = 0x100  # implicit flows: the longest stretch of code a branch is taken to control
+MAX_CONDITION = 8  # implicit flows: branches decided by more file bytes than this mark nothing
 
 _MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 _MD.detail = True
@@ -104,20 +108,36 @@ class _Insn:
     reads_flags: bool = False
     writes_flags: bool = False
     addr: Tuple[str, ...] = ()  # register families used to form a memory address
-    mask: Optional[int] = None  # the constant of a `test` or `and`, which selects bits
+    mask: Optional[int] = None  # the constant of a `test`, `and`, `or` or `xor`
+    op: Optional[str] = None  # "test", "and", "or" or "xor" when mask is set
+    branch: Optional[int] = None  # target of a conditional jump
+    jump: Optional[int] = None  # target of an unconditional direct jump
+    length: int = 0
 
 
 def _decode(code: bytes, eip: int) -> _Insn:
     insn = next(_MD.disasm(code, eip, 1), None)
     if insn is None:
-        return _Insn("other", [], [])
+        return _Insn("other", [], [], length=1)
     info = _decode_kind(insn)
+    info.length = insn.size
+    if info.kind == "other":
+        sizes = [o.size for o in insn.operands if o.type == cx.X86_OP_MEM]
+        if sizes:
+            info.size = sizes[0]
+    if insn.group(capstone.CS_GRP_JUMP) and insn.operands and insn.operands[0].type == cx.X86_OP_IMM:
+        if insn.id == cx.X86_INS_JMP:
+            info.jump = insn.operands[0].imm
+        elif cx.X86_REG_EFLAGS in insn.regs_read:
+            info.branch = insn.operands[0].imm
     info.reads_flags = cx.X86_REG_EFLAGS in insn.regs_read
     info.writes_flags = cx.X86_REG_EFLAGS in insn.regs_write
-    if insn.id in (cx.X86_INS_TEST, cx.X86_INS_AND):
+    ops_by_id = {cx.X86_INS_TEST: "test", cx.X86_INS_AND: "and", cx.X86_INS_OR: "or", cx.X86_INS_XOR: "xor"}
+    if insn.id in ops_by_id:
         imms = [o.imm for o in insn.operands if o.type == cx.X86_OP_IMM]
         if imms:
             info.mask = imms[0] & 0xFFFFFFFF
+            info.op = ops_by_id[insn.id]
     if insn.id != cx.X86_INS_LEA and info.kind not in ("movs", "stos", "lods"):
         addr = set()
         for o in insn.operands:
@@ -200,12 +220,14 @@ def _union(sets) -> FrozenSet[int]:
 
 
 class ReadTrace:
-    def __init__(self, path: str = "C:\\CHART.OPX"):
+    def __init__(self, path: str = "C:\\CHART.OPX", save_path: str = "C:\\SAVED.OPX"):
         self.path = path.upper()
-        self.reads: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that used it
+        self.save_path = save_path.upper()
+        self.reads: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that used it (not saving)
         self.copied: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that moved it
         self.calls: Dict[int, Set[str]] = defaultdict(set)  # file offset -> Win32 calls given a value from it
-        self.painted: Set[int] = set()  # file offsets used while the chart was painted
+        self.used_in: Dict[str, Set[int]] = defaultdict(set)  # phase -> file offsets used in it
+        self.saved: Dict[int, Set[int]] = defaultdict(set)  # file offset -> where it went in the saved file
         self.checksummed: Set[int] = set()
         self.current = "open"
         self._mem: Dict[int, FrozenSet[int]] = {}  # address -> file offsets its byte came from
@@ -221,9 +243,20 @@ class ReadTrace:
         self._disk: Dict[str, Dict[int, FrozenSet[int]]] = {}  # the program's own files: position -> marks
         self._quiet = False
         self._flag = None  # inside a flag helper: (return address, flag word address, size, value marks, caller)
+        self._regions: List[Tuple[int, int, FrozenSet[int]]] = []  # (join address, frame ebp, marks)
+        self._implicit: Dict[int, FrozenSet[int]] = {}  # frame ebp -> marks of its open regions
+        self._joins: Dict[int, Optional[int]] = {}
 
     def phase(self, name: str) -> None:
         self.current = name
+
+    @property
+    def painted(self) -> Set[int]:
+        return self.used_in["paint"]
+
+    @property
+    def printed(self) -> Set[int]:
+        return self.used_in["metafile"]
 
     # ----- attaching -----------------------------------------------------
 
@@ -256,6 +289,10 @@ class ReadTrace:
                 n = lwrite(e, handle, buf, count)
             finally:
                 self._quiet = False
+            if entry and path == self.save_path and n not in (0, 0xFFFFFFFF):
+                for i, m in enumerate(marks[:n]):
+                    for off in m:
+                        self.saved[off].add(pos + i)
             if entry and path != self.path and n not in (0, 0xFFFFFFFF):
                 disk = self._disk.setdefault(path, {})
                 func = self._function(e.in_stub[1]) if e.in_stub else 0
@@ -300,6 +337,8 @@ class ReadTrace:
         self._flags = EMPTY
         self._bits = {}
         self._regbits = {}
+        self._regions = []
+        self._implicit = {}
 
     # ----- helpers -------------------------------------------------------
 
@@ -316,6 +355,10 @@ class ReadTrace:
 
     def _set_reg(self, r: Reg, marks: List[FrozenSet[int]]) -> None:
         fam, pos, size = r
+        if self._implicit:
+            extra = self._implicit.get(self.emu.reg("ebp"))
+            if extra:
+                marks = [_union((m, extra)) for m in list(marks) + [EMPTY] * (size - len(marks))]
         bytes_ = self._regs.get(fam)
         if bytes_ is None:
             if not any(marks):
@@ -344,10 +387,11 @@ class ReadTrace:
     def _use(self, marks, func: int) -> None:
         if self._flag is not None:
             return  # the helper testing its value is plumbing, not a use
+        self.used_in[self.current].update(marks)
+        if self.current == "save":
+            return  # the saver testing a value to write it back isn't a use of it
         for off in marks:
             self.reads[off].add(func)
-        if self.current == "paint":
-            self.painted.update(marks)
 
     # ----- instructions --------------------------------------------------
 
@@ -355,6 +399,8 @@ class ReadTrace:
         if STUB_BASE <= address < STUB_BASE + STUB_SIZE:
             return  # a stub or a return to the emulator; _on_call handles stubs
         self._finish()
+        if self._regions:
+            self._close_regions(address)
         flag = self._flag
         if flag is not None and address == flag[0]:
             self._flag = None  # back from the helper
@@ -372,7 +418,7 @@ class ReadTrace:
                     self._set(a, _union((self._mem.get(a, EMPTY), marks)))
             bits = self._bits.setdefault(ptr, {})
             bits[mask & 0xFFFF] = marks
-        if not self._mem and not self._regs and not self._flags and self._flag is None:
+        if not self._mem and not self._regs and not self._flags and self._flag is None and not self._regions:
             return  # nothing is marked anywhere, so nothing can change
         info = self._insn(address)
         src = [self._reg(r) for r in info.src]
@@ -436,10 +482,12 @@ class ReadTrace:
             return
         # anything else combines its inputs: what it writes, flags included, gets their union
         marks = _union([_union(s) for s in src] + [read_union])
-        if info.mask is not None:
+        if info.mask is not None and info.op in ("test", "and"):
             marks = self._select_bits(cur, info, marks)
         if info.reads_flags and self._flags:
             self._use(self._flags, func)  # a branch, setcc, cmovcc or adc decided by marked values
+            if info.branch is not None:
+                self._open_region(eip, info, self._flags)
             if not info.writes_flags:
                 marks = _union((marks, self._flags))
         for r in info.dst:
@@ -449,6 +497,77 @@ class ReadTrace:
         if marks:
             for off in marks:
                 self.copied[off].add(func)
+
+    # ----- control flow --------------------------------------------------
+
+    def _join(self, eip: int, info: _Insn) -> Optional[int]:
+        """Where the two paths of a forward conditional branch meet, or None for a loop exit
+        or a backward branch. For `if`: the target. For `if`/`else`: past the else, when the
+        instruction before the target is a forward jmp."""
+        if eip in self._joins:
+            return self._joins[eip]
+        join = None
+        target = info.branch
+        if target is not None and eip < target <= eip + MAX_REGION:
+            at, last = eip + info.length, None
+            while at < target:
+                insn = self._insn(at)
+                last = (at, insn)
+                at += insn.length or 1
+            join = target
+            if last is not None and at == target and last[1].jump is not None:
+                if target < last[1].jump <= eip + MAX_REGION:
+                    join = last[1].jump  # if/else
+                elif last[1].jump > target:
+                    join = None  # an else too long to be a simple if
+                elif last[1].jump <= eip:
+                    join = None  # the branch leaves a loop: its body isn't control-dependent on it
+        self._joins[eip] = join
+        return join
+
+    def _open_region(self, eip: int, info: _Insn, marks: FrozenSet[int]) -> None:
+        if len(marks) > MAX_CONDITION:
+            return  # decided by many bytes at once (a record id test in a reading loop, a string compare)
+        join = self._join(eip, info)
+        if join is None:
+            return
+        self._regions.append((join, self.emu.reg("ebp"), marks))
+        self._rebuild_implicit()
+
+    def _close_regions(self, address: int) -> None:
+        ebp, esp = self.emu.reg("ebp"), self.emu.reg("esp")
+        kept = [r for r in self._regions if not (r[0] == address and r[1] == ebp) and esp < r[1]]
+        if len(kept) != len(self._regions):
+            self._regions = kept
+            self._rebuild_implicit()
+
+    def _rebuild_implicit(self) -> None:
+        frames: Dict[int, List[FrozenSet[int]]] = defaultdict(list)
+        for _, ebp, marks in self._regions:
+            frames[ebp].append(marks)
+        self._implicit = {ebp: _union(ms) for ebp, ms in frames.items()}
+
+    def _change_bits(self, word: int, address: int, info: _Insn, src) -> None:
+        """`or`/`and`/`xor` of a constant into a tracked flag word: only the bits it can
+        change get new marks, those of whatever decided the change."""
+        shift = 8 * (address - word)
+        width = 8 * (info.size or 4)
+        mask = (info.mask & ((1 << width) - 1)) << shift
+        if info.op == "and":
+            mask = ~mask & (((1 << width) - 1) << shift)
+        mask &= 0xFFFFFFFF
+        if not mask:
+            return
+        marks = _union([_union(s) for s in src] + [self._implicit.get(self.emu.reg("ebp"), EMPTY)])
+        bits = self._bits[word]
+        for key in list(bits):
+            if key & mask:
+                if key & ~mask:
+                    rest = bits.pop(key)
+                    bits[key & ~mask] = rest  # the bits this write doesn't touch keep their marks
+                else:
+                    del bits[key]
+        bits[mask] = marks
 
     def _select_bits(self, cur, info, marks: FrozenSet[int]) -> FrozenSet[int]:
         """`test`/`and` with a constant on a flag word: keep the marks of the bits it selects."""
@@ -493,9 +612,12 @@ class ReadTrace:
             return
         eip, info, func, src, read_bytes, read_union = cur[:6]
         kind = info.kind
-        if self._bits and not (self._flag is not None):
+        if self._bits and self._flag is None:
             for word in [w for w in self._bits if w < address + size and address < w + 4]:
-                del self._bits[word]  # changed by something other than a helper: the bits are unknown
+                if info.op in ("or", "and", "xor") and info.mask is not None and info.mem_write:
+                    self._change_bits(word, address, info, src)
+                else:
+                    del self._bits[word]  # overwritten some other way: the bits are unknown
         if kind == "movs":
             marks = list(read_bytes[:size])
         elif kind == "stos":
@@ -514,6 +636,10 @@ class ReadTrace:
         flag = self._flag
         if flag is not None and flag[1] <= address < flag[1] + flag[2]:
             marks = [_union((m, flag[3])) for m in marks]
+        if self._implicit:
+            extra = self._implicit.get(self.emu.reg("ebp"))
+            if extra:
+                marks = [_union((m, extra)) for m in marks]
         moved = False
         for i in range(size):
             self._set(address + i, marks[i])
@@ -580,8 +706,10 @@ class ReadTrace:
                     calls[i] = set(self.calls[start + i])
             header = any(self.reads.get(off) for off in range(item.offset, start))
             painted = {i for i in range(len(item.payload)) if start + i in self.painted}
+            printed = {i for i in range(len(item.payload)) if start + i in self.printed}
+            saved = {i: set(self.saved[start + i]) for i in range(len(item.payload)) if self.saved.get(start + i)}
             out.append(RecordReads(item.id, item.offset, len(item.payload), header, read, path, copied,
-                                   painted, calls))
+                                   painted, calls, printed, saved))
         return out
 
 
@@ -607,14 +735,16 @@ class RecordReads:
     copied: Dict[int, Set[int]] = field(default_factory=dict)  # payload offset -> functions that moved it
     painted: Set[int] = field(default_factory=set)  # payload offsets used while the chart was painted
     calls: Dict[int, Set[str]] = field(default_factory=dict)  # payload offset -> Win32 calls given it
+    printed: Set[int] = field(default_factory=set)  # payload offsets used drawing the metafile
+    saved: Dict[int, Set[int]] = field(default_factory=dict)  # payload offset -> positions in the saved file
 
     def unread(self) -> List[int]:
-        """Offsets the program neither used nor moved."""
-        return [i for i in range(self.length) if i not in self.read and i not in self.copied]
+        """Offsets the program neither used, moved nor saved."""
+        return [i for i in range(self.length) if i not in self.read and i not in self.copied and i not in self.saved]
 
     def copied_only(self) -> List[int]:
-        """Offsets moved somewhere but never used."""
-        return [i for i in sorted(self.copied) if i not in self.read]
+        """Offsets moved or converted, but never used, and not written to the saved file."""
+        return [i for i in sorted(self.copied) if i not in self.read and i not in self.saved]
 
     def readers(self) -> Set[int]:
         return set().union(*self.read.values()) if self.read else set()
@@ -648,13 +778,16 @@ class FieldUse:
     copied: Dict[int, Set[int]] = field(default_factory=lambda: defaultdict(set))
     painted: Set[int] = field(default_factory=set)
     calls: Dict[int, Set[str]] = field(default_factory=lambda: defaultdict(set))
+    printed: Set[int] = field(default_factory=set)
+    saved: Set[int] = field(default_factory=set)  # payload offsets that reached the saved file
 
     def never_read(self) -> List[int]:
-        """Offsets that no file had used or moved."""
-        return [i for i in sorted(self.present) if i not in self.read and i not in self.copied]
+        """Offsets that no file had used, moved or saved."""
+        return [i for i in sorted(self.present) if i not in self.read and i not in self.copied and i not in self.saved]
 
     def copied_only(self) -> List[int]:
-        return [i for i in sorted(self.copied) if i not in self.read]
+        """Offsets kept in memory but never used, and not written to the saved file."""
+        return [i for i in sorted(self.copied) if i not in self.read and i not in self.saved]
 
 
 def summarise(traces: List[List[RecordReads]]) -> Dict[Tuple[int, str], FieldUse]:
@@ -678,4 +811,6 @@ def summarise(traces: List[List[RecordReads]]) -> Dict[Tuple[int, str], FieldUse
             for i, names in r.calls.items():
                 use.calls[i] |= names
             use.painted |= r.painted
+            use.printed |= r.printed
+            use.saved |= set(r.saved)
     return dict(sorted(out.items()))

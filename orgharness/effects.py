@@ -1,18 +1,22 @@
-"""What each byte does: change it, open and paint the chart, and compare.
+"""What each byte does: change it, run the chart through the program, and compare.
 
 For every payload byte of the chosen records, each flip (an XOR mask) is
-applied on its own, the footer is fixed, and the chart is opened and painted.
-The result is compared with the unchanged file:
+applied on its own, the footer is fixed, and the chart is opened, painted,
+drawn as a metafile (what an OLE host prints) and saved. The result is
+compared with the unchanged file's, in this order:
 
     refused   the program refused the file (the message says why)
     failed    the run itself failed (a crash or a loop in the program)
     shown     the program showed a different message (a conversion, say)
-    drawn     the chart was drawn differently
-    same      no difference that the open or the paint shows
+    drawn     the chart was painted differently
+    printed   the metafile was drawn differently
+    saved     the file the program saved is different
+    same      no difference at all: the program ignores the byte, or drops
+              or recomputes it when it saves
 
-"same" is evidence, not proof, that the program ignores a byte: a value can
-matter for printing, saving or editing, or only in combination with others,
-and a flip only tries one other value.
+"same" is strong evidence, not proof, that the program ignores a byte: a
+value can matter only in combination with others, or for editing, and a flip
+tries only one other value.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from . import opx
 from .app import OrgChart
 from .probes import _records_with_paths
 
-ORDER = ("refused", "failed", "shown", "drawn", "same")
+ORDER = ("refused", "failed", "shown", "drawn", "printed", "saved", "same")
 
 
 @dataclass
@@ -58,11 +62,10 @@ def _first_difference(before: List[tuple], after: List[tuple]) -> str:
 def run(chart: OrgChart, data: bytes, keep: Optional[Callable[[opx.Item, str], bool]] = None,
         flips: Sequence[int] = (0x01, 0x80)) -> List[Effect]:
     """Try every payload byte of the records keep(record, section path) accepts."""
-    base = chart.open(data, paint=True)
+    phases = dict(paint=True, metafile=True, save=True)
+    base = chart.open(data, **phases)
     if not base.accepted:
         raise ValueError(f"the unchanged file isn't accepted: {base}")
-    base_log = list(chart.emu.gdi_log)
-    base_shown = list(base.shown)
     out: List[Effect] = []
     for item, path in _records_with_paths(opx.parse(data)):
         if keep is not None and not keep(item, path):
@@ -72,19 +75,32 @@ def run(chart: OrgChart, data: bytes, keep: Optional[Callable[[opx.Item, str], b
             for flip in flips:
                 mutant = bytearray(data)
                 mutant[at] ^= flip
-                v = chart.open(opx.fix_footer(bytes(mutant)), paint=True)
-                if v.error is not None:
-                    outcome, detail = "failed", str(v.error)
-                elif not v.accepted:
-                    outcome, detail = "refused", str(v)
-                elif v.shown != base_shown:
-                    outcome, detail = "shown", " / ".join(m.replace("\n", " ") for m in v.shown)
-                elif chart.emu.gdi_log != base_log:
-                    outcome, detail = "drawn", _first_difference(base_log, chart.emu.gdi_log)
-                else:
-                    outcome, detail = "same", ""
+                v = chart.open(opx.fix_footer(bytes(mutant)), **phases)
+                outcome, detail = _compare(base, v)
                 out.append(Effect(item.id, path, i, flip, outcome, detail))
     return out
+
+
+def _compare(base, v) -> Tuple[str, str]:
+    if v.error is not None:
+        return "failed", str(v.error)
+    if not v.accepted:
+        return "refused", str(v)
+    if v.shown != base.shown:
+        return "shown", " / ".join(m.replace("\n", " ") for m in v.shown)
+    for phase, outcome in (("paint", "drawn"), ("metafile", "printed")):
+        if v.drawing.get(phase) != base.drawing.get(phase):
+            return outcome, _first_difference(base.drawing.get(phase, []), v.drawing.get(phase, []))
+    if v.saved != base.saved:
+        return "saved", _saved_difference(base.saved or b"", v.saved or b"")
+    return "same", ""
+
+
+def _saved_difference(before: bytes, after: bytes) -> str:
+    if len(before) != len(after):
+        return f"saved file {len(before)} bytes became {len(after)}"
+    diffs = [i for i in range(len(before) - opx.FOOTER_SIZE) if before[i] != after[i]]
+    return f"saved bytes differ at {', '.join(f'0x{i:X}' for i in diffs[:4])}" + (" …" if len(diffs) > 4 else "")
 
 
 def by_offset(effects: Iterable[Effect]) -> List[Tuple[int, str, int, str, str]]:

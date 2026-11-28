@@ -85,3 +85,20 @@ def test_runs_do_not_leak(chart):
     bad = chart.open(_bad_crc(read(ONE_BOX)))
     good = chart.open(read(ONE_BOX))
     assert not bad.accepted and good.accepted and good.shown == []
+
+
+def test_metafile_and_save_phases(chart):
+    verdict = chart.open(read(ONE_BOX), paint=True, metafile=True, save=True)
+    assert verdict.accepted
+    assert any(call[0] == "Text" for call in verdict.drawing["paint"])
+    assert any(call[0] == "Text" for call in verdict.drawing["metafile"])
+    assert verdict.saved and opx.footer_status(verdict.saved)[0]
+    again = chart.open(verdict.saved, save=True)
+    assert again.accepted and again.saved == verdict.saved  # saving a saved chart changes nothing
+
+
+@pytest.mark.parametrize("path", sample_files()[::9], ids=os.path.basename)
+def test_samples_save_and_reopen(chart, path):
+    verdict = chart.open(read(path), save=True)
+    assert verdict.accepted and verdict.saved
+    assert chart.open(verdict.saved).accepted

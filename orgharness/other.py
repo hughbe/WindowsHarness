@@ -48,25 +48,117 @@ const("OleFlushClipboard", 0, 0)
 const("CoRevokeClassObject", 1, 0)
 const("CoDisconnectObject", 2, 0)
 const("ReleaseStgMedium", 1, 0)
-for _name, _nargs in (
-    ("CoGetMalloc", 2),
-    ("OleSetClipboard", 1),
-    ("CreateDataAdviseHolder", 1),
-    ("CreateOleAdviseHolder", 1),
-    ("CreateFileMoniker", 2),
-    ("CreateItemMoniker", 3),
-    ("CreateGenericComposite", 3),
-    ("GetRunningObjectTable", 2),
-    ("CreateILockBytesOnHGlobal", 3),
-    ("CreateStreamOnHGlobal", 3),
-    ("StgCreateDocfileOnILockBytes", 4),
-    ("OleSaveToStream", 2),
-    ("OleRegEnumFormatEtc", 3),
-    ("WriteClassStg", 2),
-    ("WriteClassStm", 2),
-    ("WriteFmtUserTypeStg", 3),
+def _fail_create(name, nargs, out):
+    """An OLE call that fails: it reports E_FAIL and sets its out-pointer to NULL,
+    since the program checks the pointer rather than the result."""
+    def fn(emu, *args):
+        emu.events.append((name, args))
+        if out is not None and args[out]:
+            emu.put_u32(args[out], 0)
+        return E_FAIL
+    HANDLERS[name] = (fn, nargs)
+
+
+S_OK = 0
+S_FALSE = 1
+E_NOTIMPL = 0x80004001
+
+# Interfaces whose objects the program needs, in vtable order: (method, stdcall argument
+# count including this, what it returns). A method given as a number returns it.
+INTERFACES = {
+    "IMoniker": [
+        ("QueryInterface", 3, "self"), ("AddRef", 1, 1), ("Release", 1, 1),
+        ("GetClassID", 2, E_NOTIMPL), ("IsDirty", 1, S_FALSE), ("Load", 2, E_NOTIMPL),
+        ("Save", 3, E_NOTIMPL), ("GetSizeMax", 2, E_NOTIMPL), ("BindToObject", 5, E_NOTIMPL),
+        ("BindToStorage", 5, E_NOTIMPL), ("Reduce", 5, E_NOTIMPL), ("ComposeWith", 4, E_NOTIMPL),
+        ("Enum", 3, E_NOTIMPL), ("IsEqual", 2, S_FALSE), ("Hash", 2, E_NOTIMPL), ("IsRunning", 4, S_FALSE),
+        ("GetTimeOfLastChange", 4, E_NOTIMPL), ("Inverse", 2, E_NOTIMPL), ("CommonPrefixWith", 3, E_NOTIMPL),
+        ("RelativePathTo", 3, E_NOTIMPL), ("GetDisplayName", 4, E_NOTIMPL), ("ParseDisplayName", 6, E_NOTIMPL),
+        ("IsSystemMoniker", 2, S_FALSE),
+    ],
+    "IRunningObjectTable": [
+        ("QueryInterface", 3, "self"), ("AddRef", 1, 1), ("Release", 1, 1),
+        ("Register", 5, "cookie"), ("Revoke", 2, S_OK), ("IsRunning", 2, S_FALSE),
+        ("GetObject", 3, "null"), ("NoteChangeTime", 3, S_OK), ("GetTimeOfLastChange", 3, E_NOTIMPL),
+        ("EnumRunning", 2, E_NOTIMPL),
+    ],
+    "IMalloc": [
+        ("QueryInterface", 3, "self"), ("AddRef", 1, 1), ("Release", 1, 1),
+        ("Alloc", 2, "alloc"), ("Realloc", 3, "realloc"), ("Free", 2, 0), ("GetSize", 2, "size"),
+        ("DidAlloc", 2, 1), ("HeapMinimize", 1, 0),
+    ],
+}
+
+
+def _method(iface, name, nargs, result):
+    def fn(emu, this, *args):
+        if result == "self":
+            emu.put_u32(args[1], this)
+            return S_OK
+        if result == "cookie":
+            emu.put_u32(args[-1], 1)
+            return S_OK
+        if result == "null":
+            emu.put_u32(args[-1], 0)
+            return 0x800401E3  # MK_E_UNAVAILABLE
+        if result == "alloc":
+            return emu.alloc(args[0])
+        if result == "realloc":
+            return HANDLERS["GlobalReAlloc"][0](emu, args[0], args[1], 0) if args[0] else emu.alloc(args[1])
+        if result == "size":
+            return emu.heap_sizes.get(args[0], 0)
+        if result == E_NOTIMPL:
+            emu.events.append((f"{iface}::{name}", args))
+        return result
+    return fn
+
+
+def make_com_objects(emu) -> None:
+    """Build one static object per interface in the COM page: emu.com_objects[name] is its address."""
+    import struct
+
+    for iface, methods in INTERFACES.items():
+        slots = [emu.add_stub("COM", f"{iface}::{name}", _method(iface, name, n, r), n) for name, n, r in methods]
+        vtable = emu.com_top
+        emu.write(vtable, struct.pack(f"<{len(slots)}I", *slots))
+        obj = vtable + 4 * len(slots)
+        emu.write(obj, struct.pack("<I", vtable))
+        emu.com_top = obj + 4
+        emu.com_objects[iface] = obj
+
+
+def _create(name, nargs, out, iface):
+    def fn(emu, *args):
+        emu.events.append((name, args))
+        emu.put_u32(args[out], emu.com_objects[iface])
+        return S_OK
+    HANDLERS[name] = (fn, nargs)
+
+
+for _name, _nargs, _out, _iface in (
+    ("CreateFileMoniker", 2, 1, "IMoniker"),
+    ("CreateItemMoniker", 3, 2, "IMoniker"),
+    ("CreateGenericComposite", 3, 2, "IMoniker"),
+    ("GetRunningObjectTable", 2, 1, "IRunningObjectTable"),
+    ("CoGetMalloc", 2, 1, "IMalloc"),
 ):
-    _event(_name, _nargs, E_FAIL)
+    _create(_name, _nargs, _out, _iface)
+
+
+for _name, _nargs, _out in (
+    ("OleSetClipboard", 1, None),
+    ("CreateDataAdviseHolder", 1, 0),
+    ("CreateOleAdviseHolder", 1, 0),
+    ("CreateILockBytesOnHGlobal", 3, 2),
+    ("CreateStreamOnHGlobal", 3, 2),
+    ("StgCreateDocfileOnILockBytes", 4, 3),
+    ("OleSaveToStream", 2, None),
+    ("OleRegEnumFormatEtc", 3, 2),
+    ("WriteClassStg", 2, None),
+    ("WriteClassStm", 2, None),
+    ("WriteFmtUserTypeStg", 3, None),
+):
+    _fail_create(_name, _nargs, _out)
 
 @api("CoRegisterClassObject", 5)
 def CoRegisterClassObject(emu, clsid, unknown, context, flags, p_cookie):

@@ -73,7 +73,7 @@ BOX = "4002/4003/4006/4007"
 def painted(chart):
     data = read(ONE_BOX)
     trace = ReadTrace()
-    assert chart.open(data, probes=[trace], paint=True).accepted
+    assert chart.open(data, probes=[trace], paint=True, metafile=True, save=True).accepted
     return {(r.id, r.path): r for r in trace.record_reads(data)}
 
 
@@ -87,19 +87,18 @@ def test_values_reach_the_calls_that_draw_them(painted):
 
 
 def test_stored_but_unused_values_are_only_copied(painted):
-    # Notes.md §7: 0x0051 offset 24 and 0x0020 offset 20 are stored but never used
-    assert 24 in painted[(0x0051, BOX)].copied_only()
-    assert 20 in painted[(0x0020, "4002/4003")].copied_only()
-    # the canvas box layout is the default for boxes: the painter uses offsets 10-13, the rest is kept
+    # Notes.md §7: 0x0051 offset 24 and 0x0020 offset 20 are stored but never used: only saved
+    for key, offset in (((0x0051, BOX), 24), ((0x0020, "4002/4003"), 20)):
+        assert offset not in painted[key].read and offset in painted[key].saved
+    # the canvas box layout is the default for boxes: the painter uses offsets 10-13
     layout = painted[(0x0054, "4002/4003")]
-    assert set(range(10)) <= set(layout.copied_only())
     assert {10, 11, 12, 13} <= layout.painted
 
 
 def test_flag_helper_carries_the_value(painted):
-    # 0x0FFD offset 6 becomes a flag bit that only the property interface reads
+    # 0x0FFD offsets 8-11 become flag bits that nothing reads during the open, paint or save
     info = painted[(0x0FFD, "4002/4005")]
-    assert 6 in info.copied_only()
+    assert {8, 9, 10, 11} <= set(info.copied_only())
     for funcs in info.read.values():
         assert 0x4E43FC not in funcs
 
@@ -121,3 +120,36 @@ def test_stub_copies_carry_marks():
         assert not trace.reads  # a move isn't a use
     finally:
         trace.stop(emu)
+
+
+SHADOW = os.path.join(REPO, "Samples", "Shadow", "ShadowBottom.opx")
+
+
+@pytest.fixture(scope="module")
+def shadow(chart):
+    data = read(SHADOW)
+    trace = ReadTrace()
+    assert chart.open(data, probes=[trace], paint=True, metafile=True, save=True).accepted
+    return {(r.id, r.path): r for r in trace.record_reads(data)}
+
+
+def test_values_written_through_branches_are_followed(shadow):
+    # The box type and the hidden flags are turned into the box's state by branches
+    # (a switch on the type, flag tests); implicit flows carry them to the painter and the saved file.
+    box = shadow[(0x0051, BOX)]
+    for offset in (2, 6):
+        assert offset in box.painted and offset in box.saved
+
+
+def test_shadow_reaches_screen_metafile_and_file(shadow):
+    shadow_ = shadow[(0x0092, BOX)]
+    assert set(range(2, 11)) <= shadow_.painted
+    assert set(range(2, 11)) <= shadow_.printed
+    assert set(range(2, 11)) <= set(shadow_.saved)
+    assert {"MoveToEx", "LineTo"} <= shadow_.calls[4]  # the shadow's x offset
+
+
+def test_saving_a_flag_is_not_a_use(painted):
+    # 0x0FFD offset 6 is tested only by the saver, to write it back
+    info = painted[(0x0FFD, "4002/4005")]
+    assert 6 not in info.read and 6 in info.saved
