@@ -32,7 +32,9 @@ SAVE_PATH = "C:\\SAVED.OPX"
 WM_PAINT = 0x000F
 OEM_SAVE_CHART = 0x4B620F
 RENDER_METAFILE = 0x4CF20C  # (chart window, RECT *area): the picture an OLE host prints or pastes
-METAFILE_AREA = (0, 0, 576, 864)
+# The area of the chart to draw, in view units (144 to the inch): the whole page, so no
+# box is left out. A host asks for the chart's own extent; a smaller area clips boxes.
+METAFILE_AREA = (0, 0, 1224, 1584)
 PHASES = ("paint", "metafile", "save")
 
 
@@ -125,10 +127,13 @@ class OrgChart:
                     if phase == "paint":
                         self.paint()
                     elif phase == "metafile":
-                        self.render_metafile()
+                        metafiles = self.render_metafile()
                     else:
                         saved = self.save()
                     drawing[phase] = emu.gdi_log[start:]
+                    if phase == "metafile":
+                        # only what went into the metafile, not the screen drawing done alongside
+                        drawing[phase] = [call for call in drawing[phase] if call[1] in metafiles]
         except EmuError as exc:
             error = exc
         finally:
@@ -147,13 +152,16 @@ class OrgChart:
 
         return [h for h, w in user32.windows(self.emu).items() if w.cls.name == "OPWCHARTCLASS"]
 
-    def render_metafile(self, area=METAFILE_AREA) -> None:
-        """Draw each chart into a metafile; the calls go to emu.gdi_log."""
+    def render_metafile(self, area=METAFILE_AREA) -> set:
+        """Draw each chart into a metafile; the calls go to emu.gdi_log. Returns the
+        metafile DCs, so their calls can be told from screen drawing done meanwhile."""
         import struct
 
+        start = len(self.emu.api_log)
         for hwnd in self._chart_windows():
             rect = self.emu.alloc_bytes(struct.pack("<4i", *area))
             self.emu.call(RENDER_METAFILE, hwnd, rect, budget=self.budget)
+        return {call.ret for call in self.emu.api_log[start:] if call.name == "CreateMetaFileA"}
 
     def save(self) -> Optional[bytes]:
         """Save the active chart with OEMSaveChart and return the file it wrote."""

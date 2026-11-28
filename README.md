@@ -12,6 +12,8 @@ The parts:
 - **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE).
 - **`orgharness.disasm`** disassembles the program with imports and exports named, and finds callers and function starts.
 - **`orgharness.ui`** drives the program through its menus, and **`orgharness.dialogs`** runs its dialogs with scripted answers.
+- **`orgharness.svg`** draws the program's drawing calls as SVG.
+- **`orgharness.search`** mutates charts and keeps the ones that reach new code in the program.
 - **`orgharness.generate`** makes sample charts by having the program apply each menu feature and save, and **`orgharness.diff`** compares two charts record by record.
 - **`orgharness.cfg`** builds a function's control-flow graph, with post-dominators and natural loops, for the trace's control-flow rules.
 
@@ -72,7 +74,7 @@ How it works:
 3. **Verdict.** The loader's return value is captured where it returns to its callers: 0 for accepted, otherwise the id of the string resource the program shows (`0x5DD`–`0x60E`). `shown` lists every message box, which includes the list of changes when a chart from another Org Plus edition is converted (Notes.md §6.1).
 4. **Phases.** An accepted chart can then go through three more phases, in order. Each phase's drawing calls are in `verdict.drawing`:
    - **paint:** `WM_PAINT` to the chart window, as on screen;
-   - **metafile:** the chart drawn into a metafile by `0x4CF20C`. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
+   - **metafile:** the chart drawn into a metafile by `0x4CF20C`, over the whole page. `drawing["metafile"]` holds only the calls made to the metafile. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
    - **save:** `OEMSaveChart` writes the chart to `C:\SAVED.OPX`, returned as `verdict.saved`. Saving a saved chart again gives the same bytes.
 
 Things the stubs do on purpose:
@@ -120,7 +122,7 @@ A dialog with no script is cancelled without running.
 - **fonts:** faces, sizes and styles, through the common Font dialog (`ui.choose_font`);
 - **structure:** the palette's box tools (subordinate, co-workers, manager, assistant), several boxes, and co-managers;
 - **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools;
-- **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. Left to left is the one combination the program refuses.
+- **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. A same-side connector only runs outward: left to left towards a box further left, right to right towards a box further right. Two recipes draw them the other way and record the program's refusal.
 
 The mouse actions are:
 - `ui.tool(id)`: press a palette button (3001–3012);
@@ -139,6 +141,33 @@ For a connector, the program takes each end's anchor from where in the box the b
 ~ 0x0FFD#0 4002/4005: [12-13] 96fe->f401             View > 50% of Actual
 ~ 0x0056#0 4002/4003: [4] 02->06                     Lines > Thickness > 3 pt
 ```
+
+## Drawing the program's picture
+
+```bash
+.venv/bin/python -m orgharness.svg ../Samples/Connectors/Co6.opx co6.svg --metafile
+```
+
+`svg` replays a phase's drawing calls as an SVG: the program's own picture of the chart, a reference to compare a renderer of our own against. `--metafile` draws the metafile, which is the picture an OLE host prints. It is drawn over the whole page (1224 × 1584 view units), so no box is clipped, and in the program's logical units. Without `--metafile`, the screen paint is drawn in the chart window's pixels. That is zoomed to fit the window, and some boxes are only redrawn from the program's cached image, so the metafile is the complete picture.
+
+Pens (colour, width, dash style), brushes, rectangles, polygons, lines and text (face, size, weight, alignment) are drawn as GDI would draw them. Bitmap copies and selection feedback aren't drawn.
+
+## Searching for new code
+
+```bash
+.venv/bin/python -m orgharness.search out/search --seconds 300 --corpus out/generated
+```
+
+`search` mutates charts and keeps those that make the program run code no earlier run did. Coverage is the set of the program's basic blocks that ran during the open, paint, metafile and save. It starts from the samples (and `--corpus` directories) and keeps each new mutant in `OUTDIR` with `found.json`, which gives its parent, the mutation, the verdict and the functions it reached first.
+
+The mutations work on the record tree, so every mutant is well formed and has the right footer:
+- flip a bit, or set a field to a boundary value;
+- delete, duplicate, truncate or extend a record;
+- splice in a record from another chart;
+- change a record's id;
+- insert a record the reader handles but no sample has (pictures, arrows, anchors, the colour palette, field extras) into a section that accepts it.
+
+In five minutes it runs about 600 mutants and lifts coverage from 476 functions to about 500. The new code includes the readers for arrowheads (`0x0094`), the colour palette (`0x0090`) and the embedded size (`0x0091`). The kept mutants are inputs for `trace` and `effects`.
 
 ## Which bytes does the program read?
 
@@ -256,8 +285,6 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 ## Next steps
 
-1. A coverage-guided search: keep the mutants and recipes that reach code no earlier run reached.
-2. Replay `verdict.drawing` as SVG, as a reference rendering.
-3. Value sweeps and multi-byte fields in `effects`.
-4. Control flow into callees, and floating point, in the trace.
-5. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.
+1. Value sweeps and multi-byte fields in `effects`.
+2. Control flow into callees, and floating point, in the trace.
+3. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.

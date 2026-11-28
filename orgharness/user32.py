@@ -1156,9 +1156,10 @@ def PtInRect(emu, p, x, y):
 
 def _draw(name):
     def fn(emu, hdc, p, *rest):
-        from .gdi32 import _log
+        from .gdi32 import _log, obj
 
-        return _log(emu, name, hdc, tuple(_get_rect(emu, p)) + rest)
+        brush = obj(emu, rest[0]) if rest else None  # FillRect and FrameRect take a brush
+        return _log(emu, name, hdc, tuple(_get_rect(emu, p)), brush.data if brush else None)
     return fn
 
 

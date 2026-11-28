@@ -330,6 +330,10 @@ class Emulator:
             self._error = exc
             uc.emu_stop()
             return
+        except Exception as exc:  # a stub that can't handle what the program passed it
+            self._error = EmuError("stub-error", f"{dll}!{name}: {type(exc).__name__}: {exc}", caller)
+            uc.emu_stop()
+            return
         finally:
             self.in_stub = outer
         ret = 0 if ret is None else ret & 0xFFFFFFFF

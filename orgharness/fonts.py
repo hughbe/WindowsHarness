@@ -109,8 +109,12 @@ class Metrics:
     em: float  # the em size in logical units
 
 
+MAX_HEIGHT = 16384  # GDI's largest font height
+
+
 def metrics(f: Face, lf_height: int) -> Metrics:
     cell_units = f.ascent + f.descent
+    lf_height = max(-MAX_HEIGHT, min(MAX_HEIGHT, lf_height))
     if lf_height < 0:
         em = -lf_height
     elif lf_height > 0:

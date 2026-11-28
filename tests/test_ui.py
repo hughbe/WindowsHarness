@@ -109,7 +109,8 @@ def test_co_managers_have_no_silent_position_on_disk(chart):
 def test_connectors_take_their_anchors_from_where_the_drag_starts_and_ends(chart):
     # Notes.md §4.7: anchor sides 1 left, 2 top, 3 right, 4 bottom, at offsets 6 and 12
     for name, anchors in (("Connector/BottomToBottom", (4, 4)), ("Connector/TopToBottom", (2, 4)),
-                          ("Connector/RightToLeft", (3, 1)), ("Connector/LeftToTop", (1, 2))):
+                          ("Connector/RightToLeft", (3, 1)), ("Connector/LeftToTop", (1, 2)),
+                          ("Connector/LeftToLeft", (1, 1)), ("Connector/RightToRight", (3, 3))):
         tree = _make(chart, name)
         (connector,) = tree.find(0x0055)
         p = connector.payload
@@ -124,3 +125,16 @@ def test_chart_window_keeps_its_own_dc(chart):
     ui = UI(chart)
     hwnd = ui.chart_window
     assert gdi32.GetDC(chart.emu, hwnd) == gdi32.GetDC(chart.emu, hwnd)  # CS_OWNDC
+
+
+def test_same_side_connectors_only_run_outward(chart):
+    # Notes.md §4.7: left to left only towards a box further left, right to right further right
+    for name in ("Connector/LeftToLeftRefused", "Connector/RightToRightRefused"):
+        recipe = next(r for r in generate.RECIPES if r.name == name)
+        result = generate.make(chart, recipe)
+        assert result["messages"] and result["messages"][0].startswith("Drag FROM the edge"), name
+        assert opx.parse(result["saved"]).find(0x0055) == []
+    tree = _make(chart, "Connector/LeftToLeft")
+    (connector,) = tree.find(0x0055)
+    start, end = (int.from_bytes(connector.payload[i:i + 2], "little") for i in (2, 8))
+    assert start > end  # from the box on the right (5) to the one on the left (4)

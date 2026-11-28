@@ -205,7 +205,18 @@ def _structure_recipes() -> List[Recipe]:
         Recipe("Connector/TopToBottom", lots, [_connect("top", "bottom")], note="a connector, top edge to bottom edge"),
         Recipe("Connector/BottomToTop", lots, [_connect("bottom", "top")], note="a connector, bottom edge to top edge"),
         *[Recipe(f"Connector/{a.title()}To{b.title()}", lots, [_connect(a, b)], note=f"a connector, {a} side to {b} side")
-          for a in ("left", "right") for b in ("left", "right", "top", "bottom")],
+          for a in ("left", "right") for b in ("left", "right", "top", "bottom") if a != b],
+        # A connector between two sides of the same kind runs outward: left to left only
+        # towards a box further left, right to right only towards a box further right.
+        # The other direction is refused, and those two recipes record the refusal.
+        Recipe("Connector/LeftToLeft", lots, [_connect("left", "left", pairs=((1, 0),))],
+               note="a connector, left side to left side, from the right box to the left one"),
+        Recipe("Connector/RightToRight", lots, [_connect("right", "right")],
+               note="a connector, right side to right side, from the left box to the right one"),
+        Recipe("Connector/LeftToLeftRefused", lots, [_connect("left", "left")],
+               note="left side to left side towards a box further right: the program refuses it"),
+        Recipe("Connector/RightToRightRefused", lots, [_connect("right", "right", pairs=((1, 0),))],
+               note="right side to right side towards a box further left: the program refuses it"),
         *[Recipe(f"Connector/{a.title()}To{b.title()}", lots, [_connect(a, b)], note=f"a connector, {a} to {b} side")
           for a in ("top", "bottom") for b in ("left", "right")],
         Recipe("Connector/Two", lots, [_connect("bottom", "bottom"), _connect("top", "top")],
