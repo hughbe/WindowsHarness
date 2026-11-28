@@ -11,6 +11,8 @@ The parts:
 - **`orgharness.effects`** changes bytes one at a time and reports what the program then does differently.
 - **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE).
 - **`orgharness.disasm`** disassembles the program with imports and exports named, and finds callers and function starts.
+- **`orgharness.ui`** drives the program through its menus, and **`orgharness.dialogs`** runs its dialogs with scripted answers.
+- **`orgharness.generate`** makes sample charts by having the program apply each menu feature and save, and **`orgharness.diff`** compares two charts record by record.
 - **`orgharness.cfg`** builds a function's control-flow graph, with post-dominators and natural loops, for the trace's control-flow rules.
 
 ## Setup
@@ -80,6 +82,47 @@ Things the stubs do on purpose:
 - **Results are reproducible.** Memory is zeroed, and the time, tick count and font metrics are fixed.
 - **Modal dialogs are answered with Cancel.** Common dialogs are cancelled too, and the registry is empty. What was asked for is in `emu.events`.
 - **OLE gives just enough.** Registering a class succeeds. File and item monikers, the running object table and `IMalloc` are real objects: the program needs a moniker to open or save a file. Their methods do nothing, except `IMalloc`, which allocates from the emulated heap. Other OLE objects can't be created, and a failed create sets its out-pointer to NULL. Any unimplemented method that gets called is recorded in `emu.events`.
+
+## Driving the program, and making samples
+
+```python
+from orgharness.ui import UI
+
+chart.open(data)
+ui = UI(chart)
+ui.command(1101)                 # Edit > Select > All
+ui.command(1603)                 # Boxes > Shadow > 3
+saved = chart.save()
+```
+
+`UI.command` behaves like a menu click. The program gets `WM_INITMENU` and `WM_INITMENUPOPUP` first, so it can enable, grey and check items. A command it has greyed out raises `CommandDisabled`, as Windows would refuse it: for example, the Org Plus-only styles. The menus are loaded from the program's own resources, and `ui.commands()` lists every item with its state.
+
+Dialogs run for real when they have a script. The dialog and its controls are built from the template, and the program's dialog procedure gets `WM_INITDIALOG`. The script then reads and sets controls and presses buttons:
+
+```python
+ui.answer("CHARTINFO", lambda dialog: print(dialog.text(102)))   # "Boxes in the chart"
+ui.command(804)                                                   # Help > Chart Info...
+```
+
+A dialog with no script is cancelled without running.
+
+```bash
+.venv/bin/python -m orgharness.generate out/generated
+.venv/bin/python -m orgharness.diff out/generated/Style/Style5.opx out/generated/Style/Style22.opx
+```
+
+`generate` runs each recipe (a sample plus menu commands), and saves what the program writes, with a `manifest.json`. That covers 49 charts in about 12 s:
+- every layout style, shadow, border style and border line style;
+- line thickness and line style;
+- text alignment and zoom.
+
+`diff` matches records by section, id and occurrence, so a change shows as a record, its offsets and its old and new bytes:
+
+```
+~ 0x0053#0 4002/4003/4006/4007: [2] 01->0d          Boxes > Border Style > 3
+~ 0x0FFD#0 4002/4005: [12-13] 96fe->f401             View > 50% of Actual
+~ 0x0056#0 4002/4003: [4] 02->06                     Lines > Thickness > 3 pt
+```
 
 ## Which bytes does the program read?
 
@@ -197,6 +240,10 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 ## Next steps
 
-1. Diff the in-memory document after loading a baseline and a mutant.
-2. Replay `verdict.drawing` as SVG, to see what a drawing difference looks like.
-3. Sweep values, and keep the mutants that reach code no earlier run reached.
+1. Recipes that need dialogs (colours, fonts, options) and the mouse (drawing shapes and connectors).
+2. A coverage-guided search: keep the mutants and recipes that reach code no earlier run reached.
+3. Realistic font metrics and devices, so drawing matches real Windows.
+4. Replay `verdict.drawing` as SVG, as a reference rendering.
+5. Value sweeps and multi-byte fields in `effects`.
+6. Control flow into callees, and floating point, in the trace.
+7. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.

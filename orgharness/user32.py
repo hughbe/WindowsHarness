@@ -55,6 +55,7 @@ class WindowClass:
     extra: int
     style: int = 0
     python_proc: Optional[Callable] = None
+    menu_name: int = 0  # WNDCLASS lpszMenuName: a resource id, or the address of its name
 
 
 @dataclass
@@ -177,6 +178,8 @@ def create_window(emu, exstyle, cls_ptr, name, style, x, y, w, h, parent, menu, 
         x, y = 0, 0
     if w == CW_USEDEFAULT:
         w, h = 800, 600
+    if not style & WS_CHILD and menu == 0 and cls.menu_name:
+        menu = LoadMenuA(emu, 0, cls.menu_name)  # the class menu, as Windows does
     hwnd = st["next_hwnd"]
     st["next_hwnd"] += 4
     win = Window(
@@ -231,20 +234,20 @@ def destroy_window(emu, hwnd) -> int:
 def RegisterClassA(emu, p):
     # WNDCLASSA: style, lpfnWndProc, cbClsExtra, cbWndExtra, hInstance, hIcon, hCursor, hbrBackground, menu, class
     style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name = struct.unpack("<10I", emu.read(p, 40))
-    return _register(emu, name, proc, wnd_extra, style)
+    return _register(emu, name, proc, wnd_extra, style, menu)
 
 
 @api("RegisterClassExA", 1)
 def RegisterClassExA(emu, p):
     size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = struct.unpack(
         "<12I", emu.read(p, 48))
-    return _register(emu, name, proc, wnd_extra, style)
+    return _register(emu, name, proc, wnd_extra, style, menu)
 
 
-def _register(emu, name_ptr, proc, extra, style) -> int:
+def _register(emu, name_ptr, proc, extra, style, menu=0) -> int:
     st = _state(emu)
     name = _class_name(emu, name_ptr)
-    cls = WindowClass(name, proc, extra, style)
+    cls = WindowClass(name, proc, extra, style, menu_name=menu)
     cls.atom = 0xC100 + len(st["classes"])  # type: ignore[attr-defined]
     st["classes"][name] = cls
     return cls.atom  # type: ignore[attr-defined]
@@ -686,17 +689,108 @@ def LoadAcceleratorsA(emu, inst, name):
 
 
 # ----- menus ---------------------------------------------------------------
-# Menus are handles with no items: nothing in a headless run looks at them.
+# Menus are loaded from the program's menu resources and kept as Python lists
+# of items: {"id", "text", "state", "sub"}. The program enables, greys and
+# checks items as Windows would let it, so a driver can tell which commands
+# a user could choose (see orgharness.ui).
+
+MF_GRAYED, MF_DISABLED, MF_CHECKED, MF_POPUP, MF_END = 0x1, 0x2, 0x8, 0x10, 0x80
+MF_BYPOSITION, MF_SEPARATOR = 0x400, 0x800
+
+
+def menus(emu) -> Dict[int, list]:
+    return emu.state.setdefault("menus", {})
+
+
+def _new_menu(emu, items) -> int:
+    h = _handle(emu)
+    menus(emu)[h] = items
+    return h
+
+
+def _parse_menu(emu, data: bytes, pos: int):
+    items = []
+    while pos < len(data):
+        (flags,) = struct.unpack_from("<H", data, pos)
+        pos += 2
+        ident = 0
+        if not flags & MF_POPUP:
+            (ident,) = struct.unpack_from("<H", data, pos)
+            pos += 2
+        end = pos
+        while data[end:end + 2] != b"\0\0":
+            end += 2
+        text = data[pos:end].decode("utf-16-le").encode("cp1252", "replace")
+        pos = end + 2
+        item = {"id": ident, "text": text, "state": flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED), "sub": 0}
+        if flags & MF_POPUP:
+            sub, pos = _parse_menu(emu, data, pos)
+            item["sub"] = _new_menu(emu, sub)
+        if not text and not ident and not flags & MF_POPUP:
+            item["state"] |= MF_SEPARATOR
+        items.append(item)
+        if flags & MF_END:
+            break
+    return items, pos
+
+
+def _menu_resource(emu, name) -> Optional[bytes]:
+    key = name if isinstance(name, int) else name.upper()
+    for kind in emu.pe.DIRECTORY_ENTRY_RESOURCE.entries:
+        if kind.id != 4:  # RT_MENU
+            continue
+        for entry in kind.directory.entries:
+            ident = entry.id if entry.id is not None else str(entry.name).upper()
+            if ident == key:
+                lang = entry.directory.entries[0]
+                rva, size = lang.data.struct.OffsetToData, lang.data.struct.Size
+                return bytes(emu.image[rva:rva + size])
+    return None
 
 
 @api("LoadMenuA", 2)
 def LoadMenuA(emu, inst, name):
-    return _handle(emu)
+    data = _menu_resource(emu, name if name < 0x10000 else emu.cstr(name).decode("cp1252"))
+    if data is None:
+        return _new_menu(emu, [])
+    items, _ = _parse_menu(emu, data, 4)
+    return _new_menu(emu, items)
+
+
+def _find(emu, menu, item, flags):
+    """(list, index) of an item, by position or by command id (searching submenus)."""
+    items = menus(emu).get(menu)
+    if items is None:
+        return None
+    if flags & MF_BYPOSITION:
+        return (items, item) if 0 <= item < len(items) else None
+    for i, it in enumerate(items):
+        if not it["sub"] and it["id"] == item:
+            return items, i
+    for it in items:
+        if it["sub"]:
+            found = _find(emu, it["sub"], item, 0)
+            if found:
+                return found
+    return None
+
+
+def find_command(emu, menu, ident):
+    """The item for a command id, and the path of popup indexes leading to it."""
+    for i, it in enumerate(menus(emu).get(menu, [])):
+        if it["sub"]:
+            found = find_command(emu, it["sub"], ident)
+            if found:
+                return found[0], [(menu, i)] + found[1]
+        elif it["id"] == ident:
+            return it, [(menu, i)]
+    return None
 
 
 @api("GetSubMenu", 2)
 def GetSubMenu(emu, menu, pos):
-    return _handle(emu)
+    items = menus(emu).get(menu, [])
+    return items[pos]["sub"] if 0 <= _signed(pos) < len(items) else 0
 
 
 @api("GetMenu", 1)
@@ -705,25 +799,107 @@ def GetMenu(emu, hwnd):
     return win.menu if win and not win.style & WS_CHILD else 0
 
 
-const("GetMenuItemCount", 1, 0)
-const("GetMenuItemID", 2, 0xFFFFFFFF)
-const("GetMenuState", 3, 0)
-const("GetMenuCheckMarkDimensions", 0, 0x000D000D)
-const("AppendMenuA", 4, 1)
-const("ModifyMenuA", 5, 1)
-const("DeleteMenu", 3, 1)
-const("RemoveMenu", 3, 1)
-const("DestroyMenu", 1, 1)
-const("EnableMenuItem", 3, 0)
-const("CheckMenuItem", 3, 0)
-const("TrackPopupMenu", 7, 0)
+@api("GetMenuItemCount", 1)
+def GetMenuItemCount(emu, menu):
+    items = menus(emu).get(menu)
+    return len(items) if items is not None else 0xFFFFFFFF
+
+
+@api("GetMenuItemID", 2)
+def GetMenuItemID(emu, menu, pos):
+    items = menus(emu).get(menu, [])
+    if not 0 <= _signed(pos) < len(items) or items[pos]["sub"]:
+        return 0xFFFFFFFF
+    return items[pos]["id"]
+
+
+@api("GetMenuState", 3)
+def GetMenuState(emu, menu, item, flags):
+    found = _find(emu, menu, item, flags)
+    if not found:
+        return 0xFFFFFFFF
+    it = found[0][found[1]]
+    state = it["state"]
+    if it["sub"]:
+        state |= MF_POPUP | (len(menus(emu).get(it["sub"], [])) << 8)
+    return state
 
 
 @api("GetMenuStringA", 5)
 def GetMenuStringA(emu, menu, item, buf, size, flags):
+    found = _find(emu, menu, item, flags)
+    text = found[0][found[1]]["text"] if found else b""
     if size:
-        emu.write(buf, b"\0")
-    return 0
+        text = text[: size - 1]
+        emu.write(buf, text + b"\0")
+    return len(text)
+
+
+@api("EnableMenuItem", 3)
+def EnableMenuItem(emu, menu, item, flags):
+    found = _find(emu, menu, item, flags)
+    if not found:
+        return 0xFFFFFFFF
+    it = found[0][found[1]]
+    old = it["state"] & (MF_GRAYED | MF_DISABLED)
+    it["state"] = (it["state"] & ~(MF_GRAYED | MF_DISABLED)) | (flags & (MF_GRAYED | MF_DISABLED))
+    return old
+
+
+@api("CheckMenuItem", 3)
+def CheckMenuItem(emu, menu, item, flags):
+    found = _find(emu, menu, item, flags)
+    if not found:
+        return 0xFFFFFFFF
+    it = found[0][found[1]]
+    old = it["state"] & MF_CHECKED
+    it["state"] = (it["state"] & ~MF_CHECKED) | (flags & MF_CHECKED)
+    return old
+
+
+def _new_item(emu, flags, ident, item):
+    text = b""
+    if not flags & (MF_SEPARATOR | 0x4 | 0x100):  # not a separator, bitmap or owner-drawn item
+        text = emu.cstr(item) if item else b""
+    sub = ident if flags & MF_POPUP else 0
+    return {"id": 0 if sub else ident & 0xFFFF, "text": text,
+            "state": flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_SEPARATOR), "sub": sub}
+
+
+@api("AppendMenuA", 4)
+def AppendMenuA(emu, menu, flags, ident, item):
+    items = menus(emu).get(menu)
+    if items is None:
+        return 0
+    items.append(_new_item(emu, flags, ident, item))
+    return 1
+
+
+@api("ModifyMenuA", 5)
+def ModifyMenuA(emu, menu, item, flags, ident, new):
+    found = _find(emu, menu, item, flags)
+    if not found:
+        return 0
+    item = _new_item(emu, flags & ~MF_BYPOSITION, ident, new)
+    if not item["text"]:
+        item["text"] = found[0][found[1]]["text"]  # a bitmap item: keep the resource's text as its name
+    found[0][found[1]] = item
+    return 1
+
+
+def _remove(emu, menu, item, flags):
+    found = _find(emu, menu, item, flags)
+    if not found:
+        return 0
+    del found[0][found[1]]
+    return 1
+
+
+HANDLERS["DeleteMenu"] = (_remove, 3)
+HANDLERS["RemoveMenu"] = (_remove, 3)
+const("DestroyMenu", 1, 1)
+const("GetMenuCheckMarkDimensions", 0, 0x000D000D)
+const("TrackPopupMenu", 7, 0)
 
 
 # ----- dialogs -------------------------------------------------------------
@@ -735,7 +911,15 @@ def GetMenuStringA(emu, menu, item, buf, size, flags):
 def DialogBoxParamA(emu, inst, template, parent, proc, param):
     name = emu.cstr(template).decode("cp1252") if template >= 0x10000 else f"#{template}"
     emu.events.append(("DialogBox", name))
-    return 2  # IDCANCEL
+    script = emu.state.get("dialog_scripts", {}).get(name.upper())
+    if script is None:
+        return 2  # IDCANCEL, without running it
+    from . import dialogs
+
+    tmpl = dialogs.template(emu, name if template >= 0x10000 else template)
+    if tmpl is None:
+        return 2
+    return dialogs.run_modal(emu, name, tmpl, parent, proc, param, script)
 
 
 @api("CreateDialogParamA", 5)
@@ -750,7 +934,12 @@ def CreateDialogParamA(emu, inst, template, parent, proc, param):
     return hwnd
 
 
-const("EndDialog", 2, 1)
+@api("EndDialog", 2)
+def EndDialog(emu, hwnd, result):
+    from . import dialogs
+
+    dialogs.end_dialog(emu, hwnd, result)
+    return 1
 
 
 @api("GetDlgItem", 2)
@@ -807,9 +996,27 @@ def GetDlgItemInt(emu, hwnd, item, p_ok, signed):
     return value
 
 
-const("CheckDlgButton", 3, 1)
-const("CheckRadioButton", 4, 1)
-const("IsDlgButtonChecked", 2, 0)
+def _button_state(emu, hwnd, item):
+    win = windows(emu).get(GetDlgItem(emu, hwnd, item))
+    return win.__dict__.setdefault("control", {"check": 0, "items": [], "cursel": -1}) if win else {"check": 0}
+
+
+@api("CheckDlgButton", 3)
+def CheckDlgButton(emu, hwnd, item, check):
+    _button_state(emu, hwnd, item)["check"] = check
+    return 1
+
+
+@api("CheckRadioButton", 4)
+def CheckRadioButton(emu, hwnd, first, last, chosen):
+    for item in range(first, last + 1):
+        _button_state(emu, hwnd, item)["check"] = 1 if item == chosen else 0
+    return 1
+
+
+@api("IsDlgButtonChecked", 2)
+def IsDlgButtonChecked(emu, hwnd, item):
+    return _button_state(emu, hwnd, item)["check"]
 
 
 # ----- scroll bars ---------------------------------------------------------

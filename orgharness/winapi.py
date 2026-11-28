@@ -366,7 +366,23 @@ const("GetOEMCP", 0, 437)
 const("SetEnvironmentVariableA", 2, 1)
 const("RtlUnwind", 4, 0)
 const("FreeLibrary", 1, 1)
-const("GetProcAddress", 2, 0)
+@api("GetProcAddress", 2)
+def GetProcAddress(emu, module, name):
+    """The program looks up its own exports (the layout handlers, for one)."""
+    if module not in (0, emu.base):
+        return 0
+    exports = emu.__dict__.setdefault("_exports", None)
+    if exports is None:
+        exports = emu._exports = {}
+        for sym in emu.pe.DIRECTORY_ENTRY_EXPORT.symbols:
+            address = emu.base + sym.address
+            exports[sym.ordinal] = address
+            if sym.name:
+                exports[sym.name.decode()] = address
+    key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
+    address = exports.get(key, 0)
+    emu.events.append(("GetProcAddress", key, address))
+    return address
 
 
 @api("GetStdHandle", 1)
@@ -391,7 +407,10 @@ def GetStartupInfoA(emu, p):
 
 @api("GetModuleHandleA", 1)
 def GetModuleHandleA(emu, name):
-    return emu.base if name == 0 else 0
+    if name == 0:
+        return emu.base
+    text = emu.cstr(name).decode("cp1252").upper()
+    return emu.base if text.startswith("ORGCHART") or text.startswith("MSOCHT32") else 0
 
 
 @api("GetModuleFileNameA", 3)
