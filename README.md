@@ -8,6 +8,7 @@ The parts:
 - **`orgharness.app`** boots `ORGCHART.EXE` (the 1995 build, Notes.md §8) headless, opens a file in it and reports the verdict: accepted, or the message the program refuses it with. Any conversion messages the program shows are reported too.
 - **`orgharness.run`** is the command line for opening files, sweeping a field's values and tracing what the program reads.
 - **`orgharness.probes`** watches an open: `ReadTrace` records which bytes of the file the program's code reads, and which functions read them.
+- **`orgharness.effects`** changes bytes one at a time and reports what the program then does differently.
 - **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE).
 - **`orgharness.disasm`** disassembles the program with imports and exports named, and finds callers and function starts.
 
@@ -75,24 +76,49 @@ Things the stubs do on purpose:
 
 ```bash
 .venv/bin/python -m orgharness.run trace ../Samples/Layout/OneBox.opx
-.venv/bin/python -m orgharness.run fields ../Samples/**/*.opx ../Samples/OPS/*.OPS
+.venv/bin/python -m orgharness.run fields $(find ../Samples -iname "*.opx" -o -iname "*.ops")
 ```
 
-`trace` lists every record with the payload offsets the program read and the functions that read them (addresses to look up with `orgharness.disasm`). `fields` combines many files by record id and section, so offsets that no file had read are the ones the program ignores:
+`trace` opens and paints a file. For every record it lists the payload offsets the program read, the functions that read them (addresses to look up with `orgharness.disasm`), the offsets it only copied, and the offsets the painter read. `fields` combines many files by record id and section, so offsets that no file had read are the ones the program ignores. It takes about 80 s for all the samples.
 
 ```
-id     section                  count  lengths      read                     copied     never read
-0x0051 4002/4003/4006/4007        134  36           2-3, 6-15, 18-33         -          0-1, 4-5, 16-17, 34-35
-0x0054 4002/4003                  109  20           -                        0-19       -
+id     section                  count  lengths      read                     painted        copied       never read
+0x0051 4002/4003/4006/4007        134  36           2-3, 6-15, 18-33         32-33          -            0-1, 4-5, 16-17, 34-35
+0x009B 4002/4003                  109  10           2-3                      -              4-9          0-1
 ```
 
-How it works: every `_lread` from the chart maps the destination buffer back to file offsets. Hooks on the stack and the heap then record each instruction that reads a mapped byte, until the program overwrites it. Reads made by Python stubs (`lstrcpyA` and the like) count too.
+How it works: every `_lread` from the chart maps the destination buffer back to file offsets. Hooks on the stack, the heap and the program's global data then see each instruction that touches a mapped byte. Copies carry the mapping with them, so the function that finally looks at a value gets the credit rather than the one that moved it. The copies followed are:
 
-- **Copies are followed when they are string moves** (`rep movsd`, and the C runtime's memcpy at `0x522244`). The destination stands for the same file bytes, so the function that later reads the copy is credited. Bytes that were copied but not read again during the open are listed as "copied". The canvas `0x0054` is one: it is kept as the default box layout.
-- **Copies through a register are not followed** (`mov eax, [esi]; mov [edi], eax`). The function that made the copy is listed as the reader. That is why the canvas `0x0053` and `0x0092` look fully read by `0x48CA3B`.
-- **"Read" means loaded, not used.** A field the open path stores and nothing ever uses (`0x0051` offset 24, say) still counts as read. To find out what a loaded value does, follow where it is stored.
-- The checksum pass reads every byte. Those reads are kept apart in `trace.checksummed`.
-- A traced open takes about 0.9 s, against 0.3 s without the trace.
+- string moves (`rep movsd`, and the C runtime's memcpy);
+- copies through a register (`mov reg, [file bytes]`, then `mov [dest], reg` or `push reg`). The store counts only when the code between the two is straight-line and leaves the register alone, which is checked by disassembling it, and the stored value is the one loaded;
+- copies made by the Python stubs (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`);
+- bytes the program writes to its own temporary files and reads back.
+
+A load whose register is then only stored counts as a copy. Any other instruction that touches a mapped byte (a compare, arithmetic, a load that is used) counts as a read. "copied" lists bytes that were moved but never read, during the open or the paint: `0x009B` offsets 4–9, for example, are kept for printing.
+
+Limits:
+
+- **Computed values aren't followed.** A colour rebuilt from its bytes (`mov al, [x]; shl eax, 8; or …`) is a read by the loader, and the painter's use of the result isn't traced back. That's why "painted" mostly shows text, the box shape and the shadow type. Use `effects` to see what a byte does.
+- A traced open and paint takes about 0.8 s, against 0.16 s without the trace.
+
+## What does each byte do?
+
+```bash
+.venv/bin/python -m orgharness.run effects ../Samples/Layout/OneBox.opx --id 0x0053 --section 4007 --details
+```
+
+```
+0x0053 4002/4003/4006/4007
+    drawn    2, 4, 10-12
+    same     0-1, 3, 5-9, 13-15
+         2 drawn: call 38 Polygon: ((1, 1), (75, 1), …) -> ((0, 0), (72, 0), …)
+         4 drawn: call 38: Polygon became PaintRgn
+        10 drawn: call 43 Line: {… 'colour': 33554432} -> {… 'colour': 33554433}
+```
+
+`effects` changes each payload byte of the chosen records (XOR 0x01 and 0x80 by default; `--flip` picks others), fixes the footer, opens and paints the chart, and compares the result with the unchanged file. Each byte is reported as `refused`, `failed` (the program crashed or looped), `shown` (a different message, such as a conversion), `drawn` (with the first drawing call that changed) or `same`. Each run takes about 0.13 s.
+
+"same" means nothing on screen changed for this file. A byte can still matter for printing, saving or editing, or in combination with other values, and a flip tries only one other value.
 
 ## Lower level
 
@@ -122,5 +148,5 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 1. Diff the in-memory document after loading a baseline and a mutant.
 2. Run open and then save (`OEMSaveChart`), and diff the output with the input.
-3. Paint the chart window and replay `emu.gdi_log` as SVG.
+3. Replay `emu.gdi_log` as SVG, to see what a drawing difference looks like.
 4. Sweep values, and keep the mutants that reach code no earlier run reached.

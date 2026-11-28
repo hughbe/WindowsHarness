@@ -5,6 +5,7 @@
     python -m orgharness.run edit FILE OP [OP ...]
     python -m orgharness.run trace FILE
     python -m orgharness.run fields FILE...
+    python -m orgharness.run effects FILE [--id ID ...] [--section PATH] [--flip MASK ...]
 
 `sweep` writes each value into the field in memory (see orgharness.mutate
 for selectors), opens the result and prints one line per run of values that
@@ -14,7 +15,12 @@ got the same verdict. `edit` applies mutate operations and opens the result.
 program read and the functions that read them. `fields` traces many files
 and combines the results by record id and section, so an offset that no
 file had read is one the program ignores. "copied" offsets were copied into
-the program's data but not read during the open.
+the program's data but not read during the open. Both also paint the chart
+after opening it: "painted" offsets are ones the painter read.
+
+`effects` changes each payload byte of the chosen records (XOR with each
+mask), opens and paints the chart, and says whether the program refused it,
+showed something different, drew it differently or did nothing visible.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from typing import Iterable, List, Sequence, Tuple
 
 from . import mutate
 from .app import OrgChart, Verdict
+from . import effects as effect_probe
 from .probes import ReadTrace, ranges, summarise
 
 
@@ -65,6 +72,12 @@ def main(argv: Sequence[str] = None) -> int:
     p.add_argument("file")
     p = sub.add_parser("fields")
     p.add_argument("files", nargs="+")
+    p = sub.add_parser("effects")
+    p.add_argument("file")
+    p.add_argument("--id", action="append", type=lambda t: int(t, 0), help="record id (repeatable)")
+    p.add_argument("--section", help="only records whose section path ends with this, such as 4007")
+    p.add_argument("--flip", action="append", type=lambda t: int(t, 0), help="XOR mask (repeatable)")
+    p.add_argument("--details", action="store_true", help="say what changed for each byte")
     args = ap.parse_args(argv)
 
     def read(path: str) -> bytes:
@@ -85,29 +98,53 @@ def main(argv: Sequence[str] = None) -> int:
     if args.cmd == "trace":
         data = read(args.file)
         trace = ReadTrace()
-        print(describe(chart.open(data, probes=[trace])))
+        print(describe(chart.open(data, probes=[trace], paint=True)))
         for r in trace.record_reads(data):
             readers = ", ".join(f"{f:06X}" for f in sorted(r.readers()))
             copied = f"  copied {ranges(r.copied_only())}" if r.copied_only() else ""
+            painted = f"  painted {ranges(r.painted)}" if r.painted else ""
             print(f"{r.offset:06X} 0x{r.id:04X} {r.path:24} len {r.length:<4} read {ranges(r.read):20} "
-                  f"by {readers or '-'}{copied}")
+                  f"by {readers or '-'}{copied}{painted}")
         return 0
     if args.cmd == "fields":
         traces = []
         for path in args.files:
             data = read(path)
             trace = ReadTrace()
-            verdict = chart.open(data, probes=[trace])
+            verdict = chart.open(data, probes=[trace], paint=True)
             if not verdict.accepted:
                 print(f"{path}: {describe(verdict)}", file=sys.stderr)
             traces.append(trace.record_reads(data))
-        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'read':24} {'copied':10} never read")
+        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'read':24} {'painted':14} "
+              f"{'copied':12} never read")
         for (rid, section), use in summarise(traces).items():
             lengths = ",".join(str(n) for n in sorted(use.lengths))
             if len(lengths) > 12:
                 lengths = lengths[:11] + "…"
             print(f"0x{rid:04X} {section:24} {use.seen:5}  {lengths:12} {ranges(use.read):24} "
-                  f"{ranges(use.copied_only()):10} {ranges(use.never_read())}")
+                  f"{ranges(use.painted):14} {ranges(use.copied_only()):12} {ranges(use.never_read())}")
+        return 0
+    if args.cmd == "effects":
+        ids = set(args.id or ())
+
+        def keep(item, path):
+            return (not ids or item.id in ids) and (not args.section or path.endswith(args.section))
+
+        found = effect_probe.run(chart, read(args.file), keep, args.flip or (0x01, 0x80))
+        rows = effect_probe.by_offset(found)
+        groups = {}
+        for rid, path, offset, outcome, detail in rows:
+            groups.setdefault((rid, path), []).append((offset, outcome, detail))
+        for (rid, path), items in groups.items():
+            print(f"0x{rid:04X} {path}")
+            for outcome in effect_probe.ORDER:
+                offsets = [o for o, oc, _ in items if oc == outcome]
+                if offsets:
+                    print(f"    {outcome:8} {ranges(offsets)}")
+            if args.details:
+                for offset, outcome, detail in items:
+                    if outcome != "same":
+                        print(f"      {offset:4} {outcome}: {detail}")
         return 0
     for first, last, verdict in sweep(chart, read(args.file), args.field, mutate.parse_range(args.range)):
         span = f"{first}" if first == last else f"{first}..{last}"

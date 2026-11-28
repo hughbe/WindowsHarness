@@ -66,6 +66,29 @@ def test_text_is_read_through_copies(fields):
     assert text.never_read() == []
 
 
-def test_canvas_box_layout_is_copied_not_read(fields):
+def test_register_copies_are_followed(fields):
+    # The canvas reader copies border records through registers; the border
+    # decoder 0x496232 reads the copy, and only the length word and padding
+    # are left as copied.
+    border = fields[(0x0053, "4002/4003")]
+    assert set(border.read) == set(range(2, 13))
+    assert 0x496232 in set().union(*border.read.values())
     layout = fields[(0x0054, "4002/4003")]
-    assert layout.read == {} and layout.copied_only() == list(range(20))
+    assert set(layout.read) == set(range(6, 18))
+    assert {0, 1, 18, 19} <= set(layout.copied_only())
+
+
+def test_stub_moves_are_not_reads(fields):
+    # GlobalReAlloc moving the object store isn't a read by its caller 0x474064
+    for use in fields.values():
+        for funcs in use.read.values():
+            assert 0x474064 not in funcs
+
+
+def test_paint_phase_sees_text_and_shadow(chart):
+    data = read(ONE_BOX)
+    trace = ReadTrace()
+    assert chart.open(data, probes=[trace], paint=True).accepted
+    painted = {(r.id, r.path): r.painted for r in trace.record_reads(data) if r.painted}
+    assert painted[(0x0092, "4002/4003/4006/4007")] == {2, 3}
+    assert painted[(0x0053, "4002/4003/4006/4007")] == {4, 5}

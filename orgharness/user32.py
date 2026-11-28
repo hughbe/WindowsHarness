@@ -886,7 +886,7 @@ def SetRect(emu, p, l, t, r, b):
 
 @api("CopyRect", 2)
 def CopyRect(emu, dst, src):
-    emu.write(dst, emu.read(src, 16))
+    emu.copy(src, dst, 16)
     return 1
 
 

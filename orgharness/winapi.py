@@ -80,13 +80,13 @@ def GlobalReAlloc(emu, handle, size, flags):
             return handle
         new = emu.alloc(size)
         if block["ptr"]:
-            emu.write(new, emu.read(block["ptr"], min(block["size"], size)))
+            emu.copy(block["ptr"], new, min(block["size"], size))
         block["ptr"], block["size"] = new, size
         return handle
     old = emu.heap_sizes.get(handle, 0)
     new = emu.alloc(size)
     if handle and old:
-        emu.write(new, emu.read(handle, min(old, size)))
+        emu.copy(handle, new, min(old, size))
     return new
 
 
@@ -155,13 +155,13 @@ def lstrlenA(emu, s):
 
 @api("lstrcpyA", 2)
 def lstrcpyA(emu, dst, src):
-    emu.write(dst, emu.cstr(src) + b"\0")
+    emu.copy(src, dst, len(emu.cstr(src)) + 1)
     return dst
 
 
 @api("lstrcatA", 2)
 def lstrcatA(emu, dst, src):
-    emu.write(dst + len(emu.cstr(dst)), emu.cstr(src) + b"\0")
+    emu.copy(src, dst + len(emu.cstr(dst)), len(emu.cstr(src)) + 1)
     return dst
 
 

@@ -28,6 +28,7 @@ OPX_LOADER = 0x48B920
 # The three calls to the OPX loader; execution reaches each address right after one returns.
 LOADER_RETURNS = (0x4B3AEA + 5, 0x4B7A0A + 5, 0x4B854E + 5)
 CHART_PATH = "C:\\CHART.OPX"
+WM_PAINT = 0x000F
 
 
 @dataclass
@@ -76,11 +77,13 @@ class OrgChart:
             return exc
         raise RuntimeError("Org Chart exited during start-up")
 
-    def open(self, data: bytes, probes: Sequence = ()) -> Verdict:
+    def open(self, data: bytes, probes: Sequence = (), paint: bool = False) -> Verdict:
         """Open data as C:\\CHART.OPX and return the program's verdict.
 
         Each probe gets start(emu) just before the open and stop(emu) after it
-        (see orgharness.probes).
+        (see orgharness.probes). With paint, an accepted chart is then painted
+        (WM_PAINT to each chart window, drawing into emu.gdi_log), and each
+        probe with a phase() method is told phase("paint") first.
         """
         emu = self.emu
         emu.restore(self.booted)
@@ -92,6 +95,11 @@ class OrgChart:
             probe.start(emu)
         try:
             emu.call(OEM_OPEN_CHART, path, budget=self.budget)
+            if paint and self._results[:1] == [0]:
+                for probe in probes:
+                    if hasattr(probe, "phase"):
+                        probe.phase("paint")
+                self.paint()
         except EmuError as exc:
             error = exc
         finally:
@@ -104,3 +112,11 @@ class OrgChart:
         if code is None and error is None and emu.messages:
             message = emu.messages[0]  # refused before the loader ran
         return Verdict(code, message, list(emu.messages), error, list(emu.events))
+
+    def paint(self) -> None:
+        """Paint every chart window; the drawing calls go to emu.gdi_log."""
+        from . import user32
+
+        for hwnd, win in list(user32.windows(self.emu).items()):
+            if win.cls.name == "OPWCHARTCLASS":
+                user32.send(self.emu, hwnd, WM_PAINT)

@@ -115,6 +115,10 @@ class Emulator:
         # is called as fn((import name, caller), address, size) when one does.
         self.stub_readers: List[Callable] = []
         self.in_stub: Optional[Tuple[str, int]] = None
+        # Likewise for writes, and for copies a stub makes (lstrcpyA, GlobalReAlloc):
+        # fn((import name, caller), address, size) and fn((name, caller), src, dst, size).
+        self.stub_writers: List[Callable] = []
+        self.copy_observers: List[Callable] = []
         self.handlers = dict(winapi.HANDLERS)
 
         self.imports: Dict[int, Tuple[str, str]] = {}
@@ -210,6 +214,9 @@ class Emulator:
         return bytes(self.uc.mem_read(addr, size))
 
     def write(self, addr: int, data: bytes) -> None:
+        if self.stub_writers and self.in_stub is not None:
+            for fn in self.stub_writers:
+                fn(self.in_stub, addr, len(data))
         self.uc.mem_write(addr, bytes(data))
         # Unicorn keeps translated code across host-side writes; drop any
         # translation of these bytes so code written here is what runs.
@@ -237,6 +244,13 @@ class Emulator:
             out += chunk
         self.read(addr, len(out))
         return bytes(out)
+
+    def copy(self, src: int, dst: int, size: int) -> None:
+        """Copy memory on behalf of a stub, so probes can follow the bytes."""
+        data = bytes(self.uc.mem_read(src, size))  # a move, not a read: stub_readers aren't told
+        self.write(dst, data)
+        for fn in self.copy_observers:
+            fn(self.in_stub, src, dst, size)
 
     def alloc(self, size: int, zero: bool = True) -> int:
         """A bump allocator: blocks are never reused, which keeps runs reproducible."""
