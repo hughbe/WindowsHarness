@@ -1,7 +1,7 @@
 """Open files in the emulated Org Chart and report what it says.
 
     python -m orgharness.run open FILE...
-    python -m orgharness.run sweep FILE SEL:OFF:TYPE START:STOP[:STEP]
+    python -m orgharness.run sweep FILE SEL:OFF:TYPE START:STOP[:STEP] [--effects]
     python -m orgharness.run edit FILE OP [OP ...]
     python -m orgharness.run trace FILE
     python -m orgharness.run fields FILE...
@@ -44,15 +44,29 @@ def describe(v: Verdict) -> str:
     return text
 
 
-def sweep(chart: OrgChart, data: bytes, field: str, values: Iterable[int]) -> List[Tuple[int, int, str]]:
-    """Return (first, last, verdict) for each run of values with the same verdict."""
+def sweep(chart: OrgChart, data: bytes, field: str, values: Iterable[int],
+          effects: bool = False) -> List[Tuple[int, int, str]]:
+    """Return (first, last, result) for each run of values with the same result.
+
+    The result is the verdict, or with effects=True what the value changes:
+    each value is opened, painted, drawn as a metafile and saved, and compared
+    with the unchanged file (orgharness.effects): refused, drawn, printed,
+    saved or same, with the first difference for the run's first value."""
+    base = chart.open(data, paint=True, metafile=True, save=True) if effects else None
     runs: List[Tuple[int, int, str]] = []
+    keys: List[str] = []
     for value, mutant in mutate.sweep(data, field, values):
-        verdict = describe(chart.open(mutant))
-        if runs and runs[-1][2] == verdict:
-            runs[-1] = (runs[-1][0], value, verdict)
+        if effects:
+            outcome, detail = effect_probe._compare(base, chart.open(mutant, paint=True, metafile=True, save=True))
+            key = outcome if outcome in ("drawn", "printed", "saved", "same") else f"{outcome}: {detail}"
+            result = key if outcome in ("same",) or not detail else f"{key}  (e.g. {detail})"
         else:
-            runs.append((value, value, verdict))
+            key = result = describe(chart.open(mutant))
+        if runs and keys[-1] == key:
+            runs[-1] = (runs[-1][0], value, runs[-1][2])
+        else:
+            runs.append((value, value, result))
+            keys.append(key)
     return runs
 
 
@@ -83,6 +97,8 @@ def main(argv: Sequence[str] = None) -> int:
     p.add_argument("file")
     p.add_argument("field")
     p.add_argument("range")
+    p.add_argument("--effects", action="store_true",
+                   help="say what each value changes (screen, metafile, saved file), not just the verdict")
     p = sub.add_parser("edit")
     p.add_argument("file")
     p.add_argument("ops", nargs="+")
@@ -168,7 +184,7 @@ def main(argv: Sequence[str] = None) -> int:
                     if outcome != "same":
                         print(f"      {offset:4} {outcome}: {detail}")
         return 0
-    for first, last, verdict in sweep(chart, read(args.file), args.field, mutate.parse_range(args.range)):
+    for first, last, verdict in sweep(chart, read(args.file), args.field, mutate.parse_range(args.range), args.effects):
         span = f"{first}" if first == last else f"{first}..{last}"
         print(f"{span:>14}  {verdict}")
     return 0

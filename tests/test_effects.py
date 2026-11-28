@@ -54,3 +54,16 @@ def test_saved_and_dropped_bytes(global_info):
     assert global_info[6] == "saved"  # the property-only flag: kept and written back
     for offset in range(22, 30):  # rewritten when saving (Notes.md §6: leftover bytes)
         assert global_info[offset] == "same"
+
+
+def test_sweep_effects_match_the_border_style_table():
+    # Notes.md §5.1: values the reader knows draw a different border; any other value
+    # is the 1 pt default, so it changes nothing, not even the saved file
+    from orgharness import run
+
+    runs = run.sweep(OrgChart(), read(ONE_BOX), "0x0053#1:2:u16", range(0, 16), effects=True)
+    by_value = {v: result.split()[0] for first, last, result in runs for v in range(first, last + 1)}
+    for value in (0, 3, 4, 5, 10, 12, 13, 14):
+        assert by_value[value] == "drawn", value
+    for value in (1, 2, 6, 7, 8, 9, 11, 15):
+        assert by_value[value] == "same", value

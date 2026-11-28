@@ -243,6 +243,22 @@ Limits:
          6 saved: saved bytes differ at 0x298
 ```
 
+To see what every value of one field does, sweep it with `--effects`. Each value goes through every phase and is compared with the unchanged file, and runs of values that behave alike are grouped:
+
+```bash
+.venv/bin/python -m orgharness.run sweep ../Samples/Layout/OneBox.opx "0x0053#1:2:u16" 0:60 --effects
+```
+
+```
+             0  drawn  (e.g. call 2 Polygon: …)
+          1..2  same
+          3..5  drawn  (e.g. call 7 Line: (157, 1) -> (7, 1))
+          6..9  same
+            10  drawn  …
+```
+
+That is the border-style table of Notes.md §5.1, read off the program: the values it knows draw differently, and any other value is the default, so it changes nothing, not even the saved file. Fields of any width work (`u8`, `u16`, `u32`, `i16`, `i32`).
+
 `effects` changes each payload byte of the chosen records, then opens, paints, draws the metafile and saves each mutant, and compares the result with the unchanged file. By default it XORs each byte with 0x01 and with 0x80; `--flip` picks other masks, and the footer is fixed each time. Each byte is reported as the first of these that applies:
 
 | Outcome | Meaning |
@@ -285,6 +301,6 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 ## Next steps
 
-1. Value sweeps and multi-byte fields in `effects`.
-2. Control flow into callees, and floating point, in the trace.
-3. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.
+1. Control flow into callees, and floating point, in the trace.
+2. CI for the harness tests.
+3. A writer in C#, checked by having the program open what it writes and save it back unchanged.
