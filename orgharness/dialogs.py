@@ -249,6 +249,20 @@ class Dialog:
     def click(self, ident: int) -> None:
         self._notify(ident, BN_CLICKED)
 
+    def click_at(self, ident: int, x: int, y: int) -> None:
+        """A mouse click at (x, y) in a control's client area (for the program's own controls)."""
+        from . import user32
+
+        ctrl = user32.GetDlgItem(self.emu, self.hwnd, ident)
+        where = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        self.log.append(f"click {ident} at {x},{y}")
+        user32.send(self.emu, ctrl, 0x0201, 1, where)  # WM_LBUTTONDOWN, MK_LBUTTON
+        user32.send(self.emu, ctrl, 0x0202, 0, where)  # WM_LBUTTONUP
+
+    def size(self, ident: int):
+        """(width, height) of a control."""
+        return tuple(self._ctrl(ident).rect[2:4])
+
     def ok(self) -> None:
         self.click(IDOK)
 

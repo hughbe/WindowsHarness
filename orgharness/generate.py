@@ -33,7 +33,7 @@ SELECT_LINES = 1109
 class Recipe:
     name: str
     base: str  # path relative to the repository
-    commands: Sequence[int]
+    commands: Sequence  # menu command ids, or functions of the UI (mouse and tool steps)
     dialogs: Dict[str, Callable] = field(default_factory=dict)
     note: str = ""
 
@@ -65,14 +65,162 @@ def _menu_recipes() -> List[Recipe]:
     return out
 
 
-RECIPES: List[Recipe] = _menu_recipes()
+# The colour dialog's swatch grid (COLORMENU_CONTROL, 115 x 45): two rows of eight
+# 12-pixel swatches (the 16 colours of the standard palette), and "default" at the
+# end of the bottom row. Found by clicking every position.
+SWATCH_X = [6 + 12 * i for i in range(8)]
+SWATCH_Y = [6, 18]
+DEFAULT_SWATCH = (102, 18)
+
+
+def _pick(x: int, y: int):
+    def script(dialog):
+        dialog.click_at(1023, x, y)
+        dialog.ok()
+    return script
+
+
+def _colour_recipes() -> List[Recipe]:
+    lots = "Samples/Lots.opx"
+    one = "Samples/Layout/OneBox.opx"
+    targets = [  # (name, menu command, selection command, base)
+        ("Text", 404, SELECT_ALL, one),
+        ("Box", 511, SELECT_ALL, one),
+        ("Border", 513, SELECT_ALL, one),
+        ("Line", 512, SELECT_LINES, lots),
+        ("Background", 611, None, one),
+    ]
+    out = []
+    for name, command, select, base in targets:
+        commands = ([select] if select else []) + [command]
+        for row, y in enumerate(SWATCH_Y):
+            for column, x in enumerate(SWATCH_X):
+                out.append(Recipe(f"Colour/{name}{row * 8 + column:02}", base, commands, {"ColorDlgName": _pick(x, y)},
+                                  note=f"{name} colour, swatch {row * 8 + column} (row {row}, column {column})"))
+        out.append(Recipe(f"Colour/{name}Default", base, commands, {"ColorDlgName": _pick(*DEFAULT_SWATCH)},
+                          note=f"{name} colour, the default swatch"))
+    return out
+
+
+def _font_recipes() -> List[Recipe]:
+    one = "Samples/Layout/OneBox.opx"
+    out = []
+
+    def font(**choice):
+        return {"CHOOSEFONT": lambda current: dict(choice)}
+
+    for face in ("Arial", "Times New Roman", "Courier New", "Arial Narrow", "Wingdings", "Verdana"):
+        out.append(Recipe(f"Font/Face{face.replace(' ', '')}", one, [SELECT_ALL, 401], font(face=face, points=12),
+                          note=f"Text > Font: {face} 12"))
+    for points in (6, 8, 10, 14, 18, 24, 36, 72):
+        out.append(Recipe(f"Font/Size{points}", one, [SELECT_ALL, 401], font(face="Arial", points=points),
+                          note=f"Text > Font: Arial {points}"))
+    for label, style in (("Bold", dict(bold=True)), ("Italic", dict(italic=True)), ("Underline", dict(underline=True)),
+                         ("Strikeout", dict(strikeout=True)), ("BoldItalic", dict(bold=True, italic=True))):
+        out.append(Recipe(f"Font/Style{label}", one, [SELECT_ALL, 401], font(face="Arial", points=12, **style),
+                          note=f"Text > Font: Arial 12 {label}"))
+    return out
+
+
+def _on_box(tool: int, index: int = 0):
+    def step(ui):
+        (x, y) = ui.box_centres()[index]
+        ui.tool(tool)
+        ui.click(ui.chart_window, x, y)
+    step.__doc__ = f"tool {tool} on box {index}"
+    return step
+
+
+def _drag(tool: int, start, end):
+    def step(ui):
+        ui.tool(tool)
+        ui.drag(ui.chart_window, start, end)
+    step.__doc__ = f"tool {tool} drag {start}->{end}"
+    return step
+
+
+def _connect(first: int, second: int):
+    """The connector tool, dragged from the bottom edge of one box to the top edge of another."""
+    def step(ui):
+        from .gdi32 import to_device
+
+        start = len(ui.emu.gdi_log)
+        ui.chart.paint()
+        rects = []
+        for name, hdc, args, transform in ui.emu.gdi_log[start:]:
+            if name == "Polygon" and len(args[0]) == 5:
+                xs, ys = zip(*(to_device(transform, x, y) for x, y in args[0]))
+                rect = (min(xs), min(ys), max(xs), max(ys))
+                if rect not in rects:
+                    rects.append(rect)
+        a, b = rects[first], rects[second]
+        ui.tool(3011)
+        ui.drag(ui.chart_window, ((a[0] + a[2]) // 2, a[3] - 1), ((b[0] + b[2]) // 2, b[1] + 1))
+    step.__doc__ = f"connector from box {first} to box {second}"
+    return step
+
+
+def _select_lowest():
+    """The select tool on the lowest box (the bottom of the chart)."""
+    def step(ui):
+        x, y = max(ui.box_centres(), key=lambda c: (c[1], -c[0]))
+        ui.tool(3001)
+        ui.click(ui.chart_window, x, y)
+    step.__doc__ = "select the lowest box"
+    return step
+
+
+def _on_lowest(tool: int):
+    def step(ui):
+        x, y = max(ui.box_centres(), key=lambda c: (c[1], -c[0]))
+        ui.tool(tool)
+        ui.click(ui.chart_window, x, y)
+    step.__doc__ = f"tool {tool} on the lowest box"
+    return step
+
+
+def _on_top(tool: int):
+    def step(ui):
+        x, y = min(ui.box_centres(), key=lambda c: (c[1], c[0]))
+        ui.tool(tool)
+        ui.click(ui.chart_window, x, y)
+    step.__doc__ = f"tool {tool} on the top box"
+    return step
+
+
+TOOLS = {3004: "Subordinate", 3005: "CoWorkerLeft", 3006: "CoWorkerRight", 3007: "Manager", 3008: "Assistant"}
+
+
+def _structure_recipes() -> List[Recipe]:
+    one = "Samples/Layout/OneBox.opx"
+    lots = "Samples/Lots.opx"
+    out = [Recipe(f"Structure/{name}", one, [_on_box(tool)], note=f"the {name} tool on the box")
+           for tool, name in TOOLS.items()]
+    out += [
+        Recipe("Structure/ThreeSubordinates", one, [_on_top(3004), _on_top(3004), _on_top(3004)],
+               note="three subordinates under the top box"),
+        Recipe("Structure/AssistantAndSubordinate", one, [_on_top(3008), _on_top(3004)],
+               note="an assistant and a subordinate of the top box"),
+        Recipe("Structure/SubordinateOfSubordinate", one, [_on_top(3004), _on_lowest(3004)],
+               note="a subordinate of a subordinate"),
+        Recipe("Structure/CoManagers", one, [_on_top(3004), _on_lowest(3005), _select_lowest(), 1106, 334],
+               note="two co-workers, the group selected (Select > Group) and made co-managers (Styles > 40)"),
+        Recipe("Draw/LineStraight", one, [_drag(3009, (100, 300), (400, 300))], note="the straight line tool"),
+        Recipe("Draw/LineDiagonal", one, [_drag(3010, (100, 300), (400, 450))], note="the diagonal line tool"),
+        Recipe("Draw/Rectangle", one, [_drag(3012, (100, 300), (400, 450))], note="the rectangle tool"),
+    ]
+    return out
+
+
+RECIPES: List[Recipe] = _menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
 
 
 def make(chart: OrgChart, recipe: Recipe) -> dict:
     with open(os.path.join(REPO_DIR, recipe.base), "rb") as f:
         data = f.read()
     verdict = chart.open(data)
-    result = {"name": recipe.name, "base": recipe.base, "commands": list(recipe.commands), "note": recipe.note}
+    result = {"name": recipe.name, "base": recipe.base, "note": recipe.note,
+              "commands": [getattr(c, "__doc__", None) or repr(c) if callable(c) else c for c in recipe.commands]}
     if not verdict.accepted:
         result["error"] = f"base not accepted: {verdict}"
         return result
@@ -81,9 +229,12 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
         ui.answer(name, script)
     refused = []
     try:
-        for ident in recipe.commands:
+        for step in recipe.commands:
             try:
-                ui.command(ident)
+                if callable(step):
+                    step(ui)
+                else:
+                    ui.command(step)
             except CommandDisabled as exc:
                 refused.append(str(exc))
         saved = chart.save()
@@ -102,6 +253,11 @@ def main(argv: Sequence[str] = None) -> int:
     ap.add_argument("--only", action="append", help="recipe name prefix (repeatable)")
     args = ap.parse_args(argv)
     chart = OrgChart()
+    manifest_path = os.path.join(args.outdir, "manifest.json")
+    previous = []
+    if args.only and os.path.exists(manifest_path):
+        with open(manifest_path) as f:
+            previous = json.load(f)  # keep the entries of recipes not run this time
     manifest = []
     failed = 0
     for recipe in RECIPES:
@@ -121,8 +277,10 @@ def main(argv: Sequence[str] = None) -> int:
         status = result.get("error") or ("refused: " + "; ".join(result["refused"]) if result.get("refused") else "ok")
         print(f"{recipe.name:28} {status}")
     os.makedirs(args.outdir, exist_ok=True)
-    with open(os.path.join(args.outdir, "manifest.json"), "w") as f:
-        json.dump(manifest, f, indent=2)
+    done = {m["name"] for m in manifest}
+    manifest = [m for m in previous if m["name"] not in done] + manifest
+    with open(manifest_path, "w") as f:
+        json.dump(sorted(manifest, key=lambda m: m["name"]), f, indent=2)
     return 1 if failed else 0
 
 

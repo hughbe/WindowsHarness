@@ -100,8 +100,64 @@ class UI:
             raise CommandDisabled(f"command {ident} ({item['text'].decode('cp1252')}) is greyed out")
         return user32.send(self.emu, self.frame, WM_COMMAND, ident, 0)
 
+    # the mouse -----------------------------------------------------------
+
+    def _mouse(self, hwnd: int, msg: int, x: int, y: int, buttons: int) -> None:
+        ox, oy = user32._screen_origin(self.emu, hwnd)
+        self.emu.state["cursor"] = (ox + x, oy + y)
+        self.emu.state["keys_down"] = {1} if buttons & 1 else set()  # VK_LBUTTON
+        user32.send(self.emu, hwnd, msg, buttons, ((y & 0xFFFF) << 16) | (x & 0xFFFF))
+
+    def click(self, hwnd: int, x: int, y: int) -> None:
+        """A left click at (x, y) in a window's client area."""
+        self._mouse(hwnd, 0x0200, x, y, 0)  # WM_MOUSEMOVE
+        self._mouse(hwnd, 0x0201, x, y, 1)  # WM_LBUTTONDOWN
+        self._mouse(hwnd, 0x0202, x, y, 0)  # WM_LBUTTONUP
+
+    def drag(self, hwnd: int, start, end, steps: int = 4) -> None:
+        """Press at start, move to end in steps, release there."""
+        (x1, y1), (x2, y2) = start, end
+        self._mouse(hwnd, 0x0200, x1, y1, 0)
+        self._mouse(hwnd, 0x0201, x1, y1, 1)
+        for i in range(1, steps + 1):
+            self._mouse(hwnd, 0x0200, x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps, 1)
+        self._mouse(hwnd, 0x0202, x2, y2, 0)
+
+    def tool(self, ident: int) -> None:
+        """Press one of the palette's tool buttons (3001-3012)."""
+        for hwnd, win in user32.windows(self.emu).items():
+            if win.cls.name == "SEICONBUTTONCLASS" and win.menu == ident:
+                self.click(hwnd, 8, 8)
+                return
+        raise LookupError(f"no tool button {ident}")
+
+    @property
+    def chart_window(self) -> int:
+        return self._window("OPWCHARTCLASS")
+
+    def box_centres(self) -> List[tuple]:
+        """Where the boxes are in the chart window: the centres of the filled
+        rectangles the painter draws for them, in client coordinates."""
+        from .gdi32 import to_device
+
+        start = len(self.emu.gdi_log)
+        self.chart.paint()
+        centres = []
+        for name, hdc, args, transform in self.emu.gdi_log[start:]:
+            if name == "Polygon" and len(args[0]) == 5:
+                xs, ys = zip(*(to_device(transform, x, y) for x, y in args[0]))
+                centre = ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2)
+                if centre not in centres:
+                    centres.append(centre)
+        del self.emu.gdi_log[start:]
+        return centres
+
     # dialogs -------------------------------------------------------------
 
     def answer(self, template: str, script: Callable) -> None:
         """Answer dialog `template` (its resource name or "#id") with script(dialog)."""
         self.emu.state.setdefault("dialog_scripts", {})[template.upper()] = script
+
+    def choose_font(self, **choice) -> None:
+        """Answer the common Font dialog: face, points, bold, italic, underline, strikeout, colour."""
+        self.answer("CHOOSEFONT", lambda current: dict(choice))

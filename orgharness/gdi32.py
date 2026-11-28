@@ -5,8 +5,8 @@ Every drawing call goes into `emu.gdi_log` as (name, hdc, args), with
 coordinates in the logical units the program passed. A later probe can
 replay the log as SVG.
 
-Fonts are measured with a fixed, made-up metric (each character is a fixed
-fraction of the font height), so text layout is reproducible.
+Fonts are measured with the real metrics of the TrueType core fonts (see
+orgharness.fonts), so text layout matches Windows to within rounding.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ OBJ_PEN, OBJ_BRUSH, OBJ_DC, OBJ_PAL, OBJ_FONT, OBJ_BITMAP, OBJ_REGION, OBJ_METAF
 
 MM_TEXT = 1
 LOGPIXELS = 96
-CHAR_WIDTH = 0.5  # average character width as a fraction of the font height
 
 
 @dataclass
@@ -85,8 +84,26 @@ def obj(emu, handle) -> Optional[GdiObject]:
 
 
 def _log(emu, name, hdc, *args):
-    emu.gdi_log.append((name, hdc, args))
+    """Record a drawing call: (name, hdc, args in logical units, transform).
+
+    transform is (map mode, window origin, window extent, viewport origin,
+    viewport extent), so device coordinates can be worked out with to_device.
+    """
+    d = dc(emu, hdc)
+    transform = (d.map_mode, tuple(d.window_org), tuple(d.window_ext), tuple(d.viewport_org),
+                 tuple(d.viewport_ext)) if d else None
+    emu.gdi_log.append((name, hdc, args, transform))
     return 1
+
+
+def to_device(transform, x, y):
+    """A logical point of a logged drawing call in device units."""
+    if transform is None:
+        return x, y
+    mode, wo, we, vo, ve = transform
+    if mode == MM_TEXT:
+        return x - wo[0] + vo[0], y - wo[1] + vo[1]
+    return ((x - wo[0]) * ve[0] // (we[0] or 1) + vo[0], (y - wo[1]) * ve[1] // (we[1] or 1) + vo[1])
 
 
 STOCK = {
@@ -435,61 +452,92 @@ def CreateFontIndirectA(emu, p):
 def _font(emu, hdc) -> dict:
     d = dc(emu, hdc)
     o = obj(emu, d.objects.get(OBJ_FONT)) if d else None
-    return o.data if o else {"height": -13}
+    return o.data if o else {"height": -13, "face": b"System"}
 
 
-def _height(font) -> int:
-    h = font.get("height", -13)
-    return abs(h) if h else 13
+def _face_metrics(font: dict):
+    from . import fonts
+
+    f = fonts.face(font.get("face", b"").decode("cp1252", "replace"), font.get("weight", 400) >= 600,
+                   bool(font.get("italic")))
+    return f, fonts.metrics(f, font.get("height", 0))
 
 
 @api("GetTextMetricsA", 2)
 def GetTextMetricsA(emu, hdc, p):
     font = _font(emu, hdc)
-    h = _height(font)
-    if font.get("height", 0) < 0:
-        internal = h // 5
-        cell = h + internal
-    else:
-        cell, internal = h, h // 6
-    ascent = cell * 4 // 5
-    avg = max(1, int(cell * CHAR_WIDTH))
-    data = struct.pack("<11i", cell, ascent, cell - ascent, internal, 0, avg, avg * 2,
-                       font.get("weight", 400), 0, LOGPIXELS, LOGPIXELS)
+    f, m = _face_metrics(font)
+    pitch = (0 if f.fixed else 1) | 0x04 | (0x30 if f.fixed else 0x20)  # TMPF_VARIABLE_PITCH, TMPF_TRUETYPE, family
+    data = struct.pack("<11i", m.height, m.ascent, m.descent, m.internal_leading, m.external_leading,
+                       m.ave_width, m.max_width, font.get("weight", 400) or 400, 0, LOGPIXELS, LOGPIXELS)
     data += bytes([0x20, 0xFF, 0x1F, 0x20, 1 if font.get("italic") else 0, 1 if font.get("underline") else 0,
-                   0, 0x26, 0]) + bytes(3)
+                   0, pitch, 2 if f.family == "Wingdings" else 0]) + bytes(3)
     emu.write(p, data)
     return 1
 
 
-def _char_width(emu, hdc) -> int:
-    font = _font(emu, hdc)
-    h = _height(font)
-    cell = h + h // 5 if font.get("height", 0) < 0 else h
-    return max(1, int(cell * CHAR_WIDTH))
-
-
 @api("GetTextExtentPointA", 4)
 def GetTextExtentPointA(emu, hdc, text, n, p):
-    font = _font(emu, hdc)
-    h = _height(font)
-    cell = h + h // 5 if font.get("height", 0) < 0 else h
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
     d = dc(emu, hdc)
-    extra = d.char_extra if d else 0
-    emu.write(p, struct.pack("<2i", n * (_char_width(emu, hdc) + extra), cell))
+    width = fonts.text_width(f, m, emu.read(text, n) if n else b"", d.char_extra if d else 0)
+    emu.write(p, struct.pack("<2i", width, m.height))
     return 1
 
 
 @api("GetCharWidthA", 4)
 def GetCharWidthA(emu, hdc, first, last, p):
-    w = _char_width(emu, hdc)
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
     count = last - first + 1
-    emu.write(p, struct.pack(f"<{count}i", *([w] * count)))
+    emu.write(p, struct.pack(f"<{count}i", *(fonts.char_width(f, m, c) for c in range(first, last + 1))))
     return 1
 
 
-const("EnumFontFamiliesExA", 5, 1)
-const("EnumFontsA", 4, 1)
+def _enum_structs(emu, name: str):
+    """(ENUMLOGFONTEXA, NEWTEXTMETRICEXA) addresses for a family, as Windows passes them."""
+    from . import fonts
+
+    f = fonts.face(name)
+    m = fonts.metrics(f, -16)
+    face = name.encode("cp1252")[:31]
+    logfont = struct.pack("<5i8B", -16, 0, 0, 0, 400, 0, 0, 0, 2 if name == "Wingdings" else 0, 3, 2, 1,
+                          (0x31 if f.fixed else 0x22)) + face + bytes(32 - len(face))
+    full = face + bytes(64 - len(face))
+    elf = emu.alloc_bytes(logfont + full + b"Regular".ljust(32, b"\0") + b"Western".ljust(32, b"\0"))
+    tm = struct.pack("<11i", m.height, m.ascent, m.descent, m.internal_leading, 0, m.ave_width, m.max_width, 400,
+                     0, LOGPIXELS, LOGPIXELS) + bytes([0x20, 0xFF, 0x1F, 0x20, 0, 0, 0, 0x26, 0]) + bytes(3)
+    ntm = emu.alloc_bytes(tm + struct.pack("<IIII", 0x40, 2048, 1, 1) + bytes(24))  # NTM_REGULAR, em 2048
+    return elf, ntm
+
+
+def _enumerate(emu, proc, lparam, wanted: Optional[str]) -> int:
+    from . import fonts
+
+    result = 1
+    for name in fonts.families():
+        if wanted and name.upper() != wanted.upper():
+            continue
+        elf, ntm = _enum_structs(emu, name)
+        result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
+        if result == 0:
+            break
+    return result
+
+
+@api("EnumFontFamiliesExA", 5)
+def EnumFontFamiliesExA(emu, hdc, p_logfont, proc, lparam, flags):
+    wanted = emu.cstr(p_logfont + 28).decode("cp1252") if p_logfont else ""
+    return _enumerate(emu, proc, lparam, wanted or None)
+
+
+@api("EnumFontsA", 4)
+def EnumFontsA(emu, hdc, face, proc, lparam):
+    wanted = emu.cstr(face).decode("cp1252") if face else ""
+    return _enumerate(emu, proc, lparam, wanted or None)
 
 
 # ----- palettes ------------------------------------------------------------

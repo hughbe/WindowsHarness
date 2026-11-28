@@ -71,3 +71,36 @@ def test_generated_border_styles(chart):
         codes.append(border[0].split("->")[-1] if border else "01")
     # twelve menu styles, twelve different codes in 0x0053 offset 2
     assert len(set(codes)) == 12
+
+
+def _make(chart, name):
+    recipe = next(r for r in generate.RECIPES if r.name == name)
+    result = generate.make(chart, recipe)
+    assert not result.get("error") and not result["refused"] and result["messages"] == [], result
+    return opx.parse(result["saved"])
+
+
+def test_colour_dialog_writes_rbg_fill(chart):
+    # swatch 0 is maroon (0x800000 as RGB); a box fill is written red, blue, green
+    tree = _make(chart, "Colour/Box00")
+    assert bytes(tree.find(0x0051)[0].payload[28:31]) == b"\x80\x00\x00"
+    tree = _make(chart, "Colour/Box01")  # the olive swatch: red 0x80, green 0x80
+    assert bytes(tree.find(0x0051)[0].payload[28:31]) == b"\x80\x00\x80"
+
+
+def test_font_dialog_adds_the_face(chart):
+    tree = _make(chart, "Font/FaceTimesNewRoman")
+    faces = [bytes(f.payload[2:]).split(b"\0")[0] for f in tree.find(0x0025)]
+    assert b"Times New Roman" in faces
+
+
+def test_assistant_tool_adds_a_silent_position(chart):
+    # Notes.md §3.1: an assistant group ends with a silent position (box type 4)
+    tree = _make(chart, "Structure/Assistant")
+    assert [int.from_bytes(b.payload[2:4], "little") for b in tree.find(0x0051)] == [0, 2, 4]
+
+
+def test_co_managers_have_no_silent_position_on_disk(chart):
+    tree = _make(chart, "Structure/CoManagers")
+    assert [int.from_bytes(b.payload[2:4], "little") for b in tree.find(0x0051)] == [0, 1, 1]
+    assert 34 in [int.from_bytes(g.payload[12:14], "little") for g in tree.find(0x0042)]

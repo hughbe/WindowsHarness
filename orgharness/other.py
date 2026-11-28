@@ -21,9 +21,37 @@ def _event(name, nargs, value):
     HANDLERS[name] = (fn, nargs)
 
 
-# common dialogs: always cancelled
-for _name in ("GetOpenFileNameA", "GetSaveFileNameA", "ChooseFontA", "PrintDlgA"):
+# common dialogs: cancelled, except a font choice with a script (ui.UI.choose_font)
+for _name in ("GetOpenFileNameA", "GetSaveFileNameA", "PrintDlgA"):
     _event(_name, 1, 0)
+
+
+@api("ChooseFontA", 1)
+def ChooseFontA(emu, p):
+    """CHOOSEFONTA: lpLogFont at 12, iPointSize at 16, rgbColors at 24."""
+    import struct
+
+    emu.events.append(("ChooseFontA", (p,)))
+    script = emu.state.get("dialog_scripts", {}).get("CHOOSEFONT")
+    if script is None:
+        return 0
+    p_logfont = emu.u32(p + 12)
+    current = emu.read(p_logfont, 60)
+    choice = script(dict(face=current[28:].split(b"\0")[0].decode("cp1252"), height=struct.unpack_from("<i", current)[0],
+                         weight=struct.unpack_from("<i", current, 16)[0], italic=current[20], underline=current[21],
+                         colour=emu.u32(p + 24)))
+    if not choice:
+        return 0
+    points = choice.get("points", 12)
+    face = choice.get("face", "Arial").encode("cp1252")[:31]
+    logfont = struct.pack("<5i8B", -round(points * 96 / 72), 0, 0, 0, 700 if choice.get("bold") else 400,
+                          1 if choice.get("italic") else 0, 1 if choice.get("underline") else 0,
+                          1 if choice.get("strikeout") else 0, 0, 3, 2, 1, 0x22) + face + bytes(32 - len(face))
+    emu.write(p_logfont, logfont)
+    emu.write(p + 16, struct.pack("<i", points * 10))
+    if "colour" in choice:
+        emu.write(p + 24, struct.pack("<I", choice["colour"]))
+    return 1
 const("CommDlgExtendedError", 0, 0)
 
 # registry: nothing is there, and writes are dropped

@@ -643,7 +643,9 @@ def EndPaint(emu, hwnd, p):
 
 # ----- input ---------------------------------------------------------------
 
-const("GetKeyState", 1, 0)
+@api("GetKeyState", 1)
+def GetKeyState(emu, key):
+    return 0xFF80 if key in emu.state.get("keys_down", ()) else 0
 const("GetDoubleClickTime", 0, 500)
 const("GetCaretBlinkTime", 0, 530)
 const("SetCursor", 1, 0)
@@ -654,7 +656,8 @@ const("CallNextHookEx", 4, 0)
 
 @api("GetCursorPos", 1)
 def GetCursorPos(emu, p):
-    emu.write(p, struct.pack("<2i", 0, 0))
+    x, y = emu.state.get("cursor", (0, 0))  # set by orgharness.ui's mouse actions, in screen coordinates
+    emu.write(p, struct.pack("<2i", x, y))
     return 1
 
 
@@ -1153,8 +1156,9 @@ def PtInRect(emu, p, x, y):
 
 def _draw(name):
     def fn(emu, hdc, p, *rest):
-        emu.gdi_log.append((name, hdc, tuple(_get_rect(emu, p)) + rest))
-        return 1
+        from .gdi32 import _log
+
+        return _log(emu, name, hdc, tuple(_get_rect(emu, p)) + rest)
     return fn
 
 

@@ -79,7 +79,9 @@ Things the stubs do on purpose:
 
 - **Moveable memory works as on Windows.** `GlobalAlloc(GMEM_MOVEABLE)` returns a handle separate from the block, `GlobalReAlloc` keeps the handle, and a size-0 reallocation discards the block. The program's object store depends on all of this.
 - **Window messages are delivered synchronously.** `SendMessage` and window creation run the window procedure as a nested emulated call.
-- **Results are reproducible.** Memory is zeroed, and the time, tick count and font metrics are fixed.
+- **Results are reproducible.** Memory is zeroed, and the time and tick count are fixed.
+- **Fonts are real.** Text is measured with the metrics of the TrueType core fonts that ship with macOS: Arial, Times New Roman, Courier New and others (`orgharness.fonts`). A face that isn't installed is replaced as Windows would, by Arial or Courier New. The fonts are listed to the program when it enumerates them. Measurements are in the logical units the program asks for, so they can differ from real GDI by a unit of rounding.
+- **Drawing calls carry their transform.** Each entry in `emu.gdi_log` is `(name, hdc, args, transform)`. `gdi32.to_device(transform, x, y)` gives device coordinates.
 - **Modal dialogs are answered with Cancel.** Common dialogs are cancelled too, and the registry is empty. What was asked for is in `emu.events`.
 - **OLE gives just enough.** Registering a class succeeds. File and item monikers, the running object table and `IMalloc` are real objects: the program needs a moniker to open or save a file. Their methods do nothing, except `IMalloc`, which allocates from the emulated heap. Other OLE objects can't be created, and a failed create sets its out-pointer to NULL. Any unimplemented method that gets called is recorded in `emu.events`.
 
@@ -111,10 +113,15 @@ A dialog with no script is cancelled without running.
 .venv/bin/python -m orgharness.diff out/generated/Style/Style5.opx out/generated/Style/Style22.opx
 ```
 
-`generate` runs each recipe (a sample plus menu commands), and saves what the program writes, with a `manifest.json`. That covers 49 charts in about 12 s:
-- every layout style, shadow, border style and border line style;
-- line thickness and line style;
-- text alignment and zoom.
+`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command or a mouse action. 165 charts take about 40 s:
+
+- **menus:** every layout style, shadow, border style and border line style; line thickness and line style; text alignment and zoom;
+- **colours:** every swatch of the colour dialog, for text, box fill, border, line and background. The dialog's picker is the program's own control, clicked like a mouse would;
+- **fonts:** faces, sizes and styles, through the common Font dialog (`ui.choose_font`);
+- **structure:** the palette's box tools (subordinate, co-workers, manager, assistant), several boxes, and co-managers;
+- **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools.
+
+The mouse actions are `ui.tool(id)` (a palette button, 3001–3012), `ui.click(hwnd, x, y)` and `ui.drag(hwnd, start, end)`. `ui.box_centres()` paints the chart and returns where its boxes are.
 
 `diff` matches records by section, id and occurrence, so a change shows as a record, its offsets and its old and new bytes:
 
@@ -240,10 +247,9 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 ## Next steps
 
-1. Recipes that need dialogs (colours, fonts, options) and the mouse (drawing shapes and connectors).
+1. Connectors: the connector tool (3011) still refuses the drags tried so far.
 2. A coverage-guided search: keep the mutants and recipes that reach code no earlier run reached.
-3. Realistic font metrics and devices, so drawing matches real Windows.
-4. Replay `verdict.drawing` as SVG, as a reference rendering.
-5. Value sweeps and multi-byte fields in `effects`.
-6. Control flow into callees, and floating point, in the trace.
-7. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.
+3. Replay `verdict.drawing` as SVG, as a reference rendering.
+4. Value sweeps and multi-byte fields in `effects`.
+5. Control flow into callees, and floating point, in the trace.
+6. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.
