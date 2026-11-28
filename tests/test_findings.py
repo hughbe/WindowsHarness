@@ -245,3 +245,133 @@ def test_picture_chunk_length_is_read_as_signed(chart, length, accepted):
     assert verdict.accepted == accepted
     if not accepted:
         assert verdict.code == 13
+
+
+# 0x0FFD offset 0
+
+
+def test_global_info_version_is_ignored_and_written_as_4(chart):
+    data = read(LOTS)
+    base = chart.open(data, metafile=True)
+    for value in (0, 8, 16):
+        verdict = chart.open(mutate.edit(data, [f"set=0x0FFD:0:u16={value}"]), metafile=True, save=True)
+        assert verdict.drawing["metafile"] == base.drawing["metafile"]
+        assert opx.parse(verdict.saved).find(0x0FFD)[0].payload[0:2] == b"\x04\0"
+
+
+# 0x4009 title parts
+
+
+SUBORDINATE = os.path.join(REPO, "Samples", "Generated", "Structure", "Subordinate.opx")
+
+
+def _titled(part, text):
+    tree = opx.parse(read(SUBORDINATE))
+    title = next(s for s, path in _sections(tree) if path[-1] == 0x4009)
+    index = None
+    for child in title.children:
+        if child.id == 0x0026:
+            index = int.from_bytes(child.payload[:2], "little")
+        elif child.id == 0x0060 and index == part:
+            child.payload = bytearray(text.encode("cp1252") + b"\0")
+    return opx.serialize(tree)
+
+
+def test_text_in_a_side_title_part_hangs_the_open():
+    chart = OrgChart(budget=5_000_000)
+    assert chart.open(read(SUBORDINATE)).accepted  # a normal open fits the budget easily
+    verdict = chart.open(_titled(0, "Left"))
+    assert verdict.code is None and "budget" in str(verdict.error)
+
+
+def test_text_in_title_part_4_is_kept_but_not_drawn(chart):
+    verdict = chart.open(_titled(4, "Footer"), metafile=True, save=True)
+    assert verdict.accepted
+    assert "Footer" not in _texts(verdict)
+    assert b"Footer\0" in [bytes(r.payload) for r in opx.parse(verdict.saved).find(0x0060)]
+
+
+# 0x0054 and 0x0051: the size a box is drawn at
+
+
+def _box_sizes(verdict):
+    sizes = []
+    for call in verdict.drawing["metafile"]:
+        if call[0] == "Polygon" and len(call[2][0]) == 5:
+            xs, ys = zip(*call[2][0])
+            sizes.append((max(xs) - min(xs) - 2, max(ys) - min(ys) - 2))
+    return sizes  # [the empty subordinate, the top box with four lines of text]
+
+
+@pytest.mark.parametrize("width, height, empty, text", [
+    (180, 36, (180, 36), (180, 148)),
+    (180, 300, (180, 300), (180, 148)),  # the stored height only applies to the empty box
+    (180, 10, (180, 25), (180, 148)),
+    (100, 36, (100, 36), (154, 148)),  # the text box is never narrower than its text
+    (300, 36, (300, 36), (300, 148)),
+])
+def test_box_size_drawn(chart, width, height, empty, text):
+    data = mutate.edit(read(SUBORDINATE), [f"set=0x0054#0:6:u16={width}", f"set=0x0054#0:8:u16={height}"])
+    assert _box_sizes(chart.open(data, metafile=True)) == [empty, text]
+
+
+@pytest.mark.parametrize("lines, height", [(1, 49), (2, 82), (3, 115), (4, 148)])
+def test_box_height_is_16_plus_33_per_line(chart, lines, height):
+    tree = opx.parse(mutate.edit(read(SUBORDINATE), ["set=0x0054#0:8:u16=300"]))
+    for record in tree.find(0x0060)[10 + lines:14]:  # the top box's fields after the first `lines`
+        record.payload = bytearray(b"\0")
+    assert _box_sizes(chart.open(opx.serialize(tree), metafile=True))[1] == (180, height)
+
+
+# 0x0080: the Picture Sizing dialog
+
+
+def _sized_picture(chart, height, width, distort=False):
+    from orgharness.gdi32 import to_device
+
+    assert chart.open(read(ONE_BOX)).accepted
+    ui = UI(chart)
+    ui.set_clipboard(8, generate._dib(64, 32, 24))
+    ui.command(205)
+    ui.actual_size()
+    start = len(chart.emu.gdi_log)
+    chart.paint()
+    name, _, args, transform = next(c for c in chart.emu.gdi_log[start:] if c[0] == "StretchDIBits")
+    x, y, w, h = args[0]
+    (left, top), (right, bottom) = to_device(transform, x, y), to_device(transform, x + w, y + h)
+
+    def script(dialog):
+        if distort:
+            dialog.check(101)
+        dialog.check(202)  # Scale to fit area
+        for ident, value in ((206, height), (207, width)):
+            dialog.set_text(ident, value)
+            dialog._notify(ident, 0x0200)  # EN_KILLFOCUS: the dialog reads the field when it loses focus
+        dialog.ok()
+
+    ui.answer("PICTSIZE", script)
+    centre = ((left + right) // 2, (top + bottom) // 2)
+    ui._mouse(ui.chart_window, 0x0201, *centre, 1)
+    ui._mouse(ui.chart_window, 0x0202, *centre, 0)
+    ui._mouse(ui.chart_window, 0x0203, *centre, 1)  # double-click
+    ui._mouse(ui.chart_window, 0x0202, *centre, 0)
+    ui.restore_view()
+    saved = chart.save()
+    tree = opx.parse(saved)
+    shape = struct.unpack("<4i", bytes(tree.find(0x0083)[0].payload[4:20]))
+    size = struct.unpack("<8I", bytes(tree.find(0x0080)[0].payload[2:34]))
+    drawn = [c[2][0] for c in chart.open(saved, metafile=True).drawing["metafile"] if c[0] == "StretchDIBits"]
+    return shape, size, drawn
+
+
+@pytest.mark.parametrize("height, width, distort, picture", [
+    ("1.00", "2.00", False, (288, 144)),
+    ("1.00", "1.00", False, (144, 72)),  # the proportions are kept: the height becomes 0.50
+    ("1.00", "1.00", True, (144, 144)),
+])
+def test_picture_sizing_dialog(chart, height, width, distort, picture):
+    shape, size, drawn = _sized_picture(chart, height, width, distort)
+    w, h = picture
+    assert drawn == [(150, 150, w, h)]
+    assert shape == (146, 146, 146 + w + 8, 146 + h + 8)
+    assert size == (w + 20, h + 20) * 2 + (0, 0) + (w + 20, h + 20)

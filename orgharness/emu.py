@@ -57,6 +57,7 @@ COM_SIZE = 0x1000
 STUB_BASE = 0x7F000000
 STUB_SIZE = 0x2000
 RETURN_ADDR = STUB_BASE + STUB_SIZE - 0x10  # a call returning here ends the run
+DEFAULT_BUDGET = 200_000_000  # instructions per call
 RETURN_FLOOR = RETURN_ADDR - 0x100  # nested calls return a little lower
 
 RT_STRING = 6
@@ -136,6 +137,7 @@ class Emulator:
 
         self._error: Optional[EmuError] = None
         self.depth = 0
+        self._budget = DEFAULT_BUDGET
         self.uc.hook_add(UC_HOOK_CODE, self._on_stub, begin=STUB_BASE, end=STUB_BASE + STUB_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_INVALID, self._on_bad_memory)
 
@@ -354,17 +356,23 @@ class Emulator:
 
     # ----- running -------------------------------------------------------
 
-    def call(self, addr: int, *args: int, budget: int = 200_000_000) -> int:
+    def call(self, addr: int, *args: int, budget: Optional[int] = None) -> int:
         """Call a cdecl or stdcall function and return EAX.
 
         `budget` caps the number of instructions, so a mutant that sends the
-        program into a loop ends with an EmuError rather than hanging.
+        program into a loop ends with an EmuError rather than hanging. A
+        nested call gets the outermost call's budget unless it names its own,
+        so a loop inside a window procedure is caught just as soon.
 
         A stub may call back into the program (a window procedure, say): the
         nested call runs on the stack below the current one, and the
         interrupted call's registers are put back afterwards.
         """
         nested = self.depth > 0
+        if budget is None:
+            budget = self._budget if nested else DEFAULT_BUDGET
+        if not nested:
+            self._budget = budget
         if nested:
             saved = self.uc.context_save()
             esp = (self.uc.reg_read(UC_X86_REG_ESP) - 0x200) & ~0xF
