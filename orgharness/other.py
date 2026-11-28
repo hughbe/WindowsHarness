@@ -174,7 +174,6 @@ for _name, _nargs, _out, _iface in (
 
 
 for _name, _nargs, _out in (
-    ("OleSetClipboard", 1, None),
     ("CreateDataAdviseHolder", 1, 0),
     ("CreateOleAdviseHolder", 1, 0),
     ("CreateILockBytesOnHGlobal", 3, 2),
@@ -187,6 +186,15 @@ for _name, _nargs, _out in (
     ("WriteFmtUserTypeStg", 3, None),
 ):
     _fail_create(_name, _nargs, _out)
+
+@api("OleSetClipboard", 1)
+def OleSetClipboard(emu, data_object):
+    """The program puts an IDataObject of its own on the clipboard; keep it so a driver can ask it for data
+    (ui.UI.clipboard_object_data), as a pasting application would."""
+    emu.events.append(("OleSetClipboard", (data_object,)))
+    emu.state["ole_clipboard"] = data_object
+    return S_OK
+
 
 @api("CoRegisterClassObject", 5)
 def CoRegisterClassObject(emu, clsid, unknown, context, flags, p_cookie):

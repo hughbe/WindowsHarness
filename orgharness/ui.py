@@ -194,6 +194,28 @@ class UI:
         """Answer dialog `template` (its resource name or "#id") with script(dialog)."""
         self.emu.state.setdefault("dialog_scripts", {})[template.upper()] = script
 
+    def clipboard_object_data(self, fmt: int, tymed: int = 1) -> Optional[bytes]:
+        """Ask the IDataObject the program put on the clipboard (OleSetClipboard) for format `fmt`, through its
+        GetData, as a pasting application would. `tymed` is 1 for a global memory block (TYMED_HGLOBAL). Returns
+        the block's bytes, or None when the object refuses."""
+        import struct
+
+        from . import winapi
+
+        obj = self.emu.state.get("ole_clipboard")
+        if not obj:
+            return None
+        vtable = self.emu.u32(obj)
+        get_data = self.emu.u32(vtable + 3 * 4)
+        formatetc = self.emu.alloc_bytes(struct.pack("<HHIIiI", fmt, 0, 0, 1, -1, tymed))  # DVASPECT_CONTENT
+        medium = self.emu.alloc_bytes(bytes(12))
+        result = self.emu.call(get_data, obj, formatetc, medium)
+        if result != 0:
+            return None
+        handle = self.emu.u32(medium + 4)
+        size = winapi.HANDLERS["GlobalSize"][0](self.emu, handle)
+        return self.emu.read(winapi.HANDLERS["GlobalLock"][0](self.emu, handle), size)
+
     def set_clipboard(self, fmt: int, data: bytes) -> None:
         """Put data on the clipboard, as another application would (fmt 8 is CF_DIB)."""
         self.emu.state.setdefault("clipboard", {})[fmt] = bytes(data)

@@ -12,6 +12,7 @@ import pytest
 
 from orgharness import generate, mutate, opx
 from orgharness.app import OrgChart
+from orgharness.scene import Scene
 from orgharness.ui import UI
 
 from conftest import REPO, read
@@ -375,3 +376,312 @@ def test_picture_sizing_dialog(chart, height, width, distort, picture):
     assert drawn == [(150, 150, w, h)]
     assert shape == (146, 146, 146 + w + 8, 146 + h + 8)
     assert size == (w + 20, h + 20) * 2 + (0, 0) + (w + 20, h + 20)
+
+
+# §3.6 Layout, on charts built record by record (orgharness.trees)
+
+
+def _layout(chart, tree, texts=None, width=40, style=0):
+    from orgharness import trees
+    from orgharness.scene import Scene
+
+    data = mutate.edit(trees.build(tree, style=style, texts=texts), [f"set=0x0054#0:6:u16={width}"])
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    return Scene.of(verdict)
+
+
+def _rows(scene):
+    tops = sorted({b[1] for b in scene.boxes})
+    return [sorted(b for b in scene.boxes if b[1] == top) for top in tops]
+
+
+def _centre(box):
+    return (box[0] + box[2]) / 2
+
+
+def test_subtrees_pack_row_by_row(chart):
+    # The middle box sits beside the left one although the left one's children spread out below it.
+    rows = _rows(_layout(chart, [[[], [], []], [], []]))
+    assert [b[0] - a[2] for a, b in zip(rows[1], rows[1][1:])] == [24, 24]
+    assert [b[0] - a[2] for a, b in zip(rows[2], rows[2][1:])] == [24, 24]
+
+
+def test_neighbouring_subtrees_keep_the_box_gap_at_every_level(chart):
+    rows = _rows(_layout(chart, [[[], [], []], [[], [], []], []]))
+    assert {b[0] - a[2] for a, b in zip(rows[2], rows[2][1:])} == {24}
+
+
+@pytest.mark.parametrize("grandchildren, offset", [(1, 66), (2, 49), (3, 33), (4, 16), (5, 10), (8, 10)])
+def test_parent_is_centred_over_its_childrens_subtrees(chart, grandchildren, offset):
+    # The root's first child has the grandchildren. The root is centred over the whole span below it,
+    # but stays at least 10 inside its first child's centre.
+    rows = _rows(_layout(chart, [[[]] * grandchildren, [], []]))
+    assert int(_centre(rows[0][0]) - _centre(rows[1][0])) == offset
+
+
+def test_height_is_shared_by_level(chart):
+    # Box 5 is a child of box 2; boxes 6 and 7 belong to box 3. All of level 2 gets box 5's height.
+    scene = _layout(chart, [[[], []], [[], []]], texts={5: ["a", "b", "c", "d"]})
+    rows = _rows(scene)
+    assert [b[3] - b[1] for b in rows[1]] == [38, 38]
+    assert {b[3] - b[1] for b in rows[2]} == {150}
+
+
+@pytest.mark.parametrize("wide, widths", [
+    (5, [214, 214, 214]),  # a wide box at level 2 widens levels 0, 1 and 2
+    (2, [214, 214, 42]),  # a wide box at level 1 leaves level 2 alone
+])
+def test_width_is_shared_by_level_and_the_levels_above(chart, wide, widths):
+    rows = _rows(_layout(chart, [[[], []], [[], []]], texts={wide: "Wide wide wide"}))
+    assert [{b[2] - b[0] for b in row} for row in rows] == [{w} for w in widths]
+
+
+def test_stored_width_only_sizes_empty_boxes(chart):
+    rows = _rows(_layout(chart, [[]], texts={2: ["Ab", "Abcdefgh"]}, width=400))
+    assert rows[1][0][2] - rows[1][0][0] == 139  # the text (121) + 16 + the outline
+
+
+def test_levels_are_spaced_by_the_gaps(chart):
+    scene = _layout(chart, [[], [], []], width=180)
+    rows = _rows(scene)
+    joining = min(l[0][1] for l in scene.horizontal() if rows[0][0][3] < l[0][1] < rows[1][0][1])
+    assert joining - rows[0][0][3] == 22 + 1  # offset 10, plus half the outline
+    assert rows[1][0][1] - joining == 22 + 1  # offset 12, plus half the outline
+    assert [_centre(b) for b in rows[1]] == [406, 612, 818]
+
+
+def test_style_5_draws_a_text_list(chart):
+    scene = _layout(chart, [[], [], []], texts={2: "Two", 3: "Three", 4: "Four"}, style=5)
+    assert len(scene.boxes) == 1  # only the root keeps its outline
+    for name in ("Two", "Three", "Four"):
+        (text,) = scene.text_at(name)
+        assert any(l[0][1] < text.y and l[1][0] < text.x for l in scene.horizontal())
+
+
+@pytest.mark.parametrize("program, shown", [
+    ([0x04, 1, 0, 6, 1, 1, 6, 1, 2, 6, 1, 3, 6, 0], ["L0", "L1", "L2", "L3"]),  # the standard template
+    ([1, 0, 6, 1, 1, 6, 1, 2, 6, 0x04, 1, 3, 6, 0], ["L3"]),  # only the lines from marker 04
+    ([1, 0, 6, 0x05, 1, 1, 6, 1, 2, 6, 1, 3, 6, 0], ["L0"]),  # only the lines before marker 05
+])
+def test_style_5_shows_the_lines_between_the_template_markers(chart, program, shown):
+    from orgharness import trees
+    from orgharness.scene import Scene
+
+    tree = opx.parse(trees.build([[]], style=5, texts={2: ["L0", "L1", "L2", "L3"]}))
+    for template in tree.find(0x0023):
+        template.payload = bytearray(template.payload[:10] + bytes(program))
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    assert [t.text for t in scene.texts if t.text.startswith("L")] == shown
+
+
+@pytest.mark.parametrize("stem, offset", [(0, 0), (1, -58), (2, 57)])
+def test_stem_position(chart, stem, offset):
+    from orgharness import trees
+    from orgharness.scene import Scene
+
+    data = mutate.edit(trees.build([[], [], []]), ["set=0x0054#0:6:u16=60", f"set=0x0042#1:16:u16={stem}"])
+    rows = _rows(Scene.of(chart.open(data, metafile=True)))
+    first, last = _centre(rows[1][0]), _centre(rows[1][-1])
+    root = _centre(rows[0][0])
+    assert root == {0: (first + last) / 2, 1: first + 10, 2: last - 10}[stem]
+
+
+@pytest.mark.parametrize("style, sides", [(2, ["right"] * 4), (3, ["left", "right"] * 2)])
+def test_column_styles(chart, style, sides):
+    scene = _layout(chart, [[]] * 4, width=60, style=style)
+    rows = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    root, boxes = rows[0], rows[1:]
+    lines = {l[0][0] for l in scene.vertical() if l[0][1] >= root[3] - 1} - {x for b in scene.boxes for x in (b[0], b[2])}
+    (line,) = lines
+    for box, side in zip(boxes, sides):
+        assert (box[0] - line if side == "right" else line - box[2]) == 22 + 1  # offset 14, plus half the outline
+    tops = sorted({b[1] for b in boxes})
+    assert {b - a for a, b in zip(tops, tops[1:])} == {38 + 14 + 2}  # box height + offset 16 + the outline
+    if style == 3:
+        assert line == _centre(root)
+
+
+# Leads from the coverage search
+
+
+def test_global_info_is_optional(chart):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "Rectangle.opx"))
+    verdict = chart.open(mutate.edit(data, ["delete=0x0FFD"]), save=True)
+    assert verdict.accepted
+    saved = opx.parse(verdict.saved)
+    info = saved.find(0x0FFD)[0].payload
+    assert (struct.unpack_from("<h", info, 12)[0], struct.unpack_from("<h", info, 20)[0]) == (0, 0)  # Actual Size, the root
+    # No box was selected, so the program selects the root box instead of the rectangle.
+    assert [path for path in _selected_paths(saved)] == ["4007"]
+
+
+def _selected_paths(tree):
+    from orgharness.probes import _records_with_paths
+
+    return [path.split("/")[-1] for record, path in _records_with_paths(tree) if record.id == 0x0088]
+
+
+def test_field_labels_are_drawn(chart):
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "Layout", "Text.opx")))
+    canvas_style = next(s for s, _ in tree.root.walk() if s.is_section and s.id == 0x4010)
+    for record in canvas_style.children:
+        if record.payload[0] == 0x05:
+            record.payload[2:6] = struct.pack("<I", 1)
+    texts = {t.text: t for t in Scene.of(chart.open(opx.serialize(tree), metafile=True)).texts}
+    assert texts["Name: "].x == texts["Title: "].x == texts["Comment 1: "].x  # labels at the left inset
+    assert texts["Comment1"].x == texts["Comment 1: "].x + 162  # the value right after the widest label
+
+
+def test_chart_size_limit(chart):
+    from orgharness import trees
+
+    assert chart.open(trees.build([[]] * 14)).accepted  # 2860 view units wide
+    verdict = chart.open(trees.build([[]] * 15))  # 3066
+    assert not verdict.accepted and "exceeds the maximum size" in verdict.shown[0]
+    tall = read(os.path.join(REPO, "Samples", "Generated", "Structure", "SubordinateOfSubordinate.opx"))
+    assert chart.open(mutate.edit(tall, ["set=0x0042#1:6:u32=1796"])).accepted
+    assert not chart.open(mutate.edit(tall, ["set=0x0042#1:6:u32=1797"])).accepted
+
+
+def _anchored(group, box, dx=0, dy=0):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "Rectangle.opx"))
+    return mutate.edit(data, [f"insert=0x0083:0x0097:{struct.pack('<HHHiiii', 22, group, box, dx, dy, 140, 134)[:22].hex()}"])
+
+
+def test_anchored_shape_is_centred_on_its_box_plus_the_offset(chart):
+    scene = Scene.of(chart.open(_anchored(0, 1, 100, 50), metafile=True))
+    box = scene.boxes[0]
+    points = [p for line in scene.lines for p in line if not (box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3])]
+    xs, ys = zip(*points)
+    assert ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2) == ((box[0] + box[2]) // 2 + 100, (box[1] + box[3]) // 2 + 50)
+
+
+@pytest.mark.parametrize("group, box, code", [(5, 1, 11), (0, 9, 1514)])
+def test_anchor_to_a_missing_box_is_refused(chart, group, box, code):
+    assert chart.open(_anchored(group, box)).code == code
+
+
+@pytest.mark.parametrize("item, end, tip", [(0, 0, (612, 236)), (0, 1, (612, 259)), (1, 1, (406, 282)), (3, 1, (818, 282))])
+def test_arrowheads_on_connecting_lines(chart, item, end, tip):
+    from orgharness import trees
+
+    tree = opx.parse(trees.build([[], [], []]))
+    lines = [s for s, _ in tree.root.walk() if s.is_section and s.id == 0x400C][1]
+    lines.children.append(opx.Item(id=0x0094, offset=0, payload=bytearray(struct.pack("<7H", 14, 0, 0, 0, end, 0, item))))
+    heads = [p for p in Scene.of(chart.open(opx.serialize(tree), metafile=True)).polygons if len(p) == 3]
+    assert [h[0] for h in heads] == [tip]
+
+
+# §3.7 Copies on the clipboard, and 0x0091
+
+
+ORGPLUS = 0xC004  # the registered format "ORGPLUS.4" (the harness numbers atoms in registration order)
+
+
+def _copy(chart, select):
+    chart.open(read(LOTS))
+    ui = UI(chart)
+    ui.command(select)
+    ui.command(203)  # Edit > Copy
+    return ui
+
+
+def test_copy_offers_a_complete_opx_file(chart):
+    ui = _copy(chart, 1101)  # Edit > Select > All
+    block = ui.clipboard_object_data(ORGPLUS)
+    (length,) = struct.unpack_from("<I", block)
+    copied = block[4:4 + length]
+    assert copied[:4] == b"UOCF" and opx.footer_status(copied)[0]
+    assert len(opx.parse(copied).find(0x0051)) == 5
+
+
+def test_partial_copy_makes_the_copied_group_the_root(chart):
+    ui = _copy(chart, 1108)  # Edit > Select > Lowest Level
+    block = ui.clipboard_object_data(ORGPLUS)
+    copied = opx.parse(block[4:])
+    (group,) = copied.find(0x0041)
+    group_id, _, parent, parent_box = struct.unpack_from("<HHhH", group.payload, 2)
+    assert (parent, parent_box) == (-1, 0)
+    assert struct.unpack("<H", bytes(copied.find(0x0024)[0].payload))[0] == group_id
+    assert chart.open(block[4:]).accepted
+
+
+def test_embedding_save_writes_the_host_size(chart):
+    import unicorn
+
+    ui = _copy(chart, 1101)
+    uc = chart.emu.uc
+
+    def embedding(u, address, size, _):  # what the embedding save (0x51C8B1) does around the inner save
+        u.mem_write(0x531630, struct.pack("<I", 1))
+        u.mem_write(0x531634, struct.pack("<ii", 1234, 567))
+
+    hook = uc.hook_add(unicorn.UC_HOOK_CODE, embedding, begin=0x51C159, end=0x51C159)
+    uc.ctl_flush_tb()
+    try:
+        block = ui.clipboard_object_data(ORGPLUS)
+    finally:
+        uc.hook_del(hook)
+        uc.ctl_flush_tb()
+    assert [bytes(r.payload) for r in opx.parse(block[4:]).find(0x0091)] == [struct.pack("<3H", 6, 1234, 567)]
+
+
+# §3.6: line heights, wrapping, the title, co-managers
+
+
+def _with_text_property(data, prop, value, everywhere=False):
+    tree = opx.parse(data)
+    records = tree.find(0x0061) if everywhere else next(
+        s for s, _ in tree.root.walk() if s.is_section and s.id == 0x4010).children
+    for record in records:
+        if record.payload[0] == prop:
+            record.payload[2:6] = struct.pack("<I", value)
+    return opx.serialize(tree)
+
+
+@pytest.mark.parametrize("points, step, baseline", [(6, 16, 20), (14, 33, 34), (24, 55, 52), (72, 163, 139)])
+def test_line_height_follows_the_font(chart, points, step, baseline):
+    from orgharness import trees
+
+    data = _with_text_property(trees.build([], texts={1: ["Ab", "Cd"]}), 0x09, points)
+    scene = Scene.of(chart.open(data, metafile=True))
+    box = scene.boxes[0]
+    first, second = scene.text_at("Ab")[0], scene.text_at("Cd")[0]
+    assert (second.y - first.y, first.y - box[1], box[3] - box[1]) == (step, baseline, 2 + 16 + 2 * step)
+
+
+def test_wrapping_puts_each_word_on_its_own_line(chart):
+    from orgharness import trees
+
+    data = _with_text_property(trees.build([[]], texts={2: "The quick brown fox"}), 0x06, 1, everywhere=True)
+    texts = [t.text for t in Scene.of(chart.open(data, metafile=True)).texts]
+    assert ["The", "quick", "brown", "fox"] == [t for t in texts if t in ("The", "quick", "brown", "fox")]
+
+
+@pytest.mark.parametrize("ops, centre, baseline", [([], 611.5, 29), (["set=0x0022:12:u32=100"], 661.5, 29), (["set=0x0022:20:u32=100"], 611.5, 129)])
+def test_title_is_centred_between_the_margins(chart, ops, centre, baseline):
+    from orgharness import fonts, trees
+
+    scene = Scene.of(chart.open(mutate.edit(trees.build([[]]), ops), metafile=True))
+    (title,) = scene.text_at("Organization Chart Title")
+    face = fonts.face("Arial")
+    width = fonts.text_width(face, fonts.metrics(face, title.font["height"]), title.text.encode())
+    assert (title.x + width / 2, title.y) == (centre, baseline)
+
+
+@pytest.mark.parametrize("ops, gap", [([], 23), (["set=0x0054#0:12:u16=50"], 51), (["set=0x0054#0:10:u16=50"], 23)])
+def test_co_managers_second_line_uses_offset_12(chart, ops, gap):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx"))
+    scene = Scene.of(chart.open(mutate.edit(data, ops), metafile=True))
+    co = sorted(scene.boxes, key=lambda b: (b[1], b[0]))[1]
+    below = [l[0][1] for l in scene.horizontal() if l[0][1] > co[3]]
+    assert min(below) - co[3] == gap
+
+
+@pytest.mark.parametrize("op", ["set=0x0080:2:u32=500", "set=0x0080:6:u32=300", "set=0x0080:34:u16=0"])
+def test_picture_shape_ignores_its_picture_size(chart, op):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Picture", "Paste24Bit.opx"))
+    verdict = chart.open(mutate.edit(data, [op]), metafile=True, save=True)
+    assert [c[2][0] for c in verdict.drawing["metafile"] if c[0] == "StretchDIBits"] == [(150, 150, 64, 32)]
+    assert struct.unpack("<2I", bytes(opx.parse(verdict.saved).find(0x0080)[0].payload[2:10])) == (84, 52)
