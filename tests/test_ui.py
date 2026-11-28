@@ -104,3 +104,23 @@ def test_co_managers_have_no_silent_position_on_disk(chart):
     tree = _make(chart, "Structure/CoManagers")
     assert [int.from_bytes(b.payload[2:4], "little") for b in tree.find(0x0051)] == [0, 1, 1]
     assert 34 in [int.from_bytes(g.payload[12:14], "little") for g in tree.find(0x0042)]
+
+
+def test_connectors_take_their_anchors_from_where_the_drag_starts_and_ends(chart):
+    # Notes.md §4.7: anchor sides 1 left, 2 top, 3 right, 4 bottom, at offsets 6 and 12
+    for name, anchors in (("Connector/BottomToBottom", (4, 4)), ("Connector/TopToBottom", (2, 4)),
+                          ("Connector/RightToLeft", (3, 1)), ("Connector/LeftToTop", (1, 2))):
+        tree = _make(chart, name)
+        (connector,) = tree.find(0x0055)
+        p = connector.payload
+        assert (int.from_bytes(p[6:8], "little"), int.from_bytes(p[12:14], "little")) == anchors, name
+        assert int.from_bytes(p[14:18], "little") == 18  # the first segment offset, 1/8 inch
+
+
+def test_chart_window_keeps_its_own_dc(chart):
+    from orgharness import gdi32, user32
+
+    chart.open(read(LOTS))
+    ui = UI(chart)
+    hwnd = ui.chart_window
+    assert gdi32.GetDC(chart.emu, hwnd) == gdi32.GetDC(chart.emu, hwnd)  # CS_OWNDC

@@ -143,8 +143,23 @@ def GetStockObject(emu, index):
 # ----- device contexts -----------------------------------------------------
 
 
+CS_OWNDC, CS_CLASSDC = 0x20, 0x40
+
+
 @api("GetDC", 1)
 def GetDC(emu, hwnd):
+    """A window whose class has CS_OWNDC keeps one DC, with its mapping mode,
+    origins and selected objects, for its whole life, as on Windows; the chart
+    window relies on this to convert mouse positions. Others get a fresh DC."""
+    from . import user32
+
+    win = user32.windows(emu).get(hwnd)
+    if win is not None and win.cls.style & (CS_OWNDC | CS_CLASSDC):
+        owner = win.cls if win.cls.style & CS_CLASSDC else win
+        hdc = getattr(owner, "own_dc", 0)
+        if hdc not in _state(emu)["dcs"]:
+            hdc = owner.own_dc = _new_dc(emu)
+        return hdc
     return _new_dc(emu)
 
 

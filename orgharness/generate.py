@@ -133,30 +133,22 @@ def _on_box(tool: int, index: int = 0):
 
 def _drag(tool: int, start, end):
     def step(ui):
+        ui.actual_size()
         ui.tool(tool)
         ui.drag(ui.chart_window, start, end)
     step.__doc__ = f"tool {tool} drag {start}->{end}"
     return step
 
 
-def _connect(first: int, second: int):
-    """The connector tool, dragged from the bottom edge of one box to the top edge of another."""
+def _connect(first_edge: str, second_edge: str, pairs=((0, 1),)):
+    """Connectors between boxes of the second row (sorted left to right)."""
     def step(ui):
-        from .gdi32 import to_device
-
-        start = len(ui.emu.gdi_log)
-        ui.chart.paint()
-        rects = []
-        for name, hdc, args, transform in ui.emu.gdi_log[start:]:
-            if name == "Polygon" and len(args[0]) == 5:
-                xs, ys = zip(*(to_device(transform, x, y) for x, y in args[0]))
-                rect = (min(xs), min(ys), max(xs), max(ys))
-                if rect not in rects:
-                    rects.append(rect)
-        a, b = rects[first], rects[second]
-        ui.tool(3011)
-        ui.drag(ui.chart_window, ((a[0] + a[2]) // 2, a[3] - 1), ((b[0] + b[2]) // 2, b[1] + 1))
-    step.__doc__ = f"connector from box {first} to box {second}"
+        rects = ui.box_rects()
+        top = min(r[1] for r in rects)
+        row = sorted((r for r in rects if r[1] > top), key=lambda r: r[0]) or sorted(rects, key=lambda r: r[0])
+        for a, b in pairs:
+            ui.connect(row[a], row[b], first_edge, second_edge)
+    step.__doc__ = f"connector {first_edge} to {second_edge} between boxes {pairs}"
     return step
 
 
@@ -208,6 +200,16 @@ def _structure_recipes() -> List[Recipe]:
         Recipe("Draw/LineStraight", one, [_drag(3009, (100, 300), (400, 300))], note="the straight line tool"),
         Recipe("Draw/LineDiagonal", one, [_drag(3010, (100, 300), (400, 450))], note="the diagonal line tool"),
         Recipe("Draw/Rectangle", one, [_drag(3012, (100, 300), (400, 450))], note="the rectangle tool"),
+        Recipe("Connector/BottomToBottom", lots, [_connect("bottom", "bottom")], note="a connector, bottom edge to bottom edge"),
+        Recipe("Connector/TopToTop", lots, [_connect("top", "top")], note="a connector, top edge to top edge"),
+        Recipe("Connector/TopToBottom", lots, [_connect("top", "bottom")], note="a connector, top edge to bottom edge"),
+        Recipe("Connector/BottomToTop", lots, [_connect("bottom", "top")], note="a connector, bottom edge to top edge"),
+        *[Recipe(f"Connector/{a.title()}To{b.title()}", lots, [_connect(a, b)], note=f"a connector, {a} side to {b} side")
+          for a in ("left", "right") for b in ("left", "right", "top", "bottom")],
+        *[Recipe(f"Connector/{a.title()}To{b.title()}", lots, [_connect(a, b)], note=f"a connector, {a} to {b} side")
+          for a in ("top", "bottom") for b in ("left", "right")],
+        Recipe("Connector/Two", lots, [_connect("bottom", "bottom"), _connect("top", "top")],
+               note="two connectors between the same boxes"),
     ]
     return out
 
@@ -237,6 +239,7 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
                     ui.command(step)
             except CommandDisabled as exc:
                 refused.append(str(exc))
+        ui.restore_view()
         saved = chart.save()
     except EmuError as exc:
         result["error"] = str(exc)

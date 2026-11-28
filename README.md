@@ -113,15 +113,24 @@ A dialog with no script is cancelled without running.
 .venv/bin/python -m orgharness.diff out/generated/Style/Style5.opx out/generated/Style/Style22.opx
 ```
 
-`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command or a mouse action. 165 charts take about 40 s:
+`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command or a mouse action. 182 charts take about 45 s:
 
 - **menus:** every layout style, shadow, border style and border line style; line thickness and line style; text alignment and zoom;
 - **colours:** every swatch of the colour dialog, for text, box fill, border, line and background. The dialog's picker is the program's own control, clicked like a mouse would;
 - **fonts:** faces, sizes and styles, through the common Font dialog (`ui.choose_font`);
 - **structure:** the palette's box tools (subordinate, co-workers, manager, assistant), several boxes, and co-managers;
-- **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools.
+- **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools;
+- **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. Left to left is the one combination the program refuses.
 
-The mouse actions are `ui.tool(id)` (a palette button, 3001–3012), `ui.click(hwnd, x, y)` and `ui.drag(hwnd, start, end)`. `ui.box_centres()` paints the chart and returns where its boxes are.
+The mouse actions are:
+- `ui.tool(id)`: press a palette button (3001–3012);
+- `ui.click(hwnd, x, y)` and `ui.drag(hwnd, start, end)`;
+- `ui.connect(box, box, edge, edge)`: draw a connector;
+- `ui.box_rects()` and `ui.box_centres()`: where the boxes are.
+
+Mouse work happens at View > Actual Size, because zoomed out to fit the window the painter draws some boxes as outlines only. `ui.restore_view()` puts the view back, and recipes do this before saving.
+
+For a connector, the program takes each end's anchor from where in the box the button is pressed or released: the left part gives left, the right part right, the middle top or bottom. The drag needs the chart window's own DC. Its class has `CS_OWNDC`, so the program converts mouse positions with the mapping its painter left in that DC, and the harness keeps one DC per such window, as Windows does.
 
 `diff` matches records by section, id and occurrence, so a change shows as a record, its offsets and its old and new bytes:
 
@@ -247,9 +256,8 @@ The executable is mapped at its preferred base (`0x400000`), so the addresses in
 
 ## Next steps
 
-1. Connectors: the connector tool (3011) still refuses the drags tried so far.
-2. A coverage-guided search: keep the mutants and recipes that reach code no earlier run reached.
-3. Replay `verdict.drawing` as SVG, as a reference rendering.
-4. Value sweeps and multi-byte fields in `effects`.
-5. Control flow into callees, and floating point, in the trace.
-6. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.
+1. A coverage-guided search: keep the mutants and recipes that reach code no earlier run reached.
+2. Replay `verdict.drawing` as SVG, as a reference rendering.
+3. Value sweeps and multi-byte fields in `effects`.
+4. Control flow into callees, and floating point, in the trace.
+5. CI, and feeding findings into Notes.md and a conformance corpus for the C# reader.

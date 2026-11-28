@@ -45,6 +45,7 @@ class MenuItem:
 class UI:
     def __init__(self, chart: OrgChart):
         self.chart = chart
+        self.zoomed = False  # whether actual_size() changed the view
 
     @property
     def emu(self):
@@ -135,22 +136,57 @@ class UI:
     def chart_window(self) -> int:
         return self._window("OPWCHARTCLASS")
 
-    def box_centres(self) -> List[tuple]:
-        """Where the boxes are in the chart window: the centres of the filled
-        rectangles the painter draws for them, in client coordinates."""
+    def actual_size(self) -> None:
+        """View > Actual Size, for mouse work. Zoomed out to fit the window the
+        painter draws some boxes as outlines only, so they can't be found.
+        restore_view() puts the view back."""
+        if not self.zoomed:
+            self.command(904)
+            self.zoomed = True
+
+    def restore_view(self) -> None:
+        if self.zoomed:
+            self.command(902)  # View > Size to Window, the samples' view
+            self.zoomed = False
+
+    def box_rects(self) -> List[tuple]:
+        """The boxes' rectangles (left, top, right, bottom) in the chart window's
+        client coordinates, from the filled rectangles the painter draws, at actual size."""
         from .gdi32 import to_device
 
+        self.actual_size()
         start = len(self.emu.gdi_log)
         self.chart.paint()
-        centres = []
+        rects = []
         for name, hdc, args, transform in self.emu.gdi_log[start:]:
             if name == "Polygon" and len(args[0]) == 5:
                 xs, ys = zip(*(to_device(transform, x, y) for x, y in args[0]))
-                centre = ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2)
-                if centre not in centres:
-                    centres.append(centre)
+                rect = (min(xs), min(ys), max(xs), max(ys))
+                if rect not in rects:
+                    rects.append(rect)
         del self.emu.gdi_log[start:]
-        return centres
+        return rects
+
+    def box_centres(self) -> List[tuple]:
+        return [((l + r) // 2, (t + b) // 2) for l, t, r, b in self.box_rects()]
+
+    def connect(self, first, second, first_edge: str = "bottom", second_edge: str = "bottom") -> None:
+        """Draw a connector (tool 3011) from one box to another.
+
+        The program picks each end's anchor from where in the box the button is
+        pressed or released: the left part gives left (1), the right part right
+        (3), the middle top (2) or bottom (4). So the points used are inside those
+        zones. Some combinations are refused ("Drag FROM the edge of one box ..."),
+        such as ending on the side of a box that faces the start box."""
+        def point(rect, edge):
+            l, t, r, b = rect
+            w, h = r - l, b - t
+            return {"top": ((l + r) // 2, t + 1), "bottom": ((l + r) // 2, b - 1),
+                    "left": (l + w // 8, (t + b) // 2), "right": (r - w // 8, (t + b) // 2)}[edge]
+
+        self.actual_size()
+        self.tool(3011)
+        self.drag(self.chart_window, point(first, first_edge), point(second, second_edge), steps=8)
 
     # dialogs -------------------------------------------------------------
 
