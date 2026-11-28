@@ -26,6 +26,7 @@ showed something different, drew it differently or did nothing visible.
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import sys
 from typing import Iterable, List, Sequence, Tuple
 
@@ -55,6 +56,23 @@ def sweep(chart: OrgChart, data: bytes, field: str, values: Iterable[int]) -> Li
     return runs
 
 
+_worker_chart: OrgChart = None
+
+
+def _start_worker() -> None:
+    global _worker_chart
+    _worker_chart = OrgChart()
+
+
+def _trace_file(path: str):
+    """Trace one file in a worker process: (path, verdict if not accepted, record reads)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    trace = ReadTrace()
+    verdict = _worker_chart.open(data, probes=[trace], paint=True)
+    return path, None if verdict.accepted else describe(verdict), trace.record_reads(data)
+
+
 def main(argv: Sequence[str] = None) -> int:
     ap = argparse.ArgumentParser(prog="orgharness.run", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -72,6 +90,7 @@ def main(argv: Sequence[str] = None) -> int:
     p.add_argument("file")
     p = sub.add_parser("fields")
     p.add_argument("files", nargs="+")
+    p.add_argument("--jobs", type=int, default=0, help="processes to use (default: one per CPU)")
     p = sub.add_parser("effects")
     p.add_argument("file")
     p.add_argument("--id", action="append", type=lambda t: int(t, 0), help="record id (repeatable)")
@@ -84,7 +103,7 @@ def main(argv: Sequence[str] = None) -> int:
         with open(path, "rb") as f:
             return f.read()
 
-    chart = OrgChart()
+    chart = OrgChart() if args.cmd != "fields" else None
     if args.cmd == "open":
         refused = 0
         for path in args.files:
@@ -103,19 +122,19 @@ def main(argv: Sequence[str] = None) -> int:
             readers = ", ".join(f"{f:06X}" for f in sorted(r.readers()))
             copied = f"  copied {ranges(r.copied_only())}" if r.copied_only() else ""
             painted = f"  painted {ranges(r.painted)}" if r.painted else ""
-            print(f"{r.offset:06X} 0x{r.id:04X} {r.path:24} len {r.length:<4} read {ranges(r.read):20} "
-                  f"by {readers or '-'}{copied}{painted}")
+            calls = sorted(set().union(*r.calls.values())) if r.calls else []
+            calls_text = f"  calls {', '.join(calls)}" if calls else ""
+            print(f"{r.offset:06X} 0x{r.id:04X} {r.path:24} len {r.length:<4} used {ranges(r.read):20} "
+                  f"by {readers or '-'}{copied}{painted}{calls_text}")
         return 0
     if args.cmd == "fields":
         traces = []
-        for path in args.files:
-            data = read(path)
-            trace = ReadTrace()
-            verdict = chart.open(data, probes=[trace], paint=True)
-            if not verdict.accepted:
-                print(f"{path}: {describe(verdict)}", file=sys.stderr)
-            traces.append(trace.record_reads(data))
-        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'read':24} {'painted':14} "
+        with multiprocessing.Pool(args.jobs or None, initializer=_start_worker) as pool:
+            for path, verdict, records in pool.imap(_trace_file, args.files):
+                if verdict:
+                    print(f"{path}: {verdict}", file=sys.stderr)
+                traces.append(records)
+        print(f"{'id':6} {'section':24} {'count':>5}  {'lengths':12} {'used':24} {'painted':14} "
               f"{'copied':12} never read")
         for (rid, section), use in summarise(traces).items():
             lengths = ",".join(str(n) for n in sorted(use.lengths))

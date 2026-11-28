@@ -66,29 +66,58 @@ def test_text_is_read_through_copies(fields):
     assert text.never_read() == []
 
 
-def test_register_copies_are_followed(fields):
-    # The canvas reader copies border records through registers; the border
-    # decoder 0x496232 reads the copy, and only the length word and padding
-    # are left as copied.
-    border = fields[(0x0053, "4002/4003")]
-    assert set(border.read) == set(range(2, 13))
-    assert 0x496232 in set().union(*border.read.values())
-    layout = fields[(0x0054, "4002/4003")]
-    assert set(layout.read) == set(range(6, 18))
-    assert {0, 1, 18, 19} <= set(layout.copied_only())
+BOX = "4002/4003/4006/4007"
 
 
-def test_stub_moves_are_not_reads(fields):
-    # GlobalReAlloc moving the object store isn't a read by its caller 0x474064
-    for use in fields.values():
-        for funcs in use.read.values():
-            assert 0x474064 not in funcs
-
-
-def test_paint_phase_sees_text_and_shadow(chart):
+@pytest.fixture(scope="module")
+def painted(chart):
     data = read(ONE_BOX)
     trace = ReadTrace()
     assert chart.open(data, probes=[trace], paint=True).accepted
-    painted = {(r.id, r.path): r.painted for r in trace.record_reads(data) if r.painted}
-    assert painted[(0x0092, "4002/4003/4006/4007")] == {2, 3}
-    assert painted[(0x0053, "4002/4003/4006/4007")] == {4, 5}
+    return {(r.id, r.path): r for r in trace.record_reads(data)}
+
+
+def test_values_reach_the_calls_that_draw_them(painted):
+    border = painted[(0x0053, BOX)]
+    for offset in (10, 11, 12):  # the border colour (Notes.md §4.6)
+        assert "ExtCreatePen" in border.calls[offset]
+    assert {4, 10, 11, 12} <= border.painted  # box shape and colour
+    assert {28, 29, 30} <= painted[(0x0051, BOX)].painted  # the fill colour, rebuilt from three bytes
+    assert 2 in painted[(0x0092, BOX)].painted  # the shadow type
+
+
+def test_stored_but_unused_values_are_only_copied(painted):
+    # Notes.md §7: 0x0051 offset 24 and 0x0020 offset 20 are stored but never used
+    assert 24 in painted[(0x0051, BOX)].copied_only()
+    assert 20 in painted[(0x0020, "4002/4003")].copied_only()
+    # the canvas box layout is the default for boxes: the painter uses offsets 10-13, the rest is kept
+    layout = painted[(0x0054, "4002/4003")]
+    assert set(range(10)) <= set(layout.copied_only())
+    assert {10, 11, 12, 13} <= layout.painted
+
+
+def test_flag_helper_carries_the_value(painted):
+    # 0x0FFD offset 6 becomes a flag bit that only the property interface reads
+    info = painted[(0x0FFD, "4002/4005")]
+    assert 6 in info.copied_only()
+    for funcs in info.read.values():
+        assert 0x4E43FC not in funcs
+
+
+def test_stub_copies_carry_marks():
+    from orgharness.emu import Emulator
+
+    emu = Emulator()
+    trace = ReadTrace()
+    trace.start(emu)
+    try:
+        src, dst = emu.alloc(4), emu.alloc(4)
+        for i in range(4):
+            trace._mem[src + i] = frozenset((100 + i,))
+        emu.in_stub = ("GlobalReAlloc", 0x4740BC)
+        emu.copy(src, dst, 4)  # what GlobalReAlloc does when it moves a block
+        emu.in_stub = None
+        assert [trace._mem.get(dst + i) for i in range(4)] == [frozenset((100 + i,)) for i in range(4)]
+        assert not trace.reads  # a move isn't a use
+    finally:
+        trace.stop(emu)

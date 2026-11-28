@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import re
 import struct
 import sys
@@ -72,19 +73,23 @@ def callers(target: int) -> List[int]:
     return found
 
 
+@lru_cache(maxsize=1)
+def _starts() -> List[int]:
+    _, base, img, _, _, (text_va, text_size) = _image()
+    code = img[text_va - base : text_va - base + text_size]
+    return [text_va + m.start() for m in re.finditer(rb"\x55\x8b\xec", code)]
+
+
 def function_start(address: int) -> int:
     """The nearest `push ebp; mov ebp, esp` at or before address.
 
     The program is unoptimised, so every function starts with this prologue.
     """
-    _, base, img, _, _, _ = _image()
-    off = address - base
-    while off > 0:
-        if img[off : off + 3] == b"\x55\x8b\xec":
-            return base + off
-        off -= 1
-    raise ValueError(f"no prologue before 0x{address:08X}")
-
+    starts = _starts()
+    i = bisect.bisect_right(starts, address) - 1
+    if i < 0:
+        raise ValueError(f"no prologue before 0x{address:08X}")
+    return starts[i]
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="orgharness.disasm")

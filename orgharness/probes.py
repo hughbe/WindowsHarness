@@ -1,142 +1,226 @@
 """Probes that watch what the program does while it opens a file.
 
-ReadTrace records which bytes of the file the program's code looks at. Every
-`_lread` from the file maps the destination buffer back to file offsets.
-Memory hooks on the stack, the heap and the program's global data then see
-each instruction that touches a mapped byte.
+ReadTrace follows every byte of the file through the program (taint
+tracking). Every `_lread` from the file marks the bytes it fills with the
+file offsets they came from. From then on, each instruction passes the
+marks on:
 
-Copies are followed, so the function that finally looks at a value gets the
-credit rather than the one that moved it:
+- a move (`mov`, `movzx`, `push`, `pop`, `movs`, `stos`, `lods`, `xchg`)
+  carries them byte for byte, so copies are followed wherever they go;
+- any other instruction (arithmetic, shifts, logic) gives every byte it
+  writes the union of its inputs' marks, so values the program computes
+  from file bytes (a colour rebuilt from three bytes, a size scaled by a
+  factor) stay connected to those bytes;
+- constants and `xor r, r` clear what they write; `lea` is arithmetic on
+  its base and index registers.
 
-- string moves (`movs`, as in `rep movsd` and the C runtime's memcpy);
-- copies through a register: `mov reg, [file bytes]` then `mov [dest], reg`
-  (or `push reg`). The store counts only when nothing between the two
-  instructions can change the register (straight-line code, checked by
-  disassembling it) and the stored value is the one loaded;
-- copies made by Python stubs (lstrcpyA, GlobalReAlloc moving a block);
-- bytes the program pages out to its own temporary files and reads back.
+An offset counts as *read* (used) when a value derived from it decides
+something the program does:
 
-A load whose register is then only stored counts as a copy; any other
-instruction that reads a mapped byte (a compare, arithmetic, a load that is
-used) counts as a read.
+- a branch, `setcc`, `cmovcc` or `adc` consumes flags that were computed from
+  it (so `cmp [x], 3; jne …` uses x);
+- it forms part of a memory address (an index, or a pointer taken from the
+  file);
+- it is passed to a Win32 call (`calls` says which, such as CreatePen) or a
+  stub reads it (lstrcmpA, TextOutA).
+
+Moving or converting a value (a unit conversion, rebuilding a colour from
+three bytes) isn't a use: the result just carries the marks on. An offset
+that was moved or converted but never used is *copied* ("kept"). Copies a
+stub makes, and bytes the program pages out to its own temporary files, are
+followed.
+
+Addresses don't pass marks on: `mov eax, [ebx]` with a marked ebx is a use
+of ebx, and gives eax the marks of the bytes it loads, not those of ebx. Control flow isn't followed
+either: a branch taken because of a marked value doesn't mark what the
+branch then computes. The exception is the program's two flag-bit helpers
+(FLAG_HELPERS), which turn a value into a bit with a branch: the flag word
+they change takes on the value's marks.
 
     trace = ReadTrace()
     chart.open(data, probes=[trace], paint=True)
     trace.reads[offset]    # {function address, ...}
     trace.copied[offset]   # functions that only moved it
-    trace.painted          # offsets read while the chart was painted
-
-With paint=True the trace carries on while the chart window is painted, so
-offsets read only by the loader ("loaded") can be told from those the
-painter uses.
+    trace.calls[offset]    # Win32 calls that received a value derived from it
+    trace.painted          # offsets used while the chart was painted
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 import capstone
 from capstone import x86_const as cx
-from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
 from . import disasm, opx
-from .emu import HEAP_BASE, HEAP_SIZE, STACK_BASE, STACK_SIZE
+from .emu import STUB_BASE, STUB_SIZE
 
 CHECKSUM = 0x4C0880  # the footer checksum reads every byte; reported apart from the real readers
-# Library routines that only move bytes: a read inside one is put down to the function that called it.
-COPIERS = {0x522244: "memcpy"}
-GLOBALS = (0x52C000, 0x536000)  # .bss, .rdata and .data
+# SetFlag(ptr, mask, value): sets mask in *ptr when value is non-zero, clears it otherwise.
+# address -> size of the flag word
+FLAG_HELPERS = {0x4E43FC: 4, 0x4E443E: 2}
+EMPTY: FrozenSet[int] = frozenset()
+MAX_MARKS = 256  # a byte derived from more file bytes than this keeps only the first ones
 
 _MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 _MD.detail = True
 
-# capstone register -> (family, byte position of its low byte)
-_FAMILY: Dict[int, Tuple[str, int]] = {}
-for _fam, _regs in {
-    "a": ("EAX", "AX", "AL"), "b": ("EBX", "BX", "BL"), "c": ("ECX", "CX", "CL"), "d": ("EDX", "DX", "DL"),
-    "si": ("ESI", "SI"), "di": ("EDI", "DI"), "bp": ("EBP", "BP"),
+# capstone register -> (family, byte position, size)
+_REG: Dict[int, Tuple[str, int, int]] = {}
+for _fam, (_r32, _r16, _r8, _r8h) in {
+    "a": ("EAX", "AX", "AL", "AH"), "b": ("EBX", "BX", "BL", "BH"),
+    "c": ("ECX", "CX", "CL", "CH"), "d": ("EDX", "DX", "DL", "DH"),
+    "si": ("ESI", "SI", None, None), "di": ("EDI", "DI", None, None), "bp": ("EBP", "BP", None, None),
 }.items():
-    for _r in _regs:
-        _FAMILY[getattr(cx, f"X86_REG_{_r}")] = (_fam, 0)
-for _fam, _r in (("a", "AH"), ("b", "BH"), ("c", "CH"), ("d", "DH")):
-    _FAMILY[getattr(cx, f"X86_REG_{_r}")] = (_fam, 1)
+    _REG[getattr(cx, f"X86_REG_{_r32}")] = (_fam, 0, 4)
+    _REG[getattr(cx, f"X86_REG_{_r16}")] = (_fam, 0, 2)
+    if _r8:
+        _REG[getattr(cx, f"X86_REG_{_r8}")] = (_fam, 0, 1)
+        _REG[getattr(cx, f"X86_REG_{_r8h}")] = (_fam, 1, 1)
+
+_MOVES = {cx.X86_INS_MOV, cx.X86_INS_MOVZX, cx.X86_INS_MOVSX, cx.X86_INS_PUSH, cx.X86_INS_POP}
+_STRING = {
+    cx.X86_INS_MOVSB: "movs", cx.X86_INS_MOVSW: "movs", cx.X86_INS_MOVSD: "movs",
+    cx.X86_INS_STOSB: "stos", cx.X86_INS_STOSW: "stos", cx.X86_INS_STOSD: "stos",
+    cx.X86_INS_LODSB: "lods", cx.X86_INS_LODSW: "lods", cx.X86_INS_LODSD: "lods",
+}
+
+Reg = Tuple[str, int, int]  # family, position, size
 
 
 @dataclass
 class _Insn:
-    kind: str  # "movs", "load", "store", "other"
-    family: Optional[str] = None
-    pos: int = 0  # byte position of the register part in its family (1 for AH)
-    size: int = 0
-    extend: Optional[str] = None  # "zx" or "sx" for movzx and movsx
-    writes: Tuple[str, ...] = ()  # register families the instruction changes
-    straight: bool = True  # not a jump, call or return
+    kind: str  # move, movs, stos, lods, xchg, clear, other
+    src: List[Reg]  # registers whose value the instruction uses as data
+    dst: List[Reg]  # registers it writes
+    mem_read: bool = False
+    mem_write: bool = False
+    imm: bool = False  # a move whose source is a constant
+    extend: Optional[str] = None  # "zx" or "sx"
+    size: int = 4  # operand size of string ops and memory moves
+    reads_flags: bool = False
+    writes_flags: bool = False
+    addr: Tuple[str, ...] = ()  # register families used to form a memory address
+    mask: Optional[int] = None  # the constant of a `test` or `and`, which selects bits
 
 
-def _decode(code: bytes, eip: int) -> Tuple[_Insn, int]:
+def _decode(code: bytes, eip: int) -> _Insn:
     insn = next(_MD.disasm(code, eip, 1), None)
     if insn is None:
-        return _Insn("other", straight=False), 1
-    try:
-        _, written = insn.regs_access()
-    except capstone.CsError:
-        written = ()
-    writes = tuple(sorted({_FAMILY[r][0] for r in written if r in _FAMILY}))
-    straight = not (insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_CALL)
-                    or insn.group(capstone.CS_GRP_RET) or insn.group(capstone.CS_GRP_INT))
+        return _Insn("other", [], [])
+    info = _decode_kind(insn)
+    info.reads_flags = cx.X86_REG_EFLAGS in insn.regs_read
+    info.writes_flags = cx.X86_REG_EFLAGS in insn.regs_write
+    if insn.id in (cx.X86_INS_TEST, cx.X86_INS_AND):
+        imms = [o.imm for o in insn.operands if o.type == cx.X86_OP_IMM]
+        if imms:
+            info.mask = imms[0] & 0xFFFFFFFF
+    if insn.id != cx.X86_INS_LEA and info.kind not in ("movs", "stos", "lods"):
+        addr = set()
+        for o in insn.operands:
+            if o.type == cx.X86_OP_MEM:
+                for r in (o.mem.base, o.mem.index):
+                    if r in _REG:
+                        addr.add(_REG[r][0])
+        info.addr = tuple(sorted(addr))
+    return info
+
+
+def _decode_kind(insn) -> _Insn:
+    eip = insn.address
     ops = insn.operands
-    name = insn.mnemonic
-    if name.startswith(("movs", "rep movs")) and not name.startswith(("movsx", "movss", "movsd x")):
-        if insn.id in (cx.X86_INS_MOVSB, cx.X86_INS_MOVSW, cx.X86_INS_MOVSD):
-            return _Insn("movs", writes=writes), insn.size
-    if insn.id in (cx.X86_INS_MOV, cx.X86_INS_MOVZX, cx.X86_INS_MOVSX) and len(ops) == 2:
-        dst, src = ops
-        if dst.type == cx.X86_OP_REG and src.type == cx.X86_OP_MEM and dst.reg in _FAMILY:
-            fam, pos = _FAMILY[dst.reg]
-            ext = {cx.X86_INS_MOVZX: "zx", cx.X86_INS_MOVSX: "sx"}.get(insn.id)
-            return _Insn("load", fam, pos, src.size, ext, writes), insn.size
-        if dst.type == cx.X86_OP_MEM and src.type == cx.X86_OP_REG and src.reg in _FAMILY:
-            fam, pos = _FAMILY[src.reg]
-            return _Insn("store", fam, pos, src.size, None, writes), insn.size
-    if insn.id == cx.X86_INS_PUSH and len(ops) == 1 and ops[0].type == cx.X86_OP_REG and ops[0].reg in _FAMILY:
-        fam, pos = _FAMILY[ops[0].reg]
-        return _Insn("store", fam, pos, 4, None, writes), insn.size
-    return _Insn("other", writes=writes, straight=straight), insn.size
+    explicit_r = [_REG[o.reg] for o in ops if o.type == cx.X86_OP_REG and o.access & capstone.CS_AC_READ and o.reg in _REG]
+    explicit_w = [_REG[o.reg] for o in ops if o.type == cx.X86_OP_REG and o.access & capstone.CS_AC_WRITE and o.reg in _REG]
+    mem_read = any(o.type == cx.X86_OP_MEM and o.access & capstone.CS_AC_READ for o in ops)
+    mem_write = any(o.type == cx.X86_OP_MEM and o.access & capstone.CS_AC_WRITE for o in ops)
+    imm = any(o.type == cx.X86_OP_IMM for o in ops)
+
+    string = _STRING.get(insn.id)
+    if string:
+        size = max((o.size for o in ops), default=4)
+        if string == "stos":
+            return _Insn("stos", [("a", 0, size)], [], False, True, size=size)
+        if string == "lods":
+            return _Insn("lods", [], [("a", 0, size)], True, False, size=size)
+        return _Insn("movs", [], [], True, True, size=size)
+    if insn.id in (cx.X86_INS_CMPSB, cx.X86_INS_CMPSW, cx.X86_INS_CMPSD, cx.X86_INS_SCASB,
+                   cx.X86_INS_SCASW, cx.X86_INS_SCASD):
+        src = [("a", 0, 4)] if insn.id in (cx.X86_INS_SCASB, cx.X86_INS_SCASW, cx.X86_INS_SCASD) else []
+        return _Insn("other", src, [], True, False)
+
+    implicit_r = [(_REG[r][0], 0, 4) for r in insn.regs_read if r in _REG and _REG[r][0] in "abcd"]
+    implicit_w = [(_REG[r][0], 0, 4) for r in insn.regs_write if r in _REG and _REG[r][0] in "abcd"]
+
+    if insn.id == cx.X86_INS_LEA:
+        # lea is arithmetic on its base and index registers (`lea eax, [eax + eax*8]` is eax * 9)
+        mem = next(o for o in ops if o.type == cx.X86_OP_MEM)
+        regs = [_REG[r] for r in (mem.mem.base, mem.mem.index) if r in _REG]
+        return _Insn("other", [(f, 0, 4) for f, _, _ in regs], explicit_w)
+    if insn.id in (cx.X86_INS_XOR, cx.X86_INS_SUB, cx.X86_INS_SBB) and len(ops) == 2 \
+            and all(o.type == cx.X86_OP_REG for o in ops) and ops[0].reg == ops[1].reg:
+        return _Insn("clear" if insn.id != cx.X86_INS_SBB else "other", [] if insn.id != cx.X86_INS_SBB else explicit_r,
+                     explicit_w)
+    if insn.id == cx.X86_INS_XCHG:
+        if all(o.type == cx.X86_OP_REG for o in ops):
+            return _Insn("xchg", explicit_r, explicit_w)
+        return _Insn("other", explicit_r, explicit_w, mem_read, mem_write)
+    if insn.id in _MOVES:
+        size = max((o.size for o in ops), default=4)
+        ext = {cx.X86_INS_MOVZX: "zx", cx.X86_INS_MOVSX: "sx"}.get(insn.id)
+        if insn.id == cx.X86_INS_PUSH:
+            return _Insn("move", explicit_r, [], mem_read, True, imm, size=4)
+        if insn.id == cx.X86_INS_POP:
+            return _Insn("move", [], explicit_w, True, mem_write, size=4)
+        return _Insn("move", explicit_r, explicit_w, mem_read, mem_write, imm, ext, size)
+    if insn.group(capstone.CS_GRP_CALL):
+        return _Insn("other", [], [], False, True)  # pushes the return address
+    if insn.group(capstone.CS_GRP_JUMP) or insn.group(capstone.CS_GRP_RET):
+        return _Insn("other", explicit_r, [], mem_read, False)
+    if insn.id == cx.X86_INS_LEAVE:
+        return _Insn("move", [], [("bp", 0, 4)], True, False)
+    return _Insn("other", explicit_r + implicit_r, explicit_w + implicit_w, mem_read, mem_write)
 
 
-@dataclass
-class _Load:
-    """A register that holds file bytes: what it was loaded from and where."""
+# Shared by every trace: the program's code doesn't change.
+_FUNCTIONS: Dict[int, int] = {}
+_INSNS: Dict[int, "_Insn"] = {}
 
-    eip: int
-    func: int
-    offs: List[Optional[int]]  # file offset of each byte of the family (low byte first)
-    values: List[Optional[int]]
-    phase: str
-    stored: bool = False
+
+def _union(sets) -> FrozenSet[int]:
+    out: Set[int] = set()
+    for s in sets:
+        if s:
+            out |= s
+            if len(out) > MAX_MARKS:
+                return frozenset(sorted(out)[:MAX_MARKS])
+    return frozenset(out) if out else EMPTY
 
 
 class ReadTrace:
     def __init__(self, path: str = "C:\\CHART.OPX"):
         self.path = path.upper()
-        self.reads: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that read it
-        self.copied: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that only moved it
+        self.reads: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that used it
+        self.copied: Dict[int, Set[int]] = defaultdict(set)  # file offset -> functions that moved it
+        self.calls: Dict[int, Set[str]] = defaultdict(set)  # file offset -> Win32 calls given a value from it
+        self.painted: Set[int] = set()  # file offsets used while the chart was painted
         self.checksummed: Set[int] = set()
-        self.copies = 0
-        self._live: Dict[int, int] = {}  # emulated address -> file offset it holds
-        self._regs: Dict[str, _Load] = {}
-        self._loads: List[_Load] = []
-        self._handles: List[int] = []
-        self._functions: Dict[int, int] = {}
-        self._insns: Dict[int, _Insn] = {}
-        self._paths: Dict[Tuple[int, int, str], bool] = {}
-        self._copied_to: Set[int] = set()  # addresses the current instruction is about to write
-        self._disk: Dict[str, Dict[int, int]] = {}  # the program's own files: position -> file offset
-        self._quiet = False
         self.current = "open"
-        self.painted: Set[int] = set()  # file offsets read during the paint phase
+        self._mem: Dict[int, FrozenSet[int]] = {}  # address -> file offsets its byte came from
+        self._regs: Dict[str, List[FrozenSet[int]]] = {}  # register family -> marks of its 4 bytes
+        self._flags: FrozenSet[int] = EMPTY  # marks of the values the last flag-setting instruction used
+        # Flag words set by the helpers, bit by bit: word address -> {mask: marks of the value that set it}
+        self._bits: Dict[int, Dict[int, FrozenSet[int]]] = {}
+        self._regbits: Dict[str, Dict[int, FrozenSet[int]]] = {}  # the same, for a word loaded into a register
+        self._cur = None  # [eip, insn, function, src marks, bytes read, union read]
+        self._handles: List[int] = []
+        self._functions = _FUNCTIONS
+        self._insns = _INSNS
+        self._disk: Dict[str, Dict[int, FrozenSet[int]]] = {}  # the program's own files: position -> marks
+        self._quiet = False
+        self._flag = None  # inside a flag helper: (return address, flag word address, size, value marks, caller)
 
     def phase(self, name: str) -> None:
         self.current = name
@@ -155,18 +239,19 @@ class ReadTrace:
             n = lread(e, handle, buf, count)
             if entry and n not in (0, 0xFFFFFFFF):
                 if path == self.path:
-                    self._map_bytes(buf, range(pos, pos + n))
-                elif path in self._disk:
-                    # bytes the program paged out to one of its own files and is reading back
-                    disk = self._disk[path]
-                    self._map_bytes(buf, [disk.get(pos + i) for i in range(n)])
+                    for i in range(n):
+                        self._mem[buf + i] = frozenset((pos + i,))
+                else:
+                    disk = self._disk.get(path, {})
+                    for i in range(n):
+                        self._set(buf + i, disk.get(pos + i, EMPTY))
             return n
 
         def traced_lwrite(e, handle, buf, count):
             entry = e.handles.get(handle)
             path, pos = (entry[0], entry[1]) if entry else (None, None)
-            offs = [self._live.get(a) for a in range(buf, buf + count)]
-            self._quiet = True  # writing to a file moves the bytes; it doesn't read them
+            marks = [self._mem.get(a, EMPTY) for a in range(buf, buf + count)]
+            self._quiet = True  # writing to a file moves the bytes; it doesn't use them
             try:
                 n = lwrite(e, handle, buf, count)
             finally:
@@ -174,12 +259,13 @@ class ReadTrace:
             if entry and path != self.path and n not in (0, 0xFFFFFFFF):
                 disk = self._disk.setdefault(path, {})
                 func = self._function(e.in_stub[1]) if e.in_stub else 0
-                for i, off in enumerate(offs[:n]):
-                    if off is None:
-                        disk.pop(pos + i, None)
+                for i, m in enumerate(marks[:n]):
+                    if m:
+                        disk[pos + i] = m
+                        for off in m:
+                            self.copied[off].add(func)
                     else:
-                        disk[pos + i] = off
-                        self.copied[off].add(func)
+                        disk.pop(pos + i, None)
             return n
 
         emu.handlers["_lread"] = (traced_lread, n_lread)
@@ -187,72 +273,63 @@ class ReadTrace:
         emu.stub_readers.append(self._on_stub_read)
         emu.stub_writers.append(self._on_stub_write)
         emu.copy_observers.append(self._on_stub_copy)
-        # Hooks over the stack, the heap and the globals, added before the run
-        # starts: adding hooks or flushing translated code during a run can
-        # restart a `rep movs` from the beginning.
+        emu.call_observers.append(self._on_call)
+        # All hooks are added before the run starts: adding hooks or flushing
+        # translated code during a run can restart a `rep movs` from the beginning.
         uc = emu.uc
-        for begin, end in ((STACK_BASE, STACK_BASE + STACK_SIZE), (HEAP_BASE, HEAP_BASE + HEAP_SIZE), GLOBALS):
-            self._handles.append(uc.hook_add(UC_HOOK_MEM_READ, self._on_read, begin=begin, end=end - 1))
-            self._handles.append(uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write, begin=begin, end=end - 1))
+        self._handles += [
+            uc.hook_add(UC_HOOK_CODE, self._on_code),
+            uc.hook_add(UC_HOOK_MEM_READ, self._on_read),
+            uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write),
+        ]
         uc.ctl_flush_tb()  # code translated before the hooks existed would not call them
 
     def stop(self, emu) -> None:
+        self._finish()
         emu.handlers.update(self._saved)
         emu.stub_readers.remove(self._on_stub_read)
         emu.stub_writers.remove(self._on_stub_write)
         emu.copy_observers.remove(self._on_stub_copy)
+        emu.call_observers.remove(self._on_call)
         for handle in self._handles:
             emu.uc.hook_del(handle)
         self._handles = []
         emu.uc.ctl_flush_tb()
-        # A load whose value was stored somewhere was a copy; any other was a read.
-        for load in self._loads:
-            target = self.copied if load.stored else self.reads
-            for off in load.offs:
-                if off is not None:
-                    target[off].add(load.func)
-                    if load.phase == "paint" and not load.stored:
-                        self.painted.add(off)
-        self._loads = []
+        self._mem = {}
         self._regs = {}
-        self._live = {}
-        self._copied_to = set()
+        self._flags = EMPTY
+        self._bits = {}
+        self._regbits = {}
 
     # ----- helpers -------------------------------------------------------
 
-    def _map_bytes(self, buf: int, offsets) -> None:
-        for i, off in enumerate(offsets):
-            if off is None:
-                self._live.pop(buf + i, None)
-            else:
-                self._live[buf + i] = off
+    def _set(self, address: int, marks: FrozenSet[int]) -> None:
+        if marks:
+            self._mem[address] = marks
+        else:
+            self._mem.pop(address, None)
+
+    def _reg(self, r: Reg) -> List[FrozenSet[int]]:
+        fam, pos, size = r
+        bytes_ = self._regs.get(fam)
+        return bytes_[pos:pos + size] if bytes_ else [EMPTY] * size
+
+    def _set_reg(self, r: Reg, marks: List[FrozenSet[int]]) -> None:
+        fam, pos, size = r
+        bytes_ = self._regs.get(fam)
+        if bytes_ is None:
+            if not any(marks):
+                return
+            bytes_ = self._regs[fam] = [EMPTY] * 4
+        bytes_[pos:pos + size] = marks[:size] + [EMPTY] * (size - len(marks))
+        if not any(bytes_):
+            del self._regs[fam]
 
     def _insn(self, eip: int) -> _Insn:
         info = self._insns.get(eip)
         if info is None:
-            info, _ = _decode(bytes(self.emu.uc.mem_read(eip, 16)), eip)
-            self._insns[eip] = info
+            info = self._insns[eip] = _decode(bytes(self.emu.uc.mem_read(eip, 16)), eip)
         return info
-
-    def _unchanged(self, start: int, end: int, family: str) -> bool:
-        """Whether straight-line code from start (exclusive) to end leaves family alone."""
-        key = (start, end, family)
-        known = self._paths.get(key)
-        if known is None:
-            known = False
-            if 0 < end - start < 256:
-                code = bytes(self.emu.uc.mem_read(start, end - start + 16))
-                at = start
-                _, n = _decode(code, at)
-                at += n
-                while at < end:
-                    info, n = _decode(code[at - start:], at)
-                    if not info.straight or family in info.writes:
-                        break
-                    at += n
-                known = at == end
-            self._paths[key] = known
-        return known
 
     def _function(self, eip: int) -> int:
         f = self._functions.get(eip)
@@ -264,134 +341,247 @@ class ReadTrace:
             self._functions[eip] = f
         return f
 
-    def _credit(self, eip: int) -> int:
-        func = self._function(eip)
-        if func in COPIERS:
-            # the frame is set up (push ebp; mov ebp, esp), so [ebp+4] is the return address
-            func = self._function(self.emu.u32(self.emu.reg("ebp") + 4))
-        return func
+    def _use(self, marks, func: int) -> None:
+        if self._flag is not None:
+            return  # the helper testing its value is plumbing, not a use
+        for off in marks:
+            self.reads[off].add(func)
+        if self.current == "paint":
+            self.painted.update(marks)
 
-    def _touches(self, address: int, size: int) -> bool:
-        live = self._live
-        return address in live or address + size - 1 in live or (size > 2 and (address + 1 in live or address + 2 in live))
+    # ----- instructions --------------------------------------------------
 
-    # ----- hooks ---------------------------------------------------------
+    def _on_code(self, uc, address, size, _user) -> None:
+        if STUB_BASE <= address < STUB_BASE + STUB_SIZE:
+            return  # a stub or a return to the emulator; _on_call handles stubs
+        self._finish()
+        flag = self._flag
+        if flag is not None and address == flag[0]:
+            self._flag = None  # back from the helper
+        if address in FLAG_HELPERS and self._flag is None:
+            esp = self.emu.reg("esp")
+            ret, ptr, mask, _ = (self.emu.u32(esp + 4 * i) for i in range(4))
+            marks = _union(self._mem.get(a, EMPTY) for a in range(esp + 12, esp + 16))
+            caller = self._function(ret)
+            for off in marks:
+                self.copied[off].add(caller)
+            self._flag = (ret, ptr, FLAG_HELPERS[address], marks, caller)
+            if marks:
+                # mark the flag word now: when the bit already has the right value the helper writes nothing
+                for a in range(ptr, ptr + FLAG_HELPERS[address]):
+                    self._set(a, _union((self._mem.get(a, EMPTY), marks)))
+            bits = self._bits.setdefault(ptr, {})
+            bits[mask & 0xFFFF] = marks
+        if not self._mem and not self._regs and not self._flags and self._flag is None:
+            return  # nothing is marked anywhere, so nothing can change
+        info = self._insn(address)
+        src = [self._reg(r) for r in info.src]
+        bits = [self._regbits.get(r[0]) for r in info.src] if self._regbits else None
+        self._cur = [address, info, None, src, [], EMPTY, None, bits]
+        if info.addr and self._regs:
+            # a marked value used to form an address: an index or a pointer the file chose
+            marks = _union(_union(self._reg((f, 0, 4))) for f in info.addr)
+            if marks:
+                self._use(marks, self._function(address))
+
+    def _finish(self) -> None:
+        """Apply the instruction that just ran to the registers it wrote."""
+        cur = self._cur
+        if cur is None:
+            return
+        self._cur = None
+        eip, info, func, src, read_bytes, read_union = cur[:6]
+        if func is None:
+            func = cur[2] = self._function(eip)
+        if func == CHECKSUM:
+            self.checksummed.update(read_union)
+            return
+        kind = info.kind
+        for r in info.dst:
+            self._regbits.pop(r[0], None)
+        if kind == "move" and info.dst and info.mem_read and cur[6] is not None:
+            word, shift = cur[6]
+            if shift == 0:
+                self._regbits[info.dst[0][0]] = self._bits[word]
+        if kind == "move" or kind == "lods":
+            if info.dst:
+                dst = info.dst[0]
+                if info.mem_read:
+                    marks = read_bytes[: info.size]
+                elif info.imm or not src:
+                    marks = []
+                else:
+                    marks = src[0]
+                marks = list(marks)
+                if info.extend and marks:
+                    high = marks[-1] if info.extend == "sx" else EMPTY
+                    marks = marks + [high] * (dst[2] - len(marks))
+                self._set_reg(dst, marks)
+                moved = _union(marks)
+                if moved:
+                    for off in moved:
+                        self.copied[off].add(func)
+            return
+        if kind == "xchg":
+            if len(info.dst) == 2:
+                a, b = (self._reg(r) for r in info.dst)
+                self._set_reg(info.dst[0], b)
+                self._set_reg(info.dst[1], a)
+            return
+        if kind == "clear":
+            for r in info.dst:
+                self._set_reg(r, [])
+            return
+        if kind in ("movs", "stos"):
+            return
+        # anything else combines its inputs: what it writes, flags included, gets their union
+        marks = _union([_union(s) for s in src] + [read_union])
+        if info.mask is not None:
+            marks = self._select_bits(cur, info, marks)
+        if info.reads_flags and self._flags:
+            self._use(self._flags, func)  # a branch, setcc, cmovcc or adc decided by marked values
+            if not info.writes_flags:
+                marks = _union((marks, self._flags))
+        for r in info.dst:
+            self._set_reg(r, [marks] * r[2])
+        if info.writes_flags:
+            self._flags = marks
+        if marks:
+            for off in marks:
+                self.copied[off].add(func)
+
+    def _select_bits(self, cur, info, marks: FrozenSet[int]) -> FrozenSet[int]:
+        """`test`/`and` with a constant on a flag word: keep the marks of the bits it selects."""
+        bits = None
+        shift = 0
+        if cur[6] is not None:  # the word is in memory: test byte ptr [x + 1], 4
+            word, offset = cur[6]
+            bits, shift = self._bits.get(word), 8 * offset
+        elif cur[7]:
+            bits = next((b for b in cur[7] if b), None)
+        if not bits:
+            return marks
+        mask = info.mask << shift
+        from_bits = _union(bits.values())
+        chosen = [m for bit, m in bits.items() if bit & mask]
+        return _union([marks - from_bits] + chosen)
 
     def _on_read(self, uc, access, address, size, value, _user) -> None:
-        if not self._touches(address, size):
+        cur = self._cur
+        if cur is None:
             return
-        live = self._live
-        offs = [live.get(a) for a in range(address, address + size)]
-        eip = self.emu.reg("eip")
-        func = self._credit(eip)
-        if func == CHECKSUM:
-            self.checksummed.update(o for o in offs if o is not None)
-            return
-        info = self._insn(eip)
-        if info.kind == "movs":
-            # a string move: ESI is the address being read and EDI where it goes
-            dest = self.emu.reg("edi") + (address - self.emu.reg("esi"))
-            for i, off in enumerate(offs):
-                if off is not None:
-                    self._copied_to.add(dest + i)
-                    self.copied[off].add(func)
-            self._map_bytes(dest, offs)
-            self.copies += 1
-            return
-        if info.kind == "load" and info.extend != "sx" or (info.kind == "load" and size == 4):
-            data = bytes(self.emu.uc.mem_read(address, size))
-            reg_offs: List[Optional[int]] = [None] * 4
-            reg_vals: List[Optional[int]] = [None] * 4
-            for i in range(size):
-                if info.pos + i < 4:
-                    reg_offs[info.pos + i] = offs[i]
-                    reg_vals[info.pos + i] = data[i]
-            if info.extend == "zx":
-                for i in range(size, 4):
-                    reg_vals[i] = 0
-            load = _Load(eip, func, reg_offs, reg_vals, self.current)
-            self._loads.append(load)
-            self._regs[info.family] = load
-            return
-        for off in offs:
-            if off is not None:
-                self.reads[off].add(func)
-                if self.current == "paint":
-                    self.painted.add(off)
+        mem = self._mem
+        marks = [mem.get(a, EMPTY) for a in range(address, address + size)]
+        if self._bits:
+            for word in self._bits:
+                if word <= address < word + 4:
+                    cur[6] = (word, address - word)
+                    break
+        if cur[1].kind == "movs":
+            cur[4] = marks  # the element being moved; the write that follows uses it
+        else:
+            cur[4] = cur[4] + marks
+        if any(marks):
+            cur[5] = _union([cur[5]] + marks)
 
     def _on_write(self, uc, access, address, size, value, _user) -> None:
-        eip = self.emu.reg("eip")
-        new: Optional[List[Optional[int]]] = None
-        if self._regs:
-            info = self._insn(eip)
-            load = self._regs.get(info.family) if info.kind == "store" else None
-            if load is not None and self._unchanged(load.eip, eip, info.family):
-                written = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
-                new = []
-                for i in range(size):
-                    j = info.pos + i
-                    ok = j < 4 and load.offs[j] is not None and load.values[j] == written[i]
-                    new.append(load.offs[j] if ok else None)
-                if any(o is not None for o in new):
-                    load.stored = True
-                    self.copies += 1
-                else:
-                    new = None
-        if new is None and not self._touches(address, size):
+        cur = self._cur
+        if cur is None:
+            if self._mem:
+                for a in range(address, address + size):
+                    self._mem.pop(a, None)
             return
-        for i in range(size):
-            a = address + i
-            if a in self._copied_to:
-                self._copied_to.discard(a)  # the movs that mapped it is writing it
-            elif new is not None and new[i] is not None:
-                self._live[a] = new[i]
+        eip, info, func, src, read_bytes, read_union = cur[:6]
+        kind = info.kind
+        if self._bits and not (self._flag is not None):
+            for word in [w for w in self._bits if w < address + size and address < w + 4]:
+                del self._bits[word]  # changed by something other than a helper: the bits are unknown
+        if kind == "movs":
+            marks = list(read_bytes[:size])
+        elif kind == "stos":
+            marks = list(src[0][:size]) if src else []
+        elif kind == "move":
+            if info.imm:
+                marks = []
+            elif info.mem_read:  # push [mem]
+                marks = list(read_bytes[:size])
             else:
-                self._live.pop(a, None)
+                marks = list(src[0][:size]) if src else []
+        else:
+            m = _union([_union(s) for s in src] + [read_union])
+            marks = [m] * size
+        marks += [EMPTY] * (size - len(marks))
+        flag = self._flag
+        if flag is not None and flag[1] <= address < flag[1] + flag[2]:
+            marks = [_union((m, flag[3])) for m in marks]
+        moved = False
+        for i in range(size):
+            self._set(address + i, marks[i])
+            moved = moved or bool(marks[i])
+        if moved and kind in ("move", "movs", "stos"):
+            if cur[2] is None:
+                cur[2] = self._function(eip)
+            for m in marks:
+                for off in m:
+                    self.copied[off].add(cur[2])
+
+    # ----- stubs ---------------------------------------------------------
+
+    def _on_call(self, name, args, caller, esp) -> None:
+        self._finish()
+        marks = _union(self._mem.get(a, EMPTY) for a in range(esp + 4, esp + 4 + 4 * len(args)))
+        if marks and name not in ("_lwrite", "_lread", "GlobalReAlloc", "GlobalAlloc", "GlobalLock",
+                                  "GlobalUnlock", "GlobalFree", "GlobalSize", "GlobalHandle", "GlobalFlags"):
+            func = self._function(caller)
+            self._use(marks, func)
+            for off in marks:
+                self.calls[off].add(name)
+        # the stub's return value and the registers it may change carry no marks
+        for fam in ("a", "c", "d"):
+            self._regs.pop(fam, None)
 
     def _on_stub_read(self, stub, address, size) -> None:
         if self._quiet:
             return
-        live = self._live
-        hits = [live[a] for a in range(address, address + size) if a in live]
-        if hits:
-            func = self._function(stub[1])
-            for off in hits:
-                self.reads[off].add(func)
-                if self.current == "paint":
-                    self.painted.add(off)
+        marks = _union(self._mem.get(a, EMPTY) for a in range(address, address + size))
+        if marks:
+            self._use(marks, self._function(stub[1]))
+            for off in marks:
+                self.calls[off].add(stub[0])
 
     def _on_stub_write(self, stub, address, size) -> None:
         for a in range(address, address + size):
-            self._live.pop(a, None)
+            self._mem.pop(a, None)
 
     def _on_stub_copy(self, stub, src, dst, size) -> None:
-        offs = [self._live.get(a) for a in range(src, src + size)]
-        if any(o is not None for o in offs):
-            self._map_bytes(dst, offs)
-            func = self._function(stub[1]) if stub else 0
-            for off in offs:
-                if off is not None:
-                    self.copied[off].add(func)
+        marks = [self._mem.get(a, EMPTY) for a in range(src, src + size)]
+        func = self._function(stub[1]) if stub else 0
+        for i, m in enumerate(marks):
+            self._set(dst + i, m)
+            for off in m:
+                self.copied[off].add(func)
 
     # ----- results -------------------------------------------------------
 
     def record_reads(self, data: bytes) -> List["RecordReads"]:
-        """For each record in the file, which payload offsets were read and by what."""
+        """For each record in the file, which payload offsets were used and by what."""
         out = []
         for item, path in _records_with_paths(opx.parse(data)):
             start = item.payload_offset
             read: Dict[int, Set[int]] = {}
             copied: Dict[int, Set[int]] = {}
+            calls: Dict[int, Set[str]] = {}
             for i in range(len(item.payload)):
-                funcs = self.reads.get(start + i)
-                if funcs:
-                    read[i] = set(funcs)
-                funcs = self.copied.get(start + i)
-                if funcs:
-                    copied[i] = set(funcs)
+                if self.reads.get(start + i):
+                    read[i] = set(self.reads[start + i])
+                if self.copied.get(start + i):
+                    copied[i] = set(self.copied[start + i])
+                if self.calls.get(start + i):
+                    calls[i] = set(self.calls[start + i])
             header = any(self.reads.get(off) for off in range(item.offset, start))
             painted = {i for i in range(len(item.payload)) if start + i in self.painted}
-            out.append(RecordReads(item.id, item.offset, len(item.payload), header, read, path, copied, painted))
+            out.append(RecordReads(item.id, item.offset, len(item.payload), header, read, path, copied,
+                                   painted, calls))
         return out
 
 
@@ -411,22 +601,19 @@ class RecordReads:
     id: int
     offset: int  # file offset of the record
     length: int
-    header_read: bool  # the program read this record's id and length
-    read: Dict[int, Set[int]]  # payload offset -> functions that read it
+    header_read: bool  # the program used this record's id or length
+    read: Dict[int, Set[int]]  # payload offset -> functions that used it
     path: str = ""  # the sections the record is in, such as "4003/4006"
-    copied: Dict[int, Set[int]] = field(default_factory=dict)  # payload offset -> functions that copied it
-    painted: Set[int] = field(default_factory=set)  # payload offsets read while the chart was painted
-
-    def loaded_only(self) -> List[int]:
-        """Offsets read (or copied) but not used by the painter."""
-        return [i for i in range(self.length) if (i in self.read or i in self.copied) and i not in self.painted]
+    copied: Dict[int, Set[int]] = field(default_factory=dict)  # payload offset -> functions that moved it
+    painted: Set[int] = field(default_factory=set)  # payload offsets used while the chart was painted
+    calls: Dict[int, Set[str]] = field(default_factory=dict)  # payload offset -> Win32 calls given it
 
     def unread(self) -> List[int]:
-        """Offsets the program neither read nor copied."""
+        """Offsets the program neither used nor moved."""
         return [i for i in range(self.length) if i not in self.read and i not in self.copied]
 
     def copied_only(self) -> List[int]:
-        """Offsets copied somewhere but not read during the open."""
+        """Offsets moved somewhere but never used."""
         return [i for i in sorted(self.copied) if i not in self.read]
 
     def readers(self) -> Set[int]:
@@ -449,20 +636,21 @@ def ranges(offsets) -> str:
 
 @dataclass
 class FieldUse:
-    """What the program read of one record id in one place, over many files."""
+    """What the program did with one record id in one place, over many files."""
 
     id: int
     path: str
     lengths: Set[int]
     seen: int  # how many records of this id were traced here
-    header_read: int  # in how many of them the program read the header
-    read: Dict[int, Set[int]]  # payload offset -> functions that read it in any file
+    header_read: int  # in how many of them the program used the header
+    read: Dict[int, Set[int]]  # payload offset -> functions that used it in any file
     present: Dict[int, int]  # payload offset -> in how many records it existed
     copied: Dict[int, Set[int]] = field(default_factory=lambda: defaultdict(set))
     painted: Set[int] = field(default_factory=set)
+    calls: Dict[int, Set[str]] = field(default_factory=lambda: defaultdict(set))
 
     def never_read(self) -> List[int]:
-        """Offsets that no file had read or copied."""
+        """Offsets that no file had used or moved."""
         return [i for i in sorted(self.present) if i not in self.read and i not in self.copied]
 
     def copied_only(self) -> List[int]:
@@ -487,5 +675,7 @@ def summarise(traces: List[List[RecordReads]]) -> Dict[Tuple[int, str], FieldUse
                 use.read[i] |= funcs
             for i, funcs in r.copied.items():
                 use.copied[i] |= funcs
+            for i, names in r.calls.items():
+                use.calls[i] |= names
             use.painted |= r.painted
     return dict(sorted(out.items()))

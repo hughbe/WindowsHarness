@@ -119,6 +119,8 @@ class Emulator:
         # fn((import name, caller), address, size) and fn((name, caller), src, dst, size).
         self.stub_writers: List[Callable] = []
         self.copy_observers: List[Callable] = []
+        # Told of every call to a stub before it runs: fn(name, args, caller, esp).
+        self.call_observers: List[Callable] = []
         self.handlers = dict(winapi.HANDLERS)
 
         self.imports: Dict[int, Tuple[str, str]] = {}
@@ -300,6 +302,8 @@ class Emulator:
         else:
             args = struct.unpack(f"<{nargs}I", self.read(esp + 4, 4 * nargs)) if nargs else ()
             pop = 4 * nargs
+        for observer in self.call_observers:
+            observer(name, args if nargs is not None else (), caller, esp)
         outer, self.in_stub = self.in_stub, (name, caller)
         try:
             ret = fn(self, *args)

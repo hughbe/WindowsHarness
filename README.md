@@ -79,27 +79,47 @@ Things the stubs do on purpose:
 .venv/bin/python -m orgharness.run fields $(find ../Samples -iname "*.opx" -o -iname "*.ops")
 ```
 
-`trace` opens and paints a file. For every record it lists the payload offsets the program read, the functions that read them (addresses to look up with `orgharness.disasm`), the offsets it only copied, and the offsets the painter read. `fields` combines many files by record id and section, so offsets that no file had read are the ones the program ignores. It takes about 80 s for all the samples.
+`trace` opens and paints a file. For every record it lists:
+- the payload offsets the program used, and the functions that used them (addresses to look up with `orgharness.disasm`);
+- the offsets it only kept;
+- the offsets used while painting;
+- the Win32 calls that received a value derived from them.
+
+`fields` combines many files by record id and section, so an offset that no file used or kept is one the program ignores. It runs one process per CPU, and takes about 40 s for all the samples on 10 cores.
 
 ```
-id     section                  count  lengths      read                     painted        copied       never read
-0x0051 4002/4003/4006/4007        134  36           2-3, 6-15, 18-33         32-33          -            0-1, 4-5, 16-17, 34-35
-0x009B 4002/4003                  109  10           2-3                      -              4-9          0-1
+id     section                  count  lengths      used                     painted        copied       never read
+0x0051 4002/4003/4006/4007        134  36           2-3, 6-15, 18-23, 28-33  10-15, 18-23, 28-30, 32-33 24-27        0-1, 4-5, 16-17, 34-35
+0x0092 4002/4003/4006/4007        134  16           2-10, 12-14              2-10, 12-14    -            0-1, 11, 15
 ```
 
-How it works: every `_lread` from the chart maps the destination buffer back to file offsets. Hooks on the stack, the heap and the program's global data then see each instruction that touches a mapped byte. Copies carry the mapping with them, so the function that finally looks at a value gets the credit rather than the one that moved it. The copies followed are:
+```
+00049D 0x0092 4002/4003/4006/4007  len 16  used 2-10  by 425F90, … 49607A, …  copied 12-14  painted 2-10  calls ExcludeClipRect, ExtCreatePen, LineTo, MoveToEx, OffsetRect, Polygon, SetRect
+```
 
-- string moves (`rep movsd`, and the C runtime's memcpy);
-- copies through a register (`mov reg, [file bytes]`, then `mov [dest], reg` or `push reg`). The store counts only when the code between the two is straight-line and leaves the register alone, which is checked by disassembling it, and the stored value is the one loaded;
-- copies made by the Python stubs (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`);
-- bytes the program writes to its own temporary files and reads back.
+How it works: this is taint tracking. Every `_lread` from the chart marks the bytes it fills with the file offsets they came from. A hook on every instruction, and on every memory access, passes the marks on:
 
-A load whose register is then only stored counts as a copy. Any other instruction that touches a mapped byte (a compare, arithmetic, a load that is used) counts as a read. "copied" lists bytes that were moved but never read, during the open or the paint: `0x009B` offsets 4–9, for example, are kept for printing.
+- **Moves** (`mov`, `movzx`, `push`, `pop`, `movs`, `stos`, `lods`, `xchg`) carry the marks byte for byte.
+- **Everything else** gives what it writes the union of its inputs' marks. That covers arithmetic, shifts, logic, `lea` and the flags. So a unit conversion, or a colour rebuilt from three bytes, stays connected to the file bytes.
+- **Constants and `xor r, r`** clear what they write.
+- **Stubs:** copies the Python stubs make (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`) keep their marks, and so do bytes paged out to the program's temporary files.
+- **Flag words are tracked bit by bit.** The program's two flag helpers (`0x4E43FC`, `0x4E443E`) turn a value into a bit with a branch. The trace records which bit each value set, and a `test` or `and` with a constant mask takes only the marks of the bits it selects.
+
+An offset is **used** when a value derived from it decides something:
+- a branch, `setcc`, `cmovcc` or `adc` consumes flags computed from it (`cmp [x], 3; jne …` uses x);
+- it forms part of a memory address (an index, or a pointer);
+- it is passed to a Win32 call, or a stub reads it (`lstrcmpA`, `TextOutA`).
+
+It is **copied** (kept) when it was only moved or converted, during both the open and the paint. Notes.md §7 lists values the program stores but never uses, and the trace agrees: `0x0051` offset 24, `0x0020` offset 20, `0x0042` offset 2, and the flag from `0x0FFD` offset 6 are all kept and not used. `0x009B` offsets 4–9 are kept for printing.
+
+Checked against `effects` on every byte of `ShadowBottom.opx` and `Lots.opx`, for the group, box, border, shadow, line and global records: each byte that changes the drawing is used, apart from the control-flow cases below.
 
 Limits:
 
-- **Computed values aren't followed.** A colour rebuilt from its bytes (`mov al, [x]; shl eax, 8; or …`) is a read by the loader, and the painter's use of the result isn't traced back. That's why "painted" mostly shows text, the box shape and the shadow type. Use `effects` to see what a byte does.
-- A traced open and paint takes about 0.8 s, against 0.16 s without the trace.
+- **Control flow isn't followed.** A value tested by a branch is used, but whatever the branch then stores carries no marks. For example, `0x0022` offset 8 sets a flag that the open path branches on, and the drawing changes as a result. Its mark never reaches the painter, so it shows as used but not painted. `effects` shows such cases.
+- **Addresses don't pass marks on.** `mov eax, [ebx]` with a marked ebx is a use of ebx, and gives eax only the marks of the bytes it loads.
+- **Flag words written directly** lose their bit-by-bit marks and fall back to marks for the whole word. That is, words changed by something other than the two helpers, as when converting a chart from another edition. This happens in `3DGOLD.OPS`.
+- **Speed:** a traced open and paint takes about 4 s, against 0.16 s without the trace.
 
 ## What does each byte do?
 
