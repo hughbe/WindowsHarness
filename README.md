@@ -28,7 +28,7 @@ python3 -m venv .venv
 
 The program is not committed as its own file. The first run extracts `ORGCHART.EXE` and `TEMPLATE.MSO` from `../Samples/msoc2.exe` into `.cache/`.
 
-`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size and pasted pictures. Run it after a change to the emulation to check the findings still hold.
+`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size, pasted pictures, the picture sizing dialog, title parts and box sizes. Run it after a change to the emulation to check the findings still hold.
 
 ## Mutating files
 
@@ -39,7 +39,7 @@ The program is not committed as its own file. The first run extracts `ORGCHART.E
 .venv/bin/python -m orgharness.mutate sweep ../Samples/Layout/OneBox.opx -d out/sweep 0x0051:24:u16 0:40
 ```
 
-A record is selected as `ID`, `ID#N` (the Nth occurrence in file order, from 0) or `ID#*` (every occurrence). Offsets are payload offsets, as in Notes.md. Operations: `set`, `flip`, `delete`, `dup`, `truncate`, `extend` and `poke` (raw file offset). See `python -m orgharness.mutate -h`.
+A record is selected as `ID`, `ID#N` (the Nth occurrence in file order, from 0) or `ID#*` (every occurrence). Offsets are payload offsets, as in Notes.md. Operations: `set`, `flip`, `delete`, `dup`, `insert` (a new record after the selected one: `insert=0x0020:0x0091:0600d0021c02`), `truncate`, `extend` and `poke` (raw file offset). See `python -m orgharness.mutate -h`.
 
 Sections have no length field, so deleting, duplicating or resizing a record only shifts the bytes after it. Only the footer needs rewriting.
 
@@ -117,7 +117,7 @@ A dialog with no script is cancelled without running.
 .venv/bin/python -m orgharness.diff out/generated/Style/Style5.opx out/generated/Style/Style22.opx
 ```
 
-`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command, a mouse action or a clipboard paste. 190 charts take about 50 s:
+`generate` runs each recipe and saves what the program writes, with a `manifest.json`. A recipe is a sample plus steps, each a menu command, a mouse action or a clipboard paste. A recipe can also edit the sample before the program opens it (`edits`, as mutate operations), for records no menu makes. 197 charts take about 50 s:
 
 - **menus:** every layout style, shadow, border style and border line style; line thickness and line style; text alignment and zoom;
 - **colours:** every swatch of the colour dialog, for text, box fill, border, line and background. The dialog's picker is the program's own control, clicked like a mouse would;
@@ -125,7 +125,8 @@ A dialog with no script is cancelled without running.
 - **structure:** the palette's box tools (subordinate, co-workers, manager, assistant), several boxes, and co-managers;
 - **drawing:** straight and diagonal lines, and rectangles, dragged with the palette's drawing tools;
 - **connectors:** every pair of anchor sides between two boxes, and two connectors between the same boxes. A same-side connector only runs outward: left to left towards a box further left, right to right towards a box further right. Two recipes draw them the other way and record the program's refusal;
-- **pictures:** bitmaps of 1, 4, 8 and 24 bits pasted onto the chart, one large enough to need two chunks and one the program scales down.
+- **pictures:** bitmaps of 1, 4, 8 and 24 bits pasted onto the chart, one large enough to need two chunks and one the program scales down;
+- **edited:** arrowheads added to a drawn line and a connector, and a palette whose first swatch is then used, kept by the program's save.
 
 The mouse actions are:
 - `ui.tool(id)`: press a palette button (3001–3012);

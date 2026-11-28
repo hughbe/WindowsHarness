@@ -36,6 +36,15 @@ def test_delete_and_dup_change_length():
         assert opx.footer_status(out)[0]
 
 
+def test_insert_adds_a_record_after_the_selection():
+    out = mutate.edit(read(ONE_BOX), ["insert=0x0020:0x0091:0600d0021c02"])
+    assert opx.footer_status(out)[0]
+    canvas = next(s for s, _ in opx.parse(out).root.walk() if s.is_section and s.id == 0x4003)
+    ids = [child.id for child in canvas.children]
+    assert ids[ids.index(0x0020) + 1] == 0x0091
+    assert bytes(opx.parse(out).find(0x0091)[0].payload) == bytes.fromhex("0600d0021c02")
+
+
 def test_poke_is_rechecksummed():
     out = mutate.edit(read(ONE_BOX), ["poke=0x10:ff"])
     assert out[0x10] == 0xFF

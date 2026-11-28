@@ -20,6 +20,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
+from . import mutate
 from .app import OrgChart
 from .binary import REPO_DIR
 from .emu import EmuError
@@ -36,6 +37,7 @@ class Recipe:
     commands: Sequence  # menu command ids, or functions of the UI (mouse and tool steps)
     dialogs: Dict[str, Callable] = field(default_factory=dict)
     note: str = ""
+    edits: Sequence[str] = ()  # mutate operations applied to the base before the program opens it
 
 
 def _menu_recipes() -> List[Recipe]:
@@ -258,6 +260,30 @@ def _paste(width: int, height: int, bpp: int = 24):
     return step
 
 
+def _arrow(end: int) -> str:
+    return f"0e000000000000000{end}0000000000"  # 0x0094: cb 14, end, item 0
+
+
+def _edited_recipes() -> List[Recipe]:
+    """Records the menus can't make, added to a sample before the program opens and saves it."""
+    line = "Samples/Generated/Draw/LineStraight.opx"
+    connector = "Samples/Generated/Connector/BottomToBottom.opx"
+    one = "Samples/Layout/OneBox.opx"
+    out = []
+    for name, ends in (("Start", [0]), ("End", [1]), ("Both", [0, 1])):
+        out.append(Recipe(f"Arrow/Line{name}", line, [], edits=[f"insert=0x0083:0x0094:{_arrow(e)}" for e in reversed(ends)],
+                          note=f"an arrowhead at {' and '.join(('the start', 'the end')[e] for e in ends)} of a drawn line"))
+        out.append(Recipe(f"Arrow/Connector{name}", connector, [],
+                          edits=[f"insert=0x0056#1:0x0094:{_arrow(e)}" for e in reversed(ends)],
+                          note=f"an arrowhead at {' and '.join(('the start', 'the end')[e] for e in ends)} of a connector"))
+    # A palette whose first entry is 12 34 56, then the box filled with the dialog's first swatch
+    palette = "4400" + "1000" + "12345600" + "80000000" * 15
+    out.append(Recipe("Palette/FirstSwatch", one, [SELECT_ALL, 511], {"ColorDlgName": _pick(SWATCH_X[0], SWATCH_Y[0])},
+                      edits=[f"insert=0x0020:0x0090:{palette}"],
+                      note="a 16-colour palette whose first entry is 12 34 56; the box filled with the first swatch"))
+    return out
+
+
 def _picture_recipes() -> List[Recipe]:
     one = "Samples/Layout/OneBox.opx"
     return [
@@ -271,15 +297,19 @@ def _picture_recipes() -> List[Recipe]:
 
 
 RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
-                         + _picture_recipes())
+                         + _picture_recipes() + _edited_recipes())
 
 
 def make(chart: OrgChart, recipe: Recipe) -> dict:
     with open(os.path.join(REPO_DIR, recipe.base), "rb") as f:
         data = f.read()
+    if recipe.edits:
+        data = mutate.edit(data, list(recipe.edits))
     verdict = chart.open(data)
     result = {"name": recipe.name, "base": recipe.base, "note": recipe.note,
               "commands": [getattr(c, "__doc__", None) or repr(c) if callable(c) else c for c in recipe.commands]}
+    if recipe.edits:
+        result["edits"] = list(recipe.edits)
     if not verdict.accepted:
         result["error"] = f"base not accepted: {verdict}"
         return result
