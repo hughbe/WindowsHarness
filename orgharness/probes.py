@@ -30,12 +30,18 @@ that was moved or converted but never used is *copied* ("kept"). Copies a
 stub makes, and bytes the program pages out to its own temporary files, are
 followed.
 
-Addresses don't pass marks on: `mov eax, [ebx]` with a marked ebx is a use
-of ebx, and gives eax the marks of the bytes it loads, not those of ebx. Control flow isn't followed
-either: a branch taken because of a marked value doesn't mark what the
-branch then computes. The exception is the program's two flag-bit helpers
-(FLAG_HELPERS), which turn a value into a bit with a branch: the flag word
-they change takes on the value's marks.
+Pointers don't pass marks on: `mov eax, [ebx]` with a marked ebx is a use
+of ebx, and gives eax the marks of the bytes it loads, not those of ebx. A
+lookup in one of the program's tables (`[table + ecx*4]`, `[ecx + table]`)
+does: the entry carries the index's marks too.
+
+Control flow is followed within a function: after a conditional branch on
+marked flags, writes in that function's frame take the condition's marks
+until the paths meet again (the branch's post-dominator, from orgharness.cfg).
+Loop exits, branches over more than MAX_CONDITION records, and record
+headers don't take part, and a callee's writes aren't marked. The program's
+two flag-bit helpers (FLAG_HELPERS) pass a value's marks to the flag word;
+a constant `or`/`and`/`xor` on a flag word changes only the bits it touches.
 
     trace = ReadTrace()
     chart.open(data, probes=[trace], paint=True)
@@ -49,6 +55,7 @@ they change takes on the value's marks.
 
 from __future__ import annotations
 
+import bisect
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
@@ -57,17 +64,17 @@ import capstone
 from capstone import x86_const as cx
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
-from . import disasm, opx
+from . import cfg, disasm, opx
 from .emu import STUB_BASE, STUB_SIZE
 
 CHECKSUM = 0x4C0880  # the footer checksum reads every byte; reported apart from the real readers
 # SetFlag(ptr, mask, value): sets mask in *ptr when value is non-zero, clears it otherwise.
 # address -> size of the flag word
 FLAG_HELPERS = {0x4E43FC: 4, 0x4E443E: 2}
+IMAGE = (0x400000, 0x563000)  # a displacement in here is a table in the program
 EMPTY: FrozenSet[int] = frozenset()
 MAX_MARKS = 256  # a byte derived from more file bytes than this keeps only the first ones
-MAX_REGION = 0x100  # implicit flows: the longest stretch of code a branch is taken to control
-MAX_CONDITION = 8  # implicit flows: branches decided by more file bytes than this mark nothing
+MAX_CONDITION = 3  # implicit flows: branches decided by bytes of more records than this mark nothing
 
 _MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 _MD.detail = True
@@ -110,6 +117,7 @@ class _Insn:
     addr: Tuple[str, ...] = ()  # register families used to form a memory address
     mask: Optional[int] = None  # the constant of a `test`, `and`, `or` or `xor`
     op: Optional[str] = None  # "test", "and", "or" or "xor" when mask is set
+    index: Tuple[str, ...] = ()  # registers that index a table in the image ([table + ecx*4], [ecx + table])
     branch: Optional[int] = None  # target of a conditional jump
     jump: Optional[int] = None  # target of an unconditional direct jump
     length: int = 0
@@ -146,6 +154,14 @@ def _decode(code: bytes, eip: int) -> _Insn:
                     if r in _REG:
                         addr.add(_REG[r][0])
         info.addr = tuple(sorted(addr))
+        index = set()
+        for o in insn.operands:
+            if o.type == cx.X86_OP_MEM:
+                if o.mem.index in _REG:
+                    index.add(_REG[o.mem.index][0])
+                elif o.mem.base in _REG and IMAGE[0] <= (o.mem.disp & 0xFFFFFFFF) < IMAGE[1]:
+                    index.add(_REG[o.mem.base][0])  # [ecx + table]
+        info.index = tuple(sorted(index))
     return info
 
 
@@ -246,6 +262,8 @@ class ReadTrace:
         self._regions: List[Tuple[int, int, FrozenSet[int]]] = []  # (join address, frame ebp, marks)
         self._implicit: Dict[int, FrozenSet[int]] = {}  # frame ebp -> marks of its open regions
         self._joins: Dict[int, Optional[int]] = {}
+        self._record_starts: List[int] = []
+        self._headers: FrozenSet[int] = frozenset()
 
     def phase(self, name: str) -> None:
         self.current = name
@@ -305,6 +323,23 @@ class ReadTrace:
                         disk.pop(pos + i, None)
             return n
 
+        # where each record starts, and its header bytes, for the implicit-flow rules
+        self._record_starts, self._headers = [], frozenset()
+        try:
+            tree = opx.parse(bytes(emu.files[self.path]))
+        except (KeyError, opx.OpxError):
+            tree = None
+        if tree is not None:
+            headers = set(range(0, 4))
+            for item, _ in tree.root.walk():
+                if item is tree.root:
+                    continue
+                self._record_starts.append(item.offset)
+                headers.update(range(item.offset, item.payload_offset))
+                if item.end_offset is not None:
+                    headers.update(range(item.end_offset, item.end_offset + 2))
+            self._record_starts.sort()
+            self._headers = frozenset(headers)
         emu.handlers["_lread"] = (traced_lread, n_lread)
         emu.handlers["_lwrite"] = (traced_lwrite, n_lwrite)
         emu.stub_readers.append(self._on_stub_read)
@@ -423,7 +458,8 @@ class ReadTrace:
         info = self._insn(address)
         src = [self._reg(r) for r in info.src]
         bits = [self._regbits.get(r[0]) for r in info.src] if self._regbits else None
-        self._cur = [address, info, None, src, [], EMPTY, None, bits]
+        index = _union(_union(self._reg((f, 0, 4))) for f in info.index) if info.index and self._regs else EMPTY
+        self._cur = [address, info, None, src, [], EMPTY, None, bits, index]
         if info.addr and self._regs:
             # a marked value used to form an address: an index or a pointer the file chose
             marks = _union(_union(self._reg((f, 0, 4))) for f in info.addr)
@@ -459,6 +495,8 @@ class ReadTrace:
                 else:
                     marks = src[0]
                 marks = list(marks)
+                if cur[8] and info.mem_read:
+                    marks = [_union((m, cur[8])) for m in marks]  # a table entry the index chose
                 if info.extend and marks:
                     high = marks[-1] if info.extend == "sx" else EMPTY
                     marks = marks + [high] * (dst[2] - len(marks))
@@ -481,7 +519,7 @@ class ReadTrace:
         if kind in ("movs", "stos"):
             return
         # anything else combines its inputs: what it writes, flags included, gets their union
-        marks = _union([_union(s) for s in src] + [read_union])
+        marks = _union([_union(s) for s in src] + [read_union, cur[8]])
         if info.mask is not None and info.op in ("test", "and"):
             marks = self._select_bits(cur, info, marks)
         if info.reads_flags and self._flags:
@@ -500,34 +538,29 @@ class ReadTrace:
 
     # ----- control flow --------------------------------------------------
 
+    def _record_of(self, off: int) -> int:
+        i = bisect.bisect_right(self._record_starts, off) - 1
+        return self._record_starts[i] if i >= 0 else -1
+
     def _join(self, eip: int, info: _Insn) -> Optional[int]:
-        """Where the two paths of a forward conditional branch meet, or None for a loop exit
-        or a backward branch. For `if`: the target. For `if`/`else`: past the else, when the
-        instruction before the target is a forward jmp."""
+        """Where the two paths of a conditional branch meet: its block's immediate
+        post-dominator (cfg.EXIT when they only meet by returning), or None for a
+        loop exit, whose loop body would otherwise all depend on the loop's bound."""
         if eip in self._joins:
             return self._joins[eip]
-        join = None
-        target = info.branch
-        if target is not None and eip < target <= eip + MAX_REGION:
-            at, last = eip + info.length, None
-            while at < target:
-                insn = self._insn(at)
-                last = (at, insn)
-                at += insn.length or 1
-            join = target
-            if last is not None and at == target and last[1].jump is not None:
-                if target < last[1].jump <= eip + MAX_REGION:
-                    join = last[1].jump  # if/else
-                elif last[1].jump > target:
-                    join = None  # an else too long to be a simple if
-                elif last[1].jump <= eip:
-                    join = None  # the branch leaves a loop: its body isn't control-dependent on it
+        join, loop_exit = cfg.branch_info(eip)
+        if loop_exit:
+            join = None
         self._joins[eip] = join
         return join
 
     def _open_region(self, eip: int, info: _Insn, marks: FrozenSet[int]) -> None:
-        if len(marks) > MAX_CONDITION:
-            return  # decided by many bytes at once (a record id test in a reading loop, a string compare)
+        marks = marks - self._headers  # record ids and lengths are structure, not data
+        if not marks:
+            return
+        records = {self._record_of(off) for off in marks}
+        if len(records) > MAX_CONDITION:
+            return  # decided by many records at once: a reading loop, a search
         join = self._join(eip, info)
         if join is None:
             return
@@ -627,6 +660,8 @@ class ReadTrace:
                 marks = []
             elif info.mem_read:  # push [mem]
                 marks = list(read_bytes[:size])
+                if cur[8]:
+                    marks = [_union((m, cur[8])) for m in marks]
             else:
                 marks = list(src[0][:size]) if src else []
         else:

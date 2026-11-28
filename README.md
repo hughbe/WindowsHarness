@@ -11,6 +11,7 @@ The parts:
 - **`orgharness.effects`** changes bytes one at a time and reports what the program then does differently.
 - **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE).
 - **`orgharness.disasm`** disassembles the program with imports and exports named, and finds callers and function starts.
+- **`orgharness.cfg`** builds a function's control-flow graph, with post-dominators and natural loops, for the trace's control-flow rules.
 
 ## Setup
 
@@ -111,10 +112,11 @@ How it works: this is taint tracking. Every `_lread` from the chart marks the by
 - **Moves** (`mov`, `movzx`, `push`, `pop`, `movs`, `stos`, `lods`, `xchg`) carry the marks byte for byte.
 - **Everything else** gives what it writes the union of its inputs' marks. That covers arithmetic, shifts, logic, `lea` and the flags. So a unit conversion, or a colour rebuilt from three bytes, stays connected to the file bytes.
 - **Constants and `xor r, r`** clear what they write.
-- **Branches mark what they control.** After a forward conditional branch on marked flags, writes in that function's frame take the condition's marks until the paths join. The join is the branch target, or the end of the `else` when the target follows a forward `jmp`. So a box type that a `switch` turns into the box's state stays connected to its byte. To keep the marks meaningful, these regions are left out:
-  - regions longer than 256 bytes of code;
-  - branches decided by more than 8 file bytes, such as record id tests in a reading loop or string compares;
-  - loop exits.
+- **Branches mark what they control.** After a conditional branch on marked flags, writes in that function's frame take the condition's marks until the two paths meet again. The meeting point is the branch block's immediate post-dominator in the function's control-flow graph (`orgharness.cfg`), or the function's return when they only meet there. So a box type that a `switch` turns into the box's state stays connected to its byte. To keep the marks meaningful:
+  - loop exits (a branch in a natural loop with a target outside it) mark nothing, or the whole loop body would depend on the loop's bound;
+  - branches decided by bytes of more than 3 records mark nothing, such as a search or a reading loop;
+  - record headers (ids and lengths) are structure and never become implicit marks.
+- **Table lookups carry the index.** A load from a table in the program (`[table + ecx*4]`, or `[ecx + table]`) gets the index register's marks as well as the entry's. So a style code that picks a layout routine from a table stays connected to the routine it picked. Plain pointer dereferences don't pass the pointer's marks on.
 - **Flag words are tracked bit by bit.** The program's two flag helpers (`0x4E43FC`, `0x4E443E`) turn a value into a bit with a branch. The trace records which bit each value set. An `or`, `and` or `xor` of a constant into the word changes only the bits it touches. A `test` or `and` with a constant mask takes only the marks of the bits it selects.
 - **Stubs:** copies the Python stubs make (`lstrcpyA`, `GlobalReAlloc` moving a block, `CopyRect`) keep their marks, and so do bytes paged out to the program's temporary files. The trace also records where each file byte lands in the saved file.
 
@@ -133,10 +135,10 @@ Checked against `effects` on every byte of `ShadowBottom.opx`, for the group, bo
 
 Limits:
 
-- **Long-range control flow isn't followed.** Branches over more than 256 bytes of code, loop exits and branches decided by many bytes at once don't mark what they control. `effects` still shows the outcome.
-- **Addresses don't pass marks on.** `mov eax, [ebx]` with a marked ebx is a use of ebx, and gives eax only the marks of the bytes it loads.
+- **Some control flow isn't followed.** Loop exits, branches over many records, and branches in one function that decide what a callee does don't mark what they control. `effects` still shows the outcome.
+- **Pointers don't pass marks on.** `mov eax, [ebx]` with a marked ebx is a use of ebx, and gives eax only the marks of the bytes it loads (table lookups are the exception).
 - **A direct write other than a constant `or`, `and` or `xor`** gives a flag word marks for the whole word again.
-- **Speed:** a traced run through all the phases takes about 5–9 s, against 0.2 s without the trace.
+- **Speed:** a traced run through all the phases takes about 5–10 s, against 0.2 s without the trace.
 
 ## What does each byte do?
 
