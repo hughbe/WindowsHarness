@@ -19,7 +19,7 @@ or another error code.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 from .emu import EmuError, Emulator
 
@@ -87,8 +87,14 @@ class OrgChart:
         raise RuntimeError("Org Chart exited during start-up")
 
     def open(self, data: bytes, probes: Sequence = (), paint: bool = False, metafile: bool = False,
-             save: bool = False) -> Verdict:
-        """Open data as C:\\CHART.OPX and return the program's verdict.
+             save: bool = False, name: str = CHART_PATH, dialogs: Optional[Dict[str, Callable]] = None,
+             answers: Optional[Dict[str, int]] = None) -> Verdict:
+        """Open data as C:\\CHART.OPX (or `name`) and return the program's verdict.
+
+        The program picks how to read a file by its extension (OPX, OPS, OPW, ORG, TXT, TAB), so `name` with
+        another extension makes it import the data instead (Notes.md §7). An import can ask questions:
+        `dialogs` scripts the dialogs it runs (as UI.answer does) and `answers` replies to its message boxes,
+        mapping a piece of the message's text to IDYES (6), IDNO (7) or another reply.
 
         Each probe gets start(emu) just before the open and stop(emu) after it
         (see orgharness.probes). An accepted chart can then go through more
@@ -106,8 +112,10 @@ class OrgChart:
         emu = self.emu
         emu.restore(self.booted)
         self._results = []
-        emu.files[CHART_PATH] = bytearray(data)
-        path = emu.alloc_bytes(CHART_PATH.encode() + b"\0")
+        emu.state.setdefault("dialog_scripts", {}).update({k.upper(): v for k, v in (dialogs or {}).items()})
+        emu.message_answers = dict(answers or {})
+        emu.files[name.upper()] = bytearray(data)
+        path = emu.alloc_bytes(name.encode() + b"\0")
         wanted = {"paint": paint, "metafile": metafile, "save": save}
         drawing: Dict[str, List[tuple]] = {}
         saved = None

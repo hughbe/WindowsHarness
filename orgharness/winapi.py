@@ -194,8 +194,14 @@ def LoadStringA(emu, hinst, uid, buf, size):
 
 @api("MessageBoxA", 4)
 def MessageBoxA(emu, hwnd, text, caption, flags):
+    """Record the message. The reply is IDOK unless emu.message_answers maps a piece of the message's
+    text to another reply (IDYES = 6, IDNO = 7, IDCANCEL = 2), as a driver's script would. It is kept
+    outside emu.state, so it survives the restore at the start of each open."""
     message = emu.cstr(text).decode("cp1252", "replace") if text else ""
     emu.messages.append(message)
+    for fragment, answer in getattr(emu, "message_answers", {}).items():
+        if fragment in message:
+            return answer
     return IDOK
 
 

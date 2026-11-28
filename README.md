@@ -71,6 +71,8 @@ verdict = chart.open(data, paint=True, metafile=True, save=True)
 verdict.drawing["paint"], verdict.drawing["metafile"], verdict.saved
 ```
 
+The program picks its reader by the file's extension, so `chart.open(data, name="C:\\CHART.TXT")` imports delimited text instead (and `.ORG` and `.OPW` reach the old Org Plus readers). An import can ask questions: `dialogs` scripts the dialogs it runs and `answers` replies to its message boxes by a piece of their text, for example `answers={"name of its manager": 6}` (`IDYES`). An import doesn't go through the OPX loader, so `verdict.accepted` stays false; `chart.save()` writes what was imported.
+
 How it works:
 
 1. **Boot.** The program runs from its entry point. The C runtime starts, the program registers its window classes, builds the frame, the MDI client, the palette and the status bar, and creates its object store (a paged file in `C:\TEMP` on the virtual disk). It asks for a file (the stub cancels the dialog), and the run stops when it waits for input. That state is saved.

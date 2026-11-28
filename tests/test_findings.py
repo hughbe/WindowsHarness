@@ -685,3 +685,275 @@ def test_picture_shape_ignores_its_picture_size(chart, op):
     verdict = chart.open(mutate.edit(data, [op]), metafile=True, save=True)
     assert [c[2][0] for c in verdict.drawing["metafile"] if c[0] == "StretchDIBits"] == [(150, 150, 64, 32)]
     assert struct.unpack("<2I", bytes(opx.parse(verdict.saved).find(0x0080)[0].payload[2:10])) == (84, 52)
+
+
+# §5.6 The Org Plus styles, drawn by this edition
+
+
+def _box_centres(scene):
+    out = {}
+    for text in scene.texts:
+        for box in scene.boxes:
+            if box[0] <= text.x <= box[2] and box[1] <= text.y <= box[3]:
+                out[text.text] = ((box[0] + box[2]) / 2, box[1])
+    return out
+
+
+def _styled(chart, code, tree=([], [], [], [])):
+    from orgharness import trees
+
+    names = {n: f"Box {n}" for n in range(1, 12)}
+    data = mutate.edit(trees.build(list(tree), style=code, texts=names), ["set=0x0054#0:6:u16=100"])
+    verdict = chart.open(data, metafile=True, save=True)
+    assert verdict.accepted
+    kept = {struct.unpack_from("<H", g.payload, 12)[0] for g in opx.parse(verdict.saved).find(0x0042)}
+    assert code in kept  # a chart of this edition keeps an Org Plus style
+    return Scene.of(verdict)
+
+
+def test_style_1_staggers_the_row(chart):
+    boxes = _box_centres(_styled(chart, 1))
+    tops = [boxes[f"Box {n}"][1] for n in (2, 3, 4, 5)]
+    assert tops[0] == tops[2] and tops[1] == tops[3] and tops[1] > tops[0]
+
+
+def test_style_8_splits_the_row_around_the_stem(chart):
+    boxes = _box_centres(_styled(chart, 8))
+    xs = [boxes[f"Box {n}"][0] for n in (2, 3, 4, 5)]
+    gaps = [b - a for a, b in zip(xs, xs[1:])]
+    assert gaps[1] == gaps[0] + 22  # the extra gap is offset 14
+    assert abs(boxes["Box 1"][0] - (xs[1] + xs[2]) / 2) <= 1  # the stem comes down through it
+
+
+def test_style_19_stacks_without_lines(chart):
+    scene = _styled(chart, 19)
+    boxes = _box_centres(scene)
+    assert len({boxes[f"Box {n}"][0] for n in range(1, 6)}) == 1  # one column
+    left, right = min(b[0] for b in scene.boxes), max(b[2] for b in scene.boxes)
+    assert all(left - 1 <= x <= right + 1 for line in scene.lines for x, _ in line)  # no lines outside the stack
+
+
+def test_hidden_style_command_applies_an_org_plus_style(chart):
+    from orgharness import trees, user32
+
+    chart.open(trees.build([[], [], []]))
+    ui = UI(chart)
+    ui.command(1101)
+    user32.send(chart.emu, ui.frame, 0x0111, 302, 0)  # not on the Styles menu
+    ui.restore_view()
+    styles = {struct.unpack_from("<H", g.payload, 12)[0] for g in opx.parse(chart.save()).find(0x0042)}
+    assert 1 in styles
+
+
+# The command sweep: commands this edition's menus don't offer
+
+
+def _after_command(chart, ident):
+    from orgharness import user32
+
+    chart.open(read(LOTS))
+    ui = UI(chart)
+    ui.command(1101)
+    user32.send(chart.emu, ui.frame, 0x0111, ident, 0)  # WM_COMMAND
+    ui.restore_view()
+    return chart.save()
+
+
+@pytest.mark.parametrize("pen, stored, read_back", [(1504, 0x0C, 0x0C), (1505, 0x0C, 0x0C), (1503, 0x0B, 0x01), (1599, 0x3B, 0x01)])
+def test_any_pen_code_is_stored_but_only_table_values_read_back(chart, pen, stored, read_back):
+    saved = _after_command(chart, pen)
+    assert opx.parse(saved).find(0x0053)[0].payload[2] == stored
+    again = chart.open(saved, save=True).saved
+    assert opx.parse(again).find(0x0053)[0].payload[2] == read_back
+
+
+@pytest.mark.parametrize("command, style, stem", [(340, 0, 1), (350, 0, 2), (342, 1, 1), (352, 1, 2)])
+def test_stem_commands(chart, command, style, stem):
+    groups = opx.parse(_after_command(chart, command)).find(0x0042)
+    assert {(struct.unpack_from("<H", g.payload, 12)[0], struct.unpack_from("<H", g.payload, 16)[0]) for g in groups} == {(style, stem)}
+
+
+# The remaining format questions
+
+
+@pytest.mark.parametrize("sample, select, marker", [
+    ("Lots.opx", 1101, 0xC001),  # boxes: MSOB32
+    ("Generated/Draw/Rectangle.opx", 1114, 0xC003),  # drawing objects: MSOD32
+])
+def test_private_clipboard_formats_are_markers(chart, sample, select, marker):
+    chart.open(read(os.path.join(REPO, "Samples", *sample.split("/"))))
+    ui = UI(chart)
+    chart.emu.state["clipboard"] = {}
+    ui.command(select)
+    ui.command(203)
+    assert list(chart.emu.state["clipboard"]) == [marker]
+    assert len(chart.emu.state["clipboard"][marker]) == 2
+
+
+@pytest.mark.parametrize("children, width, gap", [(3, 60, 22), (4, 120, 50)])
+def test_stored_stem_position_puts_the_stem_left_of_the_last_box(chart, children, width, gap):
+    from orgharness import trees
+
+    data = mutate.edit(trees.build([[]] * children), [f"set=0x0054#0:6:u16={width}", f"set=0x0054#0:14:u16={gap}",
+                                                     "set=0x0042#1:16:u16=0xFFFF", "set=0x0042#1:2:u32=150"])
+    rows = _rows(Scene.of(chart.open(data, metafile=True)))
+    assert _centre(rows[0][0]) == rows[1][-1][0] - 21
+
+
+@pytest.mark.parametrize("sibling, lines", [
+    ("", ["The quick", "brown fox", "jumps"]),  # an empty 180-wide sibling sets the width
+    ("A very much wider sibling box name", ["The quick brown fox jumps"]),
+])
+def test_wrapping_fills_the_shared_width(chart, sibling, lines):
+    from orgharness import trees
+
+    text = "The quick brown fox jumps"
+    tree = opx.parse(trees.build([[], []], texts={2: text, 3: sibling}))
+    for section, _ in tree.root.walk():
+        if section.is_section and section.id == 0x4008:
+            fields = [c for c in section.children if c.id == 0x0060]
+            if fields and bytes(fields[0].payload).startswith(text.encode()):
+                for style in (c for c in section.children if c.is_section and c.id == 0x4010):
+                    for record in style.children:
+                        if record.payload[0] == 0x06:
+                            record.payload[2:6] = struct.pack("<I", 1)
+    texts = [t.text for t in Scene.of(chart.open(opx.serialize(tree), metafile=True)).texts]
+    assert [t for t in texts if t in lines] == lines
+
+
+def _flagged(chart, flags_by_box, width=300, height=200):
+    from orgharness import trees
+
+    data = mutate.edit(trees.build([[], []], texts={1: "Root", 2: "A text box", 3: "B"}),
+                       [f"set=0x0054#0:6:u16={width}", f"set=0x0054#0:8:u16={height}"])
+    tree = opx.parse(data)
+    for k, box in enumerate(tree.find(0x0051)):
+        if k in flags_by_box:
+            box.payload[10:14] = struct.pack("<HH", *flags_by_box[k])
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    sizes = {}
+    for box in scene.boxes:
+        inside = [t.text for t in scene.texts if box[0] <= t.x <= box[2] and box[1] <= t.y <= box[3]]
+        sizes[inside[0]] = (box[2] - box[0] - 2, box[3] - box[1] - 2)
+    return sizes
+
+
+@pytest.mark.parametrize("flags, text_box, sibling", [
+    ((1, 1), (143, 49), (143, 49)),  # both share
+    ((0, 1), (143, 49), (35, 49)),  # the text box leaves the width pool: its sibling keeps its own width
+    ((0, 0), (300, 200), (35, 49)),  # and with both clear its stored size is its minimum
+])
+def test_sizing_flags_choose_which_shared_sizes_a_box_joins(chart, flags, text_box, sibling):
+    sizes = _flagged(chart, {1: flags})
+    assert (sizes["A text box"], sizes["B"]) == (text_box, sibling)
+
+
+def test_text_import(chart):
+    text = b"John Smith,President,,,\r\nJane Doe,VP,,,John Smith\r\nBob Roe,Engineer,,,Jane Doe\r\n"
+    chart.open(text, name="C:\\CHART.TXT", dialogs={"PASTEDLG": lambda d: d.ok()}, answers={"name of its manager": 6})
+    assert "Does each text record contain the name of its manager?" in chart.emu.messages
+    saved = opx.parse(chart.save())
+    names = [bytes(r.payload).rstrip(b"\0") for r in saved.find(0x0060)]
+    assert {b"John Smith", b"Jane Doe", b"Bob Roe"} <= set(names)
+    assert len(saved.find(0x0051)) == 3
+
+
+@pytest.mark.parametrize("extension, message", [
+    ("ORG", "can only open files from Org Plus versions 3.0 and above"),
+    ("OPW", "It is probably not an Org Plus file"),
+])
+def test_the_extension_picks_the_reader(chart, extension, message):
+    chart.open(b"ORG,400\r\nJohn Smith\r\n", name=f"C:\\CHART.{extension}")
+    assert any(message in m for m in chart.emu.messages)
+
+
+# Open questions, settled with the harness
+
+
+def _box_picture(size=(200, 100), crop=(0, 0)):
+    import copy
+
+    from orgharness import trees
+
+    picture = opx.parse(read(os.path.join(REPO, "Samples", "Generated", "Picture", "Paste24Bit.opx")))
+    tree = opx.parse(trees.build([], texts={1: ["Box one", "", "", ""]}))
+    definitions = next(s for s, path in _sections(tree) if path[-1] == 0x4008 and 0x4005 in path)
+    [c for c in definitions.children if c.id == 0x0012][1].payload[0:2] = struct.pack("<H", 4)  # Title is a Picture field
+    box = next(s for s, path in _sections(tree) if path[-1] == 0x4008 and 0x4007 in path)
+    kids = box.children
+    i = next(k for k, c in enumerate(kids) if c.id == 0x0011 and c.payload[:2] == b"\x01\x00")
+    rest = kids[i + 1:]
+    end = next((k for k, c in enumerate(rest) if c.id == 0x0011), len(rest))
+    records = [copy.deepcopy(r) for r in picture.find(0x0085)] + [copy.deepcopy(picture.find(0x0080)[0])]
+    records[-1].payload[2:10] = struct.pack("<II", *size)
+    records[-1].payload[18:26] = struct.pack("<II", *crop)
+    box.children = kids[:i + 1] + records + [c for c in rest[:end] if c.id != 0x0060] + rest[end:]
+    return opx.serialize(tree)
+
+
+@pytest.mark.parametrize("size", [(200, 100), (300, 100)])
+def test_box_picture_is_drawn_at_its_picture_size(chart, size):
+    verdict = chart.open(_box_picture(size, crop=(10, 5)), metafile=True, save=True)
+    assert verdict.accepted
+    assert [c[2][0][2:] for c in verdict.drawing["metafile"] if c[0] == "StretchDIBits"] == [size]
+    saved = opx.parse(verdict.saved).find(0x0080)
+    assert [struct.unpack_from("<2I", r.payload, 18) for r in saved] == [(0, 0), (0, 0)]  # the crop isn't kept
+    assert struct.unpack_from("<2I", saved[0].payload, 2) == (50, 50)  # the field definition's own default
+
+
+def test_group_below_co_managers_hangs_from_their_shared_line(chart):
+    import copy
+
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx")))
+    groups = next(s for s, _ in tree.root.walk() if s.is_section and s.id == 0x4006)
+    starts = [k for k, c in enumerate(groups.children) if c.id == 0x0041]
+    g41, g42, boxes, lines = copy.deepcopy(groups.children[starts[1]:starts[1] + 4])
+    g41.payload[2:12] = bytearray(struct.pack("<HHhHH", 2, 2, 1, 2, 2))  # parent: the first co-manager
+    g41.payload[12:17] = bytearray(5)
+    g42.payload[12:16] = bytearray(4)
+    first = [k for k, c in enumerate(boxes.children) if c.id == 0x0050]
+    one = boxes.children[first[0]:first[1]]
+    boxes.children = []
+    for n in (5, 6):
+        box = copy.deepcopy(one)
+        box[0].payload = bytearray(struct.pack("<H", n))
+        box[1].payload[2:4] = b"\0\0"
+        boxes.children += box
+    groups.children += [g41, g42, boxes, lines]
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    rows = _rows(scene)
+    co, below = rows[1], rows[2]
+    shared_x = (_centre(co[0]) + _centre(co[1])) / 2
+    assert [_centre(b) for b in below] == [_centre(b) for b in co]  # hung under the pair, not under one co-manager
+    assert any(l[0][0] == shared_x and l[1][0] == shared_x and min(l[0][1], l[1][1]) > co[0][3] for l in scene.vertical())
+
+
+def _coded(path):
+    tree = opx.parse(mutate.edit(read(path), ["set=0x0002:2:u16=3"]))  # another edition
+    boxes = [s for s, p in _sections(tree) if p[-1] == 0x4008 and 0x4007 in p]
+    fields = [c for c in boxes[1].children if c.id == 0x0011]
+    boxes[1].children.insert(boxes[1].children.index(fields[1]) + 1, opx.Item(id=0x0FFC, offset=0, payload=bytearray(b"#\0")))
+    return opx.serialize(tree)
+
+
+def test_head_count_open_returns_release_captures_result():
+    path = os.path.join(REPO, "Samples", "Generated", "Structure", "ThreeSubordinates.opx")
+    chart = OrgChart()
+    assert chart.open(_coded(path)).code == 1  # ReleaseCapture returns 1 in the harness
+    chart.emu.handlers["ReleaseCapture"] = (lambda emu: 0, 0)
+    assert chart.open(_coded(path)).accepted
+
+
+def test_recalculation_is_disabled():
+    from orgharness import disasm
+
+    body = [line.split(": ", 1)[1] for line in disasm.lines(0x50763A, 10)][6:10]
+    # After the prologue: clear the output, return 0, and jump straight to the exit, skipping the whole routine.
+    assert body == ["mov eax, dword ptr [ebp + 0x24]", "mov dword ptr [eax], 0", "xor eax, eax", "jmp 0x5077b1"]
+
+
+@pytest.mark.parametrize("version, accepted", [(b"300", True), (b"400", True), (b"499", True), (b"350", False), (b"299", False)])
+def test_org_header(chart, version, accepted):
+    chart.open(b"ORG\0" + version + b"\0", name="C:\\CHART.ORG")
+    expected = "It has no data records" if accepted else "can only open files from Org Plus versions 3.0"
+    assert any(expected in m for m in chart.emu.messages)
