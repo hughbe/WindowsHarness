@@ -1547,6 +1547,52 @@ def test_a_childless_box_right_of_a_line_only_clears_its_own_height(chart):
     assert boxes[3][0][0] - line == 78  # clear of B2's row
 
 
+def _column_gap(chart, tree, styles):
+    """How far a column's boxes stand right of its line, below B2 (the root's only child)."""
+    boxes, scene = _stack_scene(chart, tree, {1: 0, **styles})
+    b2 = boxes[2][0]
+    x = next(l[0][0] for l in scene.lines
+             if l[0][0] == l[1][0] and b2[0] < l[0][0] < b2[2] and min(l[0][1], l[1][1]) == b2[3])
+    return sorted({b[0] - x for n, (b, _, _) in boxes.items() if n > 2 and b[1] > b2[3] and 0 < b[0] - x < 40})
+
+
+def test_a_columns_boxes_are_nearer_when_all_but_the_last_have_columns_below(chart):
+    """Display.md §8.2: 22 from the line instead of 23 when every box but the last has a column or text list below."""
+    c1 = [[]]
+    assert _column_gap(chart, [[[], []]], {2: 2}) == [23]
+    assert _column_gap(chart, [[c1, []]], {2: 2, 3: 2}) == [22]  # the first of two has a column
+    assert _column_gap(chart, [[c1, []]], {2: 2, 3: 5}) == [22]  # or a text list
+    assert _column_gap(chart, [[c1, [], []]], {2: 2, 3: 2}) == [23]  # the second of three hasn't
+    assert _column_gap(chart, [[c1, c1, c1]], {2: 2, 3: 2, 4: 2, 5: 2}) == [22]
+    assert _column_gap(chart, [[[], c1]], {2: 2, 3: 2}) == [23]  # only the last
+
+
+def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
+    """Display.md §8.6: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
+    def margin(tree, styles):
+        boxes, scene = _stack_scene(chart, tree, styles)
+        left, _, _, _ = _frame(scene)
+        return boxes[2][0][0] - left  # B2 is stacked, and the leftmost thing in the stack
+
+    c1 = [[]]
+    assert margin([c1, c1], {1: 6, 2: 2, 3: 2}) == margin([c1, []], {1: 6, 2: 2}) - 1  # one nearer, at o = 2
+
+
+def test_a_pairs_side_is_a_block_where_the_line_runs(chart):
+    """Display.md §8.1: beside a neighbour, a pairs side counts as a block as far out as its subtrees reach at the
+    heights its line runs: a wide row under the first of four boxes (crossed by the line) pushes the group off its
+    neighbour's row at the first box's height; under the first of two (below the line's end) it doesn't."""
+    row3, row5 = [[], [], []], [[], [], [], [], []]
+
+    def gap(tree):
+        boxes, _ = _stack_scene(chart, tree, {1: 0, 2: 0, 3: 3, 4: 0})
+        neighbour_row = max(boxes[n][0][2] for n in (4, 5, 6))  # B2's row of three
+        return boxes[7][0][0] - neighbour_row  # B7: the first box of B3's pairs, at the row's height
+
+    assert gap([row3, [[row5], []]]) == 24
+    assert gap([row3, [[row5], [], [], []]]) > 24
+
+
 def test_a_stacks_width_lines_its_boxes_up_on_the_left(chart):
     """Display.md §8.6: the frame is as wide as the furthest reach left of a box's rectangle plus the furthest right,
     each from any subtree, and each subtree is centred in it: wider than any subtree when one reaches furthest left
