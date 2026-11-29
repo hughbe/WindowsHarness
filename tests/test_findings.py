@@ -1267,3 +1267,185 @@ def test_a_clip_stays_where_it_was_set_when_the_origin_moves(chart):
     clips = {args[1]: transform[5] for name, _, args, transform in verdict.drawing["metafile"] if name == "Text"}
     assert clips[b"Operations"] == (-10, -10, 249, 109)
     assert clips[b"Product Manager"] == (-10, -10, 249, 76)
+
+
+# Display.md §8: the column arrangements (styles 2–5), on labelled trees: each box's text is its number
+
+
+def _labelled(chart, tree, styles, texts=None):
+    """Lay out a tree whose boxes say their numbers; return each box's outline (text-list boxes have none, so
+    their text's origin stands in) and the scene."""
+    from orgharness import trees
+
+    def count(t):
+        return 1 + sum(count(c) for c in t)
+
+    labels = {b: [f"B{b}"] for b in range(1, count(tree) + 1)}
+    labels.update(texts or {})
+    verdict = chart.open(trees.build(tree, texts=labels, styles=styles), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    found = {}
+    for t in scene.texts:
+        if t.text.startswith("B") and t.text[1:].isdigit():
+            for box in scene.boxes:
+                if box[0] <= t.x <= box[2] and box[1] <= t.y <= box[3]:
+                    found[int(t.text[1:])] = box
+    return found, scene
+
+
+def _verticals(scene, below):
+    return sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) == below})
+
+
+@pytest.mark.parametrize("n", [1, 4, 10, 20, 32])
+def test_a_columns_line_is_an_eighth_of_the_parents_width_in(chart, n):
+    from orgharness import trees
+
+    verdict = chart.open(trees.build([[], []], texts={1: ["W" * n], 2: ["a"], 3: ["b"]}, styles={1: 2}), metafile=True)
+    scene = Scene.of(verdict)
+    root = min(scene.boxes, key=lambda b: b[1])
+    rect_left, width = root[0] + 1, root[2] - root[0] - 2
+    assert _verticals(scene, root[3])[0] == rect_left + (width + 4) // 8 - 2  # round(width / 8), halves up
+
+
+@pytest.mark.parametrize("children, near", [(1, 22), (2, 23), (3, 23)])
+def test_a_columns_only_box_is_one_nearer_its_line(chart, children, near):
+    boxes, scene = _labelled(chart, [[] for _ in range(children)], {1: 2})
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[2][0] - line == near
+
+
+def test_column_boxes_count_against_a_neighbours_subtree_at_their_heights(chart):
+    # B2's column B4–B6; B3's child B7 has six children, a row two levels down. B8 is pushed clear of the
+    # column box B5 beside it at the same height, though B5 is a level higher in the tree.
+    boxes, _ = _labelled(chart, [[[], [], []], [[[], [], [], [], [], []]]], {2: 2})
+    assert boxes[8][0] == boxes[5][2] + 24
+
+
+def test_pairs_put_odd_boxes_left_and_even_right_of_the_parents_line(chart):
+    boxes, scene = _labelled(chart, [[], [], [], []], {1: 3})
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[2][2] == boxes[4][2] == line - 23
+    assert boxes[3][0] == boxes[5][0] == line + 23
+
+
+@pytest.mark.parametrize("n, offset", [(4, 23), (8, 27), (16, 53)])
+def test_a_right_pair_stands_off_as_far_as_its_subtree_below_starts_in(chart, n, offset):
+    # B3's text-list child hangs from a line that far in from B3's left; B3 moves out to match.
+    boxes, scene = _labelled(chart, [[[]], [[]]], {1: 3, 2: 0, 3: 5}, texts={2: ["B2", "W" * n], 3: ["B3", "W" * n]})
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[3][0] - line == offset
+
+
+def test_fours_hang_from_two_lines_with_the_parent_between(chart):
+    boxes, scene = _labelled(chart, [[], [], [], [], []], {1: 4})
+    verticals = {l[0][0] for l in scene.lines if l[0][0] == l[1][0] and l[0][1] != l[1][1]}
+    first, second = boxes[2][2] + 23, boxes[4][2] + 23  # a near gap right of each line's left box
+    assert {first, second} <= verticals
+    assert boxes[3][0] == first + 23 and boxes[5][0] == second + 23
+    assert (first + second) // 2 == (boxes[1][0] + boxes[1][2]) // 2  # the parent midway
+    assert boxes[4][0] - boxes[3][2] == 24  # the middle columns
+
+
+def test_fours_of_two_put_the_parent_where_the_second_line_would_be(chart):
+    boxes, _ = _labelled(chart, [[], []], {1: 4}, texts={2: ["B2", "aaaaaaaaaa"]})
+    assert (boxes[1][0] + boxes[1][2]) // 2 - boxes[3][2] == 23
+
+
+def test_a_text_list_is_text_alone_one_line_apart(chart):
+    from orgharness import trees
+
+    verdict = chart.open(trees.build([[], [], []], texts={1: ["Root"], 2: ["Alpha"], 3: ["Beta"], 4: ["Gamma"]},
+                                     styles={1: 5}), metafile=True)
+    scene = Scene.of(verdict)
+    assert len(scene.boxes) == 1  # only the root has an outline
+    origins = {args[1]: (args[0][0] - t[1][0], args[0][1] - t[1][1], t[5]) for name, _, args, t in
+               verdict.drawing["metafile"] if name == "Text"}
+    alpha, beta = origins[b"Alpha"], origins[b"Beta"]
+    root = scene.boxes[0]
+    branch = sorted(l for l in scene.lines if l[0][1] == l[1][1] and l[0][1] > root[3])[0]
+    assert alpha[0] == branch[1][0] + 7  # the text starts 7 in from where the branch ends
+    assert branch[0][1] == alpha[1] - 25 + 17  # joined at the first line's middle (33 high, halves down)
+    assert beta[1] - alpha[1] == 33 + 14  # a line apart, then the vertical gap
+    assert alpha[2] == (-8, 0, alpha[2][2], 33)  # no top inset: the clip starts at the line
+
+
+def test_a_columns_overhang_is_kept_clear_left_of_its_line(chart):
+    # B2 is a text list of one under B1, with pairs below it reaching left of it but not across B1's line. The chart
+    # is centred as if it reached that far (the overhang) left of the line, not as its boxes alone reach.
+    boxes, scene = _labelled(chart, [[[], []]], {1: 5, 2: 3})
+    line = _verticals(scene, boxes[1][3])[0]
+    branch_end = max(l[1][0] for l in scene.lines if l[0][1] == l[1][1] and l[0][0] == line)  # B2's left
+    overhang = branch_end - boxes[3][0]
+    right = max(b[2] for b in boxes.values())
+    assert overhang > 0 and boxes[3][0] > line - overhang
+    assert (line - overhang + right) // 2 == 612
+    assert (boxes[3][0] + right) // 2 != 612
+
+
+# Display.md §3, §4 and §6: space before a box, centring down the page and across pages, text shadows
+
+
+def _outlines(chart, data):
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    return sorted(Scene.of(verdict).boxes, key=lambda b: (b[1], b[0]))
+
+
+def test_space_before_a_box_widens_the_gap_before_it_but_not_before_the_first(chart):
+    from orgharness import trees
+
+    base = trees.build([[], [], []], texts={1: ["R"], 2: ["A"], 3: ["B"], 4: ["C"]})
+    plain = _outlines(chart, base)
+    second = _outlines(chart, mutate.edit(base, ["set=0x0051#2:20:u32=50"]))
+    assert second[2][0] - second[1][2] == plain[2][0] - plain[1][2] + 50
+    assert _outlines(chart, mutate.edit(base, ["set=0x0051#1:20:u32=50"])) == plain  # the first box
+
+
+@pytest.mark.parametrize("tree, top_margin, bottom_margin", [([], 0, 0), ([[]], 0, 0), ([[[[]]]], 0, 0),
+                                                            ([[]], 100, 0), ([[]], 0, 100)])
+def test_centring_down_the_page_is_between_the_title_and_the_bottom_margin(chart, tree, top_margin, bottom_margin):
+    from orgharness import trees
+
+    edits = ["set=0x0022#0:8:u16=1", f"set=0x0022#0:20:u32={top_margin}", f"set=0x0022#0:24:u32={bottom_margin}"]
+    boxes = _outlines(chart, mutate.edit(trees.build(tree, texts={1: ["R"]}), edits))
+    top, bottom = boxes[0][1], max(b[3] for b in boxes)
+    title_bottom = top_margin + 4 + 33 + 4
+    # as if the chart started 39 (22 + 22 - 5) above its top boxes, rounding down the page
+    assert top == -(-(title_bottom + 1584 - bottom_margin + 39 - (bottom - top)) // 2)
+
+
+@pytest.mark.parametrize("left, right, children, first", [(0, 0, 7, 252), (72, 72, 7, 252), (200, 100, 7, 302),
+                                                          (72, 72, 4, 674)])
+def test_a_wide_chart_is_centred_between_the_margins_across_its_pages(chart, left, right, children, first):
+    from orgharness import trees
+
+    texts = {b: ["Director of Finance"] for b in range(1, children + 2)}
+    edits = [f"set=0x0022#0:12:u32={left}", f"set=0x0022#0:16:u32={right}"]
+    boxes = _outlines(chart, mutate.edit(trees.build([[] for _ in range(children)], texts=texts), edits))
+    assert min(b[0] for b in boxes if b[1] > 150) == first
+
+
+def _text_shadow(data, kind, v, h):
+    tree = opx.parse(data)
+    groups = next(s for s, path in _sections(tree) if path[-1] == 0x4006)
+    text = next(s for s, _ in groups.walk() if s.is_section and s.id == 0x4008)
+    for style in (c for c in text.children if c.is_section and c.id == 0x4010):
+        for prop, value in [(0x0E, kind), (0x0C, v & 0xFFFFFFFF), (0x0D, h & 0xFFFFFFFF)]:
+            style.children.append(opx.Item(id=0x0061, offset=0, payload=bytearray(struct.pack("<HIH", prop, value, 0))))
+    return opx.fix_footer(opx.serialize(tree))
+
+
+@pytest.mark.parametrize("kind, v, h, wider, taller", [
+    (1, 1, 1, 1, 2), (1, 2, 2, 2, 4), (1, 3, 1, 1, 6), (1, -2, -2, 0, 4), (2, 2, 2, 2, 4),
+    (7, 1, 1, 1, 4), (7, 2, 2, 2, 8), (7, 3, 1, 1, 12), (7, -2, -2, 2, 8), (8, 2, 2, 2, 8),
+])
+def test_a_text_shadow_enlarges_its_box(chart, kind, v, h, wider, taller):
+    from orgharness import trees
+
+    base = trees.build([], texts={1: ["Name", "Title"]})  # two lines
+    plain = _outlines(chart, base)[0]
+    shadowed = _outlines(chart, _text_shadow(base, kind, v, h))[0]
+    assert shadowed[2] - shadowed[0] - (plain[2] - plain[0]) == wider
+    assert shadowed[3] - shadowed[1] - (plain[3] - plain[1]) == taller

@@ -6,7 +6,8 @@
 A tree is the list of the root box's children, each child being the list of its own children. Boxes are numbered
 in the order their groups are written: the root is 1, then each group's boxes in turn, depth first. `texts` maps a
 box number to its lines (one string per field); boxes not named have empty fields. Every group gets layout style
-`style` (a file style code, Notes.md §5.6).
+`style` (a file style code, Notes.md §5.6), or the one `styles` gives for its number: groups are numbered from 1 in
+the order they are written, the root's children first, then depth first.
 
 The records are copied from a chart the program itself wrote (Samples/Generated/Structure/SubordinateOfSubordinate),
 so everything but the tree comes from the program's own defaults.
@@ -47,7 +48,8 @@ def _set_lines(box_section, lines: Lines) -> None:
         field.payload = bytearray((lines[k] if k < len(lines) else "").encode("cp1252") + b"\0")
 
 
-def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None) -> bytes:
+def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None,
+          styles: Optional[Dict[int, int]] = None) -> bytes:
     texts = texts or {}
     chart = copy.deepcopy(_source())
     groups = _groups(chart)
@@ -69,7 +71,7 @@ def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None) 
         g41 = copy.deepcopy(group41)
         g41.payload[2:12] = bytearray(struct.pack("<HHhHH", gid, gid, parent_group, parent_box, len(children)))
         g42 = copy.deepcopy(group42)
-        g42.payload[12:14] = bytearray(struct.pack("<H", style))
+        g42.payload[12:16] = bytearray(struct.pack("<HH", *[(styles or {}).get(gid, style)] * 2))
         section = copy.deepcopy(boxes)
         section.children = []
         numbers = []

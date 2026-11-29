@@ -1,11 +1,12 @@
 """Record how the program lays out charts, as golden data for a renderer of our own.
 
-    python -m orgharness.goldens OUT.json [--trees N]
+    python -m orgharness.goldens OUT.json [--trees N] [--styled N]
 
 For every sample chart (Samples/**/*.opx and *.ops) the program opens it and prints it, and the
 outline of every box it draws is recorded in page view units (orgharness.scene). With --trees, N
 random trees are first built record by record (orgharness.trees), opened and saved by the
-program, and written to Samples/Generated/Trees, so they become samples too.
+program, and written to Samples/Generated/Trees, so they become samples too. With --styled, N random trees whose
+groups each have one of this edition's layout styles (0, 2, 3, 4, 5 and 6) go to Samples/Generated/StyledTrees.
 
 The output maps each sample's path (relative to Samples, with forward slashes) to:
 
@@ -40,6 +41,8 @@ from .scene import Scene
 
 SAMPLES = os.path.join(REPO_DIR, "Samples")
 TREES = os.path.join(SAMPLES, "Generated", "Trees")
+STYLED = os.path.join(SAMPLES, "Generated", "StyledTrees")
+STYLES = [0, 2, 3, 4, 5, 6]  # the group styles on this edition's Styles menu (file codes)
 
 WORDS = ["Ann", "Bob", "Chief Executive", "Director of Finance", "Engineer", "Sales", "Marketing Lead",
          "Operations", "HR", "Product Manager", "Research", "Support", "QA", "Legal Counsel"]
@@ -56,8 +59,13 @@ def count_boxes(tree: list) -> int:
     return 1 + sum(count_boxes(child) for child in tree)
 
 
-def random_trees(n: int, seed: int = 1):
-    """The n random trees, in order: (k, tree, texts). The same seed gives the same trees."""
+def count_groups(tree: list) -> int:
+    return (1 if tree else 0) + sum(count_groups(child) for child in tree)
+
+
+def random_trees(n: int, seed: int = 1, styled: bool = False):
+    """The n random trees, in order: (k, tree, texts, styles). The same seed gives the same trees. styles maps each
+    group's number (trees.build) to a style, or is empty."""
     rng = random.Random(seed)
     for k in range(n):
         tree = random_tree(rng, max_depth=rng.choice([2, 3]))
@@ -66,45 +74,55 @@ def random_trees(n: int, seed: int = 1):
             lines = rng.choice([0, 1, 1, 2, 2, 3])
             if lines:
                 texts[number] = [rng.choice(WORDS) for _ in range(lines)]
-        yield k, tree, texts
+        styles = {g: rng.choice(STYLES) for g in range(1, count_groups(tree) + 1)} if styled else {}
+        yield k, tree, texts, styles
 
 
-def make_trees(chart: OrgChart, n: int, seed: int = 1) -> List[str]:
-    """Build n random trees, have the program save them, write them to Samples/Generated/Trees, and list them
+# (folder, file prefix, option, seed, styled)
+KINDS = {"Trees": ("Tree", "--trees", 1, False), "StyledTrees": ("Styled", "--styled", 2, True)}
+
+
+def make_trees(chart: OrgChart, n: int, kind: str = "Trees") -> List[str]:
+    """Build n random trees, have the program save them, write them to Samples/Generated/<kind>, and list them
     in Samples/Generated/manifest.json."""
-    os.makedirs(TREES, exist_ok=True)
+    prefix, _, seed, styled = KINDS[kind]
+    folder = os.path.join(SAMPLES, "Generated", kind)
+    os.makedirs(folder, exist_ok=True)
     written = []
-    for k, tree, texts in random_trees(n, seed):
-        verdict = chart.open(trees.build(tree, texts=texts), save=True)
+    for k, tree, texts, styles in random_trees(n, seed, styled):
+        verdict = chart.open(trees.build(tree, texts=texts, styles=styles), save=True)
         if not verdict.accepted:
             continue
-        path = os.path.join(TREES, f"Tree{k:02}.opx")
+        path = os.path.join(folder, f"{prefix}{k:02}.opx")
         with open(path, "wb") as f:
             f.write(verdict.saved)
         written.append(path)
-    write_manifest(n, seed)
+    write_manifest(n, kind)
     return written
 
 
-def write_manifest(n: int, seed: int = 1) -> None:
-    """Replace the trees' entries in Samples/Generated/manifest.json with one for each tree file present."""
+def write_manifest(n: int, kind: str = "Trees") -> None:
+    """Replace the entries of one kind of tree in Samples/Generated/manifest.json with one for each file present."""
+    prefix, option, seed, styled = KINDS[kind]
     manifest_path = os.path.join(SAMPLES, "Generated", "manifest.json")
     with open(manifest_path) as f:
-        manifest = [m for m in json.load(f) if not m["name"].startswith("Trees/")]
-    for k, tree, texts in random_trees(n, seed):
-        name = f"Trees/Tree{k:02}"
+        manifest = [m for m in json.load(f) if not m["name"].startswith(kind + "/")]
+    for k, tree, texts, styles in random_trees(n, seed, styled):
+        name = f"{kind}/{prefix}{k:02}"
         if not os.path.exists(os.path.join(SAMPLES, "Generated", name + ".opx")):
             continue  # the program refused it
-        manifest.append({
+        entry = {
             "name": name,
             "base": None,
-            "note": f"random tree {k} of orgharness.goldens --trees {n} (seed {seed}), built record by record "
+            "note": f"random tree {k} of orgharness.goldens {option} {n} (seed {seed}), built record by record "
                     "by orgharness.trees and saved by the program",
             "tree": tree,
             "texts": {str(b): lines for b, lines in sorted(texts.items())},
-            "commands": [], "edits": [], "refused": [], "messages": [], "dialogs": [],
-            "file": name + ".opx",
-        })
+        }
+        if styles:
+            entry["styles"] = {str(g): s for g, s in sorted(styles.items())}
+        entry.update({"commands": [], "edits": [], "refused": [], "messages": [], "dialogs": [], "file": name + ".opx"})
+        manifest.append(entry)
     with open(manifest_path, "w") as f:
         json.dump(sorted(manifest, key=lambda m: m["name"]), f, indent=2)
 
@@ -169,10 +187,13 @@ def main(argv: Sequence[str] = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     ap.add_argument("--trees", type=int, default=0)
+    ap.add_argument("--styled", type=int, default=0)
     args = ap.parse_args(argv)
     chart = OrgChart()
     if args.trees:
         print(f"{len(make_trees(chart, args.trees))} trees written to {os.path.relpath(TREES, REPO_DIR)}")
+    if args.styled:
+        print(f"{len(make_trees(chart, args.styled, 'StyledTrees'))} trees written to {os.path.relpath(STYLED, REPO_DIR)}")
     result = {}
     for path in sample_paths():
         with open(path, "rb") as f:
