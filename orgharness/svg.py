@@ -49,6 +49,8 @@ def _stroke(pen: Optional[dict]) -> str:
     width = max(1, pen.get("width", 0) or 1)
     dash = {1: "6,2", 2: "1,2", 3: "6,2,1,2", 4: "6,2,1,2,1,2"}.get(pen.get("style", 0) & 0xF)
     out = f'stroke="{colour(pen.get("colour", 0))}" stroke-width="{width}"'
+    if width > 1:
+        out += ' stroke-linecap="round" stroke-linejoin="round"'  # a wide GDI pen has round ends and joins'
     return out + (f' stroke-dasharray="{dash}"' if dash else "")
 
 
@@ -68,8 +70,23 @@ def _rect(transform, l, t, r, b):
 
 
 def elements(calls: Iterable[tuple]) -> List[str]:
+    """The calls as SVG elements. A call made with a clip rectangle (IntersectClipRect, SelectClipRgn) is
+    wrapped in a group clipped to it, as the program draws a dotted or dashed line one clipped dash at a time."""
     out = []
     for name, hdc, args, transform in calls:
+        before = len(out)
+        _element(out, name, args, transform)
+        clip = transform[5] if transform and len(transform) > 5 else None
+        if clip and len(out) > before:
+            x, y, w, h = _rect(transform, *clip)
+            cid = f"clip{len(out)}"
+            out[-1] = (f'<g clip-path="url(#{cid})"><clipPath id="{cid}"><rect x="{x}" y="{y}" width="{w}" '
+                       f'height="{h}"/></clipPath>{out[-1]}</g>')
+    return out
+
+
+def _element(out: List[str], name: str, args, transform) -> None:
+    if True:
         if name in ("Rectangle", "RoundRect"):
             coords, pen, brush = args
             x, y, w, h = _rect(transform, *coords[:4])
@@ -95,7 +112,7 @@ def elements(calls: Iterable[tuple]) -> List[str]:
                 coords, brush = args
                 x, y, w, h = _rect(transform, *coords)
             else:
-                continue  # a region painted with the current brush: rare, and not logged with its brush
+                return  # a region painted with the current brush: rare, and not logged with its brush
             out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" {_fill(brush)}/>')
         elif name == "FrameRect":
             coords, brush = args
@@ -131,7 +148,6 @@ def elements(calls: Iterable[tuple]) -> List[str]:
             else:
                 out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="#999" '
                            f'stroke-dasharray="2,2"><title>picture</title></rect>')
-    return out
 
 
 def render(calls: Iterable[tuple], margin: int = 4, units: str = "device") -> str:

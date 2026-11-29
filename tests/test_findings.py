@@ -1257,3 +1257,13 @@ def test_a_box_is_drawn_after_its_groups_shadow_fill_text_then_border(chart):
                 order.append(kind)
     # The title; the group's line, then the child (fill, text, border); then the parent the same way.
     assert order == ["Organization Chart Title", "line", "fill", "A", "line", "fill", "R", "line"]
+
+
+def test_a_clip_stays_where_it_was_set_when_the_origin_moves(chart):
+    # The program clips a box's text to the box, then moves the window origin to draw the box. GDI keeps the clip
+    # where it was set, so the text's clip is the box's own area (the harness once moved it with the origin, which
+    # hid the text of most boxes).
+    verdict = chart.open(read(os.path.join(TREES, "Tree07.opx")), metafile=True)
+    clips = {args[1]: transform[5] for name, _, args, transform in verdict.drawing["metafile"] if name == "Text"}
+    assert clips[b"Operations"] == (-10, -10, 249, 109)
+    assert clips[b"Product Manager"] == (-10, -10, 249, 76)
