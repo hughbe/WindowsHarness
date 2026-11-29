@@ -52,6 +52,9 @@ def _menu_recipes() -> List[Recipe]:
     borders = [1500, 1502, 1506, 1542, 1562, 1582, 1501, 1504, 1508, 1524, 1526, 1528]
     for n, ident in enumerate(borders, 1):
         out.append(Recipe(f"Border/Border{n}", one, [SELECT_ALL, ident], note=f"Boxes > Border Style > {n}"))
+    for n, ident in enumerate(borders, 1):  # columns of every border, for where a column's line starts
+        out.append(Recipe(f"Border/ColumnBorder{n}", lots, [SELECT_ALL, 300, ident],
+                          note=f"Styles > 2, then Boxes > Border Style > {n}"))
     for ident, label in ((2101, "Solid"), (2102, "Dotted"), (2103, "Dashed")):
         out.append(Recipe(f"Border/BorderLine{label}", one, [SELECT_ALL, ident],
                           note=f"Boxes > Border Line Style > {label}"))

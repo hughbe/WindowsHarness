@@ -1839,3 +1839,78 @@ def test_a_shape_is_kept_6_inside_the_page(chart):
         data = mutate.edit(base, [f"set=0x0083#0:8:u32={left}", f"set=0x0083#0:12:u32={left + 300}"])
         xs = {x for l in Scene.of(chart.open(data, metafile=True)).lines for x, _ in l}
         assert border in xs  # its border at 6 + 1 from the left, or 6 + 1 inside the right
+
+
+def test_trees_builds_co_managers_as_the_program_does(chart):
+    from orgharness import trees
+
+    built = trees.build(["M", "M"], texts={1: ["Name", "Title", "Comment1", "Comment2"]})
+    want = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx")), metafile=True))
+    got = Scene.of(chart.open(built, metafile=True))
+    assert sorted(got.boxes) == sorted(want.boxes) and sorted(got.lines) == sorted(want.lines)
+
+
+def test_groups_below_co_managers_hang_from_the_second_line(chart):
+    from orgharness import trees
+
+    def rows(scene):
+        tops = sorted({b[1] for b in scene.boxes})
+        return [sorted((b for b in scene.boxes if b[1] == t), key=lambda b: b[0]) for t in tops]
+
+    one = Scene.of(chart.open(trees.build(["M", "M", []]), metafile=True))
+    (parent,), co, (child,) = rows(one)
+    stem = (parent[0] + parent[2]) // 2
+    second = co[0][3] + 23  # offset 12 + o/2 below the co-managers
+    assert child[1] == second + 45 and (child[0] + child[2]) // 2 == stem
+    two = Scene.of(chart.open(trees.build(["M", "M", [], []]), metafile=True))
+    assert ((stem, second), (stem, second + 22)) in two.lines  # the stem: offset 10 down from the second line
+    deep = Scene.of(chart.open(trees.build(["M", "M", [[], []], []]), metafile=True))
+    (parent,), co, below, _ = rows(deep)
+    # centred on the stem by its own row, though its first box's children spread out to the left
+    assert (below[0][0] + below[-1][2]) // 2 == (parent[0] + parent[2]) // 2
+
+
+# Text shadows and the stepped box shadows (Display.md §4, §10)
+
+
+@pytest.mark.parametrize("kind, v, h, main, copies", [
+    (1, 2, 2, (574, 120), [(576, 122)]),
+    (1, -2, -2, (574, 122), [(572, 120)]),  # the text moves down when the shadow goes up
+    (2, 3, 1, (574, 120), [(574, 121), (574, 122), (575, 123)]),  # steps of k/n, truncated
+    (7, -1, 3, (574, 121), [(575, 121), (576, 121), (577, 120), (573, 121), (572, 121), (571, 122)]),
+])
+def test_a_text_shadow_is_drawn_as_stepped_copies(chart, kind, v, h, main, copies):
+    from orgharness import trees
+
+    texts = [(t.x, t.y) for t in Scene.of(chart.open(
+        _text_shadow(trees.build([], texts={1: ["Name"]}), kind, v, h), metafile=True)).texts if t.text == "Name"]
+    assert texts == copies + [main]
+
+
+@pytest.mark.parametrize("kind, v, h, near, far", [
+    (5, 3, 1, [(565, 90), (565, 91), (566, 92)], [(565, 88), (565, 87), (564, 86)]),  # raised: moved, truncated
+    (7, 3, 1, [(658, 141), (658, 142), (659, 143)], [(565, 88), (565, 87), (564, 86)]),  # frame: grown
+])
+def test_raised_shadows_step_both_ways(chart, kind, v, h, near, far):
+    from orgharness import trees
+
+    scene = Scene.of(chart.open(_with_shadows(trees.build([], texts={1: ["Name"]}), kind, v, h), metafile=True))
+    corners = {}
+    for line, pen in zip(scene.lines, scene.line_pens):
+        corners.setdefault(pen["colour"] & 0xFFFFFF, set()).update(line)
+    for x, y in near:  # the shadow colour (black by default) towards the offsets
+        assert (x, y) in corners[0] or any(p[0] == x and p[1] == y for p in corners[0])
+    for x, y in far:  # the highlight (white) away from them
+        assert (x, y) in corners[0xFFFFFF]
+
+
+def test_a_hairline_box_reaches_one_past_its_outline(chart):
+    from orgharness import trees
+
+    data = mutate.edit(trees.build([[], [], []], texts={b: ["Name", "Title"] for b in range(1, 5)}),
+                       ["set=0x0053#*:2:u16=10"])
+    boxes = sorted(Scene.of(chart.open(data, metafile=True)).boxes)
+    row = [b for b in boxes if b[1] == 213]
+    assert [b[0] - a[2] for a, b in zip(row, row[1:])] == [23, 23]  # 22 + 2 x floor(1/2) + the 1 it reaches
+    top = next(b for b in boxes if b[1] == 85)
+    assert row[0][1] - top[3] == 45  # levels: 1 below the outline, then the usual gaps

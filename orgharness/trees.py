@@ -9,7 +9,8 @@ box number to its lines (one string per field); boxes not named have empty field
 `style` (a file style code, Notes.md §5.6), or the one `styles` gives for its number: groups are numbered from 1 in
 the order they are written, the root's children first, then depth first.
 
-A child written "A", or ("A", its children), is an assistant. A box's assistants go in a group of style 25 with a
+A child written "M" is a co-manager: a box's co-managers go in a group of style 34, and its other children hang
+below them. A child written "A", or ("A", its children), is an assistant. A box's assistants go in a group of style 25 with a
 silent position after them, numbered after the assistants, and the box's other children hang from the silent
 position, as the program keeps them.
 
@@ -31,7 +32,7 @@ from .binary import REPO_DIR
 SOURCE = os.path.join(REPO_DIR, "Samples", "Generated", "Structure", "SubordinateOfSubordinate.opx")
 
 Tree = List["Tree"]
-NORMAL, ASSISTANT, SILENT = 0, 2, 4  # box types (0x0051 offset 2)
+NORMAL, CO_MANAGER, ASSISTANT, SILENT = 0, 1, 2, 4  # box types (0x0051 offset 2)
 Lines = Union[str, Sequence[str]]
 
 
@@ -75,10 +76,13 @@ def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None,
         """Write a group of boxes of the given 0x0051 types; return its id and the boxes' numbers."""
         count["group"] += 1
         gid = count["group"]
+        co = CO_MANAGER in kinds
         g41 = copy.deepcopy(group41)
         g41.payload[2:14] = bytearray(struct.pack("<HHhHHH", gid, gid, parent_group, parent_box, len(kinds), assistants))
+        g41.payload[16] = 1 if co else 0  # a co-manager group: its silent position isn't written
         g42 = copy.deepcopy(group42)
-        g42.payload[12:16] = bytearray(struct.pack("<HH", *[(styles or {}).get(gid, 25 if assistants else style)] * 2))
+        default = 25 if assistants else 34 if co else style
+        g42.payload[12:16] = bytearray(struct.pack("<HH", *[(styles or {}).get(gid, default)] * 2))
         section = copy.deepcopy(boxes)
         section.children = []
         numbers = []
@@ -109,6 +113,12 @@ def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None,
 
     def emit(children: Tree, parent_group: int, parent_box: int) -> None:
         if not children:
+            return
+        if "M" in children:
+            # Co-managers in a style 34 group; the other children hang below them, written with the first
+            # co-manager as their parent (Notes.md §3.2).
+            gid, numbers = group([CO_MANAGER] * children.count("M"), parent_group, parent_box)
+            emit([c for c in children if c != "M"], gid, numbers[0])
             return
         helpers = [c for c in children if assistant(c)]
         others = [c for c in children if not assistant(c)]
