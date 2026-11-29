@@ -48,6 +48,12 @@ class Scene:
     box_pens: List[dict] = field(default_factory=list)  # the pen and brush of each of boxes
     box_brushes: List[dict] = field(default_factory=list)
     polygon_brushes: List[dict] = field(default_factory=list)  # the brush of each of polygons
+    polygon_pens: List[dict] = field(default_factory=list)  # the pen of each of polygons (an octagonal box's outline)
+    round_rects: List[Tuple[int, int, int, int, int, int]] = field(default_factory=list)  # RoundRect: bounds, ellipse
+    round_rect_brushes: List[dict] = field(default_factory=list)
+    arcs: List[Tuple[int, ...]] = field(default_factory=list)  # Arc: the ellipse's bounds, then start and end points
+    arc_pens: List[dict] = field(default_factory=list)
+    arc_clips: List[Optional[Rect]] = field(default_factory=list)
 
     @classmethod
     def of(cls, verdict, phase: str = "metafile") -> "Scene":
@@ -85,9 +91,18 @@ class Scene:
                 else:
                     scene.polygons.append(pts)
                     scene.polygon_brushes.append(brush)
+                    scene.polygon_pens.append(pen)
             elif name in ("Rectangle", "RoundRect"):
                 l, t, r, b = args[0][:4]
                 scene.rectangles.append((*at(l, t), *at(r, b)))
+                if name == "RoundRect":
+                    scene.round_rects.append((*at(l, t), *at(r, b), *args[0][4:6]))
+                    scene.round_rect_brushes.append(args[2] if len(args) > 2 else None)
+            elif name == "Arc":
+                a = args[0]
+                scene.arcs.append((*at(a[0], a[1]), *at(a[2], a[3]), *at(a[4], a[5]), *at(a[6], a[7])))
+                scene.arc_pens.append(args[1] if len(args) > 1 else None)
+                scene.arc_clips.append(clip)
             elif name == "Text":
                 (x, y), text, font = args
                 scene.texts.append(Text(*at(x, y), text.decode("cp1252", "replace"), font))

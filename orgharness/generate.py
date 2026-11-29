@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import struct
 import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
@@ -49,7 +50,7 @@ def _menu_recipes() -> List[Recipe]:
         out.append(Recipe(f"Style/Style{label}", lots, [SELECT_ALL, ident], note=f"Styles > {label}"))
     for n in range(1, 9):
         out.append(Recipe(f"Shadow/Shadow{n}", one, [SELECT_ALL, 1600 + n], note=f"Boxes > Shadow > {n}"))
-    borders = [1500, 1502, 1506, 1542, 1562, 1582, 1501, 1504, 1508, 1524, 1526, 1528]
+    borders = BORDER_COMMANDS
     for n, ident in enumerate(borders, 1):
         out.append(Recipe(f"Border/Border{n}", one, [SELECT_ALL, ident], note=f"Boxes > Border Style > {n}"))
     for n, ident in enumerate(borders, 1):  # columns of every border, for where a column's line starts
@@ -289,6 +290,9 @@ def _arrow(end: int) -> str:
     return f"0e000000000000000{end}0000000000"  # 0x0094: cb 14, end, item 0
 
 
+BORDER_COMMANDS = [1500, 1502, 1506, 1542, 1562, 1582, 1501, 1504, 1508, 1524, 1526, 1528]  # Boxes > Border Style > 1-12
+
+
 def _edited_recipes() -> List[Recipe]:
     """Records the menus can't make, added to a sample before the program opens and saves it."""
     line = "Samples/Generated/Draw/LineStraight.opx"
@@ -301,6 +305,37 @@ def _edited_recipes() -> List[Recipe]:
         out.append(Recipe(f"Arrow/Connector{name}", connector, [],
                           edits=[f"insert=0x0056#1:0x0094:{_arrow(e)}" for e in reversed(ends)],
                           note=f"an arrowhead at {' and '.join(('the start', 'the end')[e] for e in ends)} of a connector"))
+    # A line shadow (0x0093, which no menu sets on a line) under an arrowhead: 3 down and 2 right, colours 11 22 33
+    # and 44 55 66; a drop, a block and a raised frame
+    for kind, label in ((1, "Drop"), (2, "Block"), (7, "Frame")):
+        shadow = struct.pack("<HHhh", 16, kind, 3, 2).hex() + "1122330044556600"
+        out.append(Recipe(f"Arrow/LineShadow{label}", line, [],
+                          edits=[f"insert=0x0083:0x0094:{_arrow(1)}", f"insert=0x0083:0x0093:{shadow}"],
+                          note=f"an arrowhead at the end of a drawn line with a {label.lower()} line shadow"))
+        out.append(Recipe(f"Arrow/ConnectorShadow{label}", connector, [],
+                          edits=[f"insert=0x0056#1:0x0094:{_arrow(1)}", f"insert=0x0056#1:0x0093:{shadow}"],
+                          note=f"an arrowhead at the end of a connector with a {label.lower()} line shadow"))
+    # An anchor (0x0097, which Microsoft's edition has no command for) on a drawn shape: centred on the box + offsets
+    for name, base, dx, dy in (("AnchoredRectangle", "Samples/Generated/Draw/Rectangle.opx", 100, 50),
+                               ("AnchoredLine", "Samples/Generated/Draw/LineDiagonal.opx", -251, 31)):
+        anchor = struct.pack("<HHHiiii", 22, 0, 1, dx, dy, 140, 134)[:22].hex()
+        out.append(Recipe(f"Draw/{name}", base, [], edits=[f"insert=0x0083:0x0097:{anchor}"],
+                          note=f"the shape anchored to the box, its centre {dx}, {dy} from the box's"))
+    # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
+    lots = "Samples/Lots.opx"
+    for shape, label in ((1, "Rounded"), (2, "Octagon")):
+        edit = [f"set=0x0053#*:4:u16={shape}"]
+        kind = label.lower()
+        out.append(Recipe(f"Shape/{label}", one, [], edits=edit, note=f"a {kind} box"))
+        out.append(Recipe(f"Shape/{label}Chart", lots, [], edits=edit, note=f"every box {kind}"))
+        for n, ident in enumerate(BORDER_COMMANDS, 1):
+            out.append(Recipe(f"Shape/{label}Border{n}", one, [SELECT_ALL, ident], edits=edit,
+                              note=f"a {kind} box, then Boxes > Border Style > {n}"))
+        for n in range(1, 9):
+            out.append(Recipe(f"Shape/{label}Shadow{n}", one, [SELECT_ALL, 1600 + n], edits=edit,
+                              note=f"a {kind} box, then Boxes > Shadow > {n}"))
+        out.append(Recipe(f"Shape/{label}Dotted", one, [SELECT_ALL, 2102], edits=edit,
+                          note=f"a {kind} box, then Boxes > Border Line Style > Dotted"))
     # A palette whose first entry is 12 34 56, then the box filled with the dialog's first swatch
     palette = "4400" + "1000" + "12345600" + "80000000" * 15
     out.append(Recipe("Palette/FirstSwatch", one, [SELECT_ALL, 511], {"ColorDlgName": _pick(SWATCH_X[0], SWATCH_Y[0])},

@@ -151,13 +151,17 @@ def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
         return {}
     scene = Scene.of(verdict)
     key = lambda item: json.dumps(item)
-    polygons = sorted(zip(([list(p) for p in poly] for poly in scene.polygons), map(_brush, scene.polygon_brushes)), key=key)
+    polygons = sorted(zip(([list(p) for p in poly] for poly in scene.polygons), map(_brush, scene.polygon_brushes),
+                          map(_pen, scene.polygon_pens)), key=key)
     return {
         "boxes": sorted(([*b, _pen(p), _brush(r)] for b, p, r in zip(scene.boxes, scene.box_pens, scene.box_brushes)), key=key),
         "lines": sorted(([list(a), list(b), _pen(p)] + ([list(c)] if c else [])
                          for (a, b), p, c in zip(scene.lines, scene.line_pens, scene.line_clips)), key=key),
-        "polygons": [p for p, _ in polygons],
-        "polygon_brushes": [b for _, b in polygons],
+        "polygons": [p for p, _, _ in polygons],
+        "polygon_brushes": [b for _, b, _ in polygons],
+        "polygon_pens": [p for _, _, p in polygons],
+        "round_rects": sorted(([*r, _brush(b)] for r, b in zip(scene.round_rects, scene.round_rect_brushes)), key=key),
+        "arcs": sorted(([*a, _pen(p)] + ([list(c)] if c else []) for a, p, c in zip(scene.arcs, scene.arc_pens, scene.arc_clips)), key=key),
         "texts": sorted(([t.x, t.y, t.text, _font(t.font)] for t in scene.texts), key=key),
     }
 

@@ -1659,6 +1659,80 @@ def test_a_connector_shadow_keeps_a_frames_box_ends(chart):
     assert ((411, 320), (411, 339)) in copies(7)  # a raised frame: the end on the box stays
 
 
+def _wrapping(data, which):
+    """data with the wrap property (text style 6) set on the given (box number, field index) pairs."""
+    tree = opx.parse(data)
+
+    def visit(node, box):
+        field = None
+        for ch in node.children:
+            if not ch.is_section and ch.id == 0x0050:
+                box = struct.unpack_from("<H", ch.payload, 0)[0]
+            elif not ch.is_section and ch.id == 0x0011:
+                field = struct.unpack_from("<H", ch.payload, 0)[0]
+            elif ch.is_section and ch.id == 0x4010 and (box, field) in which:
+                for r in ch.children:
+                    if not r.is_section and r.id == 0x0061 and struct.unpack_from("<H", r.payload, 0)[0] == 6:
+                        r.payload[2:6] = struct.pack("<I", 1)
+            elif ch.is_section:
+                box = visit(ch, box)
+        return box
+
+    visit(tree.root, None)
+    return opx.fix_footer(opx.serialize(tree))
+
+
+@pytest.mark.parametrize("text, width", [("wraps", 75 + 1), ("wraps x", 75 + 8), ("x wraps", 75 + 1),
+                                         ("Root with a long name that wraps", 71 + 8)])
+def test_a_wrapping_field_counts_its_widest_word_and_the_space_after(chart, text, width):
+    """Display.md §4: a wrapping box alone is as wide as its widest word with the space after it, or one more for
+    the last word, plus its insets."""
+    from orgharness import trees
+
+    scene = Scene.of(chart.open(_wrapping(trees.build([], texts={1: [text]}), {(1, 0)}), metafile=True))
+    box = scene.boxes[0]
+    assert box[2] - box[0] - 2 - 16 == width
+
+
+def test_an_empty_wrapping_field_takes_a_line(chart):
+    """Display.md §4: even when the box's own template leaves the empty field out."""
+    from orgharness import trees
+
+    data = trees.build([[], []], texts={2: ["Name", "Title"], 3: ["Other"]})
+    plain = [b[3] - b[1] for b in sorted(Scene.of(chart.open(data, metafile=True)).boxes) if b[1] > 250]
+    wrapped = [b[3] - b[1] for b in sorted(Scene.of(chart.open(_wrapping(data, {(2, 2)}), metafile=True)).boxes)
+               if b[1] > 250]
+    assert wrapped == [h + 33 for h in plain]  # one more line, shared by both children
+
+
+def test_a_style_run_is_drawn_after_the_text_before_it(chart):
+    """Display.md §4: Co6's "Other Co-Worker" switches to font 1 at character 8."""
+    scene = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx")), metafile=True))
+    first = next(t for t in scene.texts if t.text == "Other Co")
+    second = next(t for t in scene.texts if t.text == "-Worker")
+    assert second.y == first.y and second.x > first.x and first.font["face"] != second.font["face"]
+
+
+def test_a_deep_top_level_tree_shares_widths_with_every_tree(chart):
+    """Display.md §4.1 (fitted): in Co6, whose first top box has a subordinate, widening any top box widens all three;
+    without the subordinate they are carried in turn."""
+    base = read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx"))
+
+    def top_widths(tree):
+        scene = Scene.of(chart.open(opx.fix_footer(opx.serialize(tree)), metafile=True))
+        return [b[2] - b[0] for b in sorted(b for b in scene.boxes if b[1] < 180)]
+
+    assert top_widths(opx.parse(base)) == [244, 244, 244]
+    tree = opx.parse(base)
+    groups = next(sec for sec, _ in tree.root.walk() if sec.is_section and sec.id == 0x4006)
+    starts = [i for i, ch in enumerate(groups.children) if ch.id == 0x0041]
+    groups.children = groups.children[:starts[1]]
+    for sec, _ in tree.root.walk():
+        if sec.is_section and sec.id == 0x4012:
+            sec.children = []
+    assert top_widths(tree) == [100, 168, 244]
+
+
 def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
     """Display.md §8.6: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
     def margin(tree, styles):
@@ -2108,3 +2182,221 @@ def test_a_hairline_box_reaches_one_past_its_outline(chart):
     assert [b[0] - a[2] for a, b in zip(row, row[1:])] == [23, 23]  # 22 + 2 x floor(1/2) + the 1 it reaches
     top = next(b for b in boxes if b[1] == 85)
     assert row[0][1] - top[3] == 45  # levels: 1 below the outline, then the usual gaps
+
+
+def _corner(width, height, factor):
+    """The program's corner size (0x42D580): the shorter side x the factor (at most 0.4), truncated, rounded up to even."""
+    size = int(min(abs(width), abs(height)) * min(factor, 0.4))
+    return size + size % 2
+
+
+def _shape_inset(shape, m):
+    """What a shape adds to each inset (0x440CD6): k = 0.3 x 0.25 for rounded, 0.5 x 0.2 for an octagon."""
+    k = {1: 0.25 * 0.3, 2: 0.2 * 0.5}[shape]
+    return int(m * k / (1 - 2 * k))
+
+
+def _outline(scene):
+    """A single box's outline: from its rectangle, round rectangle (whose right and bottom are one past) or octagon."""
+    if scene.round_rects:
+        (l, t, r, b, _, _), = scene.round_rects
+        return l, t, r - 1, b - 1
+    if scene.boxes:
+        return scene.boxes[0]
+    q = next(q for q, brush in zip(scene.polygons, scene.polygon_brushes) if brush["style"] == 0)
+    return min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q)
+
+
+@pytest.mark.parametrize("lines", [["A"], ["Name", "Title"], ["A wider line of text", "B", "C", "D"]])
+@pytest.mark.parametrize("shape", [1, 2])
+def test_a_shaped_box_grows_each_inset_by_a_share_of_its_shorter_side(chart, lines, shape):
+    from orgharness import trees
+
+    def outline(s):
+        data = mutate.edit(trees.build([], texts={1: lines}), [f"set=0x0053#*:4:u16={s}"])
+        return _outline(Scene.of(chart.open(data, metafile=True)))
+
+    l, t, r, b = outline(0)
+    e = _shape_inset(shape, min(r - l, b - t) - 2)  # the natural size, inside the default border's outline
+    sl, st, sr, sb = outline(shape)
+    assert (sr - sl, sb - st) == (r - l + 2 * e, b - t + 2 * e)
+
+
+@pytest.mark.parametrize("width, height", [(180, 36), (180, 60), (300, 20), (40, 120), (500, 90)])
+@pytest.mark.parametrize("shape", [1, 2])
+def test_an_empty_shaped_box_grows_as_wide_and_loses_as_much_height(chart, width, height, shape):
+    from orgharness import trees
+
+    data = mutate.edit(trees.build([], texts={1: [""]}), [f"set=0x0053#*:4:u16={shape}",
+                                                          f"set=0x0054#*:6:u16={width}", f"set=0x0054#*:8:u16={height}"])
+    l, t, r, b = _outline(Scene.of(chart.open(data, metafile=True)))
+    w, h = max(width, 34), max(height, 25)
+    e = _shape_inset(shape, min(w, h))
+    assert (r - l, b - t) == (w + 2 * e + 2, max(h - 2 * e, 25 + 2 * e) + 2)
+
+
+@pytest.mark.parametrize("name, outer, inset", [("Border2", 2, 0), ("Border10", 4, 5), ("Border6", 2, 7)])
+def test_a_rounded_boxs_corners(chart, name, outer, inset):
+    scene = _scene(chart, "Generated", "Shape", f"Rounded{name}.opx")
+    (l, t, r, b, ew, eh), = scene.round_rects
+    r, b = r - 1, b - 1  # RoundRect's right and bottom are one past the outline
+    assert ew == eh == 2 * _corner(r - l + outer, b - t + outer, 0.25)  # the fill: the outline grown by the pen
+    # The border's arcs: a circle the line's own rectangle's corner x 2 across; a double border's inner line is
+    # drawn first and its outer line's circle is the inner's grown by the inset.
+    inner = (l + inset, t + inset, r - inset, b - inset)
+    d = 2 * _corner(inner[2] - inner[0], inner[3] - inner[1], 0.25)
+    tl = sorted((a for a in scene.arcs if a[4] == a[0] + (a[2] - a[0]) // 2 and a[5] == a[1]), key=lambda a: -a[0])
+    assert tl[0][:4] == (*inner[:2], inner[0] + d, inner[1] + d)
+    if inset:
+        assert tl[1][:4] == (l, t, l + d + 2 * inset, t + d + 2 * inset)
+    h = d // 2
+    # The top edge runs from the right arc's end to one short of the left arc's start.
+    assert ((inner[2] - h, inner[1]), (inner[0] + h - 1, inner[1])) in scene.lines
+
+
+def test_an_octagonal_boxs_corners_are_cut_from_each_outline(chart):
+    scene = _scene(chart, "Generated", "Shape", "OctagonBorder10.opx")
+    fill, outer, inner = [q for q, _ in sorted(zip(scene.polygons, scene.polygon_brushes), key=lambda x: (x[1]["style"], x[0][0][0]))]
+    assert fill == outer and [p["width"] for p in scene.polygon_pens if p["style"] == 0] == [4, 2]
+    for q in (outer, inner):
+        l, t, r, b = min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q)
+        c = _corner(r - l, b - t, 0.2)
+        assert q == [(l, t + c), (l + c, t), (r - c, t), (r, t + c), (r, b - c), (r - c, b), (l + c, b), (l, b - c), (l, t + c)]
+
+
+def test_a_dotted_octagon_draws_its_cuts_solid_and_its_edges_clear_of_them(chart):
+    scene = _scene(chart, "Generated", "Shape", "OctagonDotted.opx")
+    lines = list(zip(scene.lines, scene.line_clips))
+    (l, t, r, b) = _outline(scene)
+    c = _corner(r - l, b - t, 0.2)
+    assert lines[0] == (((l, t + c), (l + c, t)), (l - 100, t - 100, l + c, t + c))  # a cut, clipped to its corner
+    assert lines[1] == (((l + c + 2, t), (l + c + 4, t)), (l + c + 2, t - 100, l + c + 4, t + 100))  # a unit clear
+
+
+@pytest.mark.parametrize("border, name, shape", [(0, "N", 2), (1, "Name", 2), (22, "N", 1), (51, "Name", 1), (0, "Name", 2)])
+def test_a_column_leaves_a_shaped_parent_clear_of_its_corner(chart, border, name, shape):
+    from orgharness import trees
+
+    data = mutate.edit(trees.build([[]], styles={1: 2}, texts={1: [name], 2: ["Q"]}),
+                       [f"set=0x0053#*:2:u16={border}", f"set=0x0053#*:4:u16={shape}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    if shape == 1:
+        l, t, r, b, _, _ = min(scene.round_rects, key=lambda q: q[1])
+        r, b = r - 1, b - 1
+    else:
+        q = min((q for q, br in zip(scene.polygons, scene.polygon_brushes) if br["style"] == 0), key=lambda q: q[1][1])
+        l, t, r, b = min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q)
+    grow = {0: 0, 1: 1, 22: 2, 51: 1}[border]  # half the outer width, rounded up
+    width, height = r - l + 2 * grow, b - t + 2 * grow
+    corner = _corner(width, height, 0.25 if shape == 1 else 0.2)
+    x = l - grow + (corner + 3 if corner > width // 8 else width // 8)
+    assert any(a[0] == bb[0] == x and min(a[1], bb[1]) in (b, b + 1, b + 2) for a, bb in scene.lines)
+
+
+@pytest.mark.parametrize("name, steps", [
+    ("LineShadowDrop", {0x223311: [(2, 3)]}),
+    ("LineShadowBlock", {0x223311: [(0, 1), (1, 2), (2, 3)]}),  # k/n of the offsets, truncated
+    ("LineShadowFrame", {0x223311: [(0, 1), (1, 2), (2, 3)], 0x556644: [(0, -1), (-1, -2), (-2, -3)]}),
+    # a connector's frame keeps its end on the box: the copies don't move along the end's (vertical) piece
+    ("ConnectorShadowFrame", {0x223311: [(0, 0), (1, 0), (2, 0)], 0x556644: [(0, 0), (-1, 0), (-2, 0)]}),
+])
+def test_an_arrowhead_has_its_lines_shadow(chart, name, steps):
+    # Colours stored red, blue, green: 11 22 33 is COLORREF 0x223311, 44 55 66 is 0x556644.
+    scene = _scene(chart, "Generated", "Arrow", name + ".opx")
+    by_colour = {}
+    for points, brush in zip(scene.polygons, scene.polygon_brushes):
+        by_colour.setdefault(brush["colour"] & 0xFFFFFF, []).append(points[0])
+    (tip,) = by_colour.pop(0)
+    assert {c: sorted(p) for c, p in by_colour.items()} == \
+        {c: sorted((tip[0] + dx, tip[1] + dy) for dx, dy in s) for c, s in steps.items()}
+
+
+@pytest.mark.parametrize("left, top, right, bottom, end", [
+    (200, 150, 400, 250, 1), (200, 150, 400, 250, 0), (200, 150, 300, 350, 1), (200, 150, 230, 400, 0), (150, 120, 471, 133, 1),
+])
+def test_an_arrowheads_corners_are_5w_from_the_tip_at_30_degrees(chart, left, top, right, bottom, end):
+    import math
+
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "LineDiagonal.opx"))
+    t = opx.parse(data)
+    for s, _ in t.root.walk():
+        if s.is_section and s.id == 0x400E:
+            s.children[0].payload[4:20] = struct.pack("<4i", left, top, right, bottom)
+    data = mutate.edit(opx.fix_footer(opx.serialize(t)), [f"insert=0x0083:0x0094:0e000000000000000{end}0000000000"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    (head,) = scene.polygons
+    (line,) = [l for l in scene.lines if l[0][0] != l[1][0] and l[0][1] != l[1][1]]  # the one sloped line
+    # The line stops short of the head, so it is the tip and the line's other, unheaded end the program passes.
+    tip = head[0]
+    far = max(line, key=lambda p: (p[0] - tip[0]) ** 2 + (p[1] - tip[1]) ** 2)
+    (x1, y1), (x2, y2) = (far, tip) if end else (tip, far)
+    w, sign = 2, 1 if end else -1
+    spread, angle = math.asin((5 * w // 2) / (5 * w)), math.atan2(y2 - y1, x1 - x2)
+
+    def trunc(v):
+        return round(v) if abs(v - round(v)) < 1e-9 else int(v)
+
+    corners = [(tip[0] + sign * trunc(5 * w * math.cos(angle + d)), tip[1] - sign * trunc(5 * w * math.sin(angle + d)))
+               for d in (spread, -spread)]
+    assert head == [tip] + corners
+
+
+@pytest.mark.parametrize("border, outer, dx, dy, width, height", [
+    (1, 2, -260, 0, 101, 134), (1, 2, 261, 0, 99, 134), (1, 2, -221, 0, 140, 134), (1, 2, -220, 0, 140, 134),
+    (1, 2, 0, 300, 140, 100), (0x0A, 1, -300, 0, 141, 134), (0x0D, 6, -260, 0, 140, 134), (0x16, 4, 0, 230, 140, 101),
+])
+def test_an_anchored_shape_clear_of_its_box_keeps_its_distance_from_the_boxs_edge(chart, border, outer, dx, dy, width, height):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "Rectangle.opx"))
+    anchor = struct.pack("<HHHiiii", 22, 0, 1, dx, dy, width, height)[:22].hex()
+    scene = Scene.of(chart.open(mutate.edit(data, [f"insert=0x0083:0x0097:{anchor}", f"set=0x0053#1:2:u16={border}"]), metafile=True))
+    (l, t, r, b), = scene.boxes
+    # The rectangle's border lines are drawn 1 inside its 300 x 150 rectangle.
+    left = min(min(p[0] for p in line) for line in scene.lines if line[0][1] == line[1][1] and abs(line[0][0] - line[1][0]) >= 290) - 1
+    top = min(line[0][1] for line in scene.lines if line[0][1] == line[1][1] and abs(line[0][0] - line[1][0]) >= 290) - 1
+    second = outer - outer // 2
+    cx, cy = (l + second + r - outer // 2) // 2, (t + second + b - outer // 2) // 2  # the box's rectangle's centre
+    now_w, now_h = r - l + outer, b - t + outer  # the box's size: its outline + its outer width
+
+    def along(centre, offset, size, then, now):
+        start = centre + offset - size // 2
+        box = centre - then // 2
+        if start + size < box:
+            return start - int((now - then) / 2)
+        if start > box + then:
+            return start + int((now - then) / 2)
+        return start
+
+    assert (left, top) == (along(cx, dx, 300, width, now_w), along(cy, dy, 150, height, now_h))
+
+
+@pytest.mark.parametrize("box, style, thickness", [((134, 207, 410, 597), 3, 1), ((134, 207, 410, 597), 4, 1),
+                                                   ((220, 140, 600, 383), 3, 2), ((150, 150, 400, 330), 4, 6)])
+def test_a_patterned_line_on_a_slope_ends_with_one_line_from_the_pen(chart, box, style, thickness):
+    import math
+
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "Generated", "Draw", "LineDiagonal.opx")))
+    line = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
+    line.children[0].payload[4:20] = struct.pack("<4i", *box)
+    _insert_after(line, 0x0083, 0x0056, struct.pack("<5HI", 14, style, thickness, 0, 0, 0)[:14])
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    (l, t, r, b), = scene.boxes
+    drawn = [line for line, p in zip(scene.lines, scene.line_pens) if p and p["width"] == thickness
+             and not all(l <= x <= r and t <= y <= b for x, y in line)]  # not the box's border
+    (x1, y1), (x2, y2) = (box[1], box[0]), (box[2], box[3])  # stored top, left, right, bottom; drawn left to right down
+    # the line painter (0x42C754): pieces while n - k is beyond the distance, then one line from the pen to n
+    length = math.hypot(x2 - x1, y2 - y1)
+    ux, uy, n, w = (x2 - x1) / length, (y2 - y1) / length, int(length), thickness
+    on, off = (w if style == 3 else 3 * w), 2 * w
+    keep = 3 if w < 3 else on
+    at, pen, want = 0, (x1, y1), []
+    point = lambda a: (x1 + int(a * ux), y1 + int(a * uy))
+    while n - keep > at:
+        at += on
+        want.append((pen, point(at)))
+        pen = point(at)
+        at += off
+        if n - keep < at:
+            break
+        pen = point(at)
+    want.append((pen, point(n)))
+    assert drawn == want
