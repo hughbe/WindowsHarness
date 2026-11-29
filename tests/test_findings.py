@@ -1640,3 +1640,202 @@ def test_a_dashed_line_on_a_slope_is_cut_by_whole_pen_widths(chart):
     # 36 on and 24 off along the line, then solid once a dash no longer fits, to the length truncated
     assert pieces == [((804, 118), (839, 113)), ((863, 110), (898, 104)), ((922, 101), (958, 95)),
                       ((982, 92), (1017, 86)), ((1041, 83), (1076, 78)), ((1076, 78), (1130, 70))]
+
+
+# Assistants (style 25) and the silent position (Display.md §8.7)
+
+
+@pytest.mark.parametrize("name, tree", [("Assistant", ["A"]), ("AssistantAndSubordinate", ["A", []])])
+def test_trees_builds_assistants_as_the_program_does(chart, name, tree):
+    from orgharness import trees
+
+    built = trees.build(tree, texts={1: ["Name", "Title", "Comment1", "Comment2"]})
+    want = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Generated", "Structure", f"{name}.opx")), metafile=True))
+    got = Scene.of(chart.open(built, metafile=True))
+    assert sorted(got.boxes) == sorted(want.boxes) and sorted(got.lines) == sorted(want.lines)
+
+
+def _assistant_boxes(chart, tree, texts=None):
+    from orgharness import trees
+
+    def count(t):
+        if t == "A":
+            return 1
+        if isinstance(t, tuple):
+            return 1 + sum(count(c) for c in t[1])
+        return 1 + sum(count(c) for c in t) + (1 if any(c == "A" or isinstance(c, tuple) for c in t) else 0)
+
+    labels = {b: [f"B{b}"] for b in range(1, count(tree) + 1)}
+    labels.update(texts or {})
+    scene = Scene.of(chart.open(trees.build(tree, texts=labels), metafile=True))
+    found = {}
+    for t in scene.texts:
+        if t.text.startswith("B") and t.text[1:].isdigit():
+            for box in scene.boxes:
+                if box[0] <= t.x <= box[2] and box[1] <= t.y <= box[3]:
+                    found[int(t.text[1:])] = box
+    return found, scene
+
+
+def test_assistants_hang_their_boxes_own_gap_below_the_parent(chart):
+    # The program writes an assistant's 0x0054 with offset 10 at 0, so it comes 0 + 1 + 22 + 1 below its parent
+    boxes, _ = _assistant_boxes(chart, ["A", "A", "A"])
+    assert boxes[2][1] - boxes[1][3] == 24
+    line = boxes[2][2] + 23
+    assert boxes[3][0] == line + 23 and boxes[4][0] == boxes[2][0]  # pairs either side of the line
+    assert boxes[4][1] == boxes[2][3] + 16
+
+
+def test_a_silent_positions_groups_hang_below_the_assistants(chart):
+    # B2 the assistant with children B4, B5; B3 the silent position; B6 the subordinate below it
+    boxes, scene = _assistant_boxes(chart, [("A", [[], []]), []])
+    line = (boxes[1][0] + boxes[1][2]) // 2
+    assert boxes[6][1] == max(boxes[4][3], boxes[5][3]) + 46  # below the assistant's subtree
+    assert (boxes[6][0] + boxes[6][2]) // 2 == line  # centred on the line
+    assert boxes[5][2] + 23 == line  # the assistant's subtree clears the line, which runs on to B6
+    middle = (boxes[2][1] + boxes[2][3]) // 2
+    assert ((line, middle), (line, boxes[6][1])) in scene.lines  # on from the assistant's middle
+
+
+def test_a_missing_face_is_replaced_by_the_last_family_offered(chart):
+    from orgharness import fonts
+
+    data = read(os.path.join(REPO, "Samples", "Plus", "Level2.opx"))  # font 0's name is garbage
+    order = dict(fonts.FAMILIES)
+    try:
+        faces = {t.font["face"] for t in Scene.of(chart.open(data, metafile=True)).texts}
+        assert b"Verdana" in faces  # the last listed that isn't a symbol font
+        fonts.FAMILIES.clear()
+        fonts.FAMILIES.update({k: order[k] for k in order if k != "Verdana"})
+        faces = {t.font["face"] for t in Scene.of(chart.open(data, metafile=True)).texts}
+        assert b"Trebuchet MS" in faces and b"Verdana" not in faces
+    finally:
+        fonts.FAMILIES.clear()
+        fonts.FAMILIES.update(order)
+
+
+def test_co_managers_rise_to_a_second_line_split_at_the_stem(chart):
+    scene = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx")), metafile=True))
+    clipped = {line: clip for line, clip in zip(scene.lines, scene.line_clips)}
+    # each co-manager's rise from its outline bottom, clipped there and 100 past the line, as a stem is
+    assert clipped[((509, 320), (509, 343))] == (409, 320, 609, 443)
+    assert clipped[((715, 320), (715, 343))] == (615, 320, 815, 443)
+    # and the line between their centres, in two pieces split at the parent's stem (612), unclipped
+    assert clipped[((509, 343), (612, 343))] is None and clipped[((612, 343), (715, 343))] is None
+
+
+# Connectors (Display.md §9)
+
+CONNECTOR = os.path.join(REPO, "Samples", "Generated", "Connector", "BottomToBottom.opx")
+
+
+def _with_connector(data, start, end, group, start_side, end_side, width=2, style=1):
+    """data with one connector from box `start` to box `end` of `group`, its line solid (or `style`) `width` wide."""
+    import copy
+
+    tree = opx.parse(data)
+    section = copy.deepcopy(next(s for s, _ in opx.parse(read(CONNECTOR)).root.walk() if s.is_section and s.id == 0x4012))
+    record = next(c for c in section.children if c.id == 0x0055)
+    record.payload[2:14] = struct.pack("<6H", start, group, start_side, end, group, end_side)
+    for c in section.children:
+        if c.id == 0x0056:
+            c.payload[2:6] = struct.pack("<HH", style, width)
+    section.children = [c for c in section.children if c.id != 0x0088]
+    canvas = _canvas(tree)
+    canvas.children = [c for c in canvas.children if not (c.is_section and c.id == 0x4012)]
+    at = next(i for i, c in enumerate(canvas.children) if c.is_section and c.id == 0x4006) + 1
+    canvas.children.insert(at, section)
+    return opx.fix_footer(opx.serialize(tree))
+
+
+def _connector_ends(chart, data):
+    """The connector's pieces (the lines that aren't box edges or the group's own lines), as a set of segments."""
+    from orgharness.app import WHOLE_CHART
+
+    scene = Scene.of(chart.open(data, metafile=True, area=WHOLE_CHART))
+    return {tuple(sorted(l)) for l in scene.lines}
+
+
+LEFT, TOP, RIGHT, BOTTOM = 1, 2, 3, 4
+
+
+def test_a_connector_moves_4_off_the_sides_a_pairs_group_uses_by_position(chart):
+    from orgharness import trees
+
+    # boxes 5 and 6 are a pairs group whose first box has an odd number: the left of the first and the right of
+    # the second are taken, by position, not by number
+    data = trees.build([[[], []], [], []], styles={1: 0, 2: 3})
+    plain = _connector_ends(chart, data)
+    across = _connector_ends(chart, _with_connector(data, 5, 6, 2, LEFT, RIGHT)) - plain
+    assert ((240, 389), (258, 389)) in across and ((668, 389), (686, 389)) in across  # middles are 385
+    inner = _connector_ends(chart, _with_connector(data, 5, 6, 2, RIGHT, BOTTOM)) - plain
+    assert ((440, 385), (458, 385)) in inner
+
+
+def test_a_connector_moves_4_off_a_rows_tops(chart):
+    from orgharness import trees
+
+    data = trees.build([[], [], []])  # boxes 2 and 3 in a row, centres 406 and 612; their tops are taken
+    plain = _connector_ends(chart, data)
+    tops = _connector_ends(chart, _with_connector(data, 2, 3, 1, TOP, TOP)) - plain
+    assert ((410, 264), (410, 282)) in tops and ((608, 264), (608, 282)) in tops  # both move inwards
+    bottoms = _connector_ends(chart, _with_connector(data, 2, 3, 1, BOTTOM, BOTTOM)) - plain
+    assert ((410, 320), (410, 338)) in bottoms and ((612, 320), (612, 338)) in bottoms  # the start only
+
+
+@pytest.mark.parametrize("width", [1, 2, 6, 12])
+def test_an_arrowed_connector_stops_a_pen_width_short(chart, width):
+    data = mutate.edit(read(os.path.join(REPO, "Samples", "Generated", "Arrow", "ConnectorBoth.opx")),
+                       [f"set=0x0056#*:2:u16=1"])
+    tree = opx.parse(data)
+    for s, _ in tree.root.walk():
+        if s.is_section and s.id == 0x4012:
+            for c in s.children:
+                if c.id == 0x0056:
+                    c.payload[4:6] = struct.pack("<H", width)
+    scene = Scene.of(chart.open(opx.fix_footer(opx.serialize(tree)), metafile=True))
+    starts = {min(l[0][1], l[1][1]) for l, p in zip(scene.lines, scene.line_pens)
+              if p and p["width"] == width and l[0][0] == l[1][0] == 498}
+    assert 320 + width in starts  # the box's bottom is at 320
+
+
+def _hidden_segments(chart, data, lines_section):
+    """For each segment number, the lines that go when only that segment is hidden."""
+    def drawn(d):
+        scene = Scene.of(chart.open(d, metafile=True))
+        edges = set()
+        for l, t, r, b in scene.boxes:
+            edges |= {((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))}
+        return {tuple(sorted(l)) for l in scene.lines if l not in edges and (l[1], l[0]) not in edges}
+
+    every = drawn(data)
+    found = {}
+    for k in range(20):
+        tree = opx.parse(data)
+        section = [s for s, _ in tree.root.walk() if s.is_section and s.id == 0x400C][lines_section]
+        section.children = [opx.Item(id=0x0056, offset=0, payload=bytearray(struct.pack("<4H", 14, 0, 2, k) + bytes(6)))]
+        gone = every - drawn(opx.fix_footer(opx.serialize(tree)))
+        if gone:
+            found[k] = sorted(gone)
+    return found
+
+
+def test_co_managers_segments_follow_the_rows(chart):
+    found = _hidden_segments(chart, read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx")), 1)
+    assert sorted(found) == list(range(9))
+    assert found[5] == [((509, 320), (509, 343))] and found[8] == [((612, 343), (715, 343))]  # rises, then pieces
+
+
+def test_fours_number_a_piece_a_row_on_each_line(chart):
+    from orgharness import trees
+
+    found = _hidden_segments(chart, trees.build([[[], [], [], [], []]], styles={1: 0, 2: 4}), 2)
+    assert sorted(found) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11]  # 9: the second line has no box in the second row
+
+
+def test_a_shape_is_kept_6_inside_the_page(chart):
+    base = read(os.path.join(REPO, "Samples", "Generated", "Draw", "Rectangle.opx"))  # 300 wide
+    for left, border in ((3, 7), (2000, 1217)):
+        data = mutate.edit(base, [f"set=0x0083#0:8:u32={left}", f"set=0x0083#0:12:u32={left + 300}"])
+        xs = {x for l in Scene.of(chart.open(data, metafile=True)).lines for x, _ in l}
+        assert border in xs  # its border at 6 + 1 from the left, or 6 + 1 inside the right
