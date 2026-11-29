@@ -80,7 +80,7 @@ How it works:
 3. **Verdict.** The loader's return value is captured where it returns to its callers: 0 for accepted, otherwise the id of the string resource the program shows (`0x5DD`–`0x60E`). `shown` lists every message box, which includes the list of changes when a chart from another Org Plus edition is converted (Notes.md §6.1).
 4. **Phases.** An accepted chart can then go through three more phases, in order. Each phase's drawing calls are in `verdict.drawing`:
    - **paint:** `WM_PAINT` to the chart window, as on screen;
-   - **metafile:** the chart drawn into a metafile by `0x4CF20C`, over the whole page. `drawing["metafile"]` holds only the calls made to the metafile. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
+   - **metafile:** the chart drawn into a metafile by `0x4CF20C`, over the area `open(..., area=)` gives: the first page by default, or `app.WHOLE_CHART` (20 pages by 10) for the whole of a chart wider or taller than a page. The program leaves out what starts outside the area, and an area whose corner isn't at 0, 0 moves the picture. `drawing["metafile"]` holds only the calls made to the metafile. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
    - **save:** `OEMSaveChart` writes the chart to `C:\SAVED.OPX`, returned as `verdict.saved`. Saving a saved chart again gives the same bytes.
 
 Things the stubs do on purpose:
@@ -158,7 +158,7 @@ For a connector, the program takes each end's anchor from where in the box the b
 .venv/bin/python -m orgharness.svg ../Samples/Connectors/Co6.opx co6.svg --metafile
 ```
 
-`svg` replays a phase's drawing calls as an SVG: the program's own picture of the chart, a reference to compare a renderer of our own against. `--metafile` draws the metafile, which is the picture an OLE host prints. It is drawn over the whole page (1224 × 1584 view units), so no box is clipped, and in the program's logical units. Without `--metafile`, the screen paint is drawn in the chart window's pixels. That is zoomed to fit the window, and some boxes are only redrawn from the program's cached image, so the metafile is the complete picture.
+`svg` replays a phase's drawing calls as an SVG: the program's own picture of the chart, a reference to compare a renderer of our own against. `--metafile` draws the metafile, which is the picture an OLE host prints. It is drawn over the whole chart (`app.WHOLE_CHART`), every page of it, in the program's logical units. Without `--metafile`, the screen paint is drawn in the chart window's pixels. That is zoomed to fit the window, and some boxes are only redrawn from the program's cached image, so the metafile is the complete picture.
 
 Pens (colour, width, dash style), brushes, rectangles, polygons, lines and text (face, size, weight, alignment) are drawn as GDI would draw them. Bitmaps the program stretches onto the page (pictures) are embedded as images. Other bitmap copies and selection feedback aren't drawn.
 
@@ -175,10 +175,10 @@ scene.boxes                                                        # outlines: (
 
 `trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. `Scene` reads the shapes back in page view units. `Display.md` has the rules found this way.
 
-`goldens` records everything the program prints for every sample (boxes, lines, polygons and text, in page view units, with their pens, brushes and fonts, one primitive per line) into the C# tests' `Data/layouts.json`; `--trees N` first adds N random trees to `Samples/Generated/Trees`:
+`goldens` records everything the program prints for every sample, over the whole chart (boxes, lines, polygons and text, in page view units, with their pens, brushes and fonts, one primitive per line), into the C# tests' `Data/layouts.json`. `--trees N` first adds N random trees to `Samples/Generated/Trees`, `--styled N` N trees with a random layout style per group to `Samples/Generated/StyledTrees`, and `--jobs N` shares the samples among N copies of the program:
 
 ```bash
-.venv/bin/python -m orgharness.goldens ../Explorer/OrgPlusChartReader.Tests/Data/layouts.json
+.venv/bin/python -m orgharness.goldens ../Explorer/OrgPlusChartReader.Tests/Data/layouts.json --jobs 8
 ```
 
 ## Searching for new code
@@ -317,6 +317,7 @@ total, rotxor = routines.checksum(emu, data)  # the program's routine at 0x4C088
 - `emu.call(address, *args, budget=…)` calls a cdecl or stdcall function and returns EAX. A run fails with `EmuError` when it hits an import with no stub, makes a bad memory access, runs past its instruction budget, or (at the message loop) has nothing left to do. The error's `kind` says which.
 - `emu.snapshot()` and `emu.restore()` save and roll back memory, registers and the stubs' state.
 - `emu.watch(address, fn)` runs `fn(emu)` whenever execution reaches an address.
+- `emu.watch_writes(begin, end, fn)` calls `fn(pc, address, data, stub)` for every write to a range, both the program's own stores and the writes stubs such as `SetRect` make for it (with the stub's name and caller), which Unicorn's own hooks miss; it returns a function that stops watching. It finds which code sets a field: the stack frame's rectangle (`Display.md` §8.6) was traced to `0x436D89` this way.
 - `emu.files` is the virtual disk, keyed by upper-case path.
 - `emu.messages` holds the text of every message box. `emu.api_log` lists every Win32 call with its arguments. `emu.gdi_log` lists every drawing call.
 - `emu.strings` holds the string resources.

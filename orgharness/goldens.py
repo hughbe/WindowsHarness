@@ -1,6 +1,6 @@
 """Record how the program lays out charts, as golden data for a renderer of our own.
 
-    python -m orgharness.goldens OUT.json [--trees N] [--styled N]
+    python -m orgharness.goldens OUT.json [--trees N] [--styled N] [--jobs N]
 
 For every sample chart (Samples/**/*.opx and *.ops) the program opens it and prints it, and the
 outline of every box it draws is recorded in page view units (orgharness.scene). With --trees, N
@@ -20,8 +20,8 @@ where a pen is [style, width, colour] and a brush [style, colour] (colours as CO
 
 each list sorted, so a renderer's output can be compared as a set.
 
-Charts the program refuses are left out. Only the first printed page is drawn, so boxes laid out
-beyond it are missing.
+Charts the program refuses are left out. The whole chart is drawn, every page of it (app.WHOLE_CHART).
+With --jobs, that many processes share the samples, each with its own copy of the program.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import sys
 from typing import Dict, List, Sequence
 
 from . import trees
-from .app import OrgChart
+from .app import WHOLE_CHART, OrgChart
 from .binary import REPO_DIR
 from .scene import Scene
 
@@ -144,8 +144,9 @@ def _brush(brush) -> list:
 
 def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
     """Everything the program prints, in page view units: the whole picture, not just the boxes, so a
-    renderer can be held to drawing the same primitives with the same pens, brushes and fonts."""
-    verdict = chart.open(data, metafile=True)
+    renderer can be held to drawing the same primitives with the same pens, brushes and fonts. It is
+    the picture of the whole chart, every page of it, not just the first."""
+    verdict = chart.open(data, metafile=True, area=WHOLE_CHART)
     if not verdict.accepted:
         return {}
     scene = Scene.of(verdict)
@@ -182,25 +183,40 @@ def sample_paths() -> List[str]:
     return sorted(p for p in found if p.lower().endswith((".opx", ".ops")) and not p.rstrip(".opsx").endswith(tuple(f" {d}" for d in "0123456789")))
 
 
+def _layouts(paths: Sequence[str], chart: OrgChart = None) -> Dict[str, dict]:
+    chart = chart or OrgChart()
+    result = {}
+    for path in paths:
+        with open(path, "rb") as f:
+            data = f.read()
+        entry = layout(chart, data)
+        if entry:
+            result[os.path.relpath(path, SAMPLES).replace(os.sep, "/")] = entry
+    return result
+
+
 def main(argv: Sequence[str] = None) -> int:
     ap = argparse.ArgumentParser(prog="orgharness.goldens", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     ap.add_argument("--trees", type=int, default=0)
     ap.add_argument("--styled", type=int, default=0)
+    ap.add_argument("--jobs", type=int, default=1)
     args = ap.parse_args(argv)
     chart = OrgChart()
     if args.trees:
         print(f"{len(make_trees(chart, args.trees))} trees written to {os.path.relpath(TREES, REPO_DIR)}")
     if args.styled:
         print(f"{len(make_trees(chart, args.styled, 'StyledTrees'))} trees written to {os.path.relpath(STYLED, REPO_DIR)}")
-    result = {}
-    for path in sample_paths():
-        with open(path, "rb") as f:
-            data = f.read()
-        entry = layout(chart, data)
-        if entry:
-            result[os.path.relpath(path, SAMPLES).replace(os.sep, "/")] = entry
+    paths = sample_paths()
+    if args.jobs > 1:
+        import multiprocessing
+
+        with multiprocessing.Pool(args.jobs) as pool:
+            parts = pool.map(_layouts, [paths[k::args.jobs] for k in range(args.jobs)])
+    else:
+        parts = [_layouts(paths, chart)]
+    result = {key: entry for part in parts for key, entry in part.items()}
     with open(args.out, "w") as f:
         write(result, f)
     print(f"{len(result)} charts written to {args.out}")

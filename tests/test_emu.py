@@ -146,3 +146,15 @@ def test_nested_call_from_a_stub(emu):
         assert call_import(emu, "GetVersion") == 70
     finally:
         emu.handlers["GetVersion"] = HANDLERS["GetVersion"]
+
+
+def test_write_watch_sees_the_program_and_its_stubs(emu):
+    rect = emu.alloc(16)
+    seen = []
+    stop = emu.watch_writes(rect, rect + 16, lambda pc, address, data, stub: seen.append((address - rect, data, stub)))
+    call_import(emu, "SetRect", rect, 1, 2, 3, 4)  # a stub's write, which Unicorn's hooks don't see
+    store = emu.alloc_bytes(b"\xc7\x05" + struct.pack("<II", rect + 4, 7) + b"\xc3")  # mov dword [rect+4], 7; ret
+    emu.call(store)
+    stop()
+    emu.call(store)
+    assert seen == [(0, b"", "SetRect"), (4, struct.pack("<I", 7), None)]

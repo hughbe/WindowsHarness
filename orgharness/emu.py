@@ -298,6 +298,31 @@ class Emulator:
         """Call fn(emu) each time execution reaches address."""
         self.uc.hook_add(UC_HOOK_CODE, lambda uc, a, size, _: fn(self), begin=address, end=address)
 
+    def watch_writes(self, begin: int, end: int, fn: Callable[[int, int, bytes, Optional[str]], None]) -> Callable[[], None]:
+        """Call fn(pc, address, data, stub) for every write to [begin, end): the program's own stores, with the
+        address of the instruction, and the writes a stub makes on the program's behalf (SetRect, CopyRect,
+        lstrcpy…), with the address the stub was called from and its name. Unicorn's own write hooks don't see
+        the stubs' writes, which are made from Python. Returns a function that stops watching."""
+        from unicorn import UC_HOOK_MEM_WRITE
+        from unicorn.x86_const import UC_X86_REG_EIP
+
+        def program(uc, access, address, size, value, _):
+            fn(uc.reg_read(UC_X86_REG_EIP), address, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little"), None)
+
+        def stub(in_stub, address, size):
+            if address < end and address + size > begin:
+                name, caller = in_stub
+                fn(caller, address, b"", name)  # the bytes aren't written yet: read them after the stub returns
+
+        hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, program, begin=begin, end=end - 1)
+        self.stub_writers.append(stub)
+
+        def stop() -> None:
+            self.uc.hook_del(hook)
+            self.stub_writers.remove(stub)
+
+        return stop
+
     def reg(self, name: str) -> int:
         from unicorn import x86_const
 

@@ -1449,3 +1449,194 @@ def test_a_text_shadow_enlarges_its_box(chart, kind, v, h, wider, taller):
     shadowed = _outlines(chart, _text_shadow(base, kind, v, h))[0]
     assert shadowed[2] - shadowed[0] - (plain[2] - plain[0]) == wider
     assert shadowed[3] - shadowed[1] - (plain[3] - plain[1]) == taller
+
+
+# The whole chart: the metafile area
+
+
+def test_a_larger_metafile_area_takes_in_the_whole_chart_without_moving_it(chart):
+    from orgharness.app import WHOLE_CHART
+
+    data = read(os.path.join(REPO, "Samples", "Generated", "StyledTrees", "Styled06.opx"))
+    first = Scene.of(chart.open(data, metafile=True)).boxes
+    whole = Scene.of(chart.open(data, metafile=True, area=WHOLE_CHART)).boxes
+    assert (len(first), len(whole)) == (7, 27)
+    assert set(first) <= set(whole)
+
+
+# Style 6: stacks (Display.md §8.6)
+
+
+def _stack_scene(chart, tree, styles, ops=(), texts=None):
+    from orgharness import trees
+
+    def count(t):
+        return 1 + sum(count(c) for c in t)
+
+    labels = {b: [f"B{b}"] for b in range(1, count(tree) + 1)}
+    labels.update(texts or {})
+    verdict = chart.open(mutate.edit(trees.build(tree, texts=labels, styles=styles), list(ops)), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    found = {}
+    for t in scene.texts:
+        if t.text.startswith("B") and t.text[1:].isdigit():
+            for box, pen in zip(scene.boxes, scene.box_pens):
+                if box[0] <= t.x <= box[2] and box[1] <= t.y <= box[3]:
+                    found[int(t.text[1:])] = (box, pen, t)
+    return found, scene
+
+
+def _frame(scene):
+    """The stack's frame: the vertical lines longer than any box, as (left, right, top, bottom)."""
+    verticals = sorted(l for l in scene.lines if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) > 60)
+    xs = sorted({l[0][0] for l in verticals})
+    ys = [y for l in verticals for _, y in l]
+    return xs[0], xs[-1], min(ys), max(ys)
+
+
+def test_a_stacked_box_is_a_fill_without_a_border_or_top_inset(chart):
+    boxes, scene = _stack_scene(chart, [[], []], {1: 6})
+    (box, pen, text) = boxes[2]
+    assert pen["style"] == 5  # a null pen: just the fill
+    assert box[3] - box[1] == 33  # one line of text and no top or bottom inset
+    assert text.y - box[1] == 25 and text.x - box[0] == 8  # the text starts at its top and its left inset
+    edges = {((box[0], box[1]), (box[2], box[1])), ((box[0], box[3]), (box[2], box[3]))}
+    assert not edges & set(scene.lines)
+
+
+@pytest.mark.parametrize("code, outer", [(0, 0), (10, 1), (1, 2), (12, 4), (14, 8)])
+def test_a_stack_hangs_its_boxes_in_a_frame(chart, code, outer):
+    boxes, scene = _stack_scene(chart, [[[]], []], {1: 6, 2: 0}, [f"set=0x0053#*:2:u16={code}"])
+    larger = outer - outer // 2
+    parent, first, second, child = boxes[1][0], boxes[2][0], boxes[3][0], boxes[4][0]
+    # the parent's outline bottom, the joining gap (offset 10 + o/2) and the frame's top (offset 12 + o')
+    frame_top = parent[3] + 22 + outer // 2 + 22 + larger
+    assert first[1] == frame_top + larger
+    # the first box's group hangs from its rectangle's bottom (offset 10, then offset 12 + o/2 to the child's
+    # outline); the next box comes offset 16 + o' below its subtree
+    assert child[1] - first[3] == 22 + 22 + outer // 2
+    assert second[1] == child[3] + 14 + larger
+    if outer == 0:
+        assert all(l[0][0] == l[1][0] == 611 for l in scene.lines)  # no border, no frame: just the lines
+    else:
+        left, right, top, bottom = _frame(scene)
+        assert (top, bottom) == (frame_top, second[3] - larger + outer)
+        # o outside the subtrees, a stacked box counting as its rectangle shrunk by o
+        assert (left, right) == (child[0] - outer, child[2] + outer)
+
+
+def test_a_stacks_subtrees_are_centred_within_the_widest(chart):
+    boxes, scene = _stack_scene(chart, [[[[], [], []], []], []], {1: 6, 2: 0, 3: 0})
+    left, right, _, _ = _frame(scene)
+    assert (left, right) == (506, 717)  # 2 outside B6..B8
+    # B3, childless, sits in the middle of the widest subtree; B2 is over its own children, not centred
+    assert (boxes[3][0][0] + boxes[3][0][2]) // 2 == (left + right) // 2 == (boxes[1][0][0] + boxes[1][0][2]) // 2
+    assert boxes[2][0][0] == 625
+
+
+def test_a_stack_packs_against_its_frame(chart):
+    boxes, scene = _stack_scene(chart, [[[], []], [[], [], []]], {1: 0, 2: 6, 3: 0})
+    left, right, _, _ = _frame(scene)
+    assert boxes[6][0][0] - right == 24  # as from an outline
+
+
+def test_a_stacked_box_shares_widths_but_not_heights(chart):
+    wide, _ = _stack_scene(chart, [[[]], [[]]], {1: 0, 2: 6, 3: 0}, texts={4: ["B4", "W" * 10]})
+    assert wide[5][0][2] - wide[5][0][0] == wide[4][0][2] - wide[4][0][0] + 2  # the row box takes its width
+    tall, _ = _stack_scene(chart, [[[]], [[]]], {1: 0, 2: 6, 3: 0}, texts={4: ["B4", "second line"]})
+    assert tall[5][0][3] - tall[5][0][1] == 51  # but not its height
+    short, _ = _stack_scene(chart, [[[]], [[]]], {1: 0, 2: 6, 3: 0}, texts={5: ["B5", "second line"]})
+    assert short[4][0][3] - short[4][0][1] == 33  # nor gives it
+
+
+def test_a_stacks_frame_is_drawn_with_its_boxes_border(chart):
+    _, scene = _stack_scene(chart, [[], []], {1: 6}, ["set=0x0053#*:2:u16=14", "set=0x0053#*:10:hex=ff000000",
+                                                     "set=0x0053#*:8:u16=4"])
+    frame = [pen for line, pen in zip(scene.lines, scene.line_pens) if line[0][0] == line[1][0] == 582]
+    assert frame and all(pen["width"] == 8 and pen["colour"] & 0xFFFFFF == 0x0000FF for pen in frame)
+    assert len(frame) > 4  # dashed: in pieces
+
+
+@pytest.mark.parametrize("code, extra", [(0, None), (1, None), (14, None), (1, "W" * 12), (1, "W" * 7)])
+def test_a_column_under_a_stacked_box_is_an_eighth_of_its_width_in(chart, code, extra):
+    texts = {2: ["B2", extra]} if extra else None
+    boxes, scene = _stack_scene(chart, [[[], [], []]], {1: 6, 2: 2}, [f"set=0x0053#*:2:u16={code}"], texts)
+    box = boxes[2][0]
+    outer = {0: 0, 1: 2, 14: 8}[code]
+    line = boxes[3][0][0] - 22 - outer // 2
+    assert line == box[0] + (box[2] - box[0]) // 8
+
+
+# Pairs: the right side's stand-off
+
+
+@pytest.mark.parametrize("tree, styles, texts, offset", [
+    ([[[]], [[]]], {1: 3, 2: 0, 3: 5}, {2: ["B2", "W" * 8], 3: ["B3", "W" * 8]}, 27),
+    ([[[]], [[]], []], {1: 3, 2: 0, 3: 5}, {2: ["B2", "W" * 8], 3: ["B3", "W" * 8]}, 23),  # the last box is on the left
+    ([[[]], [[]], [], []], {1: 3, 2: 0, 3: 5}, {2: ["B2", "W" * 8], 3: ["B3", "W" * 8]}, 23),  # not the last box
+    ([[], [], [], [[]]], {1: 3, 2: 5}, {5: ["B5", "W" * 8]}, 27),  # the last box, though B3 has nothing below
+])
+def test_only_the_last_pair_box_moves_the_right_side_out(chart, tree, styles, texts, offset):
+    boxes, scene = _labelled(chart, tree, styles, texts)
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[3][0] - line == offset
+
+
+# Drawing shapes (Display.md §10)
+
+
+def _shape_lines(scene, near):
+    """The printed lines with an end within the box `near` (l, t, r, b)."""
+    l, t, r, b = near
+    return sorted(tuple(sorted(line)) for line in scene.lines
+                  if any(l <= x <= r and t <= y <= b for x, y in line))
+
+
+def test_a_rectangles_border_is_drawn_inside_its_edges(chart):
+    scene = _scene(chart, "Generated", "Draw", "Rectangle.opx")  # stored 190, 300, 490, 450
+    assert _shape_lines(scene, (180, 290, 500, 460)) == [((191, 301), (191, 449)), ((191, 301), (489, 301)),
+                                                         ((191, 449), (489, 449)), ((489, 301), (489, 449))]
+
+
+@pytest.mark.parametrize("name, corner", [("ZeroX.opx", (7, 97)), ("ZeroY.opx", (176, 7))])
+def test_a_shape_at_the_page_edge_is_drawn_6_in(chart, name, corner):
+    # stored at x 0 (or y 0), the rectangle's border is drawn as if it were stored at 6: one inside that
+    scene = _scene(chart, "Rectangle", name)
+    assert corner in {p for line in scene.lines for p in line}
+
+
+@pytest.mark.parametrize("name, outline, texts", [
+    ("Shadow/ShadowNone.opx", (864, 59, 929, 102), [(869, 89, "Text")]),  # sized to its text: 1 wider than stored
+    ("Height1.opx", (864, 59, 928, 152), [(869, 89, "Tex"), (869, 122, "t")]),  # wraps within its stored width
+    ("Height2.opx", (864, 59, 928, 135), [(869, 89, "Tex"), (869, 122, "t")]),  # and grows down to fit
+])
+def test_a_text_box_is_sized_by_its_text(chart, name, outline, texts):
+    scene = _scene(chart, "TextBox", name)
+    l, t, r, b = outline
+    assert {((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))} <= {
+        line for line in scene.lines} | {(line[1], line[0]) for line in scene.lines}
+    assert [(x.x, x.y, x.text) for x in scene.texts if x.x > 800] == texts
+
+
+@pytest.mark.parametrize("thickness", [1, 2, 4, 6, 8, 12])
+def test_an_arrowed_line_stops_two_and_a_half_pens_short(chart, thickness):
+    tree = opx.parse(read(LINE))
+    line = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
+    for end in (0, 1):
+        _insert_after(line, 0x0083, 0x0094, struct.pack("<7H", 14, 0, 0, 0, end, 0, 0))
+    _insert_after(line, 0x0083, 0x0056, struct.pack("<5HI", 14, 1, thickness, 0, 0, 0)[:14])
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    y = 299 + thickness // 2  # the stored top + half the pen
+    back = int(2.5 * thickness)
+    drawn = [(l, c) for l, c, p in zip(scene.lines, scene.line_clips, scene.line_pens)
+             if p and p["width"] == thickness and l[0][1] == l[1][1] == y]
+    assert drawn == [(((190 + back, y), (490 - back, y)), (190 + back, y - 100, 490 - back, y + 100))]
+
+
+def test_a_dashed_line_on_a_slope_is_cut_by_whole_pen_widths(chart):
+    scene = _scene(chart, "Lines", "Style", "DashedWide.opx")  # 12 wide, from (804, 118) to (1131, 69)
+    pieces = sorted(l for l, p in zip(scene.lines, scene.line_pens) if p and p["width"] == 12)
+    # 36 on and 24 off along the line, then solid once a dash no longer fits, to the length truncated
+    assert pieces == [((804, 118), (839, 113)), ((863, 110), (898, 104)), ((922, 101), (958, 95)),
+                      ((982, 92), (1017, 86)), ((1041, 83), (1076, 78)), ((1076, 78), (1130, 70))]

@@ -188,11 +188,11 @@ def main(argv=None) -> int:
     ap.add_argument("out")
     ap.add_argument("--metafile", action="store_true", help="draw the metafile instead of the screen")
     args = ap.parse_args(argv)
-    from .app import OrgChart
+    from .app import WHOLE_CHART, OrgChart
 
     with open(args.chart, "rb") as f:
         data = f.read()
-    verdict = OrgChart().open(data, paint=not args.metafile, metafile=args.metafile)
+    verdict = OrgChart().open(data, paint=not args.metafile, metafile=args.metafile, area=WHOLE_CHART)
     if not verdict.accepted:
         print(verdict, file=sys.stderr)
         return 1

@@ -32,9 +32,13 @@ SAVE_PATH = "C:\\SAVED.OPX"
 WM_PAINT = 0x000F
 OEM_SAVE_CHART = 0x4B620F
 RENDER_METAFILE = 0x4CF20C  # (chart window, RECT *area): the picture an OLE host prints or pastes
-# The area of the chart to draw, in view units (144 to the inch): the whole page, so no
-# box is left out. A host asks for the chart's own extent; a smaller area clips boxes.
+# The area of the chart to draw, in view units (144 to the inch): the first page. A host asks
+# for the chart's own extent; the program leaves out what is outside the area, and a larger
+# area takes in more of a chart wider or taller than a page without moving it. An area whose
+# corner isn't at 0, 0 moves the picture.
 METAFILE_AREA = (0, 0, 1224, 1584)
+# An area for every chart's whole picture: 20 pages across and 10 down.
+WHOLE_CHART = (0, 0, 20 * 1224, 10 * 1584)
 PHASES = ("paint", "metafile", "save")
 
 
@@ -88,7 +92,7 @@ class OrgChart:
 
     def open(self, data: bytes, probes: Sequence = (), paint: bool = False, metafile: bool = False,
              save: bool = False, name: str = CHART_PATH, dialogs: Optional[Dict[str, Callable]] = None,
-             answers: Optional[Dict[str, int]] = None) -> Verdict:
+             answers: Optional[Dict[str, int]] = None, area=METAFILE_AREA) -> Verdict:
         """Open data as C:\\CHART.OPX (or `name`) and return the program's verdict.
 
         The program picks how to read a file by its extension (OPX, OPS, OPW, ORG, TXT, TAB), so `name` with
@@ -103,8 +107,8 @@ class OrgChart:
 
         - paint: WM_PAINT to each chart window, as on screen;
         - metafile: the chart drawn into a metafile, the picture an OLE host
-          (Word, PowerPoint) prints and pastes. This edition has no Print
-          command of its own;
+          (Word, PowerPoint) prints and pastes, of `area` (the first page unless
+          given). This edition has no Print command of its own;
         - save: OEMSaveChart writes the chart to C:\\SAVED.OPX (Verdict.saved).
 
         The drawing calls of each phase are in Verdict.drawing.
@@ -135,7 +139,7 @@ class OrgChart:
                     if phase == "paint":
                         self.paint()
                     elif phase == "metafile":
-                        metafiles = self.render_metafile()
+                        metafiles = self.render_metafile(area)
                     else:
                         saved = self.save()
                     drawing[phase] = emu.gdi_log[start:]
