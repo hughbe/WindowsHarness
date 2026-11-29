@@ -10,6 +10,9 @@ what a layout model of our own has to reproduce:
     scene.lines      # straight segments: ((x1, y1), (x2, y2))
     scene.texts      # Text(x, y, text, font)
 
+The pen of each line (scene.line_pens) and the pen and brush of each box
+(scene.box_pens, scene.box_brushes) are kept in lists parallel to those.
+
 Boxes are the closed five-point polygons the box painter draws for a box's
 border, so a box with no border has none.
 """
@@ -38,6 +41,10 @@ class Scene:
     texts: List[Text] = field(default_factory=list)
     polygons: List[List[Point]] = field(default_factory=list)  # other filled shapes (arrowheads, shadows)
     rectangles: List[Rect] = field(default_factory=list)  # Rectangle and FillRect calls
+    line_pens: List[dict] = field(default_factory=list)  # the pen of each of lines
+    box_pens: List[dict] = field(default_factory=list)  # the pen and brush of each of boxes
+    box_brushes: List[dict] = field(default_factory=list)
+    polygon_brushes: List[dict] = field(default_factory=list)  # the brush of each of polygons
 
     @classmethod
     def of(cls, verdict, phase: str = "metafile") -> "Scene":
@@ -50,18 +57,25 @@ class Scene:
 
             if name == "Line":
                 scene.lines.append((at(*args[0]), at(*args[1])))
+                scene.line_pens.append(args[2] if len(args) > 2 else None)
             elif name == "Polyline":
                 pts = [at(*p) for p in args[0]]
                 scene.lines.extend(zip(pts, pts[1:]))
+                scene.line_pens.extend([args[1] if len(args) > 1 else None] * (len(pts) - 1))
             elif name == "Polygon":
                 pts = [at(*p) for p in args[0]]
+                pen = args[1] if len(args) > 1 else None
+                brush = args[2] if len(args) > 2 else None
                 if len(pts) == 5 and pts[0] == pts[-1] and _is_rect(pts):
                     xs, ys = zip(*pts)
                     rect = (min(xs), min(ys), max(xs), max(ys))
                     if rect not in scene.boxes:
                         scene.boxes.append(rect)
+                        scene.box_pens.append(pen)
+                        scene.box_brushes.append(brush)
                 else:
                     scene.polygons.append(pts)
+                    scene.polygon_brushes.append(brush)
             elif name in ("Rectangle", "RoundRect"):
                 l, t, r, b = args[0][:4]
                 scene.rectangles.append((*at(l, t), *at(r, b)))

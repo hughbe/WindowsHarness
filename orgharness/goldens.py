@@ -9,10 +9,13 @@ program, and written to Samples/Generated/Trees, so they become samples too.
 
 The output maps each sample's path (relative to Samples, with forward slashes) to:
 
-    {"boxes": [[left, top, right, bottom], ...],          # drawn box outlines
-     "lines": [[[x1, y1], [x2, y2]], ...],                 # straight segments
-     "polygons": [[[x, y], ...], ...],                     # other filled shapes: shadows, arrowheads
+    {"boxes": [[left, top, right, bottom, pen, brush], ...],  # drawn box outlines
+     "lines": [[[x1, y1], [x2, y2], pen], ...],             # straight segments
+     "polygons": [[[x, y], ...], ...],                      # other filled shapes: shadows, arrowheads
+     "polygon_brushes": [brush, ...],                       # in the order of "polygons"
      "texts": [[x, y, text, [face, height, weight, italic, underline, colour, align]], ...]}
+
+where a pen is [style, width, colour] and a brush [style, colour] (colours as COLORREF 0x00BBGGRR), or null.
 
 each list sorted, so a renderer's output can be compared as a set.
 
@@ -113,6 +116,14 @@ def _font(font: dict) -> list:
             int(bool(font.get("underline"))), font.get("colour", 0) & 0xFFFFFF, font.get("align", 0)]
 
 
+def _pen(pen) -> list:
+    return None if pen is None else [pen.get("style", 0), pen.get("width", 0), pen.get("colour", 0) & 0xFFFFFF]
+
+
+def _brush(brush) -> list:
+    return None if brush is None else [brush.get("style", 0), brush.get("colour", 0) & 0xFFFFFF]
+
+
 def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
     """Everything the program prints, in page view units: the whole picture, not just the boxes, so a
     renderer can be held to drawing the same primitives with the same pens, brushes and fonts."""
@@ -120,12 +131,31 @@ def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
     if not verdict.accepted:
         return {}
     scene = Scene.of(verdict)
+    key = lambda item: json.dumps(item)
+    polygons = sorted(zip(([list(p) for p in poly] for poly in scene.polygons), map(_brush, scene.polygon_brushes)), key=key)
     return {
-        "boxes": sorted(list(b) for b in scene.boxes),
-        "lines": sorted([list(a), list(b)] for a, b in scene.lines),
-        "polygons": sorted([list(p) for p in poly] for poly in scene.polygons),
-        "texts": sorted([t.x, t.y, t.text, _font(t.font)] for t in scene.texts),
+        "boxes": sorted(([*b, _pen(p), _brush(r)] for b, p, r in zip(scene.boxes, scene.box_pens, scene.box_brushes)), key=key),
+        "lines": sorted(([list(a), list(b), _pen(p)] for (a, b), p in zip(scene.lines, scene.line_pens)), key=key),
+        "polygons": [p for p, _ in polygons],
+        "polygon_brushes": [b for _, b in polygons],
+        "texts": sorted(([t.x, t.y, t.text, _font(t.font)] for t in scene.texts), key=key),
     }
+
+
+def write(result: Dict[str, dict], f) -> None:
+    """JSON with one drawn primitive per line, so a change to the goldens reads as a diff of what is drawn."""
+    compact = lambda value: json.dumps(value, separators=(",", ":"))
+    f.write("{\n")
+    for n, path in enumerate(sorted(result)):
+        f.write(f"{compact(path)}: {{\n")
+        entry = result[path]
+        for k, kind in enumerate(sorted(entry)):
+            items = entry[kind]
+            body = ",\n".join(compact(item) for item in items)
+            f.write(f"  {compact(kind)}: [\n{body}\n  ]" if items else f"  {compact(kind)}: []")
+            f.write(",\n" if k + 1 < len(entry) else "\n")
+        f.write("}" + (",\n" if n + 1 < len(result) else "\n"))
+    f.write("}\n")
 
 
 def sample_paths() -> List[str]:
@@ -150,7 +180,7 @@ def main(argv: Sequence[str] = None) -> int:
         if entry:
             result[os.path.relpath(path, SAMPLES).replace(os.sep, "/")] = entry
     with open(args.out, "w") as f:
-        json.dump(result, f, indent=0, sort_keys=True)
+        write(result, f)
     print(f"{len(result)} charts written to {args.out}")
     return 0
 

@@ -175,7 +175,7 @@ scene.boxes                                                        # outlines: (
 
 `trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. `Scene` reads the shapes back in page view units. `Display.md` has the rules found this way.
 
-`goldens` records everything the program prints for every sample (boxes, lines, polygons and text, in page view units) into the C# tests' `Data/layouts.json`; `--trees N` first adds N random trees to `Samples/Generated/Trees`:
+`goldens` records everything the program prints for every sample (boxes, lines, polygons and text, in page view units, with their pens, brushes and fonts, one primitive per line) into the C# tests' `Data/layouts.json`; `--trees N` first adds N random trees to `Samples/Generated/Trees`:
 
 ```bash
 .venv/bin/python -m orgharness.goldens ../Explorer/OrgPlusChartReader.Tests/Data/layouts.json

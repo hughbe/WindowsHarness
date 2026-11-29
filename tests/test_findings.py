@@ -1113,3 +1113,63 @@ def test_shadows_reserve_room_beside_their_boxes(chart, kind, v, h, gap, above, 
     assert len(children) == 3
     assert {b[0] - a[2] for a, b in zip(children, children[1:])} == {gap}
     assert root[3] - root[1] == 51  # box shadows don't change a box's size
+
+
+# Display.md §9 and §10: connecting lines, their numbering and pens, and the title on wide charts
+
+
+def _group_lines(tree, entries):
+    """A tree whose groups' lines sections hold the given (segment, style, thickness) entries; its printed lines."""
+    from orgharness import trees
+
+    built = opx.parse(trees.build(tree, texts={1: ["Root"]}))
+    groups = next(s for s, path in _sections(built) if path[-1] == 0x4006)
+    for section in (c for c in groups.children if c.is_section and c.id == 0x400C):
+        section.children = [
+            opx.Item(id=0x0056, offset=0, payload=bytearray(struct.pack("<4H", 14, style, width, index) + bytes(6)))
+            for index, style, width in entries]
+    return opx.fix_footer(opx.serialize(built))
+
+
+def _connecting(chart, data):
+    scene = Scene.of(chart.open(data, metafile=True))
+    edges = set()
+    for l, t, r, b in scene.boxes:
+        edges |= {((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))}
+    return {line: pen for line, pen in zip(scene.lines, scene.line_pens) if line not in edges and line[0] != line[1]}
+
+
+@pytest.mark.parametrize("children, numbers", [
+    (2, {0: ((612, 137), (612, 160)), 1: ((509, 160), (509, 183)), 2: ((715, 160), (715, 183)),
+         3: ((509, 160), (612, 160)), 4: ((612, 160), (715, 160))}),
+    # The stem meets the middle child's centre: the piece between them has no length, but keeps number 5.
+    (3, {0: ((612, 137), (612, 160)), 1: ((406, 160), (406, 183)), 2: ((612, 160), (612, 183)),
+         3: ((818, 160), (818, 183)), 4: ((406, 160), (612, 160)), 5: None, 6: ((612, 160), (818, 160))}),
+    (4, {0: ((612, 137), (612, 160)), 4: ((921, 160), (921, 183)), 5: ((303, 160), (509, 160)),
+         6: ((509, 160), (612, 160)), 7: ((612, 160), (715, 160)), 8: ((715, 160), (921, 160)), 9: None}),
+])
+def test_connecting_line_segments_are_numbered_stem_drops_then_pieces(chart, children, numbers):
+    tree = [[] for _ in range(children)]
+    every = _connecting(chart, _group_lines(tree, []))
+    for index, segment in numbers.items():
+        gone = set(every) - set(_connecting(chart, _group_lines(tree, [(index, 0, 2)])))
+        assert gone == ({segment} if segment else set())
+
+
+def test_segment_0_sets_the_thickness_of_every_segment(chart):
+    tree = [[], [], []]
+    assert {pen["width"] for pen in _connecting(chart, _group_lines(tree, [(0, 1, 12)])).values()} == {12}
+    # Another segment's entry doesn't change thickness; the last entry for segment 0 wins.
+    assert {pen["width"] for pen in _connecting(chart, _group_lines(tree, [(3, 1, 12)])).values()} == {2}
+    assert {pen["width"] for pen in _connecting(chart, _group_lines(tree, [(0, 1, 12), (0, 1, 6)])).values()} == {6}
+
+
+def test_co_workers_hang_from_a_joining_line_without_a_stem(chart):
+    lines = set(_connecting(chart, read(CO_WORKERS)))
+    assert lines == {((509, 63), (509, 86)), ((509, 63), (612, 63)), ((612, 63), (702, 63)), ((702, 63), (702, 86))}
+
+
+def test_the_title_is_centred_across_the_pages_the_chart_needs(chart):
+    one = Scene.of(chart.open(read(THREE), metafile=True)).text_at("Organization Chart Title")
+    two = _tree_scene(chart, "Tree20.opx").text_at("Organization Chart Title")
+    assert [t.x for t in one] == [462] and [t.x for t in two] == [462 + 612]
