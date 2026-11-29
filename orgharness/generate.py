@@ -157,6 +157,20 @@ def _connect(first_edge: str, second_edge: str, pairs=((0, 1),)):
     return step
 
 
+def _connect_column(first_edge: str, second_edge: str, reverse: bool = False):
+    """A connector between the first two boxes of a column: one above the other, their left edges lined up."""
+    def step(ui):
+        rects = ui.box_rects()
+        lefts = {}
+        for r in rects:
+            lefts.setdefault(r[0], []).append(r)
+        column = sorted(max((c for c in lefts.values() if len(c) > 1), key=len), key=lambda r: r[1])
+        upper, lower = column[0], column[1]
+        ui.connect(*((lower, upper) if reverse else (upper, lower)), first_edge, second_edge)
+    step.__doc__ = f"connector {first_edge} to {second_edge} from the {'lower' if reverse else 'upper'} of two boxes in a column"
+    return step
+
+
 def _select_lowest():
     """The select tool on the lowest box (the bottom of the chart)."""
     def step(ui):
@@ -191,6 +205,7 @@ TOOLS = {3004: "Subordinate", 3005: "CoWorkerLeft", 3006: "CoWorkerRight", 3007:
 def _structure_recipes() -> List[Recipe]:
     one = "Samples/Layout/OneBox.opx"
     lots = "Samples/Lots.opx"
+    tree = "Samples/Generated/Trees/Tree00.opx"  # a group of two under one box
     out = [Recipe(f"Structure/{name}", one, [_on_box(tool)], note=f"the {name} tool on the box")
            for tool, name in TOOLS.items()]
     out += [
@@ -224,6 +239,13 @@ def _structure_recipes() -> List[Recipe]:
                note="right side to right side towards a box further left: the program refuses it"),
         *[Recipe(f"Connector/{a.title()}To{b.title()}", lots, [_connect(a, b)], note=f"a connector, {a} to {b} side")
           for a in ("top", "bottom") for b in ("left", "right")],
+        *[Recipe(f"Connector/Column{a.title()}To{b.title()}", tree, [SELECT_ALL, 306, _connect_column(a, b)],
+                 note=f"Styles > 23 (columns), then a connector from the upper box's {a} to the lower's {b}")
+          for a in ("top", "bottom", "left", "right") for b in ("bottom", "left", "right")],
+        # A drag to the lower box's top is refused ("Drag FROM the edge of one box TO the edge of another box");
+        # a connector the other way round makes one.
+        Recipe("Connector/ColumnUpBottomToTop", tree, [SELECT_ALL, 306, _connect_column("bottom", "top", reverse=True)],
+               note="Styles > 23 (columns), then a connector from the lower box's bottom to the upper's top"),
         Recipe("Connector/Two", lots, [_connect("bottom", "bottom"), _connect("top", "top")],
                note="two connectors between the same boxes"),
     ]

@@ -1535,6 +1535,31 @@ def test_a_stacks_subtrees_are_centred_within_the_widest(chart):
     assert boxes[2][0][0] == 625
 
 
+def test_a_childless_box_right_of_a_line_only_clears_its_own_height(chart):
+    """Display.md §8.1: right of a pairs line, a box with groups below clears the whole subtree beside it; a childless
+    one stands the near gap from the line, above the row under its neighbour."""
+    row3 = [[], [], []]
+    boxes, _ = _stack_scene(chart, [row3, []], {1: 3, 2: 0})  # B2 left with a row below, B3 right and childless
+    line = (boxes[1][0][0] + boxes[1][0][2]) // 2
+    assert boxes[3][0][0] - line == 23
+    boxes, _ = _stack_scene(chart, [row3, [[]]], {1: 3, 2: 0, 3: 5})  # B3 now has a text list below
+    line = (boxes[1][0][0] + boxes[1][0][2]) // 2
+    assert boxes[3][0][0] - line == 78  # clear of B2's row
+
+
+def test_a_stacks_width_lines_its_boxes_up_on_the_left(chart):
+    """Display.md §8.6: the frame is as wide as the furthest reach left of a box's rectangle plus the furthest right,
+    each from any subtree, and each subtree is centred in it: wider than any subtree when one reaches furthest left
+    and another furthest right."""
+    # B2's pairs and fours reach far left of it; B3's column reaches right of it
+    tree = [[[[[], []]]], [[], [[], []], []]]
+    boxes, scene = _stack_scene(chart, tree, {1: 6, 2: 3, 3: 4, 4: 2, 5: 2})
+    left, right, _, _ = _frame(scene)
+    inside = [b for n, (b, _, _) in boxes.items() if n > 1]
+    assert (left, right) == (455, 769)
+    assert min(b[0] for b in inside) - left == 60 and right - max(b[2] for b in inside) == 61  # not 2 and 1
+
+
 def test_a_stack_packs_against_its_frame(chart):
     boxes, scene = _stack_scene(chart, [[[], []], [[], [], []]], {1: 0, 2: 6, 3: 0})
     left, right, _, _ = _frame(scene)
@@ -1729,14 +1754,18 @@ def test_co_managers_rise_to_a_second_line_split_at_the_stem(chart):
 CONNECTOR = os.path.join(REPO, "Samples", "Generated", "Connector", "BottomToBottom.opx")
 
 
-def _with_connector(data, start, end, group, start_side, end_side, width=2, style=1):
-    """data with one connector from box `start` to box `end` of `group`, its line solid (or `style`) `width` wide."""
+def _with_connector(data, start, end, group, start_side, end_side, width=2, style=1, offsets=None, end_group=None):
+    """data with one connector from box `start` to box `end` of `group` (or `end_group`), its line solid (or
+    `style`) `width` wide, with the sample's offsets of 18 or `offsets`."""
     import copy
 
     tree = opx.parse(data)
     section = copy.deepcopy(next(s for s, _ in opx.parse(read(CONNECTOR)).root.walk() if s.is_section and s.id == 0x4012))
     record = next(c for c in section.children if c.id == 0x0055)
-    record.payload[2:14] = struct.pack("<6H", start, group, start_side, end, group, end_side)
+    record.payload[2:14] = struct.pack("<6H", start, group, start_side, end, group if end_group is None else end_group,
+                                       end_side)
+    if offsets:
+        record.payload[14:26] = struct.pack("<3I", *offsets)
     for c in section.children:
         if c.id == 0x0056:
             c.payload[2:6] = struct.pack("<HH", style, width)
@@ -1781,6 +1810,33 @@ def test_a_connector_moves_4_off_a_rows_tops(chart):
     assert ((410, 264), (410, 282)) in tops and ((608, 264), (608, 282)) in tops  # both move inwards
     bottoms = _connector_ends(chart, _with_connector(data, 2, 3, 1, BOTTOM, BOTTOM)) - plain
     assert ((410, 320), (410, 338)) in bottoms and ((612, 320), (612, 338)) in bottoms  # the start only
+
+
+def test_connector_offsets_go_to_the_paths_movable_segments(chart):
+    """Display.md §9: the offsets go to the movable segments in order; of two ends on the same kind of side the outer
+    takes the first; boxes one above another are gone round on the right; a bottom above a top meets below it."""
+    from orgharness import trees
+
+    # A column of three below one box: boxes 3 and 4 have outlines 543..725 across, 366..404 and 420..458 down.
+    column = trees.build([[[], [], []]], styles={1: 0, 2: 2})
+    plain = _connector_ends(chart, column)
+    bottoms = _connector_ends(chart, _with_connector(column, 3, 4, 2, BOTTOM, BOTTOM, offsets=(10, 30, 25))) - plain
+    assert bottoms == {((634, 404), (634, 429)), ((634, 429), (755, 429)), ((755, 429), (755, 468)),
+                       ((634, 468), (755, 468)), ((634, 458), (634, 468))}  # the lower bottom is the outer: 10; the other 25; round at 725 + 30
+    side = _connector_ends(chart, _with_connector(column, 3, 4, 2, LEFT, TOP, offsets=(10, 30, 25))) - plain
+    assert side == {((634, 410), (634, 420)), ((513, 410), (634, 410)), ((513, 389), (513, 410)),
+                    ((513, 389), (543, 389))}  # drawn from the top: 10 out, then the side's stub at the second, 30
+
+    row = trees.build([[], [], []])  # boxes 2 and 3 in a row, tops at 282, both taken
+    plain = _connector_ends(chart, row)
+    tops = _connector_ends(chart, _with_connector(row, 2, 3, 1, TOP, TOP, offsets=(10, 30, 25))) - plain
+    assert ((410, 272), (608, 272)) in tops  # the first offset, not the outer of 10 and 25
+
+    # Box 4 (a top-level box, bottom 320) above box 5 (a level lower, top 366): they face each other.
+    levels = trees.build([[[]], [], []], styles={1: 0, 2: 0})
+    plain = _connector_ends(chart, levels)
+    facing = _connector_ends(chart, _with_connector(levels, 4, 5, 1, BOTTOM, TOP, offsets=(25, 7, 12), end_group=2))
+    assert ((410, 345), (818, 345)) in facing - plain  # 25 below the bottom
 
 
 @pytest.mark.parametrize("width", [1, 2, 6, 12])
