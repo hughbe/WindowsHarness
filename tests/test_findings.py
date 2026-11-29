@@ -1567,6 +1567,24 @@ def test_a_columns_boxes_are_nearer_when_all_but_the_last_have_columns_below(cha
     assert _column_gap(chart, [[[], c1]], {2: 2, 3: 2}) == [23]  # only the last
 
 
+@pytest.mark.parametrize("pen", [1, 2, 4, 8])
+def test_a_column_line_keeps_from_its_neighbour_by_its_pen(chart, pen):
+    """Display.md §8.1, §8.2: beside a neighbour's row, a column's line stands 23 + floor(w/2) from the row's last
+    outline, or 23 + 2 floor(w/2) for one box with nothing below; that box stands 23 - floor(w/2) from the line."""
+    row3 = [[], [], []]
+
+    def measure(column):
+        boxes, scene = _stack_scene(chart, [row3, column], {1: 0, 2: 0, 3: 2}, ops=[f"set=0x0056#*:4:u16={pen}"])
+        b3 = boxes[3][0]
+        x = next(l[0][0] for l in scene.lines
+                 if l[0][0] == l[1][0] and b3[0] < l[0][0] < b3[2] and min(l[0][1], l[1][1]) == b3[3])
+        row = max(boxes[n][0][2] for n in (4, 5, 6))
+        return x - row, boxes[7][0][0] - x
+
+    assert measure([[], []]) == (23 + pen // 2, 23)
+    assert measure([[]]) == (23 + 2 * (pen // 2), 23 - pen // 2)
+
+
 def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
     """Display.md §8.6: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
     def margin(tree, styles):
