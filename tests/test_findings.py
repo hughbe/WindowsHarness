@@ -1585,6 +1585,80 @@ def test_a_column_line_keeps_from_its_neighbour_by_its_pen(chart, pen):
     assert measure([[]]) == (23 + 2 * (pen // 2), 23 - pen // 2)
 
 
+def test_a_chart_from_another_edition_gets_insets_of_8(chart):
+    """Notes.md §6.1: when 0x0002 offset 2 isn't 4, every template's insets become 8; this edition's charts keep theirs."""
+    one = read(os.path.join(REPO, "Samples", "Layout", "OneBox.opx"))
+    insets = [f"set=0x0023#*:{2 + 2 * i}:u16=4" for i in range(4)]
+
+    def saved_insets(ops):
+        saved = chart.open(mutate.edit(one, insets + ops), save=True).saved
+        return {tuple(struct.unpack_from("<4H", r.payload, 2)) for r, _ in opx.parse(saved).root.walk()
+                if not r.is_section and r.id == 0x0023}
+
+    assert saved_insets([]) == {(4, 4, 4, 4)}
+    assert saved_insets(["set=0x0002:2:u16=2"]) == {(8, 8, 8, 8)}
+
+
+def test_a_text_list_box_is_two_narrower_than_an_ordinary_one(chart):
+    """Display.md §8.5: a text-list box is its text + 14, so a row of one box under it reaches two left of it and
+    pushes the column: its boxes stand 25 from the line when a box above the last has such a row, 23 otherwise."""
+    from orgharness import trees
+
+    def branch(column, styles):
+        data = trees.build([column], styles={1: 0, 2: 5, **styles}, texts={k: [f"Box {k}"] for k in range(1, 10)})
+        scene = Scene.of(chart.open(data, metafile=True))
+        b2 = sorted(scene.boxes, key=lambda b: b[1])[1]
+        x = next(l[0][0] for l in scene.lines
+                 if l[0][0] == l[1][0] and b2[0] < l[0][0] < b2[2] and min(l[0][1], l[1][1]) == b2[3])
+        return sorted({max(l[0][0], l[1][0]) - x for l in scene.lines if l[0][1] == l[1][1] and min(l[0][0], l[1][0]) == x})
+
+    assert branch([[], []], {}) == [23]
+    assert branch([[[]], []], {3: 0}) == [25]  # the first box has a row of one below
+    assert branch([[], [[]]], {3: 0}) == [23]  # only the last
+
+
+def test_a_line_shadow_is_copies_of_each_segment(chart):
+    """Display.md §9: a block shadow steps copies k/n of the offsets; a raised frame steps them both ways in its two
+    colours and keeps the ends that meet boxes."""
+    from orgharness.app import WHOLE_CHART
+
+    lots = read(os.path.join(REPO, "Samples", "Lots.opx"))
+
+    def drop_copies(kind, v, h):  # the copies of the drop at x 612 from the joining line (63) to a box top (86)
+        tree = opx.parse(lots)
+        for r, _ in tree.root.walk():
+            if not r.is_section and r.id == 0x0093:
+                r.payload[:] = struct.pack("<4H", 16, kind, v & 0xFFFF, h & 0xFFFF) + bytes([0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66, 0])
+        scene = Scene.of(chart.open(opx.fix_footer(opx.serialize(tree)), metafile=True, area=WHOLE_CHART))
+        return sorted((l, "%06X" % (p["colour"] & 0xFFFFFF)) for l, p in zip(scene.lines, scene.line_pens)
+                      if l[0][0] == l[1][0] and 605 <= l[0][0] <= 619 and l[0][1] < 70 and p["colour"] & 0xFFFFFF)
+
+    block = [l for l, c in drop_copies(2, 3, 2)]
+    assert block == [((612, 64), (612, 87)), ((613, 65), (613, 88)), ((614, 66), (614, 89))]  # k/3 of (2, 3)
+    frame = drop_copies(7, 1, 1)
+    assert frame == [(((611, 62), (611, 86)), "556644"), (((613, 64), (613, 86)), "223311")]  # the box end stays
+
+
+def test_a_connector_shadow_keeps_a_frames_box_ends(chart):
+    """Display.md §9: a connector's shadow copies its whole path; a frame's copies keep the ends on the boxes."""
+    from orgharness import trees
+    from orgharness.app import WHOLE_CHART
+
+    row = trees.build([[], [], []])  # boxes 2 and 3 in a row; bottom to bottom: 410,320 -> 410,338 -> 612,338 -> 612,320
+
+    def copies(kind):
+        tree = opx.parse(_with_connector(row, 2, 3, 1, BOTTOM, BOTTOM))
+        section = next(sec for sec, _ in tree.root.walk() if sec.is_section and sec.id == 0x4012)
+        at = next(i for i, ch in enumerate(section.children) if ch.id == 0x0056) + 1
+        section.children.insert(at, opx.Item(id=0x0093, offset=0, payload=bytearray(
+            struct.pack("<4H", 16, kind, 1, 1) + bytes([0x11, 0x22, 0x33, 0, 0x44, 0x55, 0x66, 0]))))
+        scene = Scene.of(chart.open(opx.fix_footer(opx.serialize(tree)), metafile=True, area=WHOLE_CHART))
+        return sorted(l for l, p in zip(scene.lines, scene.line_pens) if p["colour"] & 0xFFFFFF == 0x223311)
+
+    assert ((411, 321), (411, 339)) in copies(1)  # a drop shadow: moved, box end and all
+    assert ((411, 320), (411, 339)) in copies(7)  # a raised frame: the end on the box stays
+
+
 def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
     """Display.md §8.6: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
     def margin(tree, styles):
