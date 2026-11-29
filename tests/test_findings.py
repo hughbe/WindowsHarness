@@ -378,7 +378,7 @@ def test_picture_sizing_dialog(chart, height, width, distort, picture):
     assert size == (w + 20, h + 20) * 2 + (0, 0) + (w + 20, h + 20)
 
 
-# §3.6 Layout, on charts built record by record (orgharness.trees)
+# Display.md: layout, on charts built record by record (orgharness.trees)
 
 
 def _layout(chart, tree, texts=None, width=40, style=0):
@@ -627,7 +627,7 @@ def test_embedding_save_writes_the_host_size(chart):
     assert [bytes(r.payload) for r in opx.parse(block[4:]).find(0x0091)] == [struct.pack("<3H", 6, 1234, 567)]
 
 
-# §3.6: line heights, wrapping, the title, co-managers
+# Display.md: line heights, wrapping, the title, co-managers
 
 
 def _with_text_property(data, prop, value, everywhere=False):
@@ -957,3 +957,159 @@ def test_org_header(chart, version, accepted):
     chart.open(b"ORG\0" + version + b"\0", name="C:\\CHART.ORG")
     expected = "It has no data records" if accepted else "can only open files from Org Plus versions 3.0"
     assert any(expected in m for m in chart.emu.messages)
+
+
+# Display.md §3, §4.1, §5.2 and §6: the page, sizing tree by tree, shadow room and centring
+
+
+THREE = os.path.join(REPO, "Samples", "Generated", "Structure", "ThreeSubordinates.opx")
+CO_WORKERS = os.path.join(REPO, "Samples", "Generated", "Structure", "CoWorkerRight.opx")
+TREES = os.path.join(REPO, "Samples", "Generated", "Trees")
+
+
+def _boxes(chart, data):
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    return sorted(Scene.of(verdict).boxes)
+
+
+@pytest.mark.parametrize("ops", [
+    ["set=0x0022#0:4:u16=0"],  # portrait
+    ["set=0x0022#0:32:u16=5"],  # Legal
+    ["set=0x0022#0:32:u16=9"],  # A4
+    ["set=0x0089#0:44:u16=1"],  # the DEVMODE's orientation
+    ["set=0x0089#0:46:u16=9", "set=0x0089#0:50:u16=3000"],  # its paper size and width
+])
+def test_the_page_comes_from_the_printer_not_the_file(chart, ops):
+    data = read(THREE)
+    assert _boxes(chart, mutate.edit(data, ops)) == _boxes(chart, data)
+
+
+def test_the_chart_is_centred_between_the_margins_and_ignores_the_anchor_x(chart):
+    data = read(THREE)
+    plain = _boxes(chart, data)
+    left = _boxes(chart, mutate.edit(data, ["set=0x0022#0:12:u32=100"]))
+    assert [b[0] - a[0] for a, b in zip(plain, left)] == [50] * 4
+    assert _boxes(chart, mutate.edit(data, ["set=0x0022#0:36:u32=300"])) == plain
+    # With centring off, the top box's centre is at the anchor x.
+    off = _boxes(chart, mutate.edit(data, ["set=0x0022#0:10:u16=0", "set=0x0022#0:36:u32=300"]))
+    root = min(off, key=lambda b: b[1])
+    assert (root[0] + root[2]) // 2 == 300
+
+
+def _set_title(data, text):
+    tree = opx.parse(data)
+    title = next(s for s, path in _sections(tree) if path[-1] == 0x4009)
+    texts = [c for c in title.children if c.id == 0x0060]
+    for k, t in enumerate(texts):
+        t.payload = bytearray((text if k == 1 else "").encode("cp1252") + b"\0")
+    return opx.fix_footer(opx.serialize(tree))
+
+
+def test_the_anchor_y_is_a_page_position_kept_below_the_title(chart):
+    data = read(THREE)
+
+    def top(ops, title=None):
+        d = mutate.edit(data, ops)
+        return min(b[1] for b in _boxes(chart, _set_title(d, title) if title is not None else d))
+
+    assert top(["set=0x0022#0:40:u32=300"]) == 345  # 300 + 22 + 22 + 1
+    assert top(["set=0x0022#0:40:u32=300", "set=0x0022#0:20:u32=72"]) == 345  # the top margin isn't added
+    # Below the title's block: top margin + 4 + a line per title line (31 + 2 at 14 points) + 4.
+    assert top(["set=0x0022#0:40:u32=0"]) == 86
+    assert top(["set=0x0022#0:40:u32=0"], title="") == 86  # an empty title still takes a line
+    assert top(["set=0x0022#0:40:u32=0"], title="Title\rSecond") == 86 + 33
+    assert top(["set=0x0022#0:40:u32=0", "set=0x0022#0:20:u32=72"]) == 86 + 72
+
+
+def _set_root_texts(data, texts):
+    from orgharness import trees
+
+    tree = opx.parse(data)
+    groups = next(s for s, path in _sections(tree) if path[-1] == 0x4006)
+    boxes = next(s for s in groups.children if s.is_section and s.id == 0x4007)
+    holders, current = [], None
+    for child in boxes.children:
+        if child.id == 0x0050:
+            current = []
+            holders.append(current)
+        current.append(child)
+    for k, lines in enumerate(texts):
+        holder = opx.Item(id=0x4007, offset=0, payload=bytearray())
+        holder.children = holders[k]
+        trees._set_lines(holder, lines)
+    return opx.fix_footer(opx.serialize(tree))
+
+
+@pytest.mark.parametrize("texts, sizes", [
+    # A top-level box only gets the sizes of the trees before it.
+    ([["A", "B", "C", "D"], ["A very very wide line of text"]], [(38, 150), (363, 150)]),
+    ([["A very very wide line of text"], ["A", "B", "C", "D"]], [(363, 51), (363, 150)]),
+    ([[], ["A very very wide line of text"]], [(182, 38), (363, 51)]),
+])
+def test_top_level_trees_are_sized_in_turn(chart, texts, sizes):
+    boxes = sorted(_boxes(chart, _set_root_texts(read(CO_WORKERS), texts)))
+    assert [(b[2] - b[0], b[3] - b[1]) for b in boxes] == sizes
+
+
+def _tree_scene(chart, name):
+    verdict = chart.open(read(os.path.join(TREES, name)), metafile=True)
+    return Scene.of(verdict)
+
+
+def test_a_parent_below_the_top_is_centred_over_its_childrens_row(chart):
+    # Tree02: box 2's children run 955..1914, their subtrees 533..1914. Its stem comes down at the middle of the row.
+    scene = _tree_scene(chart, "Tree02.opx")
+    assert any(l[0][0] == l[1][0] == 1434 and l[0][1] < 216 for l in scene.lines)
+    # Tree27: box 3's children run 534..2055, but box 5's children reach out to 393.
+    boxes = _tree_scene(chart, "Tree27.opx").boxes
+    assert (1166, 183, 1423, 267) in boxes  # centred over 534..2055
+    assert (1096, 86, 1353, 137) in boxes  # the top box: over the whole span, 393..2055
+
+
+@pytest.mark.parametrize("name, root", [
+    ("Tree00.opx", (1096, 86, 1353, 170)),  # two pages wide: centred on 1224
+    ("Tree37.opx", (1095, 86, 1352, 203)),
+])
+def test_a_wide_chart_is_centred_across_the_pages_it_needs(chart, name, root):
+    assert root in _tree_scene(chart, name).boxes
+
+
+def _with_shadows(data, kind, v, h, boxes=None):
+    tree = opx.parse(data)
+    groups = next(s for s, path in _sections(tree) if path[-1] == 0x4006)
+    k = 0
+    for item, _ in groups.walk():
+        if item.is_section:
+            continue
+        if item.id == 0x0051:
+            k += 1
+        if item.id == 0x0092 and (boxes is None or k in boxes):
+            struct.pack_into("<Hhh", item.payload, 2, kind, v, h)
+    return opx.fix_footer(opx.serialize(tree))
+
+
+@pytest.mark.parametrize("kind, v, h, gap, above, below", [
+    (0, 0, 0, 24, 0, 0),
+    (1, 4, 4, 28, 0, 4),  # drop: |h| on the side h points to, |v| on the side v points to
+    (1, 2, 6, 30, 0, 2),
+    (1, -4, -4, 28, 4, 0),
+    (3, 6, 2, 24, 0, 6),  # tapered: nothing at the sides
+    (4, 2, 6, 36, 0, 2),  # flared: |h| on both sides
+    (4, 2, -6, 36, 0, 2),
+    (5, 2, 6, 36, 2, 2),  # raised: |h| on both sides, |v| above and below
+    (7, 2, 6, 36, 2, 2),
+    (9, 4, 4, 28, 0, 4),  # outline: as drop
+])
+def test_shadows_reserve_room_beside_their_boxes(chart, kind, v, h, gap, above, below):
+    from orgharness import trees
+
+    base = trees.build([[], [], []], texts={1: ["Root"], 2: ["A"], 3: ["B"], 4: ["C"]})
+    scene = Scene.of(chart.open(_with_shadows(base, kind, v, h), metafile=True))
+    outlines = sorted(b for b in scene.boxes if b[2] - b[0] in (38, 78) and b[3] - b[1] == 51)
+    # The root moves down by its room above; its children by that, its room below and their own room above.
+    root = next(b for b in outlines if b[2] - b[0] == 78 and b[1] == 86 + above)
+    children = sorted(b for b in outlines if b[2] - b[0] == 38 and b[1] == 183 + above + below + above)
+    assert len(children) == 3
+    assert {b[0] - a[2] for a, b in zip(children, children[1:])} == {gap}
+    assert root[3] - root[1] == 51  # box shadows don't change a box's size

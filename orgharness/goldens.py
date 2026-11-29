@@ -1,0 +1,159 @@
+"""Record how the program lays out charts, as golden data for a renderer of our own.
+
+    python -m orgharness.goldens OUT.json [--trees N]
+
+For every sample chart (Samples/**/*.opx and *.ops) the program opens it and prints it, and the
+outline of every box it draws is recorded in page view units (orgharness.scene). With --trees, N
+random trees are first built record by record (orgharness.trees), opened and saved by the
+program, and written to Samples/Generated/Trees, so they become samples too.
+
+The output maps each sample's path (relative to Samples, with forward slashes) to:
+
+    {"boxes": [[left, top, right, bottom], ...],          # drawn box outlines
+     "lines": [[[x1, y1], [x2, y2]], ...],                 # straight segments
+     "polygons": [[[x, y], ...], ...],                     # other filled shapes: shadows, arrowheads
+     "texts": [[x, y, text, [face, height, weight, italic, underline, colour, align]], ...]}
+
+each list sorted, so a renderer's output can be compared as a set.
+
+Charts the program refuses are left out. Only the first printed page is drawn, so boxes laid out
+beyond it are missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import random
+import sys
+from typing import Dict, List, Sequence
+
+from . import trees
+from .app import OrgChart
+from .binary import REPO_DIR
+from .scene import Scene
+
+SAMPLES = os.path.join(REPO_DIR, "Samples")
+TREES = os.path.join(SAMPLES, "Generated", "Trees")
+
+WORDS = ["Ann", "Bob", "Chief Executive", "Director of Finance", "Engineer", "Sales", "Marketing Lead",
+         "Operations", "HR", "Product Manager", "Research", "Support", "QA", "Legal Counsel"]
+
+
+def random_tree(rng: random.Random, depth: int = 0, max_depth: int = 3) -> list:
+    if depth >= max_depth:
+        return []
+    count = rng.choice([0, 1, 2, 3, 4] if depth else [1, 2, 3, 4, 5])
+    return [random_tree(rng, depth + 1, max_depth) for _ in range(count)]
+
+
+def count_boxes(tree: list) -> int:
+    return 1 + sum(count_boxes(child) for child in tree)
+
+
+def random_trees(n: int, seed: int = 1):
+    """The n random trees, in order: (k, tree, texts). The same seed gives the same trees."""
+    rng = random.Random(seed)
+    for k in range(n):
+        tree = random_tree(rng, max_depth=rng.choice([2, 3]))
+        texts = {}
+        for number in range(1, count_boxes(tree) + 1):
+            lines = rng.choice([0, 1, 1, 2, 2, 3])
+            if lines:
+                texts[number] = [rng.choice(WORDS) for _ in range(lines)]
+        yield k, tree, texts
+
+
+def make_trees(chart: OrgChart, n: int, seed: int = 1) -> List[str]:
+    """Build n random trees, have the program save them, write them to Samples/Generated/Trees, and list them
+    in Samples/Generated/manifest.json."""
+    os.makedirs(TREES, exist_ok=True)
+    written = []
+    for k, tree, texts in random_trees(n, seed):
+        verdict = chart.open(trees.build(tree, texts=texts), save=True)
+        if not verdict.accepted:
+            continue
+        path = os.path.join(TREES, f"Tree{k:02}.opx")
+        with open(path, "wb") as f:
+            f.write(verdict.saved)
+        written.append(path)
+    write_manifest(n, seed)
+    return written
+
+
+def write_manifest(n: int, seed: int = 1) -> None:
+    """Replace the trees' entries in Samples/Generated/manifest.json with one for each tree file present."""
+    manifest_path = os.path.join(SAMPLES, "Generated", "manifest.json")
+    with open(manifest_path) as f:
+        manifest = [m for m in json.load(f) if not m["name"].startswith("Trees/")]
+    for k, tree, texts in random_trees(n, seed):
+        name = f"Trees/Tree{k:02}"
+        if not os.path.exists(os.path.join(SAMPLES, "Generated", name + ".opx")):
+            continue  # the program refused it
+        manifest.append({
+            "name": name,
+            "base": None,
+            "note": f"random tree {k} of orgharness.goldens --trees {n} (seed {seed}), built record by record "
+                    "by orgharness.trees and saved by the program",
+            "tree": tree,
+            "texts": {str(b): lines for b, lines in sorted(texts.items())},
+            "commands": [], "edits": [], "refused": [], "messages": [], "dialogs": [],
+            "file": name + ".opx",
+        })
+    with open(manifest_path, "w") as f:
+        json.dump(sorted(manifest, key=lambda m: m["name"]), f, indent=2)
+
+
+def _font(font: dict) -> list:
+    face = font.get("face", b"")
+    face = face.decode("cp1252", "replace") if isinstance(face, bytes) else str(face)
+    return [face.rstrip("\0"), font.get("height", 0), font.get("weight", 400), int(bool(font.get("italic"))),
+            int(bool(font.get("underline"))), font.get("colour", 0) & 0xFFFFFF, font.get("align", 0)]
+
+
+def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
+    """Everything the program prints, in page view units: the whole picture, not just the boxes, so a
+    renderer can be held to drawing the same primitives with the same pens, brushes and fonts."""
+    verdict = chart.open(data, metafile=True)
+    if not verdict.accepted:
+        return {}
+    scene = Scene.of(verdict)
+    return {
+        "boxes": sorted(list(b) for b in scene.boxes),
+        "lines": sorted([list(a), list(b)] for a, b in scene.lines),
+        "polygons": sorted([list(p) for p in poly] for poly in scene.polygons),
+        "texts": sorted([t.x, t.y, t.text, _font(t.font)] for t in scene.texts),
+    }
+
+
+def sample_paths() -> List[str]:
+    found = glob.glob(os.path.join(SAMPLES, "**", "*"), recursive=True)
+    return sorted(p for p in found if p.lower().endswith((".opx", ".ops")) and not p.rstrip(".opsx").endswith(tuple(f" {d}" for d in "0123456789")))
+
+
+def main(argv: Sequence[str] = None) -> int:
+    ap = argparse.ArgumentParser(prog="orgharness.goldens", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("--trees", type=int, default=0)
+    args = ap.parse_args(argv)
+    chart = OrgChart()
+    if args.trees:
+        print(f"{len(make_trees(chart, args.trees))} trees written to {os.path.relpath(TREES, REPO_DIR)}")
+    result = {}
+    for path in sample_paths():
+        with open(path, "rb") as f:
+            data = f.read()
+        entry = layout(chart, data)
+        if entry:
+            result[os.path.relpath(path, SAMPLES).replace(os.sep, "/")] = entry
+    with open(args.out, "w") as f:
+        json.dump(result, f, indent=0, sort_keys=True)
+    print(f"{len(result)} charts written to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

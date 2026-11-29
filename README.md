@@ -30,7 +30,7 @@ python3 -m venv .venv
 
 The program is not committed as its own file. The first run extracts `ORGCHART.EXE` and `TEMPLATE.MSO` from `../Samples/msoc2.exe` into `.cache/`.
 
-`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size, pasted pictures, the picture sizing dialog, title parts, box sizes, and the layout rules of Notes.md §3.6 (packing, centring, shared sizes, gaps, stems, column styles and style 5). Run it after a change to the emulation to check the findings still hold.
+`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size, pasted pictures, the picture sizing dialog, title parts, box sizes, and the layout rules of `Display.md` (the page, packing, centring, shared sizes, shadows, gaps, stems, column styles and style 5). Run it after a change to the emulation to check the findings still hold.
 
 ## Mutating files
 
@@ -173,7 +173,13 @@ scene = Scene.of(chart.open(data, metafile=True))
 scene.boxes                                                        # outlines: (left, top, right, bottom)
 ```
 
-`trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. `Scene` reads the shapes back in page view units. Notes.md §3.6 has the rules found this way.
+`trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. `Scene` reads the shapes back in page view units. `Display.md` has the rules found this way.
+
+`goldens` records everything the program prints for every sample (boxes, lines, polygons and text, in page view units) into the C# tests' `Data/layouts.json`; `--trees N` first adds N random trees to `Samples/Generated/Trees`:
+
+```bash
+.venv/bin/python -m orgharness.goldens ../Explorer/OrgPlusChartReader.Tests/Data/layouts.json
+```
 
 ## Searching for new code
 
