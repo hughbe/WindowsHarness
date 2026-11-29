@@ -1173,3 +1173,87 @@ def test_the_title_is_centred_across_the_pages_the_chart_needs(chart):
     one = Scene.of(chart.open(read(THREE), metafile=True)).text_at("Organization Chart Title")
     two = _tree_scene(chart, "Tree20.opx").text_at("Organization Chart Title")
     assert [t.x for t in one] == [462] and [t.x for t in two] == [462 + 612]
+
+
+# Display.md §9 and §10: how boxes and lines are drawn
+
+
+GENERATED = os.path.join(REPO, "Samples", "Generated")
+
+
+def _scene(chart, *parts):
+    return Scene.of(chart.open(read(os.path.join(REPO, "Samples", *parts)), metafile=True))
+
+
+@pytest.mark.parametrize("name, on", [("BorderLineDashed.opx", 6), ("BorderLineDotted.opx", 2)])
+def test_a_patterned_line_is_one_clipped_line_per_dash(chart, name, on):
+    scene = _scene(chart, "Generated", "Border", name)
+    top = [(line, clip) for line, clip in zip(scene.lines, scene.line_clips) if line[0][1] == line[1][1] == 86]
+    # Each dash runs from the edge's start, clipped to the dash; the first clip starts 100 before the line.
+    assert top[0] == (((534, 86), (534 + on, 86)), (434, -14, 534 + on, 186))
+    second = 534 + on + 2  # one unit off
+    assert top[1] == (((534, 86), (second + on, 86)), (second, -14, second + on, 186))
+    # The pattern stops one unit (the pen width, 2) short of the end, and a last unit closes the line.
+    assert top[-1] == (((688, 86), (690, 86)), (688, -14, 790, 186))
+    assert top[-2][1][2] == 688
+    # The bottom edge is cut from its left end too.
+    bottom = [line for line in scene.lines if line[0][1] == line[1][1] == 236]
+    assert bottom[0] == ((534, 236), (534 + on, 236))
+
+
+def test_connecting_lines_are_clipped_at_the_boxes_they_meet(chart):
+    scene = _scene(chart, "Generated", "Structure", "ThreeSubordinates.opx")
+    clips = {line: clip for line, clip in zip(scene.lines, scene.line_clips)}
+    assert clips[((612, 236), (612, 259))] == (512, 236, 712, 359)  # the stem, at the parent
+    assert clips[((406, 259), (406, 282))] == (306, 159, 506, 282)  # a drop, at the child
+    assert clips[((406, 259), (612, 259))] is None  # the joining line isn't clipped
+    single = _scene(chart, "Generated", "Structure", "Subordinate.opx")
+    assert dict(zip(single.lines, single.line_clips))[((612, 236), (612, 282))] == (512, 236, 712, 282)
+
+
+@pytest.mark.parametrize("name, outer, inner, inset", [
+    ("DoubleBorder1.opx", 2, 4, 5), ("DoubleBorder2.opx", 4, 2, 5), ("DoubleBorder3.opx", 2, 6, 6),
+    ("DoubleBorder4.opx", 6, 2, 6), ("DoubleBorder5.opx", 2, 8, 7), ("DoubleBorder6.opx", 8, 2, 7),
+])
+def test_a_double_borders_inner_line_is_inset_by_half_each_line_and_the_gap(chart, name, outer, inner, inset):
+    assert inset == outer // 2 + 2 + inner // 2
+    scene = _scene(chart, "Border", name)
+    (l, t, r, b), = scene.boxes
+    tops = {(line[0][0], line[0][1]): pen["width"] for line, pen in zip(scene.lines, scene.line_pens)
+            if line[0][1] == line[1][1] and line[0][0] < line[1][0]}
+    assert tops == {(l, t): outer, (l + inset, t + inset): inner}
+
+
+def test_a_default_fill_is_not_painted(chart):
+    assert _scene(chart, "Generated", "Colour", "BoxDefault.opx").boxes == []
+    assert len(_scene(chart, "Generated", "Colour", "Box00.opx").boxes) == 1
+
+
+@pytest.mark.parametrize("name, step", [
+    ("Shadow3.opx", lambda k: (-k, k, -k, k)),  # block (4, -4): moved k each way
+    ("Shadow4.opx", lambda k: (k, k, -k, k)),  # tapered down: k down, k in from each side
+    ("Shadow5.opx", lambda k: (-k, k, k, k)),  # flared down: k down, k out on each side
+])
+def test_stepped_shadows_are_outlines_one_unit_apart(chart, name, step):
+    scene = _scene(chart, "Generated", "Shadow", name)
+    (l, t, r, b), = scene.boxes
+    tops = {(line[0], line[1]) for line in scene.lines if line[0][1] == line[1][1] and line[0][0] < line[1][0]}
+    for k in range(1, 5):
+        dl, dt, dr, _ = step(k)
+        assert ((l + dl, t + dt), (r + dr, t + dt)) in tops
+
+
+def test_a_box_is_drawn_after_its_groups_shadow_fill_text_then_border(chart):
+    from orgharness import trees
+
+    verdict = chart.open(trees.build([[]], texts={1: ["R"], 2: ["A"]}), metafile=True)
+    order = []
+    for name, _, args, transform in verdict.drawing["metafile"]:
+        if name == "Text":
+            order.append(args[1].decode())
+        elif name in ("Polygon", "Line"):
+            kind = "fill" if name == "Polygon" else "line"
+            if not order or order[-1] != kind:
+                order.append(kind)
+    # The title; the group's line, then the child (fill, text, border); then the parent the same way.
+    assert order == ["Organization Chart Title", "line", "fill", "A", "line", "fill", "R", "line"]

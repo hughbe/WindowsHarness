@@ -10,8 +10,10 @@ what a layout model of our own has to reproduce:
     scene.lines      # straight segments: ((x1, y1), (x2, y2))
     scene.texts      # Text(x, y, text, font)
 
-The pen of each line (scene.line_pens) and the pen and brush of each box
-(scene.box_pens, scene.box_brushes) are kept in lists parallel to those.
+The pen and clip rectangle of each line (scene.line_pens, scene.line_clips)
+and the pen and brush of each box (scene.box_pens, scene.box_brushes) are kept
+in lists parallel to those. The program draws a dotted or dashed line as one
+clipped line per dash, so its clip says which part is visible.
 
 Boxes are the closed five-point polygons the box painter draws for a box's
 border, so a box with no border has none.
@@ -20,7 +22,7 @@ border, so a box with no border has none.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 Point = Tuple[int, int]
 Rect = Tuple[int, int, int, int]
@@ -42,6 +44,7 @@ class Scene:
     polygons: List[List[Point]] = field(default_factory=list)  # other filled shapes (arrowheads, shadows)
     rectangles: List[Rect] = field(default_factory=list)  # Rectangle and FillRect calls
     line_pens: List[dict] = field(default_factory=list)  # the pen of each of lines
+    line_clips: List[Optional[Rect]] = field(default_factory=list)  # each line's clip rectangle, or None
     box_pens: List[dict] = field(default_factory=list)  # the pen and brush of each of boxes
     box_brushes: List[dict] = field(default_factory=list)
     polygon_brushes: List[dict] = field(default_factory=list)  # the brush of each of polygons
@@ -55,13 +58,19 @@ class Scene:
             def at(x, y):
                 return x - ox, y - oy
 
+            clip = transform[5] if transform and len(transform) > 5 else None
+            if clip is not None:
+                clip = (*at(clip[0], clip[1]), *at(clip[2], clip[3]))
+
             if name == "Line":
                 scene.lines.append((at(*args[0]), at(*args[1])))
                 scene.line_pens.append(args[2] if len(args) > 2 else None)
+                scene.line_clips.append(clip)
             elif name == "Polyline":
                 pts = [at(*p) for p in args[0]]
                 scene.lines.extend(zip(pts, pts[1:]))
                 scene.line_pens.extend([args[1] if len(args) > 1 else None] * (len(pts) - 1))
+                scene.line_clips.extend([clip] * (len(pts) - 1))
             elif name == "Polygon":
                 pts = [at(*p) for p in args[0]]
                 pen = args[1] if len(args) > 1 else None

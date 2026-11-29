@@ -10,7 +10,7 @@ program, and written to Samples/Generated/Trees, so they become samples too.
 The output maps each sample's path (relative to Samples, with forward slashes) to:
 
     {"boxes": [[left, top, right, bottom, pen, brush], ...],  # drawn box outlines
-     "lines": [[[x1, y1], [x2, y2], pen], ...],             # straight segments
+     "lines": [[[x1, y1], [x2, y2], pen(, clip)], ...],     # straight segments; clip [l, t, r, b] when clipped
      "polygons": [[[x, y], ...], ...],                      # other filled shapes: shadows, arrowheads
      "polygon_brushes": [brush, ...],                       # in the order of "polygons"
      "texts": [[x, y, text, [face, height, weight, italic, underline, colour, align]], ...]}
@@ -135,7 +135,8 @@ def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
     polygons = sorted(zip(([list(p) for p in poly] for poly in scene.polygons), map(_brush, scene.polygon_brushes)), key=key)
     return {
         "boxes": sorted(([*b, _pen(p), _brush(r)] for b, p, r in zip(scene.boxes, scene.box_pens, scene.box_brushes)), key=key),
-        "lines": sorted(([list(a), list(b), _pen(p)] for (a, b), p in zip(scene.lines, scene.line_pens)), key=key),
+        "lines": sorted(([list(a), list(b), _pen(p)] + ([list(c)] if c else [])
+                         for (a, b), p, c in zip(scene.lines, scene.line_pens, scene.line_clips)), key=key),
         "polygons": [p for p, _ in polygons],
         "polygon_brushes": [b for _, b in polygons],
         "texts": sorted(([t.x, t.y, t.text, _font(t.font)] for t in scene.texts), key=key),
