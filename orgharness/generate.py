@@ -377,6 +377,8 @@ def _edited_recipes() -> List[Recipe]:
     for name, instructions, note in (("TwoFieldsOnALine", "0401000101060102060103060000", "Name and Title on one line"),
                                      ("ThreeFieldsOnALine", "0401000101010206010306000000", "Name, Title and Comment1 on one line")):
         out.append(Recipe(f"Text/{name}", one, [], edits=[f"set=0x0023#0:10:hex={instructions}"], note=note))
+    out.append(Recipe("Text/NarrowText", None, [], edits=[], tree=[], texts={1: ["x"]},
+                      note="a box holding only an x: its text is measured 18 wide"))
     out.append(Recipe("Shape/OctagonNarrowText", None, [], edits=["set=0x0053#*:4:u16=2"], tree=[], texts={1: ["x"]},
                       note="an octagonal box with only an x: its text is measured at least 18 wide"))
     out.append(Recipe("Text/FieldsSpread", None, [], edits=["set=0x0023#0:10:hex=0401000101060102060103060000"],

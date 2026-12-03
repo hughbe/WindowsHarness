@@ -10,7 +10,7 @@ import struct
 
 import pytest
 
-from orgharness import generate, mutate, opx
+from orgharness import generate, mutate, opx, trees
 from orgharness.app import OrgChart
 from orgharness.scene import Scene
 from orgharness.ui import UI
@@ -2738,3 +2738,34 @@ def test_a_box_measures_its_text_at_least_18_wide(chart):
     scene = _scene(chart, "Generated", "Shape", "OctagonNarrowText.opx")
     xs = [x for poly in scene.polygons for x, _ in poly]
     assert max(xs) - min(xs) == 44
+
+
+@pytest.mark.parametrize("text", ["x", "i"])
+@pytest.mark.parametrize("shares, width", [((1, 1), 36), ((1, 0), 36), ((0, 1), 36), ((0, 0), 182)])
+def test_a_sharing_box_measures_its_text_at_least_18_wide(chart, text, shares, width):
+    """Notes.md §4.5 (0x0054): with either sizing flag (0x0051 offsets 10 and 12) set, a box's text counts as at least
+    18 wide (0x4428CF), so a box holding a short word has an outline of 18 + 16 + 2; with both clear the stored width
+    (180) holds."""
+    data = mutate.edit(trees.build([], texts={1: [text]}), [f"set=0x0051#0:10:u16={shares[0]}", f"set=0x0051#0:12:u16={shares[1]}"])
+    box = Scene.of(chart.open(data, metafile=True)).boxes[0]
+    assert box[2] - box[0] == width
+
+
+@pytest.mark.parametrize("fmt, shown", [(2, "Ludwig van Beethoven"), (4, "L. van Beethoven"), (7, "van Beethoven"),
+                                        (15, "van Beethoven, Ludwig")])
+def test_a_name_fields_companion_holds_the_formatted_name(fmt, shown):
+    """Notes.md §4.3: the measure lays the name formatter's output out into the Name field's companion slot (4 here,
+    the first spare one), and the field's own slot (0) keeps the name as typed. The slot's laid-out text is a structure
+    whose offset 24 is the text's length."""
+    chart = OrgChart()
+    lengths = {}
+
+    def store(e):
+        esp = e.reg("esp")
+        ret, _, slot, text = struct.unpack("<IIII", e.read(esp, 16))
+        if ret in (0x441A60, 0x441B23):  # the measure's stores of a field's own text, and of the formatter's output
+            lengths[slot] = struct.unpack("<I", e.read(text + 24, 4))[0]
+
+    chart.emu.watch(0x4D9D6A, store)
+    assert chart.open(_named("Ludwig van Beethoven", fmt)).accepted
+    assert (lengths[0], lengths[4]) == (len("Ludwig van Beethoven"), len(shown))
