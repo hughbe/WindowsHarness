@@ -2573,3 +2573,52 @@ def test_a_shaped_box_wraps_within_its_natural_insets_and_starts_a_wide_line_at_
     first = next(x for x in scene.texts if x.text == "a b c d e")
     assert first.x == l + 1 + 8 + 8
     assert any(x.text == "f" for x in scene.texts)
+
+
+@pytest.mark.parametrize("path, top, drawn", [
+    ("Generated/Draw/Rectangle.opx", -1, (7, 1577)),     # partly above: stretched the page's height (the border inside)
+    ("Generated/Draw/Rectangle.opx", -151, (1429, 1577)),  # wholly above: at the bottom
+    ("Layout/Text.opx", -40, (35, 35)),                  # a text box partly above: moved down
+    ("Layout/Text.opx", -43, None),                      # sized wholly above: not drawn
+])
+def test_a_shape_stored_above_the_page(chart, path, top, drawn):
+    """Display.md §10: stored edges below 0."""
+    tree = opx.parse(read(os.path.join(REPO, "Samples", path)))
+    shape = next(s for s, p in _sections(tree) if p[-1] == 0x400E)
+    t, left, right, bottom = struct.unpack_from("<4i", shape.children[0].payload, 4)
+    shape.children[0].payload[4:20] = struct.pack("<4i", top, 300, 300 + right - left, top + bottom - t)
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    if path.endswith("Text.opx"):
+        ys = [x.y for x in scene.texts if x.text == "Text"]
+        assert (ys[0], ys[0]) == drawn if drawn else ys == []
+    else:
+        ys = [p[1] for line in scene.lines if line[0][0] == line[1][0] == 301 for p in line]  # the rectangle's left edge
+        assert (min(ys), max(ys)) == drawn
+
+
+def test_a_pairs_groups_last_box_keeps_its_own_push(chart):
+    """Display.md §8.3 (dbl_a): pairs of four with pairs of four below the first, pairs of two below the third and a row
+    of two below the fourth: the fourth box stands one unit right of the second, and its branch stops at the side."""
+    from orgharness import trees
+
+    p4, p2, r2 = [[], [], [], []], [[], []], [[], []]
+    data = trees.build([[p4, [], p2, r2]], styles={1: 0, 2: 3, 3: 3, 5: 3, 6: 0}, texts={k: [f"B{k}"] for k in range(1, 20)})
+    scene = Scene.of(chart.open(data, metafile=True))
+    right = sorted((b for b in scene.boxes if b[0] > 650 and b[1] in (280, 511)), key=lambda b: b[1])
+    second, fourth = right
+    assert fourth[0] - second[0] == 1
+    y = (fourth[1] + fourth[3]) // 2
+    assert any(max(l[0][0], l[1][0]) == second[0] and l[0][1] == l[1][1] == y for l in scene.lines)
+
+
+def test_a_boxs_insets_come_from_the_master_template(chart):
+    """Display.md §4: with every template's margins set to 4 before the program opens the chart, it keeps the box's
+    own template (3) at 8 when it saves, but lays the box out with the master's (id 0) insets of 4."""
+    from orgharness import trees
+
+    data = trees.build([[]], texts={1: ["Name", "Title"], 2: ["Name", "Title"]})
+    data = mutate.edit(data, [f"set=0x0023#*:{o}:u16=4" for o in (2, 4, 6, 8)])
+    scene = Scene.of(chart.open(data, metafile=True))
+    top = min(scene.boxes, key=lambda b: b[1])
+    name = next(t for t in scene.texts if t.text == "Name" and t.y < top[3])
+    assert name.y - 25 - top[1] == 1 + 4  # one unit of border, then the top inset of 4, then the ascent
