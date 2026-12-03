@@ -222,6 +222,8 @@ def _structure_recipes() -> List[Recipe]:
                note="two co-workers, the group selected (Select > Group) and made co-managers (Styles > 40)"),
         Recipe("Draw/LineStraight", one, [_drag(3009, (100, 300), (400, 300))], note="the straight line tool"),
         Recipe("Draw/LineDiagonal", one, [_drag(3010, (100, 300), (400, 450))], note="the diagonal line tool"),
+        Recipe("Draw/LineShallow", one, [_drag(3010, (100, 300), (400, 302))],
+               note="the diagonal line tool dragged 2 down: the line is made 10 tall"),
         Recipe("Draw/Rectangle", one, [_drag(3012, (100, 300), (400, 450))], note="the rectangle tool"),
         Recipe("Connector/BottomToBottom", lots, [_connect("bottom", "bottom")], note="a connector, bottom edge to bottom edge"),
         Recipe("Connector/TopToTop", lots, [_connect("top", "top")], note="a connector, top edge to top edge"),
@@ -348,6 +350,9 @@ def _edited_recipes() -> List[Recipe]:
         anchor = struct.pack("<HHHiiii", 22, 0, 1, dx, dy, 140, 134)[:22].hex()
         out.append(Recipe(f"Draw/{name}", base, [], edits=[f"insert=0x0083:0x0097:{anchor}"],
                           note=f"the shape anchored to the box, its centre {dx}, {dy} from the box's"))
+    # A diagonal line under 10 tall: the loader (0x44803B) and the mouse (0x448F0C) both make it 10
+    out.append(Recipe("Draw/LineThin", "Samples/Generated/Draw/LineDiagonal.opx", [], edits=["set=0x0083#0:16:u32=303"],
+                      note="a diagonal line stored 3 tall, saved 10 tall"))
     # Wrapping fields (text-style property 6, which no menu sets in this edition), on trees built record by record
     quick = "The quick brown fox jumps over"
     for name, tree, texts, fields, note in (
@@ -356,16 +361,24 @@ def _edited_recipes() -> List[Recipe]:
              "a box wraps to the width it shares with a wider sibling"),
             ("WrapEmpty", [[]], {1: ["", "Title"], 2: ["Name"]}, {(1, 0)}, "an empty wrapping field still takes a line"),
             ("WrapRounded", [[], []], {2: [quick, "Title"], 3: ["Sibling of 180ish"]}, {(2, 0)},
-             "a rounded box wraps, grows again from its wrapped height, and wraps within its natural insets")):
+             "a rounded box wraps, grows again from its wrapped height, and wraps within its natural insets"),
+            ("WrapOctagonRoot", [[], []], {1: [quick, "Boss"], 2: ["Kid"], 3: ["Other kid"]}, {(1, 0)},
+             "an octagonal root that sets its level's width wraps at its own text width, and is widened by its growth"),
+            ("WrapRoundedRoot", [[], []], {1: ["a b c d e f", "Boss"], 2: ["Kid"], 3: ["Other kid"]}, {(1, 0)},
+             "a rounded root under wider children wraps at the width it shares with them")):
         edits = _wrap_edits(tree, texts, fields)
-        if name == "WrapRounded":
+        if name in ("WrapRounded", "WrapRoundedRoot"):
             edits.append("set=0x0053#*:4:u16=1")
+        elif name == "WrapOctagonRoot":
+            edits.append("set=0x0053#*:4:u16=2")
         out.append(Recipe(f"Text/{name}", None, [], edits=edits, tree=tree, texts=texts, note=note))
     # Several fields on one template line (no menu edits templates in this edition): the master template's
     # instructions rewritten in place, padded to the same length
     for name, instructions, note in (("TwoFieldsOnALine", "0401000101060102060103060000", "Name and Title on one line"),
                                      ("ThreeFieldsOnALine", "0401000101010206010306000000", "Name, Title and Comment1 on one line")):
         out.append(Recipe(f"Text/{name}", one, [], edits=[f"set=0x0023#0:10:hex={instructions}"], note=note))
+    out.append(Recipe("Shape/OctagonNarrowText", None, [], edits=["set=0x0053#*:4:u16=2"], tree=[], texts={1: ["x"]},
+                      note="an octagonal box with only an x: its text is measured at least 18 wide"))
     out.append(Recipe("Text/FieldsSpread", None, [], edits=["set=0x0023#0:10:hex=0401000101060102060103060000"],
                       tree=[], texts={1: ["A", "Bee", "A much wider comment line", "x"]},
                       note="two short fields on a line of a box made wide by another line: their shares fill it"))

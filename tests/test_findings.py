@@ -2674,3 +2674,67 @@ def test_several_fields_on_a_line_take_equal_shares(chart, name, texts):
     """Display.md §10: a template line of several fields splits the text width into equal shares, 1 apart."""
     scene = _scene(chart, "Generated", "Text", f"{name}.opx")
     assert {t.text: t.x for t in scene.texts if t.text in texts} == texts
+
+
+def _stored_shape(data):
+    shape = next(item for item, _ in opx.parse(data).root.walk() if item.id == 0x0083)
+    return struct.unpack("<4i", bytes(shape.payload[4:20]))
+
+
+@pytest.mark.parametrize("edges, saved", [
+    ((300, 190, 490, 303), (300, 190, 490, 310)),   # 3 tall: made 10 tall, from its top
+    ((300, 190, 194, 450), (300, 190, 200, 450)),   # 4 wide: made 10 wide, from its left
+    ((300, 190, 200, 310), (300, 190, 200, 310)),   # 10 each way is kept
+])
+def test_a_thin_diagonal_line_is_made_10_each_way(chart, edges, saved):
+    """Notes.md §4 (0x0083): the loader (0x44803B) widens a diagonal line under 10 either way to 10, from its top left."""
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "LineDiagonal.opx"))
+    verdict = chart.open(mutate.edit(data, [f"set=0x0083#0:{4 + 4 * i}:i32={v}" for i, v in enumerate(edges)]), save=True)
+    assert _stored_shape(verdict.saved) == saved
+
+
+@pytest.mark.parametrize("name, edges", [
+    ("LineDiagonal", (300, 190, 199, 309)),   # under 10 both ways
+    ("LineStraight", (299, 190, 199, 301)),   # a horizontal line under 10 wide
+    ("Rectangle", (300, 190, 490, 309)),      # a rectangle under 10 tall
+    ("Rectangle", (300, 190, 199, 450)),      # or wide
+])
+def test_a_shape_under_10_is_refused(chart, name, edges):
+    """Notes.md §4 (0x0083): the loader (0x44803B) can't keep these, and the file doesn't open."""
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", f"{name}.opx"))
+    assert not chart.open(mutate.edit(data, [f"set=0x0083#0:{4 + 4 * i}:i32={v}" for i, v in enumerate(edges)])).accepted
+
+
+def test_a_horizontal_line_10_wide_is_kept(chart):
+    data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "LineStraight.opx"))
+    edges = (299, 190, 200, 301)
+    assert _stored_shape(chart.open(mutate.edit(data, [f"set=0x0083#0:{4 + 4 * i}:i32={v}" for i, v in enumerate(edges)]),
+                                    save=True).saved) == edges
+
+
+@pytest.mark.parametrize("name, widths, lines", [
+    ("WrapOctagonRoot", [85], ["The", "quick", "brown", "fox", "jumps", "over", "Boss"]),
+    ("WrapRoundedRoot", [63, 111], ["a b c d e", "f", "Boss"]),
+])
+def test_a_shaped_wrapping_box_wraps_at_the_width_its_level_had(name, widths, lines):
+    """Display.md §4: the measure (0x440DAD) wraps a shaped box in its second pass at the width the level table
+    (0x44050A) gives its level less its insets; measured again, a box that set its level's width itself gets its own
+    width before widening back. The text is drawn as last wrapped. The octagonal root sets its level's width, so it
+    wraps at its own text width both times (85: sent once); the rounded root wraps at its own (63), then at the width
+    its children set (139 less 28)."""
+    chart = OrgChart()
+    sent = []
+    # The wrap width is the low word of the lParam of message 0x472, pushed just before it.
+    chart.emu.watch(0x441C27, lambda e: sent.append(struct.unpack("<I", e.read(e.reg("esp") + 4, 4))[0] & 0xFFFF))
+    scene = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Generated", "Text", f"{name}.opx")), metafile=True))
+    assert sent == widths
+    root = min(scene.texts, key=lambda t: t.y).y  # the title
+    assert [t.text for t in sorted(scene.texts, key=lambda t: t.y) if t.y > root and t.text not in ("Kid", "Other kid")] == lines
+
+
+def test_a_box_measures_its_text_at_least_18_wide(chart):
+    """Display.md §4: the measure gives a box's text at least 18 (0x4428CF) before its shape's corners are worked out:
+    an octagonal box holding only an x is 34 wide before growing, so grows by 4 a side (not the 3 its own 14 gives)."""
+    scene = _scene(chart, "Generated", "Shape", "OctagonNarrowText.opx")
+    xs = [x for poly in scene.polygons for x, _ in poly]
+    assert max(xs) - min(xs) == 44
