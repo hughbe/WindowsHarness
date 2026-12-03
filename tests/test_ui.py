@@ -39,7 +39,7 @@ def test_greyed_commands_are_refused(chart):
 
 
 def test_styles_menu_writes_this_editions_codes(chart):
-    # Notes.md §5.6: Microsoft's edition offers file codes 0, 2, 3, 4, 5, 6 (and 25, 34)
+    # docs/format/layout-styles.md: Microsoft's edition offers file codes 0, 2, 3, 4, 5, 6 (and 25, 34)
     found = {}
     for ident in (300, 303, 306, 313, 305, 314):
         chart.open(read(LOTS))
@@ -95,7 +95,7 @@ def test_font_dialog_adds_the_face(chart):
 
 
 def test_assistant_tool_adds_a_silent_position(chart):
-    # Notes.md §3.1: an assistant group ends with a silent position (box type 4)
+    # docs/format/structure.md: an assistant group ends with a silent position (box type 4)
     tree = _make(chart, "Structure/Assistant")
     assert [int.from_bytes(b.payload[2:4], "little") for b in tree.find(0x0051)] == [0, 2, 4]
 
@@ -107,7 +107,7 @@ def test_co_managers_have_no_silent_position_on_disk(chart):
 
 
 def test_connectors_take_their_anchors_from_where_the_drag_starts_and_ends(chart):
-    # Notes.md §4.7: anchor sides 1 left, 2 top, 3 right, 4 bottom, at offsets 6 and 12
+    # docs/format/records/0x0055-connector.md: anchor sides 1 left, 2 top, 3 right, 4 bottom, at offsets 6 and 12
     for name, anchors in (("Connector/BottomToBottom", (4, 4)), ("Connector/TopToBottom", (2, 4)),
                           ("Connector/RightToLeft", (3, 1)), ("Connector/LeftToTop", (1, 2)),
                           ("Connector/LeftToLeft", (1, 1)), ("Connector/RightToRight", (3, 3))):
@@ -128,7 +128,7 @@ def test_chart_window_keeps_its_own_dc(chart):
 
 
 def test_same_side_connectors_only_run_outward(chart):
-    # Notes.md §4.7: left to left only towards a box further left, right to right further right
+    # docs/format/records/0x0055-connector.md: left to left only towards a box further left, right to right further right
     for name in ("Connector/LeftToLeftRefused", "Connector/RightToRightRefused"):
         recipe = next(r for r in generate.RECIPES if r.name == name)
         result = generate.make(chart, recipe)

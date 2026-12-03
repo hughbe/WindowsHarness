@@ -96,7 +96,7 @@ class OrgChart:
         """Open data as C:\\CHART.OPX (or `name`) and return the program's verdict.
 
         The program picks how to read a file by its extension (OPX, OPS, OPW, ORG, TXT, TAB), so `name` with
-        another extension makes it import the data instead (Notes.md §7). An import can ask questions:
+        another extension makes it import the data instead (docs/format/versions.md). An import can ask questions:
         `dialogs` scripts the dialogs it runs (as UI.answer does) and `answers` replies to its message boxes,
         mapping a piece of the message's text to IDYES (6), IDNO (7) or another reply.
 

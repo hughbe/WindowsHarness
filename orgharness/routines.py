@@ -1,6 +1,6 @@
 """Calls into individual routines of ORGCHART.EXE.
 
-Addresses are virtual addresses in the 1995 build (Notes.md §8).
+Addresses are virtual addresses in the 1995 build (docs/reverse-engineering/program.md).
 """
 
 from __future__ import annotations

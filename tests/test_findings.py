@@ -1,4 +1,4 @@
-"""The experiments behind Notes.md's findings, kept so they can be run again.
+"""The experiments behind the findings in docs/, kept so they can be run again.
 
 Each test changes a sample the way the experiment did and checks what the
 program does with it: what it draws (the printed, metafile output), what it
@@ -55,7 +55,7 @@ def _texts(verdict):
     return [call[2][1].decode("cp1252") for call in verdict.drawing["metafile"] if call[0] == "Text"]
 
 
-# §5.9 Name formats
+# Name formats (docs/format/name-formats.md)
 
 
 def _named(name, fmt):
@@ -378,7 +378,7 @@ def test_picture_sizing_dialog(chart, height, width, distort, picture):
     assert size == (w + 20, h + 20) * 2 + (0, 0) + (w + 20, h + 20)
 
 
-# Display.md: layout, on charts built record by record (orgharness.trees)
+# docs/rendering: layout, on charts built record by record (orgharness.trees)
 
 
 def _layout(chart, tree, texts=None, width=40, style=0):
@@ -573,7 +573,7 @@ def test_arrowheads_on_connecting_lines(chart, item, end, tip):
     assert [h[0] for h in heads] == [tip]
 
 
-# §3.7 Copies on the clipboard, and 0x0091
+# Copies on the clipboard, and 0x0091 (docs/format/clipboard.md)
 
 
 ORGPLUS = 0xC004  # the registered format "ORGPLUS.4" (the harness numbers atoms in registration order)
@@ -627,7 +627,7 @@ def test_embedding_save_writes_the_host_size(chart):
     assert [bytes(r.payload) for r in opx.parse(block[4:]).find(0x0091)] == [struct.pack("<3H", 6, 1234, 567)]
 
 
-# Display.md: line heights, wrapping, the title, co-managers
+# docs/rendering: line heights, wrapping, the title, co-managers
 
 
 def _with_text_property(data, prop, value, everywhere=False):
@@ -687,7 +687,7 @@ def test_picture_shape_ignores_its_picture_size(chart, op):
     assert struct.unpack("<2I", bytes(opx.parse(verdict.saved).find(0x0080)[0].payload[2:10])) == (84, 52)
 
 
-# §5.6 The Org Plus styles, drawn by this edition
+# The Org Plus styles, drawn by this edition (docs/format/layout-styles.md)
 
 
 def _box_centres(scene):
@@ -959,7 +959,7 @@ def test_org_header(chart, version, accepted):
     assert any(expected in m for m in chart.emu.messages)
 
 
-# Display.md §3, §4.1, §5.2 and §6: the page, sizing tree by tree, shadow room and centring
+# docs/rendering/page.md, docs/rendering/box-size.md, docs/rendering/reach.md and docs/rendering/rows.md: the page, sizing tree by tree, shadow room and centring
 
 
 THREE = os.path.join(REPO, "Samples", "Generated", "Structure", "ThreeSubordinates.opx")
@@ -1115,7 +1115,7 @@ def test_shadows_reserve_room_beside_their_boxes(chart, kind, v, h, gap, above, 
     assert root[3] - root[1] == 51  # box shadows don't change a box's size
 
 
-# Display.md §9 and §10: connecting lines, their numbering and pens, and the title on wide charts
+# docs/rendering/connecting-lines.md and docs/rendering/drawing.md: connecting lines, their numbering and pens, and the title on wide charts
 
 
 def _group_lines(tree, entries):
@@ -1175,7 +1175,7 @@ def test_the_title_is_centred_across_the_pages_the_chart_needs(chart):
     assert [t.x for t in one] == [462] and [t.x for t in two] == [462 + 612]
 
 
-# Display.md §9 and §10: how boxes and lines are drawn
+# docs/rendering/connecting-lines.md and docs/rendering/drawing.md: how boxes and lines are drawn
 
 
 GENERATED = os.path.join(REPO, "Samples", "Generated")
@@ -1269,7 +1269,7 @@ def test_a_clip_stays_where_it_was_set_when_the_origin_moves(chart):
     assert clips[b"Product Manager"] == (-10, -10, 249, 76)
 
 
-# Display.md §8: the column arrangements (styles 2–5), on labelled trees: each box's text is its number
+# docs/rendering/columns.md: the column arrangements (styles 2–5), on labelled trees: each box's text is its number
 
 
 def _labelled(chart, tree, styles, texts=None):
@@ -1384,7 +1384,7 @@ def test_a_columns_overhang_is_kept_clear_left_of_its_line(chart):
     assert (boxes[3][0] + right) // 2 != 612
 
 
-# Display.md §3, §4 and §6: space before a box, centring down the page and across pages, text shadows
+# docs/rendering/page.md, docs/rendering/text.md and docs/rendering/rows.md: space before a box, centring down the page and across pages, text shadows
 
 
 def _outlines(chart, data):
@@ -1464,7 +1464,7 @@ def test_a_larger_metafile_area_takes_in_the_whole_chart_without_moving_it(chart
     assert set(first) <= set(whole)
 
 
-# Style 6: stacks (Display.md §8.6)
+# Style 6: stacks (docs/rendering/lists-and-stacks.md)
 
 
 def _stack_scene(chart, tree, styles, ops=(), texts=None):
@@ -1536,7 +1536,7 @@ def test_a_stacks_subtrees_are_centred_within_the_widest(chart):
 
 
 def test_a_childless_box_right_of_a_line_only_clears_its_own_height(chart):
-    """Display.md §8.1: right of a pairs line, a box with groups below clears the whole subtree beside it; a childless
+    """docs/rendering/columns.md: right of a pairs line, a box with groups below clears the whole subtree beside it; a childless
     one stands the near gap from the line, above the row under its neighbour."""
     row3 = [[], [], []]
     boxes, _ = _stack_scene(chart, [row3, []], {1: 3, 2: 0})  # B2 left with a row below, B3 right and childless
@@ -1557,7 +1557,7 @@ def _column_gap(chart, tree, styles):
 
 
 def test_a_columns_boxes_are_nearer_when_all_but_the_last_have_columns_below(chart):
-    """Display.md §8.2: 22 from the line instead of 23 when every box but the last has a column or text list below."""
+    """docs/rendering/columns.md: 22 from the line instead of 23 when every box but the last has a column or text list below."""
     c1 = [[]]
     assert _column_gap(chart, [[[], []]], {2: 2}) == [23]
     assert _column_gap(chart, [[c1, []]], {2: 2, 3: 2}) == [22]  # the first of two has a column
@@ -1569,7 +1569,7 @@ def test_a_columns_boxes_are_nearer_when_all_but_the_last_have_columns_below(cha
 
 @pytest.mark.parametrize("pen", [1, 2, 4, 8])
 def test_a_column_line_keeps_from_its_neighbour_by_its_pen(chart, pen):
-    """Display.md §8.1, §8.2: beside a neighbour's row, a column's line stands 23 + floor(w/2) from the row's last
+    """docs/rendering/columns.md: beside a neighbour's row, a column's line stands 23 + floor(w/2) from the row's last
     outline, or 23 + 2 floor(w/2) for one box with nothing below; that box stands 23 - floor(w/2) from the line."""
     row3 = [[], [], []]
 
@@ -1586,7 +1586,7 @@ def test_a_column_line_keeps_from_its_neighbour_by_its_pen(chart, pen):
 
 
 def test_a_chart_from_another_edition_gets_insets_of_8(chart):
-    """Notes.md §6.1: when 0x0002 offset 2 isn't 4, every template's insets become 8; this edition's charts keep theirs."""
+    """docs/format/versions.md: when 0x0002 offset 2 isn't 4, every template's insets become 8; this edition's charts keep theirs."""
     one = read(os.path.join(REPO, "Samples", "Layout", "OneBox.opx"))
     insets = [f"set=0x0023#*:{2 + 2 * i}:u16=4" for i in range(4)]
 
@@ -1600,7 +1600,7 @@ def test_a_chart_from_another_edition_gets_insets_of_8(chart):
 
 
 def test_a_text_list_box_is_two_narrower_than_an_ordinary_one(chart):
-    """Display.md §8.5: a text-list box is its text + 14, so a row of one box under it reaches two left of it and
+    """docs/rendering/lists-and-stacks.md: a text-list box is its text + 14, so a row of one box under it reaches two left of it and
     pushes the column: its boxes stand 25 from the line when a box above the last has such a row, 23 otherwise."""
     from orgharness import trees
 
@@ -1618,7 +1618,7 @@ def test_a_text_list_box_is_two_narrower_than_an_ordinary_one(chart):
 
 
 def test_a_line_shadow_is_copies_of_each_segment(chart):
-    """Display.md §9: a block shadow steps copies k/n of the offsets; a raised frame steps them both ways in its two
+    """docs/rendering/connecting-lines.md: a block shadow steps copies k/n of the offsets; a raised frame steps them both ways in its two
     colours and keeps the ends that meet boxes."""
     from orgharness.app import WHOLE_CHART
 
@@ -1640,7 +1640,7 @@ def test_a_line_shadow_is_copies_of_each_segment(chart):
 
 
 def test_a_connector_shadow_keeps_a_frames_box_ends(chart):
-    """Display.md §9: a connector's shadow copies its whole path; a frame's copies keep the ends on the boxes."""
+    """docs/rendering/connectors.md: a connector's shadow copies its whole path; a frame's copies keep the ends on the boxes."""
     from orgharness import trees
     from orgharness.app import WHOLE_CHART
 
@@ -1685,7 +1685,7 @@ def _wrapping(data, which):
 @pytest.mark.parametrize("text, width", [("wraps", 75 + 1), ("wraps x", 75 + 8), ("x wraps", 75 + 1),
                                          ("Root with a long name that wraps", 71 + 8)])
 def test_a_wrapping_field_counts_its_widest_word_and_the_space_after(chart, text, width):
-    """Display.md §4: a wrapping box alone is as wide as its widest word with the space after it, or one more for
+    """docs/rendering/text.md: a wrapping box alone is as wide as its widest word with the space after it, or one more for
     the last word, plus its insets."""
     from orgharness import trees
 
@@ -1695,7 +1695,7 @@ def test_a_wrapping_field_counts_its_widest_word_and_the_space_after(chart, text
 
 
 def test_an_empty_wrapping_field_takes_a_line(chart):
-    """Display.md §4: even when the box's own template leaves the empty field out."""
+    """docs/rendering/text.md: even when the box's own template leaves the empty field out."""
     from orgharness import trees
 
     data = trees.build([[], []], texts={2: ["Name", "Title"], 3: ["Other"]})
@@ -1706,7 +1706,7 @@ def test_an_empty_wrapping_field_takes_a_line(chart):
 
 
 def test_a_style_run_is_drawn_after_the_text_before_it(chart):
-    """Display.md §4: Co6's "Other Co-Worker" switches to font 1 at character 8."""
+    """docs/rendering/text.md: Co6's "Other Co-Worker" switches to font 1 at character 8."""
     scene = Scene.of(chart.open(read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx")), metafile=True))
     first = next(t for t in scene.texts if t.text == "Other Co")
     second = next(t for t in scene.texts if t.text == "-Worker")
@@ -1714,7 +1714,7 @@ def test_a_style_run_is_drawn_after_the_text_before_it(chart):
 
 
 def test_a_deep_top_level_tree_shares_widths_with_every_tree(chart):
-    """Display.md §4.1: in Co6, whose first top box has a subordinate, widening any top box widens all three (the
+    """docs/rendering/box-size.md: in Co6, whose first top box has a subordinate, widening any top box widens all three (the
     second sizing pass); without the subordinate they are carried in turn."""
     base = read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx"))
 
@@ -1735,7 +1735,7 @@ def test_a_deep_top_level_tree_shares_widths_with_every_tree(chart):
 
 @pytest.mark.parametrize("deep, heights", [(True, [162, 162, 162]), (False, [54, 54, 162])])
 def test_a_chart_with_levels_measures_every_box_again_with_the_final_sizes(chart, deep, heights):
-    """Display.md §4.1, read from 0x43F494: in Co6, the last top box given four lines makes all three top boxes that
+    """docs/rendering/box-size.md, read from 0x43F494: in Co6, the last top box given four lines makes all three top boxes that
     tall when the chart has a level below the top (the second sizing pass), and only itself when it hasn't."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx")))
     groups = next(sec for sec, _ in tree.root.walk() if sec.is_section and sec.id == 0x4006)
@@ -1754,7 +1754,7 @@ def test_a_chart_with_levels_measures_every_box_again_with_the_final_sizes(chart
 
 
 def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
-    """Display.md §8.6: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
+    """docs/rendering/lists-and-stacks.md: the frame is ceil(o/2) outside, not o, when every stacked box has a column below."""
     def margin(tree, styles):
         boxes, scene = _stack_scene(chart, tree, styles)
         left, _, _, _ = _frame(scene)
@@ -1765,7 +1765,7 @@ def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
 
 
 def test_a_pairs_side_is_a_block_where_the_line_runs(chart):
-    """Display.md §8.1: beside a neighbour, a pairs side counts as a block as far out as its subtrees reach at the
+    """docs/rendering/columns.md: beside a neighbour, a pairs side counts as a block as far out as its subtrees reach at the
     heights its line runs: a wide row under the first of four boxes (crossed by the line) pushes the group off its
     neighbour's row at the first box's height; under the first of two (below the line's end) it doesn't."""
     row3, row5 = [[], [], []], [[], [], [], [], []]
@@ -1780,7 +1780,7 @@ def test_a_pairs_side_is_a_block_where_the_line_runs(chart):
 
 
 def test_a_stacks_width_lines_its_boxes_up_on_the_left(chart):
-    """Display.md §8.6: the frame is as wide as the furthest reach left of a box's rectangle plus the furthest right,
+    """docs/rendering/lists-and-stacks.md: the frame is as wide as the furthest reach left of a box's rectangle plus the furthest right,
     each from any subtree, and each subtree is centred in it: wider than any subtree when one reaches furthest left
     and another furthest right."""
     # B2's pairs and fours reach far left of it; B3's column reaches right of it
@@ -1840,7 +1840,7 @@ def test_only_the_last_pair_box_moves_the_right_side_out(chart, tree, styles, te
     assert boxes[3][0] - line == offset
 
 
-# Drawing shapes (Display.md §10)
+# Drawing shapes (docs/rendering/shapes.md)
 
 
 def _shape_lines(scene, near):
@@ -1899,7 +1899,7 @@ def test_a_dashed_line_on_a_slope_is_cut_by_whole_pen_widths(chart):
                       ((982, 92), (1017, 86)), ((1041, 83), (1076, 78)), ((1076, 78), (1130, 70))]
 
 
-# Assistants (style 25) and the silent position (Display.md §8.7)
+# Assistants (style 25) and the silent position (docs/rendering/assistants-and-co-managers.md)
 
 
 @pytest.mark.parametrize("name, tree", [("Assistant", ["A"]), ("AssistantAndSubordinate", ["A", []])])
@@ -1981,7 +1981,7 @@ def test_co_managers_rise_to_a_second_line_split_at_the_stem(chart):
     assert clipped[((509, 343), (612, 343))] is None and clipped[((612, 343), (715, 343))] is None
 
 
-# Connectors (Display.md §9)
+# Connectors (docs/rendering/connectors.md)
 
 CONNECTOR = os.path.join(REPO, "Samples", "Generated", "Connector", "BottomToBottom.opx")
 
@@ -2045,7 +2045,7 @@ def test_a_connector_moves_4_off_a_rows_tops(chart):
 
 
 def test_connector_offsets_go_to_the_paths_movable_segments(chart):
-    """Display.md §9: the offsets go to the movable segments in order; of two ends on the same kind of side the outer
+    """docs/rendering/connectors.md: the offsets go to the movable segments in order; of two ends on the same kind of side the outer
     takes the first; boxes one above another are gone round on the right; a bottom above a top meets below it."""
     from orgharness import trees
 
@@ -2158,7 +2158,7 @@ def test_groups_below_co_managers_hang_from_the_second_line(chart):
     assert (below[0][0] + below[-1][2]) // 2 == (parent[0] + parent[2]) // 2
 
 
-# Text shadows and the stepped box shadows (Display.md §4, §10)
+# Text shadows and the stepped box shadows (docs/rendering/text.md and docs/rendering/drawing.md)
 
 
 @pytest.mark.parametrize("kind, v, h, main, copies", [
@@ -2424,7 +2424,7 @@ def test_a_patterned_line_on_a_slope_ends_with_one_line_from_the_pen(chart, box,
 
 @pytest.mark.parametrize("shape, inset", [(1, 11), (2, 16)])
 def test_a_shaped_wrapping_box_grows_again_from_its_wrapped_texts_height(chart, shape, inset):
-    """Display.md §4, read from 0x442CA2: wrapped to four 33-high lines (132), e is worked out again from that height,
+    """docs/rendering/text.md, read from 0x442CA2: wrapped to four 33-high lines (132), e is worked out again from that height,
     floor(132 x k / (1 - 2k)): 11 rounded and 16 octagonal, larger than the 7 and 10 its natural 82-high size gives."""
     from orgharness import trees
 
@@ -2445,7 +2445,7 @@ def test_a_shaped_wrapping_box_grows_again_from_its_wrapped_texts_height(chart, 
 
 @pytest.mark.parametrize("style, boxes", [(3, [[]]), (4, [[]]), (5, [[], []])])
 def test_a_lines_reach_when_packing_follows_its_style_not_only_its_pen(chart, style, boxes):
-    """Display.md §8.1: beside a neighbour's row, a pairs or fours line reaches x - 1 whatever its pen, so the layout
+    """docs/rendering/columns.md: beside a neighbour's row, a pairs or fours line reaches x - 1 whatever its pen, so the layout
     doesn't change with the pen; a text list's line follows the column's rule, x + 1 - floor(w/2), so it does."""
     from orgharness import trees
 
@@ -2460,7 +2460,7 @@ def test_a_lines_reach_when_packing_follows_its_style_not_only_its_pen(chart, st
 
 @pytest.mark.parametrize("thickness, pen", [(0, 1), (1, 1), (3, 2), (5, 4), (12, 12), (13, 12), (14, 12)])
 def test_a_drawn_lines_pen_is_its_thickness_rounded_down_to_even(chart, thickness, pen):
-    """Display.md §10: a drawn line's (and a connector's) pen is even, between 1 and 12; group lines keep theirs."""
+    """docs/rendering/shapes.md: a drawn line's (and a connector's) pen is even, between 1 and 12; group lines keep theirs."""
     tree = opx.parse(read(LINE))
     line = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
     _insert_after(line, 0x0083, 0x0056, struct.pack("<5HI", 14, 1, thickness, 0, 0, 0)[:14])
@@ -2470,7 +2470,7 @@ def test_a_drawn_lines_pen_is_its_thickness_rounded_down_to_even(chart, thicknes
 
 @pytest.mark.parametrize("pen", [1, 2, 4, 12])
 def test_a_line_with_an_arrowhead_is_kept_its_heads_room_inside_the_page(chart, pen):
-    """Display.md §10: a line with an arrowhead stored at the top of the page is kept 6 + floor(2.5 x pen) + 1 inside."""
+    """docs/rendering/shapes.md: a line with an arrowhead stored at the top of the page is kept 6 + floor(2.5 x pen) + 1 inside."""
     tree = opx.parse(read(LINE))
     line = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
     top, left, right, bottom = struct.unpack_from("<4i", line.children[0].payload, 4)
@@ -2486,7 +2486,7 @@ def test_a_line_with_an_arrowhead_is_kept_its_heads_room_inside_the_page(chart, 
 @pytest.mark.parametrize("kind, v, h, dx, dy", [(0, 0, 0, 0, 0), (2, 4, -4, 4, 0), (2, -4, -4, 4, 4), (5, 3, 3, 3, 3),
                                                  (1, -6, 3, 0, 6), (3, 4, 4, 0, 0), (4, 4, 4, 4, 0)])
 def test_a_text_box_is_kept_on_the_page_with_its_shadows_room(chart, kind, v, h, dx, dy):
-    """Display.md §10: a text box stored at the top left corner is kept in by the room its shadow reserves (§5.2)."""
+    """docs/rendering/shapes.md: a text box stored at the top left corner is kept in by the room its shadow reserves (docs/rendering/reach.md)."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", "TextBox", "Shadow", "ShadowBottomLeftBevel.opx")))
     shape = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
     top, left, right, bottom = struct.unpack_from("<4i", shape.children[0].payload, 4)
@@ -2496,11 +2496,11 @@ def test_a_text_box_is_kept_on_the_page_with_its_shadows_room(chart, kind, v, h,
             ch.payload[2:8] = struct.pack("<Hhh", kind, v, h)
     scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
     (x, y), = [(t.x, t.y) for t in scene.texts if t.text == "Text"]
-    assert (x, y) == (12 + dx, 37 + dy)  # 12, 37 with no shadow: the rectangle at 8 (Display.md §10, 🟡)
+    assert (x, y) == (12 + dx, 37 + dy)  # 12, 37 with no shadow: the rectangle at 8 (docs/rendering/shapes.md, 🟡)
 
 
 def test_a_shape_stored_above_the_page_is_read_as_far_below_it(chart):
-    """Display.md §10: the stored edges are unsigned, so a top of -50 puts the line at the bottom of the page."""
+    """docs/rendering/shapes.md: the stored edges are unsigned, so a top of -50 puts the line at the bottom of the page."""
     tree = opx.parse(read(LINE))
     line = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
     top, left, right, bottom = struct.unpack_from("<4i", line.children[0].payload, 4)
@@ -2512,7 +2512,7 @@ def test_a_shape_stored_above_the_page_is_read_as_far_below_it(chart):
 
 @pytest.mark.parametrize("border, outer", [(10, 1), (12, 4), (13, 6), (14, 8)])
 def test_a_text_box_is_kept_on_the_page_with_its_whole_border(chart, border, outer):
-    """Display.md §10: a text box at the top left corner keeps its whole border pen 6 inside: its outline's top-left at
+    """docs/rendering/shapes.md: a text box at the top left corner keeps its whole border pen 6 inside: its outline's top-left at
     6 + floor(o/2), its rectangle at 6 + o."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", "Layout", "Text.opx")))
     shape = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
@@ -2528,7 +2528,7 @@ def test_a_text_box_is_kept_on_the_page_with_its_whole_border(chart, border, out
 
 @pytest.mark.parametrize("kind, edges, drawn", [(0, 0, False), (1, None, True), (2, None, True), (2, 0, True), (0, None, True)])
 def test_a_text_box_without_a_border_gets_one_with_a_shadow(chart, kind, edges, drawn):
-    """Display.md §10: border style 0 draws no border, unless the text box has a shadow record or the border record's
+    """docs/rendering/shapes.md: border style 0 draws no border, unless the text box has a shadow record or the border record's
     summary of one (offset 6), when it gets a 2-wide border."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", "TextBox", "Shadow", "ShadowBottomLeftBevel.opx")))
     shape = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
@@ -2551,7 +2551,7 @@ def test_a_text_box_without_a_border_gets_one_with_a_shadow(chart, kind, edges, 
     ([[], [], [[]]], 24),       # three with groups below: the second line only counts towards the reach
 ])
 def test_a_small_fours_group_beside_a_row(chart, group, gap):
-    """Display.md §8.4: the gap from a fours group's last box to the first box of a row beside it."""
+    """docs/rendering/columns.md: the gap from a fours group's last box to the first box of a row beside it."""
     from orgharness import trees
 
     data = trees.build([group, [[], [], []]], styles={1: 0, 2: 4, 3: 0}, texts={k: [f"Box {k}"] for k in range(1, 20)})
@@ -2561,7 +2561,7 @@ def test_a_small_fours_group_beside_a_row(chart, group, gap):
 
 
 def test_a_shaped_box_wraps_within_its_natural_insets_and_starts_a_wide_line_at_its_inset(chart):
-    """Display.md §4: a rounded box grown again to e = 8 (from 6) wraps its text within the insets its natural size
+    """docs/rendering/text.md: a rounded box grown again to e = 8 (from 6) wraps its text within the insets its natural size
     gave, so "a b c d e" fits on a line, and that line, wider than the space the grown insets leave, starts at the
     inset rather than being centred."""
     from orgharness import trees
@@ -2582,7 +2582,7 @@ def test_a_shaped_box_wraps_within_its_natural_insets_and_starts_a_wide_line_at_
     ("Layout/Text.opx", -43, None),                      # sized wholly above: not drawn
 ])
 def test_a_shape_stored_above_the_page(chart, path, top, drawn):
-    """Display.md §10: stored edges below 0."""
+    """docs/rendering/shapes.md: stored edges below 0."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", path)))
     shape = next(s for s, p in _sections(tree) if p[-1] == 0x400E)
     t, left, right, bottom = struct.unpack_from("<4i", shape.children[0].payload, 4)
@@ -2597,7 +2597,7 @@ def test_a_shape_stored_above_the_page(chart, path, top, drawn):
 
 
 def test_a_pairs_groups_last_box_keeps_its_own_push(chart):
-    """Display.md §8.3 (dbl_a): pairs of four with pairs of four below the first, pairs of two below the third and a row
+    """docs/rendering/columns.md (dbl_a): pairs of four with pairs of four below the first, pairs of two below the third and a row
     of two below the fourth: the fourth box stands one unit right of the second, and its branch stops at the side."""
     from orgharness import trees
 
@@ -2612,7 +2612,7 @@ def test_a_pairs_groups_last_box_keeps_its_own_push(chart):
 
 
 def test_a_boxs_insets_come_from_the_master_template(chart):
-    """Display.md §4: with every template's margins set to 4 before the program opens the chart, it keeps the box's
+    """docs/rendering/box-size.md: with every template's margins set to 4 before the program opens the chart, it keeps the box's
     own template (3) at 8 when it saves, but lays the box out with the master's (id 0) insets of 4."""
     from orgharness import trees
 
@@ -2626,7 +2626,7 @@ def test_a_boxs_insets_come_from_the_master_template(chart):
 
 @pytest.mark.parametrize("margin, anchor, stems", [(0, 500, [500]), (200, 500, [500]), (0, 900, None)])
 def test_an_uncentred_charts_stem_is_at_the_anchor_x(chart, margin, anchor, stems):
-    """Display.md §3.1: with centre horizontally clear, the top boxes' stem is at the anchor x (margins not added);
+    """docs/rendering/page.md: with centre horizontally clear, the top boxes' stem is at the anchor x (margins not added);
     a chart that would reach past the right margin is kept one inside it."""
     from orgharness import trees
 
@@ -2641,7 +2641,7 @@ def test_an_uncentred_charts_stem_is_at_the_anchor_x(chart, margin, anchor, stem
 
 
 def test_an_empty_box_joins_the_sharing_across_trees(chart):
-    """Display.md §4.1: in Co6 (which has a level below its top boxes) with its widest top box emptied, all three top
+    """docs/rendering/box-size.md: in Co6 (which has a level below its top boxes) with its widest top box emptied, all three top
     boxes take the empty box's stored width (180, outline 182)."""
     tree = opx.parse(read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx")))
     groups = next(sec for sec, _ in tree.root.walk() if sec.is_section and sec.id == 0x4006)
@@ -2654,7 +2654,7 @@ def test_an_empty_box_joins_the_sharing_across_trees(chart):
 
 
 def test_a_top_level_lines_reach_follows_its_pen(chart):
-    """Display.md §8.1: a top-level column's line reaches x + 1 - floor(w/2) on its left, so the centred chart moves
+    """docs/rendering/columns.md: a top-level column's line reaches x + 1 - floor(w/2) on its left, so the centred chart moves
     one unit left with a hairline and one right with an 8-wide pen."""
     data = read(os.path.join(REPO, "Samples", "Generated", "Style", "Style23.opx"))
 
@@ -2671,7 +2671,7 @@ def test_a_top_level_lines_reach_follows_its_pen(chart):
     ("FieldsSpread", {"A": 515, "Bee": 673}),              # the box is wider: the shares fill its text width
 ])
 def test_several_fields_on_a_line_take_equal_shares(chart, name, texts):
-    """Display.md §10: a template line of several fields splits the text width into equal shares, 1 apart."""
+    """docs/rendering/text.md: a template line of several fields splits the text width into equal shares, 1 apart."""
     scene = _scene(chart, "Generated", "Text", f"{name}.opx")
     assert {t.text: t.x for t in scene.texts if t.text in texts} == texts
 
@@ -2687,7 +2687,7 @@ def _stored_shape(data):
     ((300, 190, 200, 310), (300, 190, 200, 310)),   # 10 each way is kept
 ])
 def test_a_thin_diagonal_line_is_made_10_each_way(chart, edges, saved):
-    """Notes.md §4 (0x0083): the loader (0x44803B) widens a diagonal line under 10 either way to 10, from its top left."""
+    """docs/format/records/0x0083-shape.md: the loader (0x44803B) widens a diagonal line under 10 either way to 10, from its top left."""
     data = read(os.path.join(REPO, "Samples", "Generated", "Draw", "LineDiagonal.opx"))
     verdict = chart.open(mutate.edit(data, [f"set=0x0083#0:{4 + 4 * i}:i32={v}" for i, v in enumerate(edges)]), save=True)
     assert _stored_shape(verdict.saved) == saved
@@ -2700,7 +2700,7 @@ def test_a_thin_diagonal_line_is_made_10_each_way(chart, edges, saved):
     ("Rectangle", (300, 190, 199, 450)),      # or wide
 ])
 def test_a_shape_under_10_is_refused(chart, name, edges):
-    """Notes.md §4 (0x0083): the loader (0x44803B) can't keep these, and the file doesn't open."""
+    """docs/format/records/0x0083-shape.md: the loader (0x44803B) can't keep these, and the file doesn't open."""
     data = read(os.path.join(REPO, "Samples", "Generated", "Draw", f"{name}.opx"))
     assert not chart.open(mutate.edit(data, [f"set=0x0083#0:{4 + 4 * i}:i32={v}" for i, v in enumerate(edges)])).accepted
 
@@ -2717,7 +2717,7 @@ def test_a_horizontal_line_10_wide_is_kept(chart):
     ("WrapRoundedRoot", [63, 111], ["a b c d e", "f", "Boss"]),
 ])
 def test_a_shaped_wrapping_box_wraps_at_the_width_its_level_had(name, widths, lines):
-    """Display.md §4: the measure (0x440DAD) wraps a shaped box in its second pass at the width the level table
+    """docs/rendering/text.md: the measure (0x440DAD) wraps a shaped box in its second pass at the width the level table
     (0x44050A) gives its level less its insets; measured again, a box that set its level's width itself gets its own
     width before widening back. The text is drawn as last wrapped. The octagonal root sets its level's width, so it
     wraps at its own text width both times (85: sent once); the rounded root wraps at its own (63), then at the width
@@ -2733,7 +2733,7 @@ def test_a_shaped_wrapping_box_wraps_at_the_width_its_level_had(name, widths, li
 
 
 def test_a_box_measures_its_text_at_least_18_wide(chart):
-    """Display.md §4: the measure gives a box's text at least 18 (0x4428CF) before its shape's corners are worked out:
+    """docs/rendering/box-size.md: the measure gives a box's text at least 18 (0x4428CF) before its shape's corners are worked out:
     an octagonal box holding only an x is 34 wide before growing, so grows by 4 a side (not the 3 its own 14 gives)."""
     scene = _scene(chart, "Generated", "Shape", "OctagonNarrowText.opx")
     xs = [x for poly in scene.polygons for x, _ in poly]
@@ -2743,7 +2743,7 @@ def test_a_box_measures_its_text_at_least_18_wide(chart):
 @pytest.mark.parametrize("text", ["x", "i"])
 @pytest.mark.parametrize("shares, width", [((1, 1), 36), ((1, 0), 36), ((0, 1), 36), ((0, 0), 182)])
 def test_a_sharing_box_measures_its_text_at_least_18_wide(chart, text, shares, width):
-    """Notes.md §4.5 (0x0054): with either sizing flag (0x0051 offsets 10 and 12) set, a box's text counts as at least
+    """docs/format/records/0x0054-box-layout.md: with either sizing flag (0x0051 offsets 10 and 12) set, a box's text counts as at least
     18 wide (0x4428CF), so a box holding a short word has an outline of 18 + 16 + 2; with both clear the stored width
     (180) holds."""
     data = mutate.edit(trees.build([], texts={1: [text]}), [f"set=0x0051#0:10:u16={shares[0]}", f"set=0x0051#0:12:u16={shares[1]}"])
@@ -2754,7 +2754,7 @@ def test_a_sharing_box_measures_its_text_at_least_18_wide(chart, text, shares, w
 @pytest.mark.parametrize("fmt, shown", [(2, "Ludwig van Beethoven"), (4, "L. van Beethoven"), (7, "van Beethoven"),
                                         (15, "van Beethoven, Ludwig")])
 def test_a_name_fields_companion_holds_the_formatted_name(fmt, shown):
-    """Notes.md §4.3: the measure lays the name formatter's output out into the Name field's companion slot (4 here,
+    """docs/format/name-formats.md: the measure lays the name formatter's output out into the Name field's companion slot (4 here,
     the first spare one), and the field's own slot (0) keeps the name as typed. The slot's laid-out text is a structure
     whose offset 24 is the text's length."""
     chart = OrgChart()

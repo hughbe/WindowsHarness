@@ -22,11 +22,11 @@ def chart():
     return OrgChart()
 
 
-# Samples saved by another Org Plus edition, and what the program converts in them (Notes.md §6.1)
+# Samples saved by another Org Plus edition, and what the program converts in them (docs/format/versions.md)
 CONVERTED = {"3DGOLD.OPS": "Change the size of some boxes"}
 
 # Samples the program wrote but refuses to open again: their picture chunks are 32 768 bytes or more,
-# and the reader takes a chunk's length as signed (Notes.md, 0x0085 PictureData)
+# and the reader takes a chunk's length as signed (docs/format/records/0x0085-picture-data.md)
 REFUSED = {"PasteLarge.opx", "PasteScaled.opx"}
 
 
@@ -50,7 +50,7 @@ def _bad_crc(data):
     return bytes(out)
 
 
-# (what to do to OneBox.opx, the string id the program refuses it with), from Notes.md
+# (what to do to OneBox.opx, the string id the program refuses it with), from docs/format/reading.md
 REFUSALS = {
     "bad checksum": (_bad_crc, 0x5EF),
     "bad signature": (lambda d: opx.fix_footer(b"XOCF" + d[4:]), 0x5DD),

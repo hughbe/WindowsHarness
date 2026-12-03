@@ -1,6 +1,6 @@
 """Read and rewrite the item tree of an OPX/OPS file, and keep its footer valid.
 
-Only the container format is handled here (Notes.md §2): the signature, the
+Only the container format is handled here (docs/format/container.md): the signature, the
 id/length items and nested sections, the slack bytes and the footer. Record
 payloads are left as raw bytes so that a mutation can touch any of them.
 """
@@ -74,7 +74,7 @@ class OpxFile:
 
 
 def checksum(data: bytes) -> "tuple[int, int]":
-    """The footer checksums (Notes.md §2.3): a 16-bit sum and a rotate-xor."""
+    """The footer checksums (docs/format/container.md): a 16-bit sum and a rotate-xor."""
     total = 0
     rotxor = 0
     for byte in data:

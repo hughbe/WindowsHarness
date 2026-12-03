@@ -1,4 +1,4 @@
-"""The read trace, checked against what Notes.md says the reader ignores."""
+"""The read trace, checked against what docs/format says the reader ignores."""
 
 import os
 
@@ -44,7 +44,7 @@ def test_checksum_reads_are_kept_apart(chart):
 
 
 def test_ignored_records_are_never_read(fields):
-    # Notes.md §4.9: 0x0052 and the canvas copy of 0x0023 are ignored wherever they appear
+    # docs/format/records/README.md: 0x0052 and the canvas copy of 0x0023 are ignored wherever they appear
     assert fields[(0x0052, "4002/4003")].read == {}
     assert fields[(0x0023, "4002/4003")].read == {}
     assert fields[(0x0023, "4002/4003/400A")].never_read() == []
@@ -53,7 +53,7 @@ def test_ignored_records_are_never_read(fields):
 
 
 def test_ignored_box_fields_are_never_read(fields):
-    # Notes.md §4.5: 0x0051 offsets 4 and 16 and the fill colour HH word at 34
+    # docs/format/records/0x0051-box.md: 0x0051 offsets 4 and 16 and the fill colour HH word at 34
     box = fields[(0x0051, "4002/4003/4006/4007")]
     assert {4, 5, 16, 17, 34, 35} <= set(box.never_read())
     assert {2, 6, 10, 12} <= set(box.read)
@@ -79,7 +79,7 @@ def painted(chart):
 
 def test_values_reach_the_calls_that_draw_them(painted):
     border = painted[(0x0053, BOX)]
-    for offset in (10, 11, 12):  # the border colour (Notes.md §4.6)
+    for offset in (10, 11, 12):  # the border colour (docs/format/records/0x0053-border.md)
         assert "ExtCreatePen" in border.calls[offset]
     assert {4, 10, 11, 12} <= border.painted  # box shape and colour
     assert {28, 29, 30} <= painted[(0x0051, BOX)].painted  # the fill colour, rebuilt from three bytes
@@ -87,7 +87,7 @@ def test_values_reach_the_calls_that_draw_them(painted):
 
 
 def test_stored_but_unused_values_are_only_copied(painted):
-    # Notes.md §7: 0x0051 offset 24 and 0x0020 offset 20 are stored but never used: only saved
+    # docs/reverse-engineering/open-questions.md: 0x0051 offset 24 and 0x0020 offset 20 are stored but never used: only saved
     for key, offset in (((0x0051, BOX), 24), ((0x0020, "4002/4003"), 20)):
         assert offset not in painted[key].read and offset in painted[key].saved
     # the canvas box layout is the default for boxes: the painter uses offsets 10-13

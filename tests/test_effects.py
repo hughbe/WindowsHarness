@@ -27,7 +27,7 @@ def test_paint_is_reproducible():
 
 
 def test_border_colour_bytes_change_the_pen(border):
-    # Notes.md §4.6: 0x0053 offsets 10-12 are the border colour
+    # docs/format/records/0x0053-border.md: 0x0053 offsets 10-12 are the border colour
     for offset in (10, 11, 12):
         outcome, detail = border[offset]
         assert outcome == "drawn" and "Line" in detail and "colour" in detail
@@ -52,12 +52,12 @@ def global_info():
 
 def test_saved_and_dropped_bytes(global_info):
     assert global_info[6] == "saved"  # the property-only flag: kept and written back
-    for offset in range(22, 30):  # rewritten when saving (Notes.md §6: leftover bytes)
+    for offset in range(22, 30):  # rewritten when saving (docs/format/records/0x0053-border.md: leftover bytes)
         assert global_info[offset] == "same"
 
 
 def test_sweep_effects_match_the_border_style_table():
-    # Notes.md §5.1: values the reader knows draw a different border; any other value
+    # docs/format/records/0x0053-border.md: values the reader knows draw a different border; any other value
     # is the 1 pt default, so it changes nothing, not even the saved file
     from orgharness import run
 

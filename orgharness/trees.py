@@ -6,7 +6,7 @@
 A tree is the list of the root box's children, each child being the list of its own children. Boxes are numbered
 in the order their groups are written: the root is 1, then each group's boxes in turn, depth first. `texts` maps a
 box number to its lines (one string per field); boxes not named have empty fields. Every group gets layout style
-`style` (a file style code, Notes.md §5.6), or the one `styles` gives for its number: groups are numbered from 1 in
+`style` (a file style code, docs/format/layout-styles.md), or the one `styles` gives for its number: groups are numbered from 1 in
 the order they are written, the root's children first, then depth first.
 
 A child written "M" is a co-manager: a box's co-managers go in a group of style 34, and its other children hang
@@ -116,7 +116,7 @@ def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None,
             return
         if "M" in children:
             # Co-managers in a style 34 group; the other children hang below them, written with the first
-            # co-manager as their parent (Notes.md §3.2).
+            # co-manager as their parent (docs/format/structure.md).
             gid, numbers = group([CO_MANAGER] * children.count("M"), parent_group, parent_box)
             emit([c for c in children if c != "M"], gid, numbers[0])
             return
@@ -124,7 +124,7 @@ def build(tree: Tree, style: int = 0, texts: Optional[Dict[int, Lines]] = None,
         others = [c for c in children if not assistant(c)]
         if helpers:
             # The assistants and a silent position after them, in a style 25 group; the parent's other children
-            # hang from the silent position (Display.md §8.7).
+            # hang from the silent position (docs/rendering/assistants-and-co-managers.md).
             gid, numbers = group([ASSISTANT] * len(helpers) + [SILENT], parent_group, parent_box, len(helpers) + 1)
             for child, number in zip(helpers, numbers):
                 emit(list(child[1]) if isinstance(child, tuple) and len(child) > 1 else [], gid, number)
