@@ -44,6 +44,7 @@ class Template:
     title: str
     rect: tuple
     controls: List[ControlTemplate]
+    font: Optional[tuple] = None  # (points, face) when the template has DS_SETFONT
 
 
 def _sz_or_ord(data: bytes, pos: int):
@@ -57,14 +58,19 @@ def _sz_or_ord(data: bytes, pos: int):
 
 
 def parse(data: bytes) -> Template:
+    if data[:4] == b"\x01\x00\xff\xff":
+        return _parse_ex(data)
     style, exstyle, count, x, y, cx, cy = struct.unpack_from("<IIHhhhh", data, 0)
     pos = 18
     _, pos = _sz_or_ord(data, pos)  # menu
     _, pos = _sz_or_ord(data, pos)  # class
     title, pos = _sz_or_ord(data, pos)
+    font = None
     if style & 0x40:  # DS_SETFONT
+        (points,) = struct.unpack_from("<H", data, pos)
         pos += 2
-        _, pos = _sz_or_ord(data, pos)
+        face, pos = _sz_or_ord(data, pos)
+        font = (points, face if isinstance(face, str) else "")
     controls = []
     for _ in range(count):
         pos = (pos + 3) & ~3
@@ -76,7 +82,34 @@ def parse(data: bytes) -> Template:
         pos += 2 + extra
         cls = BUILTIN.get(cls, f"#{cls}") if isinstance(cls, int) else cls.upper()
         controls.append(ControlTemplate(ident, cls, text if isinstance(text, str) else "", cstyle, (x, y, w, h)))
-    return Template(style, title if isinstance(title, str) else "", (x, y, cx, cy), controls)
+    return Template(style, title if isinstance(title, str) else "", (x, y, cx, cy), controls, font)
+
+
+def _parse_ex(data: bytes) -> Template:
+    """A DLGTEMPLATEEX: version 1, signature 0xFFFF, help ID, then as DLGTEMPLATE with wider items."""
+    _, _, _, exstyle, style, count, x, y, cx, cy = struct.unpack_from("<HHIIIHhhhh", data, 0)
+    pos = 26
+    _, pos = _sz_or_ord(data, pos)  # menu
+    _, pos = _sz_or_ord(data, pos)  # class
+    title, pos = _sz_or_ord(data, pos)
+    font = None
+    if style & 0x40:  # DS_SETFONT: point size, weight, italic, character set, face
+        (points,) = struct.unpack_from("<H", data, pos)
+        pos += 6
+        face, pos = _sz_or_ord(data, pos)
+        font = (points, face if isinstance(face, str) else "")
+    controls = []
+    for _ in range(count):
+        pos = (pos + 3) & ~3
+        _, cexstyle, cstyle, cx_, cy_, w, h, ident = struct.unpack_from("<IIIhhhhI", data, pos)
+        pos += 24
+        cls, pos = _sz_or_ord(data, pos)
+        text, pos = _sz_or_ord(data, pos)
+        (extra,) = struct.unpack_from("<H", data, pos)
+        pos += 2 + extra
+        cls = BUILTIN.get(cls, f"#{cls}") if isinstance(cls, int) else cls.upper()
+        controls.append(ControlTemplate(ident & 0xFFFF, cls, text if isinstance(text, str) else "", cstyle, (cx_, cy_, w, h)))
+    return Template(style, title if isinstance(title, str) else "", (x, y, cx, cy), controls, font)
 
 
 def template(emu, name) -> Optional[Template]:
@@ -104,6 +137,9 @@ LIST = {  # list box and combo box messages -> operation
     0x018B: "count", 0x0146: "count", 0x018F: "find", 0x014C: "find", 0x01A2: "find", 0x0158: "find",
     0x014D: "select", 0x018C: "select", 0x0199: "getdata", 0x0150: "getdata", 0x019A: "setdata",
     0x0151: "setdata", 0x0187: "getsel", 0x0185: "setsel",
+    0x019F: "getcaret", 0x019E: "setcaret",
+    0x01A1: "getheight", 0x0154: "getheight", 0x01A0: "setheight", 0x0153: "setheight", 0x018E: "gettop",
+    0x0197: "settop",
 }
 LB_ERR = 0xFFFFFFFF
 
@@ -123,8 +159,24 @@ def control_proc(emu, win, msg, wparam, lparam):
         return len(text)
     if msg == WM_GETTEXTLENGTH:
         return len(win.text)
+    if msg == 0x0087:  # WM_GETDLGCODE: what kind of control this is (MFC's DDX_Radio looks for radio buttons)
+        if win.cls.name == "BUTTON":
+            kind = win.style & 0xF
+            if kind in (4, 9):
+                return 0x2000 | 0x40  # DLGC_BUTTON | DLGC_RADIOBUTTON
+            if kind == 7:
+                return 0x100  # a group box: DLGC_STATIC
+            return 0x2000 | {0: 0x20, 1: 0x10}.get(kind, 0)  # DLGC_BUTTON, with DLGC_UNDEFPUSHBUTTON or DLGC_DEFPUSHBUTTON
+        if win.cls.name == "EDIT":
+            return 0x80 | 0x8 | 0x1  # DLGC_WANTCHARS | DLGC_HASSETSEL | DLGC_WANTARROWS
+        return 0
     if msg == BM_GETCHECK:
         return st["check"]
+    if msg == 0x00F2:  # BM_GETSTATE: the check state in the low bits, and BST_PUSHED (0x4) while it is held down
+        return st["check"] | (0x4 if st.get("pushed") else 0)
+    if msg == 0x00F3:  # BM_SETSTATE
+        st["pushed"] = bool(wparam)
+        return 0
     if msg == BM_SETCHECK:
         st["check"] = wparam
         if wparam and win.style & 0xF in (4, 9):  # BS_RADIOBUTTON, BS_AUTORADIOBUTTON: clear the others in its group
@@ -136,13 +188,25 @@ def control_proc(emu, win, msg, wparam, lparam):
     if op is None:
         return 0
     items = st["items"]
+    # An owner-drawn list box without LBS_HASSTRINGS keeps no strings: what is added is the item's data,
+    # and LB_GETTEXT gives that data back (4 bytes).
+    no_strings = win.cls.name == "LISTBOX" and win.style & 0x30 and not win.style & 0x40
     if op == "add":
-        items.append([emu.cstr(lparam) if lparam > 0xFFFF else bytes([lparam & 0xFF]), 0])
+        if no_strings:
+            items.append([b"", lparam])
+        else:
+            items.append([emu.cstr(lparam) if lparam > 0xFFFF else bytes([lparam & 0xFF]), 0])
         return len(items) - 1
     if op == "insert":
         index = len(items) if wparam == 0xFFFFFFFF else wparam
-        items.insert(index, [emu.cstr(lparam) if lparam > 0xFFFF else b"", 0])
+        items.insert(index, [b"", lparam] if no_strings else [emu.cstr(lparam) if lparam > 0xFFFF else b"", 0])
         return index
+    if no_strings and op in ("gettext", "gettextlen"):
+        if wparam >= len(items):
+            return LB_ERR
+        if op == "gettext":
+            emu.write(lparam, struct.pack("<I", items[wparam][1]))
+        return 4
     if op == "delete":
         if wparam < len(items):
             del items[wparam]
@@ -153,9 +217,27 @@ def control_proc(emu, win, msg, wparam, lparam):
         return 0
     if op == "setcursel":
         st["cursel"] = -1 if wparam == 0xFFFFFFFF or wparam >= len(items) else wparam
+        st.pop("caret", None)
+        if win.cls.name == "COMBOBOX" and win.style & 0x3 in (2, 3):  # CBS_DROPDOWN, CBS_DROPDOWNLIST: show the choice
+            win.text = items[st["cursel"]][0] if st["cursel"] >= 0 else b""
         return st["cursel"] & 0xFFFFFFFF
     if op == "getcursel":
         return st["cursel"] & 0xFFFFFFFF
+    if op == "getheight":  # 13 pixels, the height of 8-point MS Sans Serif, until the program sets one
+        return st.get("height", 13)
+    if op == "setheight":
+        st["height"] = lparam & 0xFFFF
+        return 0
+    if op == "gettop":  # the first visible item: nothing scrolls here
+        return st.get("top", 0)
+    if op == "settop":
+        st["top"] = wparam
+        return 0
+    if op == "getcaret":  # the item with the focus rectangle: the last one selected or set
+        return st.get("caret", max(st["cursel"], 0))
+    if op == "setcaret":
+        st["caret"] = wparam
+        return 0
     if op in ("gettext", "gettextlen"):
         if wparam >= len(items):
             return LB_ERR
@@ -321,6 +403,8 @@ def _dialog_proc(emu, win, msg, wparam, lparam):
     """Messages sent to a dialog go to the program's dialog procedure."""
     if msg == 0x0081:
         return 1
+    if msg == 0x0031 and getattr(win, "font", 0):  # WM_GETFONT: the font the template names
+        return win.font
     proc = getattr(win, "dlgproc", 0)
     if not proc:
         return 0

@@ -5,7 +5,7 @@ Tools for working out unknown parts of the OPX format by experiment: change byte
 The parts:
 
 - **`orgharness.mutate`** makes controlled changes to a file and always rewrites the footer checksums, so the program never rejects a mutant just for "Bad CRC".
-- **`orgharness.app`** boots `ORGCHART.EXE` (the 1995 build, Notes.md §8) headless, opens a file in it and reports the verdict: accepted, or the message the program refuses it with. Any conversion messages the program shows are reported too.
+- **`orgharness.app`** boots `ORGCHART.EXE` (the 1995 build, [versions](../docs/format/versions.md)) headless, opens a file in it and reports the verdict: accepted, or the message the program refuses it with. Any conversion messages the program shows are reported too.
 - **`orgharness.run`** is the command line for opening files, sweeping a field's values and tracing what the program reads.
 - **`orgharness.probes`** watches an open: `ReadTrace` records which bytes of the file the program's code reads, and which functions read them.
 - **`orgharness.effects`** changes bytes one at a time and reports what the program then does differently.
@@ -18,6 +18,7 @@ The parts:
 - **`orgharness.search`** mutates charts and keeps the ones that reach new code in the program.
 - **`orgharness.generate`** makes sample charts by having the program apply each menu feature and save, and **`orgharness.diff`** compares two charts record by record.
 - **`orgharness.cfg`** builds a function's control-flow graph, with post-dominators and natural loops, for the trace's control-flow rules.
+- **`orgharness.ruleswiz`** runs a second program, Outlook 97's Rules Wizard (`RULESWIZ.DLL`), on `.rwz` rules files: its own loader and saver. **`orgharness.mapi`** gives it the MAPI it needs, and **`orgharness.seh`** dispatches Windows exceptions, so the C++ exceptions MFC throws reach the program's own `catch`. See [Outlook 97's Rules Wizard](#outlook-97s-rules-wizard).
 
 ## Setup
 
@@ -30,7 +31,7 @@ python3 -m venv .venv
 
 The program is not committed as its own file. The first run extracts `ORGCHART.EXE` and `TEMPLATE.MSO` from `../Samples/msoc2.exe` into `.cache/`.
 
-`tests/test_findings.py` reruns the experiments behind findings in `Notes.md`: name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size, pasted pictures, the picture sizing dialog, title parts, box sizes, and the layout rules of `Display.md` (the page, packing, centring, shared sizes, shadows, gaps, stems, column styles and style 5). Run it after a change to the emulation to check the findings still hold.
+`tests/test_findings.py` reruns the experiments behind findings in the [docs](../docs/README.md): name formats, the unused fields, the shadow highlight, underline, arrowheads, the palette, the embedded size, pasted pictures, the picture sizing dialog, title parts, box sizes, and the [layout rules](../docs/rendering/README.md) (the page, packing, centring, shared sizes, shadows, gaps, stems, column styles and style 5). Run it after a change to the emulation to check the findings still hold.
 
 ## Mutating files
 
@@ -41,7 +42,7 @@ The program is not committed as its own file. The first run extracts `ORGCHART.E
 .venv/bin/python -m orgharness.mutate sweep ../Samples/Layout/OneBox.opx -d out/sweep 0x0051:24:u16 0:40
 ```
 
-A record is selected as `ID`, `ID#N` (the Nth occurrence in file order, from 0) or `ID#*` (every occurrence). Offsets are payload offsets, as in Notes.md. Operations: `set`, `flip`, `delete`, `dup`, `insert` (a new record after the selected one: `insert=0x0020:0x0091:0600d0021c02`), `truncate`, `extend` and `poke` (raw file offset). See `python -m orgharness.mutate -h`.
+A record is selected as `ID`, `ID#N` (the Nth occurrence in file order, from 0) or `ID#*` (every occurrence). Offsets are payload offsets, as in the [record pages](../docs/format/records/README.md). Operations: `set`, `flip`, `delete`, `dup`, `insert` (a new record after the selected one: `insert=0x0020:0x0091:0600d0021c02`), `truncate`, `extend` and `poke` (raw file offset). See `python -m orgharness.mutate -h`.
 
 Sections have no length field, so deleting, duplicating or resizing a record only shifts the bytes after it. Only the footer needs rewriting.
 
@@ -77,7 +78,7 @@ How it works:
 
 1. **Boot.** The program runs from its entry point. The C runtime starts, the program registers its window classes, builds the frame, the MDI client, the palette and the status bar, and creates its object store (a paged file in `C:\TEMP` on the virtual disk). It asks for a file (the stub cancels the dialog), and the run stops when it waits for input. That state is saved.
 2. **Open.** Each `open` restores the saved state, puts the file at `C:\CHART.OPX` on the virtual disk and calls the exported `OEMOpenChart(path)`. That creates the document and chart windows and runs the OPX loader at `0x48B920`.
-3. **Verdict.** The loader's return value is captured where it returns to its callers: 0 for accepted, otherwise the id of the string resource the program shows (`0x5DD`–`0x60E`). `shown` lists every message box, which includes the list of changes when a chart from another Org Plus edition is converted (Notes.md §6.1).
+3. **Verdict.** The loader's return value is captured where it returns to its callers: 0 for accepted, otherwise the id of the string resource the program shows (`0x5DD`–`0x60E`). `shown` lists every message box, which includes the list of changes when a chart from another Org Plus edition is converted ([versions](../docs/format/versions.md#opening-a-chart-from-another-edition)).
 4. **Phases.** An accepted chart can then go through three more phases, in order. Each phase's drawing calls are in `verdict.drawing`:
    - **paint:** `WM_PAINT` to the chart window, as on screen;
    - **metafile:** the chart drawn into a metafile by `0x4CF20C`, over the area `open(..., area=)` gives: the first page by default, or `app.WHOLE_CHART` (20 pages by 10) for the whole of a chart wider or taller than a page. The program leaves out what starts outside the area, and an area whose corner isn't at 0, 0 moves the picture. `drawing["metafile"]` holds only the calls made to the metafile. That is the picture an OLE host such as Word prints and pastes; this edition has no Print command of its own. The metafile is drawn differently from the screen: for example, with plain pens instead of geometric ones;
@@ -138,7 +139,7 @@ The mouse actions are:
 - `ui.connect(box, box, edge, edge)`: draw a connector;
 - `ui.box_rects()` and `ui.box_centres()`: where the boxes are.
 
-The clipboard is real: `ui.set_clipboard(format, data)` puts data on it for Edit > Paste (205), and what the program copies is kept in `emu.state["clipboard"]`. Edit > Copy hands the clipboard an OLE data object of the program's own; `ui.clipboard_object_data(format)` asks it for a format through its `GetData`, as a pasting application would. Format `0xC004` (`ORGPLUS.4`) is the copied chart as an OPX file (Notes.md §3.7).
+The clipboard is real: `ui.set_clipboard(format, data)` puts data on it for Edit > Paste (205), and what the program copies is kept in `emu.state["clipboard"]`. Edit > Copy hands the clipboard an OLE data object of the program's own; `ui.clipboard_object_data(format)` asks it for a format through its `GetData`, as a pasting application would. Format `0xC004` (`ORGPLUS.4`) is the copied chart as an OPX file ([the clipboard](../docs/format/clipboard.md)).
 
 Mouse work happens at View > Actual Size, because zoomed out to fit the window the painter draws some boxes as outlines only. `ui.restore_view()` puts the view back, and recipes do this before saving.
 
@@ -173,7 +174,7 @@ scene = Scene.of(chart.open(data, metafile=True))
 scene.boxes                                                        # outlines: (left, top, right, bottom)
 ```
 
-`trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. A child written `"M"` is a co-manager, the other children in its list hanging below the co-managers; a child written `"A"` (or `("A", children)`) is an assistant, written as the program writes one: in a style 25 group with a silent position, under which the parent's other children go. `Scene` reads the shapes back in page view units. `Display.md` has the rules found this way.
+`trees.build` writes the groups and boxes of any tree, with text on chosen boxes and a layout style for every group, so a layout rule can be tested on exactly the shape that shows it. A child written `"M"` is a co-manager, the other children in its list hanging below the co-managers; a child written `"A"` (or `("A", children)`) is an assistant, written as the program writes one: in a style 25 group with a silent position, under which the parent's other children go. `Scene` reads the shapes back in page view units. The [rendering pages](../docs/rendering/README.md) have the rules found this way.
 
 `goldens` records everything the program prints for every sample, over the whole chart (boxes, lines, polygons and text, in page view units, with their pens, brushes and fonts, one primitive per line), into the C# tests' `Data/layouts.json`. `--trees N` first adds N random trees to `Samples/Generated/Trees`, `--styled N` N trees with a random layout style per group to `Samples/Generated/StyledTrees`, and `--jobs N` shares the samples among N copies of the program:
 
@@ -244,7 +245,7 @@ An offset is **used** when a value derived from it decides something during the 
 
 The save phase's tests don't count: the saver testing a flag in order to write it back isn't a use of it. An offset is **saved** when it reaches the saved file, and **kept** when it was only moved or converted, and neither used nor saved.
 
-Notes.md §7 lists values the program stores but never uses, and the trace agrees. `0x0051` offset 24, `0x0020` offset 20, `0x0042` offset 2 and the `0x0FFD` offset 6 flag are all saved but not used. `0x0FFD` offsets 8–11 are kept and dropped on save.
+[Open questions](../docs/reverse-engineering/open-questions.md#values-the-program-stores-but-never-uses) lists values the program stores but never uses, and the trace agrees. `0x0051` offset 24, `0x0020` offset 20, `0x0042` offset 2 and the `0x0FFD` offset 6 flag are all saved but not used. `0x0FFD` offsets 8–11 are kept and dropped on save.
 
 Checked against `effects` on every byte of `ShadowBottom.opx`, for the group, box, border, shadow, line and global records (552 runs):
 - every byte that changes the screen or the metafile is traced as used;
@@ -286,7 +287,7 @@ To see what every value of one field does, sweep it with `--effects`. Each value
             10  drawn  …
 ```
 
-That is the border-style table of Notes.md §5.1, read off the program: the values it knows draw differently, and any other value is the default, so it changes nothing, not even the saved file. Fields of any width work (`u8`, `u16`, `u32`, `i16`, `i32`).
+That is the border-style table of [`0x0053`](../docs/format/records/0x0053-border.md), read off the program: the values it knows draw differently, and any other value is the default, so it changes nothing, not even the saved file. Fields of any width work (`u8`, `u16`, `u32`, `i16`, `i32`).
 
 `effects` changes each payload byte of the chosen records, then opens, paints, draws the metafile and saves each mutant, and compares the result with the unchanged file. By default it XORs each byte with 0x01 and with 0x80; `--flip` picks other masks, and the footer is fixed each time. Each byte is reported as the first of these that applies:
 
@@ -317,17 +318,73 @@ total, rotxor = routines.checksum(emu, data)  # the program's routine at 0x4C088
 - `emu.call(address, *args, budget=…)` calls a cdecl or stdcall function and returns EAX. A run fails with `EmuError` when it hits an import with no stub, makes a bad memory access, runs past its instruction budget, or (at the message loop) has nothing left to do. The error's `kind` says which.
 - `emu.snapshot()` and `emu.restore()` save and roll back memory, registers and the stubs' state.
 - `emu.watch(address, fn)` runs `fn(emu)` whenever execution reaches an address.
-- `emu.watch_writes(begin, end, fn)` calls `fn(pc, address, data, stub)` for every write to a range, both the program's own stores and the writes stubs such as `SetRect` make for it (with the stub's name and caller), which Unicorn's own hooks miss; it returns a function that stops watching. It finds which code sets a field: the stack frame's rectangle (`Display.md` §8.6) was traced to `0x436D89` this way.
+- `emu.watch_writes(begin, end, fn)` calls `fn(pc, address, data, stub)` for every write to a range, both the program's own stores and the writes stubs such as `SetRect` make for it (with the stub's name and caller), which Unicorn's own hooks miss; it returns a function that stops watching. It finds which code sets a field: the stack frame's rectangle ([stacks](../docs/rendering/lists-and-stacks.md#stack-style-6)) was traced to `0x436D89` this way.
 - `emu.files` is the virtual disk, keyed by upper-case path.
 - `emu.messages` holds the text of every message box. `emu.api_log` lists every Win32 call with its arguments. `emu.gdi_log` lists every drawing call.
 - `emu.strings` holds the string resources.
 
-The executable is mapped at its preferred base (`0x400000`), so the addresses in Notes.md can be used as they are.
+The executable is mapped at its preferred base (`0x400000`), so the addresses in the [docs](../docs/reverse-engineering/program.md) can be used as they are.
 
 ```bash
 .venv/bin/python -m orgharness.disasm 0x48B920 -n 100 --no-stop
 .venv/bin/python -m orgharness.disasm --callers 0x48B920
 ```
+
+## Outlook 97's Rules Wizard
+
+The emulator isn't tied to ORGCHART.EXE. `Emulator(path)` loads another 32-bit program, an executable or a DLL, at its preferred base, and `emu.dll_main()` runs a DLL's start-up (the C runtime, and the static constructors, such as MFC's application object). `emu.call(address, ..., this=object)` calls a C++ method. Imports by ordinal are named by DLL and number (`COMCTL32#17`, `MAPI32#135`).
+
+The second program is Outlook 97's Rules Wizard, `RULESWIZ.DLL` 97.04.30, the Exchange client extension that reads and writes Outlook 97's rules. `binary.path("RULESWIZ.DLL")` extracts it from the Rules Wizard installer `RulesWiz.exe` (a cabinet) in the OutlookRulesReader repository next to this one, or from wherever `RULESWIZ_INSTALLER` points, and checks its SHA-256. The format and the addresses are in that repository's `spec/` (Rules.md, and Decompilation.md §3).
+
+```python
+from orgharness.ruleswiz import RulesWizard, profile_stream
+
+wizard = RulesWizard()                     # runs DllMain once, about 0.25 s
+verdict = wizard.load(profile_stream(g0))  # Outlook 97's own loader; a load and save take about 0.02 s
+verdict.messages, verdict.opened, verdict.deleted
+saved = wizard.save()                      # and its own saver
+```
+
+How it works:
+
+1. **Boot.** `DllMain` runs and builds the extension's application object, which holds the rules. That state is saved.
+2. **Load.** Each `load` restores it and calls the loader (`0x10001D13`) with a fake MAPI session. The loader asks the session for its profile section, gets the profile's name from it, and reads `C:\WINDOWS\<profile>.RWZ` from the virtual disk; only if there is no such file does it read the profile's own copy (property `0x60030102`; `load(data, where="profile")`).
+3. **Verdict.** The stream must be a G1 stream at version 960706–970102. For anything else, Outlook 97 throws an MFC `CArchiveException`, catches it, deletes the rules file, resets its settings and shows "There was an error reading your rules: your rules contains an incorrect schema." `verdict.messages` has the message and `verdict.deleted` the file.
+4. **Save.** `save()` calls the saver (`0x1003E031`), which writes the rules back to the file and never to the profile. It writes the stored timestamp again, as every save but the Rules Wizard window's own does.
+5. **The dialog.** `open_dialog()` opens the Rules Wizard dialog (template `0x8FC`) over the loaded rules, as the "Rules Wizard..." command does, but modeless: MFC creates and initialises it, and no message loop runs. `import_rules(data)` and `export_rules()` then run its Import Rules and Export Rules, with the file dialog answered with a path on the virtual disk.
+
+```python
+wizard.load(profile_stream(b"\x00\x00"))  # no rules
+wizard.open_dialog()
+wizard.import_rules(g0).messages           # Outlook 97's Import Rules
+exported = wizard.export_rules()           # and Export Rules
+```
+
+Import Rules reads only exports (G0): a stream with a version stamp is refused as "improper format".
+
+The dialog checks every folder a rule moves or copies to, against the message stores in the profile: it opens the store and the folder by their entry IDs, needs write access to the folder, and takes the folder's display name (or the store's, for the top of the store's folders). A folder it can't find or can't change is emptied, and the rule is disabled and marked as failed. Loading Outlook 97's own copy checks nothing. The profile's stores are `wizard.stores`, none by default:
+
+```python
+from orgharness.mapi import StoreSpec
+
+wizard.stores = [StoreSpec(store_entry_id, "Personal Folders", {folder_entry_id: "Personal Folders"})]
+```
+
+A `StoreSpec` gives a store's entry ID and display name, its folders by entry ID, optionally the entry ID of the top of its folders (`subtree`), folders the user can only read (`read_only`), and whether it is the default store.
+
+The Office Assistant is left out: Outlook gives the extension the Assistant's interface, which the harness doesn't fake, so the application's link to it (`+0xEC`) is cleared at boot. Every use of the link checks for none, and messages then go to plain message boxes.
+
+The FPU control word is Windows' (`emu.windows_fpu()`, `0x027F`), so the C runtime doesn't raise floating-point exceptions for inexact results. ORGCHART.EXE still runs with Unicorn's 0, which some of its results depend on.
+
+The Outlook 97 samples are exports (G0: the rule count and the rules, nothing else), so `profile_stream()` puts them in the G1 layout Outlook 97 keeps for itself: version stamp, eight header fields, the rules, the footer. `tests/test_ruleswiz.py` loads every Outlook 97 sample that way and checks that Outlook 97 saves it back byte for byte, and that it accepts exactly the versions 960706–970102.
+
+What the stubs do:
+
+- **`mapi`**: MAPI32's memory and property calls (`MAPIAllocateBuffer`, `HrGetOneProp`, `ScCopyProps`, `ScRelocProps`, `LPropCompareProp`, ...), and fake MAPI objects with real vtables: a session, its profile section (properties kept in Python), its message stores and their folders, its message-stores table and the `IExchExtCallback` a host gives an extension. With no default store there are no server rules to update. A method that isn't implemented is recorded in `emu.events` and returns `MAPI_E_NO_SUPPORT`. On x86, MAPI packs a property block with no padding, as Outlook 97's address blocks show.
+- **`seh`**: `RaiseException` calls the handlers on the `fs:[0]` chain, and `RtlUnwind` unwinds the frames above the one that handles it. The handlers run in the same run as the code that raised the exception, so a C++ `catch` continues as it would on Windows.
+- **`winapi`** and **`user32`** gained what MFC 4 and its C runtime use: the process heap, thread-local storage, critical sections, resources, file times, locale tables, `FormatMessageA` for strings, `GetDateFormatA`, window hooks and registered messages.
+- **MFC's windows.** `WH_CBT` hooks are called as each window and dialog is created, which is how MFC attaches its objects to them. A window of a Python class reports a stub as its window procedure, so the program can subclass it (`SetWindowLongA(GWL_WNDPROC)`, `CallWindowProcA`). `CreateDialogIndirectParamA` builds a modeless dialog from a template in memory, with the template's font for `WM_GETFONT`. An owner-drawn list box without `LBS_HASSTRINGS` keeps item data, not strings.
+- **File dialogs** answer with the paths in `emu.state["file_dialog_paths"]`, in order, and are cancelled when there are none.
 
 ## Next steps
 

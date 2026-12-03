@@ -125,7 +125,7 @@ def send(emu, hwnd: int, msg: int, wparam: int = 0, lparam: int = 0) -> int:
     win = windows(emu).get(hwnd)
     if win is None:
         return 0
-    if win.cls.python_proc is not None and win.wndproc == 0:
+    if win.cls.python_proc is not None and win.wndproc in (0, emu.__dict__.get("_python_wndproc")):
         return win.cls.python_proc(emu, win, msg, wparam, lparam)
     return emu.call(win.wndproc, hwnd, msg, wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF)
 
@@ -203,6 +203,7 @@ def create_window(emu, exstyle, cls_ptr, name, style, x, y, w, h, parent, menu, 
     cs = emu.alloc(48)
     emu.write(cs, struct.pack("<12I", param, inst, menu, parent, h & 0xFFFFFFFF, w & 0xFFFFFFFF,
                               y & 0xFFFFFFFF, x & 0xFFFFFFFF, style, name, cls_ptr, exstyle))
+    call_cbt_hooks(emu, hwnd, cs)
     if not send(emu, hwnd, WM_NCCREATE, 0, cs):
         destroy_window(emu, hwnd)
         return 0
@@ -351,7 +352,7 @@ def GetWindowLongA(emu, hwnd, index):
             return 0
         return struct.unpack_from("<I", win.extra, index)[0]
     return {
-        GWL_WNDPROC: win.wndproc,
+        GWL_WNDPROC: win.wndproc or (python_wndproc(emu) if win.cls.python_proc is not None else 0),
         GWL_HINSTANCE: emu.base,
         GWL_HWNDPARENT: win.parent,
         GWL_ID: win.menu if win.style & WS_CHILD else 0,
@@ -751,6 +752,32 @@ def _menu_resource(emu, name) -> Optional[bytes]:
     return None
 
 
+# A window's system menu: the standard commands, made the first time it is asked for.
+SYSTEM_COMMANDS = ((0xF120, b"&Restore"), (0xF010, b"&Move"), (0xF000, b"&Size"), (0xF020, b"Mi&nimize"),
+                   (0xF030, b"Ma&ximize"), (0, b""), (0xF060, b"&Close"))
+
+
+@api("GetSystemMenu", 2)
+def GetSystemMenu(emu, hwnd, revert):
+    system = emu.state.setdefault("system_menus", {})
+    if revert or hwnd not in system:
+        items = [{"id": i, "text": text, "state": 0 if i else MF_SEPARATOR, "sub": 0} for i, text in SYSTEM_COMMANDS]
+        system[hwnd] = _new_menu(emu, items)
+    return 0 if revert else system[hwnd]
+
+
+@api("DeleteMenu", 3)
+def DeleteMenu(emu, menu, item, flags):
+    items = menus(emu).get(menu)
+    if items is None:
+        return 0
+    found = item if flags & MF_BYPOSITION else next((k for k, it in enumerate(items) if it["id"] == item), None)
+    if found is None or not 0 <= found < len(items):
+        return 0
+    del items[found]
+    return 1
+
+
 @api("LoadMenuA", 2)
 def LoadMenuA(emu, inst, name):
     data = _menu_resource(emu, name if name < 0x10000 else emu.cstr(name).decode("cp1252"))
@@ -902,7 +929,35 @@ HANDLERS["DeleteMenu"] = (_remove, 3)
 HANDLERS["RemoveMenu"] = (_remove, 3)
 const("DestroyMenu", 1, 1)
 const("GetMenuCheckMarkDimensions", 0, 0x000D000D)
-const("TrackPopupMenu", 7, 0)
+@api("CreatePopupMenu", 0)
+def CreatePopupMenu(emu):
+    return _new_menu(emu, [])
+
+
+@api("CreateMenu", 0)
+def CreateMenu(emu):
+    return _new_menu(emu, [])
+
+
+TPM_RETURNCMD = 0x100
+
+
+@api("TrackPopupMenu", 7)
+def TrackPopupMenu(emu, menu, flags, x, y, reserved, hwnd, p_rect):
+    """The user picks from a popup menu: emu.state["popup_menu_choice"], a callable given the menu's items
+    ({"id", "text", "state", "sub"} each, with "sub" a menu handle) that returns the command ID chosen, or None
+    to close the menu. With no choice the menu is closed. The menu is recorded in events. The command goes to
+    `hwnd` as WM_COMMAND before TrackPopupMenu returns, or is returned with TPM_RETURNCMD."""
+    items = menus(emu).get(menu, [])
+    emu.events.append(("TrackPopupMenu", [(i["id"], i["text"]) for i in items], flags))
+    choose = emu.state.get("popup_menu_choice")
+    ident = choose(items) if choose else None
+    if not ident:
+        return 0
+    if flags & TPM_RETURNCMD:
+        return ident
+    send(emu, hwnd, 0x0111, ident, 0)
+    return 1
 
 
 # ----- dialogs -------------------------------------------------------------
@@ -942,6 +997,7 @@ def EndDialog(emu, hwnd, result):
     from . import dialogs
 
     dialogs.end_dialog(emu, hwnd, result)
+    emu.state.setdefault("ended_dialogs", set()).add(hwnd)
     return 1
 
 
@@ -1301,3 +1357,286 @@ def wsprintfA(emu, argp):
 HANDLERS["wsprintfA"] = (wsprintfA, None)
 
 from unicorn.x86_const import UC_X86_REG_ESP as _ESP  # noqa: E402
+
+
+# ----- for MFC programs ---------------------------------------------------------
+# Calls MFC 4 makes as it starts and runs (Outlook 97's RULESWIZ.DLL is the
+# first program to need them).
+
+
+@api("RegisterWindowMessageA", 1)
+def RegisterWindowMessageA(emu, name):
+    names = emu.state.setdefault("window_messages", {})
+    text = emu.cstr(name)
+    if text not in names:
+        names[text] = 0xC000 + len(names)
+    return names[text]
+
+
+@api("GetClassInfoA", 3)
+def GetClassInfoA(emu, inst, name, p):
+    cls = _state(emu)["classes"].get(_class_name(emu, name))
+    if cls is None:
+        return 0
+    emu.write(p, struct.pack("<10I", cls.style, cls.wndproc, 0, cls.extra, inst, 0, 0, 0, cls.menu_name, name))
+    return 1
+
+
+@api("SetWindowsHookExA", 4)
+def SetWindowsHookExA(emu, kind, proc, inst, thread):
+    hooks = emu.state.setdefault("hooks", [])
+    hooks.append((kind, proc))
+    emu.events.append(("SetWindowsHookExA", kind, proc))
+    return 0x00C00000 + len(hooks)  # the hooks are kept but never called
+
+
+const("UnhookWindowsHookEx", 1, 1)
+
+
+const("GetForegroundWindow", 0, 0)  # no window has the focus: the program runs headless
+DESKTOP_WINDOW = 0x10000  # no window of the program's own; size and rectangle queries give the screen
+
+
+@api("GetDesktopWindow", 0)
+def GetDesktopWindow(emu):
+    return DESKTOP_WINDOW
+
+
+@api("GetLastActivePopup", 1)
+def GetLastActivePopup(emu, hwnd):
+    return hwnd
+
+
+@api("IsWindow", 1)
+def IsWindow(emu, hwnd):
+    return 1 if hwnd in _state(emu)["windows"] else 0
+
+
+# ----- subclassing, CBT hooks and modeless dialogs (MFC) --------------------------
+# MFC attaches its C++ objects to windows as they are created, through a WH_CBT hook, and subclasses them:
+# it replaces a window's procedure with its own (SetWindowLongA(GWL_WNDPROC)) and passes what it doesn't
+# handle to the old one with CallWindowProcA. A window of a Python class reports a stub as its procedure,
+# and calling that stub runs the Python procedure, so such windows can be subclassed like real ones.
+
+WH_CBT = 5
+HCBT_CREATEWND = 3
+
+
+def python_wndproc(emu) -> int:
+    """The address GetWindowLongA(GWL_WNDPROC) gives for a window whose procedure is Python's."""
+    stub = emu.__dict__.get("_python_wndproc")
+    if stub is None:
+        def run(emu, hwnd, msg, wparam, lparam):
+            win = windows(emu).get(hwnd)
+            if win is None or win.cls.python_proc is None:
+                return 0
+            return win.cls.python_proc(emu, win, msg, wparam, lparam)
+
+        stub = emu._python_wndproc = emu.add_stub("USER32", "PythonWndProc", run, 4)
+    return stub
+
+
+@api("CallWindowProcA", 5)
+def CallWindowProcA(emu, proc, hwnd, msg, wparam, lparam):
+    if proc in (0, python_wndproc(emu)):
+        win = windows(emu).get(hwnd)
+        if win is None or win.cls.python_proc is None:
+            return DefWindowProcA(emu, hwnd, msg, wparam, lparam)
+        return win.cls.python_proc(emu, win, msg, wparam, lparam)
+    return emu.call(proc, hwnd, msg, wparam, lparam)
+
+
+def call_cbt_hooks(emu, hwnd, create_struct) -> None:
+    """Tell the WH_CBT hooks that a window is being created, as Windows does before WM_NCCREATE."""
+    hooks = [proc for kind, proc in emu.state.get("hooks", []) if kind == WH_CBT]
+    if not hooks:
+        return
+    cbt = emu.alloc(8)
+    emu.write(cbt, struct.pack("<II", create_struct, 0))
+    for proc in reversed(hooks):  # the most recent hook first
+        emu.call(proc, HCBT_CREATEWND, hwnd, cbt)
+
+
+@api("CreateDialogIndirectParamA", 5)
+def CreateDialogIndirectParamA(emu, inst, template, parent, proc, param):
+    """A modeless dialog from a template in memory: the dialog window, a window for each control, then
+    WM_INITDIALOG through the dialog's window procedure (which the program may have subclassed)."""
+    from . import dialogs
+
+    tmpl = dialogs.parse(emu.read(template, 0x4000))
+    st = _state(emu)
+    hwnd = st["next_hwnd"]
+    st["next_hwnd"] += 4
+    dialog_cls = WindowClass("#DIALOG", 0, 64, python_proc=dialogs._dialog_proc)
+    win = Window(hwnd, dialog_cls, 0, parent, tmpl.style, 0, list(tmpl.rect), tmpl.title.encode("cp1252", "replace"),
+                 0, bytearray(64))
+    win.dlgproc = proc
+    if tmpl.font:
+        from . import gdi32
+
+        points, face = tmpl.font
+        win.font = gdi32.new_font(emu, -round(points * 96 / 72), face.encode("cp1252", "replace"))
+    st["windows"][hwnd] = win
+    if parent in st["windows"]:
+        st["windows"][parent].children.append(hwnd)
+    cs = emu.alloc(48)
+    emu.write(cs, struct.pack("<12I", param, inst, 0, parent, 0, 0, 0, 0, tmpl.style, 0, 0, 0))
+    call_cbt_hooks(emu, hwnd, cs)
+    for c in tmpl.controls:
+        cls = c.cls if c.cls in st["classes"] else "STATIC"
+        if st["classes"][cls].python_proc is not None:
+            child = st["next_hwnd"]
+            st["next_hwnd"] += 4
+            st["windows"][child] = Window(child, WindowClass(c.cls, 0, 64, python_proc=dialogs.control_proc), 0, hwnd,
+                                          c.style | WS_CHILD, 0, list(c.rect), c.text.encode("cp1252", "replace"),
+                                          c.id, bytearray(64))
+            win.children.append(child)
+        else:
+            name_ptr = emu.alloc_bytes(c.cls.encode() + b"\0")
+            text_ptr = emu.alloc_bytes(c.text.encode("cp1252", "replace") + b"\0")
+            create_window(emu, 0, name_ptr, text_ptr, c.style | WS_CHILD, *c.rect, hwnd, c.id, inst, 0)
+    emu.events.append(("CreateDialogIndirectParamA", hwnd, tmpl.title))
+    send(emu, hwnd, 0x0110, 0, param)  # WM_INITDIALOG
+    return hwnd
+
+
+@api("GetTopWindow", 1)
+def GetTopWindow(emu, hwnd):
+    """The first child of hwnd (or of the desktop: the first top-level window)."""
+    ws = windows(emu)
+    if hwnd == 0:
+        return next((h for h, w in ws.items() if not w.style & WS_CHILD), 0)
+    win = ws.get(hwnd)
+    return win.children[0] if win and win.children else 0
+
+
+SPI_GETWORKAREA = 0x30
+
+
+@api("SystemParametersInfoA", 4)
+def SystemParametersInfoA(emu, action, param, p, flags):
+    if action == SPI_GETWORKAREA:
+        _rect(emu, p, 0, 0, *SCREEN)
+        return 1
+    if p and action == 0x29:  # SPI_GETNONCLIENTMETRICS: zeros, after the size the caller set
+        size = emu.u32(p)
+        emu.write(p + 4, bytes(max(size - 4, 0)))
+        return 1
+    emu.events.append(("SystemParametersInfoA", action))
+    return 0
+
+
+@api("wvsprintfA", 3)
+def wvsprintfA(emu, buf, fmt, args):
+    text = _format(emu, emu.cstr(fmt), args)
+    emu.write(buf, text + b"\0")
+    return len(text)
+
+
+@api("MapWindowPoints", 4)
+def MapWindowPoints(emu, src, dst, p, count):
+    sx, sy = _screen_origin(emu, src) if src else (0, 0)
+    dx, dy = _screen_origin(emu, dst) if dst else (0, 0)
+    for i in range(count):
+        px, py = struct.unpack("<2i", emu.read(p + 8 * i, 8))
+        emu.write(p + 8 * i, struct.pack("<2i", px + sx - dx, py + sy - dy))
+    return ((sx - dx) & 0xFFFF) | (((sy - dy) & 0xFFFF) << 16)
+
+
+@api("SetRectEmpty", 1)
+def SetRectEmpty(emu, p):
+    emu.write(p, bytes(16))
+    return 1
+
+
+def _props(emu, hwnd) -> dict:
+    return emu.state.setdefault("window_props", {}).setdefault(hwnd, {})
+
+
+@api("SetPropA", 3)
+def SetPropA(emu, hwnd, name, value):
+    _props(emu, hwnd)[name if name < 0x10000 else emu.cstr(name)] = value
+    return 1
+
+
+@api("GetPropA", 2)
+def GetPropA(emu, hwnd, name):
+    return _props(emu, hwnd).get(name if name < 0x10000 else emu.cstr(name), 0)
+
+
+@api("RemovePropA", 2)
+def RemovePropA(emu, hwnd, name):
+    return _props(emu, hwnd).pop(name if name < 0x10000 else emu.cstr(name), 0)
+
+
+@api("GetWindowTextLengthA", 1)
+def GetWindowTextLengthA(emu, hwnd):
+    return send(emu, hwnd, 0x000E)  # WM_GETTEXTLENGTH
+
+
+def _case(emu, p, upper: bool):
+    if p < 0x10000:  # a single character in the low word
+        ch = bytes([p & 0xFF]).decode("cp1252", "replace")
+        out = (ch.upper() if upper else ch.lower()).encode("cp1252", "replace")[:1] or b"?"
+        return (p & ~0xFF) | out[0]
+    text = emu.cstr(p).decode("cp1252")
+    emu.write(p, (text.upper() if upper else text.lower()).encode("cp1252", "replace"))
+    return p
+
+
+@api("CharUpperA", 1)
+def CharUpperA(emu, p):
+    return _case(emu, p, True)
+
+
+@api("CharLowerA", 1)
+def CharLowerA(emu, p):
+    return _case(emu, p, False)
+
+
+@api("IsCharAlphaA", 1)
+def IsCharAlphaA(emu, ch):
+    return 1 if bytes([ch & 0xFF]).decode("cp1252", "replace").isalpha() else 0
+
+
+const("ShowOwnedPopups", 2, 1)
+const("GetCapture", 0, 0)
+const("ShowCursor", 1, 0)
+const("SetCursorPos", 2, 1)
+const("WindowFromPoint", 2, 0)
+const("GetAsyncKeyState", 1, 0)
+const("RedrawWindow", 4, 1)
+const("SetMenuItemBitmaps", 5, 1)
+const("PostThreadMessageA", 4, 1)
+const("DrawIcon", 4, 1)
+
+
+@api("AdjustWindowRectEx", 4)
+def AdjustWindowRectEx(emu, p, style, menu, exstyle):
+    return 1  # no frame: the client and window rectangles are the same
+
+
+@api("MapDialogRect", 2)
+def MapDialogRect(emu, hwnd, p):
+    """Dialog units to pixels, for an 8-point MS Sans Serif dialog font (base units 6 by 13)."""
+    left, top, right, bottom = struct.unpack("<4i", emu.read(p, 16))
+    emu.write(p, struct.pack("<4i", left * 6 // 4, top * 13 // 8, right * 6 // 4, bottom * 13 // 8))
+    return 1
+
+
+def _defer(emu):
+    return emu.state.setdefault("defer_next", 0x00D00000)
+
+
+@api("BeginDeferWindowPos", 1)
+def BeginDeferWindowPos(emu, count):
+    return _defer(emu)
+
+
+@api("DeferWindowPos", 8)
+def DeferWindowPos(emu, info, hwnd, after, x, y, w, h, flags):
+    HANDLERS["SetWindowPos"][0](emu, hwnd, after, x, y, w, h, flags)
+    return info
+
+
+const("EndDeferWindowPos", 1, 1)

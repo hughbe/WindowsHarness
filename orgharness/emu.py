@@ -1,7 +1,9 @@
-"""Run code from ORGCHART.EXE headless in an x86-32 emulator.
+"""Run code from a 32-bit Windows program headless in an x86-32 emulator.
 
-The executable is mapped at its preferred base, so no relocations are
-applied. Every import is pointed at an address in a stub page; when the
+The program is ORGCHART.EXE unless another is named: an executable or a DLL
+(Outlook 97's RULESWIZ.DLL, `Emulator(binary.path("RULESWIZ.DLL"))`). A DLL's
+start-up runs with `dll_main()`. The program is mapped at its preferred base,
+so no relocations are applied. Every import is pointed at an address in a stub page; when the
 emulated code calls one, a Python handler from `winapi` runs instead and
 returns to the caller (Win32 APIs are stdcall, so the handler pops its own
 arguments). An import without a handler stops the run with its name, so
@@ -32,6 +34,7 @@ from unicorn import (
 from unicorn.x86_const import (
     UC_X86_REG_EAX,
     UC_X86_REG_EBP,
+    UC_X86_REG_ECX,
     UC_X86_REG_EIP,
     UC_X86_REG_ESP,
     UC_X86_REG_CS,
@@ -47,6 +50,7 @@ from . import binary
 
 PAGE = 0x1000
 STACK_BASE = 0x10000000
+STACK_BASE_LOW = 0x01000000  # for a program mapped over STACK_BASE (DLLs prefer 0x10000000)
 STACK_SIZE = 0x100000
 HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000
@@ -67,6 +71,12 @@ def _align(n: int) -> int:
     return (n + PAGE - 1) & ~(PAGE - 1)
 
 
+def ordinal_name(dll: str, ordinal: int) -> str:
+    """The handler name of an import by ordinal: the DLL's name and the number, "COMCTL32#17",
+    since the same number means different calls in different DLLs."""
+    return f"{dll.upper().rsplit('.', 1)[0]}#{ordinal}"
+
+
 class EmuError(RuntimeError):
     """The emulated code could not finish."""
 
@@ -74,6 +84,16 @@ class EmuError(RuntimeError):
         super().__init__(f"{kind} at 0x{eip:08X}: {message}")
         self.kind = kind
         self.eip = eip
+
+
+@dataclass
+class Redirect:
+    """What a stub returns to send execution somewhere other than back to its caller: to `eip`, with ESP
+    set to `esp` and any other registers given (by name, "eax"...). Exception dispatch (`seh`) uses it."""
+
+    eip: int
+    esp: int
+    regs: Optional[Dict[str, int]] = None
 
 
 @dataclass
@@ -87,15 +107,19 @@ class ApiCall:
 class Emulator:
     def __init__(self, exe_path: Optional[str] = None):
         # imported here because these modules import this one
-        from . import gdi32, other, user32, winapi  # noqa: F401
+        from . import gdi32, other, propsheet, seh, user32, winapi  # noqa: F401
 
         with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
             self.pe = pefile.PE(data=f.read())
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
         self.image = self.pe.get_memory_mapped_image(ImageBase=self.base)
+        self.is_dll = bool(self.pe.FILE_HEADER.Characteristics & 0x2000)
+        image_end = self.base + _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
+        overlaps = self.base < STACK_BASE + STACK_SIZE and STACK_BASE < image_end
+        self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
         self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
         self._map_image()
-        self.uc.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_ALL)
+        self.uc.mem_map(self.stack_base, STACK_SIZE, UC_PROT_ALL)
         self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
         self.uc.mem_map(STUB_BASE, STUB_SIZE, UC_PROT_ALL)
         self._init_teb()
@@ -111,6 +135,9 @@ class Emulator:
         self.next_handle = 0x100
         self.last_error = 0
         self.command_line = winapi.EXE_PATH
+        # What GetModuleFileNameA reports for the program, and the names GetModuleHandleA knows it by.
+        self.module_path = winapi.EXE_PATH
+        self.module_names = ("ORGCHART", "MSOCHT32")
         self.events: List[tuple] = []  # dialogs and other things a run did that a test may check
         self.gdi_log: List[tuple] = []  # every drawing call, in order
         self.state: Dict[str, object] = {}  # Python-side state of the stub modules
@@ -134,8 +161,13 @@ class Emulator:
         from . import other
 
         other.make_com_objects(self)
+        seh.install(self)
 
         self._error: Optional[EmuError] = None
+        # Off: a bad memory access ends the run (EmuError "bad-memory"). On: it raises an access violation
+        # (0xC0000005) through the program's exception handlers, as on Windows (seh.raise_fault).
+        self.hardware_exceptions = False
+        self._fault = None
         self.depth = 0
         self._budget = DEFAULT_BUDGET
         self.uc.hook_add(UC_HOOK_CODE, self._on_stub, begin=STUB_BASE, end=STUB_BASE + STUB_SIZE - 1)
@@ -152,8 +184,8 @@ class Emulator:
         self.uc.mem_map(TEB_BASE, PAGE, UC_PROT_ALL)
         teb = bytearray(PAGE)
         struct.pack_into("<I", teb, 0x00, 0xFFFFFFFF)  # no SEH frame yet
-        struct.pack_into("<I", teb, 0x04, STACK_BASE + STACK_SIZE)  # stack top
-        struct.pack_into("<I", teb, 0x08, STACK_BASE)  # stack limit
+        struct.pack_into("<I", teb, 0x04, self.stack_base + STACK_SIZE)  # stack top
+        struct.pack_into("<I", teb, 0x08, self.stack_base)  # stack limit
         struct.pack_into("<I", teb, 0x18, TEB_BASE)  # self pointer
         self.uc.mem_write(TEB_BASE, bytes(teb))
 
@@ -200,7 +232,7 @@ class Emulator:
         for dll in self.pe.DIRECTORY_ENTRY_IMPORT:
             dll_name = dll.dll.decode()
             for imp in dll.imports:
-                name = imp.name.decode() if imp.name else f"#{imp.ordinal}"
+                name = imp.name.decode() if imp.name else ordinal_name(dll_name, imp.ordinal)
                 self.imports[slot] = (dll_name, name)
                 self.uc.mem_write(imp.address, struct.pack("<I", slot))
                 slot += 4
@@ -363,6 +395,16 @@ class Emulator:
             return
         finally:
             self.in_stub = outer
+        if isinstance(ret, Redirect):
+            if self.log_apis:
+                self.api_log.append(ApiCall(name, args, ret.eip, caller))
+            from unicorn import x86_const
+
+            for reg, value in (ret.regs or {}).items():
+                uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
+            uc.reg_write(UC_X86_REG_ESP, ret.esp)
+            uc.reg_write(UC_X86_REG_EIP, ret.eip)
+            return
         ret = 0 if ret is None else ret & 0xFFFFFFFF
         if self.log_apis:
             self.api_log.append(ApiCall(name, args, ret, caller))
@@ -372,6 +414,11 @@ class Emulator:
 
     def _on_bad_memory(self, uc: Uc, access: int, address: int, size: int, value: int, _user) -> bool:
         eip = uc.reg_read(UC_X86_REG_EIP)
+        if self.hardware_exceptions and self._fault is None:
+            # As Windows does: an access violation goes to the program's exception handlers (seh.raise_fault).
+            self._fault = (eip, address, access)
+            uc.emu_stop()
+            return False
         self._fail("bad-memory", f"access type {access} to 0x{address:08X} ({size} bytes)", eip)
         return False
 
@@ -381,8 +428,22 @@ class Emulator:
 
     # ----- running -------------------------------------------------------
 
-    def call(self, addr: int, *args: int, budget: Optional[int] = None) -> int:
-        """Call a cdecl or stdcall function and return EAX.
+    def windows_fpu(self) -> None:
+        """Set the FPU control word a Windows thread starts with, 0x027F: every exception masked, 53-bit precision,
+        round to nearest. Unicorn starts at 0, which unmasks every exception, so a C runtime raises a
+        floating-point exception for an inexact result. ORGCHART.EXE runs with 0, which its results depend on."""
+        from unicorn.x86_const import UC_X86_REG_FPCW
+
+        self.uc.reg_write(UC_X86_REG_FPCW, 0x027F)
+
+    def dll_main(self, reason: int = 1) -> int:
+        """Run a DLL's entry point, DllMain(hinstance, reason, NULL): 1 is DLL_PROCESS_ATTACH. This runs the
+        C runtime's start-up and the program's static constructors (MFC's application object, for one)."""
+        entry = self.base + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
+        return self.call(entry, self.base, reason, 0)
+
+    def call(self, addr: int, *args: int, budget: Optional[int] = None, this: Optional[int] = None) -> int:
+        """Call a cdecl or stdcall function and return EAX. `this` goes in ECX, for a C++ method (thiscall).
 
         `budget` caps the number of instructions, so a mutant that sends the
         program into a loop ends with an EmuError rather than hanging. A
@@ -402,7 +463,7 @@ class Emulator:
             saved = self.uc.context_save()
             esp = (self.uc.reg_read(UC_X86_REG_ESP) - 0x200) & ~0xF
         else:
-            esp = STACK_BASE + STACK_SIZE - 0x100
+            esp = self.stack_base + STACK_SIZE - 0x100
         stop = RETURN_ADDR - 4 * self.depth
         if stop < RETURN_FLOOR:
             raise EmuError("nesting", "too many nested calls", addr)
@@ -412,13 +473,36 @@ class Emulator:
         self.uc.reg_write(UC_X86_REG_ESP, esp)
         if not nested:
             self.uc.reg_write(UC_X86_REG_EBP, 0)
+        if this is not None:
+            self.uc.reg_write(UC_X86_REG_ECX, this & 0xFFFFFFFF)
         self._error = None
         self.depth += 1
         try:
-            self.uc.emu_start(addr, stop, count=budget)
-        except UcError as exc:
-            if self._error is None:
-                self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
+            start = addr
+            while True:
+                self._fault = None
+                try:
+                    self.uc.emu_start(start, stop, count=budget)
+                except UcError as exc:
+                    if self._error is None and self._fault is None:
+                        self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
+                if self._fault is None or self._error is not None:
+                    break
+                from . import seh
+
+                eip, address, access = self._fault
+                self._fault = None
+                try:
+                    redirect = seh.raise_fault(self, eip, address, access)
+                except EmuError as exc:
+                    self._error = exc
+                    break
+                for reg, value in (redirect.regs or {}).items():
+                    from unicorn import x86_const
+
+                    self.uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
+                self.uc.reg_write(UC_X86_REG_ESP, redirect.esp)
+                start = redirect.eip
         finally:
             self.depth -= 1
         if self._error is not None:

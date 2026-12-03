@@ -1,7 +1,11 @@
-"""Disassemble ORGCHART.EXE with imports, exports and strings annotated.
+"""Disassemble a program with imports and exports annotated.
 
     python -m orgharness.disasm 0x4B4568 [0x48C2BD ...] [-n 200] [--no-stop]
     python -m orgharness.disasm --callers 0x4C0880
+    python -m orgharness.disasm --binary RULESWIZ.DLL 0x1000C713
+
+The program is ORGCHART.EXE unless `use()` or `--binary` names another of
+the programs `binary.path` knows.
 """
 
 from __future__ import annotations
@@ -20,17 +24,32 @@ import pefile
 from . import binary
 
 
-@lru_cache(maxsize=1)
+_target = "ORGCHART.EXE"
+
+
+def use(name: str) -> None:
+    """Disassemble another program from now on (a name `binary.path` knows)."""
+    global _target
+    _target = name
+
+
 def _image():
-    with open(binary.path(), "rb") as f:
+    return _load(_target)
+
+
+@lru_cache(maxsize=None)
+def _load(name: str):
+    with open(binary.path(name), "rb") as f:
         pe = pefile.PE(data=f.read())
     base = pe.OPTIONAL_HEADER.ImageBase
     img = pe.get_memory_mapped_image(ImageBase=base)
     imports: Dict[int, str] = {}
     for dll in pe.DIRECTORY_ENTRY_IMPORT:
         for imp in dll.imports:
-            imports[imp.address] = imp.name.decode() if imp.name else f"#{imp.ordinal}"
-    exports = {base + e.address: e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name}
+            imports[imp.address] = imp.name.decode() if imp.name else f"{dll.dll.decode()}#{imp.ordinal}"
+    exports = {}
+    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+        exports = {base + e.address: e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name}
     text = next(s for s in pe.sections if s.Name.startswith(b".text"))
     return pe, base, img, imports, exports, (base + text.VirtualAddress, text.Misc_VirtualSize)
 
@@ -73,9 +92,13 @@ def callers(target: int) -> List[int]:
     return found
 
 
-@lru_cache(maxsize=1)
 def _starts() -> List[int]:
-    _, base, img, _, _, (text_va, text_size) = _image()
+    return _starts_of(_target)
+
+
+@lru_cache(maxsize=None)
+def _starts_of(name: str) -> List[int]:
+    _, base, img, _, _, (text_va, text_size) = _load(name)
     code = img[text_va - base : text_va - base + text_size]
     return [text_va + m.start() for m in re.finditer(rb"\x55\x8b\xec", code)]
 
@@ -97,7 +120,9 @@ def main(argv=None) -> int:
     ap.add_argument("-n", type=int, default=200)
     ap.add_argument("--no-stop", action="store_true", help="don't stop at the first ret")
     ap.add_argument("--callers", action="store_true")
+    ap.add_argument("--binary", default="ORGCHART.EXE", help="the program to disassemble, for example RULESWIZ.DLL")
     args = ap.parse_args(argv)
+    use(args.binary)
     for address in args.addresses:
         print(f"===== {address:08x}")
         if args.callers:

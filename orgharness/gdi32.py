@@ -483,6 +483,11 @@ def CreateFontA(emu, h, w, esc, orient, weight, italic, underline, strike, chars
     return _new(emu, GdiObject(OBJ_FONT, data))
 
 
+def new_font(emu, height: int, face: bytes, weight: int = 400) -> int:
+    """A font object, as CreateFontA makes one."""
+    return _new(emu, GdiObject(OBJ_FONT, {"height": height, "weight": weight, "italic": 0, "underline": 0, "face": face}))
+
+
 @api("CreateFontIndirectA", 1)
 def CreateFontIndirectA(emu, p):
     raw = emu.read(p, 60)
@@ -833,3 +838,42 @@ def _bmp(emu, info, bits) -> bytes:
         return b""
     offset = 14 + len(header)
     return struct.pack("<2sIHHI", b"BM", offset + len(pixels), 0, 0, offset) + header + pixels
+
+
+# ----- for MFC programs ---------------------------------------------------------
+
+HANDLERS["GetTextExtentPoint32A"] = HANDLERS["GetTextExtentPointA"]
+
+
+@api("GetBkMode", 1)
+def GetBkMode(emu, hdc):
+    d = dc(emu, hdc)
+    return d.bk_mode if d else 0
+
+
+@api("GetBkColor", 1)
+def GetBkColor(emu, hdc):
+    d = dc(emu, hdc)
+    return d.bk_colour if d else 0xFFFFFF
+
+
+@api("GetTextColor", 1)
+def GetTextColor(emu, hdc):
+    d = dc(emu, hdc)
+    return d.text_colour if d else 0
+
+
+@api("GetClipBox", 2)
+def GetClipBox(emu, hdc, p):
+    emu.write(p, struct.pack("<4i", 0, 0, 1024, 768))
+    return 2  # SIMPLEREGION
+
+
+const("UnrealizeObject", 1, 1)
+const("PtVisible", 3, 1)
+const("RectVisible", 2, 1)
+
+
+@api("CreateBitmap", 5)
+def CreateBitmap(emu, w, h, planes, bits, data):
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": w, "height": h}))
