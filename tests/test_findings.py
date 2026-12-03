@@ -2622,3 +2622,55 @@ def test_a_boxs_insets_come_from_the_master_template(chart):
     top = min(scene.boxes, key=lambda b: b[1])
     name = next(t for t in scene.texts if t.text == "Name" and t.y < top[3])
     assert name.y - 25 - top[1] == 1 + 4  # one unit of border, then the top inset of 4, then the ascent
+
+
+@pytest.mark.parametrize("margin, anchor, stems", [(0, 500, [500]), (200, 500, [500]), (0, 900, None)])
+def test_an_uncentred_charts_stem_is_at_the_anchor_x(chart, margin, anchor, stems):
+    """Display.md §3.1: with centre horizontally clear, the top boxes' stem is at the anchor x (margins not added);
+    a chart that would reach past the right margin is kept one inside it."""
+    from orgharness import trees
+
+    data = trees.build([[], []], texts={1: ["Boss"], 2: ["A"], 3: ["B"]})
+    data = mutate.edit(data, ["set=0x0022#0:10:u16=0", f"set=0x0022#0:12:u32={margin}", f"set=0x0022#0:36:u32={anchor}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    top = min(scene.boxes, key=lambda b: b[1])
+    if stems:
+        assert [(top[0] + top[2]) // 2] == stems
+    else:
+        assert max(b[2] for b in scene.boxes) <= 1224 - 1
+
+
+def test_an_empty_box_joins_the_sharing_across_trees(chart):
+    """Display.md §4.1: in Co6 (which has a level below its top boxes) with its widest top box emptied, all three top
+    boxes take the empty box's stored width (180, outline 182)."""
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "Connectors", "Co6.opx")))
+    groups = next(sec for sec, _ in tree.root.walk() if sec.is_section and sec.id == 0x4006)
+    top = next(sec for sec in groups.children if sec.is_section and sec.id == 0x4007)
+    last = [sec for sec in top.children if sec.is_section and sec.id == 0x4008][2]
+    for field in (ch for ch in last.children if ch.id == 0x0060):
+        field.payload = bytearray(b"\0")
+    scene = Scene.of(chart.open(opx.fix_footer(opx.serialize(tree)), metafile=True))
+    assert [b[2] - b[0] for b in sorted(b for b in scene.boxes if b[1] < 200)] == [182, 182, 182]
+
+
+def test_a_top_level_lines_reach_follows_its_pen(chart):
+    """Display.md §8.1: a top-level column's line reaches x + 1 - floor(w/2) on its left, so the centred chart moves
+    one unit left with a hairline and one right with an 8-wide pen."""
+    data = read(os.path.join(REPO, "Samples", "Generated", "Style", "Style23.opx"))
+
+    def left(w):
+        scene = Scene.of(chart.open(mutate.edit(data, [f"set=0x0056#*:4:u16={w}"]), metafile=True))
+        return min(b[0] for b in scene.boxes)
+
+    base = left(2)
+    assert (left(1) - base, left(4) - base, left(8) - base) == (-1, 0, 1)
+
+
+@pytest.mark.parametrize("name, texts", [
+    ("TwoFieldsOnALine", {"Name": 536, "Title": 623}),     # shares of 75 (Name), 1 apart: Title centred in the second
+    ("FieldsSpread", {"A": 515, "Bee": 673}),              # the box is wider: the shares fill its text width
+])
+def test_several_fields_on_a_line_take_equal_shares(chart, name, texts):
+    """Display.md §10: a template line of several fields splits the text width into equal shares, 1 apart."""
+    scene = _scene(chart, "Generated", "Text", f"{name}.opx")
+    assert {t.text: t.x for t in scene.texts if t.text in texts} == texts

@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
-from . import mutate
+from . import mutate, opx, trees
 from .app import OrgChart
 from .binary import REPO_DIR
 from .emu import EmuError
@@ -39,6 +39,8 @@ class Recipe:
     dialogs: Dict[str, Callable] = field(default_factory=dict)
     note: str = ""
     edits: Sequence[str] = ()  # mutate operations applied to the base before the program opens it
+    tree: Optional[list] = None  # instead of a base: a tree built by orgharness.trees, with these texts
+    texts: Optional[Dict[int, Sequence[str]]] = None
 
 
 def _menu_recipes() -> List[Recipe]:
@@ -290,6 +292,31 @@ def _arrow(end: int) -> str:
     return f"0e000000000000000{end}0000000000"  # 0x0094: cb 14, end, item 0
 
 
+def _wrap_edits(tree: list, texts: Dict[int, Sequence[str]], fields: Sequence[tuple]) -> List[str]:
+    """Edits that turn on wrapping (text-style property 6) for the given (box number, field index) pairs of a tree
+    built by orgharness.trees: each field's own style record, picked by its place among the 0x0061 records."""
+    tree_file = opx.parse(trees.build(tree, texts=dict(texts)))
+    edits, k = [], 0
+
+    def visit(node, box, field):
+        nonlocal k
+        for ch in node.children:
+            if not ch.is_section and ch.id == 0x0050:
+                box = struct.unpack_from("<H", ch.payload, 0)[0]
+            elif not ch.is_section and ch.id == 0x0011:
+                field = struct.unpack_from("<H", ch.payload, 0)[0]
+            elif not ch.is_section and ch.id == 0x0061:
+                if struct.unpack_from("<H", ch.payload, 0)[0] == 6 and node.id == 0x4010 and (box, field) in fields:
+                    edits.append(f"set=0x0061#{k}:2:u32=1")
+                k += 1
+            if ch.is_section:
+                box, field = visit(ch, box, field)
+        return box, field
+
+    visit(tree_file.root, None, None)
+    return edits
+
+
 BORDER_COMMANDS = [1500, 1502, 1506, 1542, 1562, 1582, 1501, 1504, 1508, 1524, 1526, 1528]  # Boxes > Border Style > 1-12
 
 
@@ -321,6 +348,27 @@ def _edited_recipes() -> List[Recipe]:
         anchor = struct.pack("<HHHiiii", 22, 0, 1, dx, dy, 140, 134)[:22].hex()
         out.append(Recipe(f"Draw/{name}", base, [], edits=[f"insert=0x0083:0x0097:{anchor}"],
                           note=f"the shape anchored to the box, its centre {dx}, {dy} from the box's"))
+    # Wrapping fields (text-style property 6, which no menu sets in this edition), on trees built record by record
+    quick = "The quick brown fox jumps over"
+    for name, tree, texts, fields, note in (
+            ("WrapAlone", [], {1: [quick, "Title"]}, {(1, 0)}, "a box alone wraps a word to a line"),
+            ("WrapBesideWide", [[], []], {2: [quick, "Title"], 3: ["Sibling of 180ish"]}, {(2, 0)},
+             "a box wraps to the width it shares with a wider sibling"),
+            ("WrapEmpty", [[]], {1: ["", "Title"], 2: ["Name"]}, {(1, 0)}, "an empty wrapping field still takes a line"),
+            ("WrapRounded", [[], []], {2: [quick, "Title"], 3: ["Sibling of 180ish"]}, {(2, 0)},
+             "a rounded box wraps, grows again from its wrapped height, and wraps within its natural insets")):
+        edits = _wrap_edits(tree, texts, fields)
+        if name == "WrapRounded":
+            edits.append("set=0x0053#*:4:u16=1")
+        out.append(Recipe(f"Text/{name}", None, [], edits=edits, tree=tree, texts=texts, note=note))
+    # Several fields on one template line (no menu edits templates in this edition): the master template's
+    # instructions rewritten in place, padded to the same length
+    for name, instructions, note in (("TwoFieldsOnALine", "0401000101060102060103060000", "Name and Title on one line"),
+                                     ("ThreeFieldsOnALine", "0401000101010206010306000000", "Name, Title and Comment1 on one line")):
+        out.append(Recipe(f"Text/{name}", one, [], edits=[f"set=0x0023#0:10:hex={instructions}"], note=note))
+    out.append(Recipe("Text/FieldsSpread", None, [], edits=["set=0x0023#0:10:hex=0401000101060102060103060000"],
+                      tree=[], texts={1: ["A", "Bee", "A much wider comment line", "x"]},
+                      note="two short fields on a line of a box made wide by another line: their shares fill it"))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
     for shape, label in ((1, "Rounded"), (2, "Octagon")):
@@ -360,14 +408,23 @@ RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() +
                          + _picture_recipes() + _edited_recipes())
 
 
-def make(chart: OrgChart, recipe: Recipe) -> dict:
+def _base(recipe: Recipe) -> bytes:
+    if recipe.tree is not None:
+        return trees.build(recipe.tree, texts=dict(recipe.texts or {}))
     with open(os.path.join(REPO_DIR, recipe.base), "rb") as f:
-        data = f.read()
+        return f.read()
+
+
+def make(chart: OrgChart, recipe: Recipe) -> dict:
+    data = _base(recipe)
     if recipe.edits:
         data = mutate.edit(data, list(recipe.edits))
     verdict = chart.open(data)
     result = {"name": recipe.name, "base": recipe.base, "note": recipe.note,
               "commands": [getattr(c, "__doc__", None) or repr(c) if callable(c) else c for c in recipe.commands]}
+    if recipe.tree is not None:
+        result["tree"] = recipe.tree
+        result["texts"] = {str(b): list(lines) for b, lines in sorted((recipe.texts or {}).items())}
     if recipe.edits:
         result["edits"] = list(recipe.edits)
     if not verdict.accepted:
