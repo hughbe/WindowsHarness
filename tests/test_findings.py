@@ -2769,3 +2769,103 @@ def test_a_name_fields_companion_holds_the_formatted_name(fmt, shown):
     chart.emu.watch(0x4D9D6A, store)
     assert chart.open(_named("Ludwig van Beethoven", fmt)).accepted
     assert (lengths[0], lengths[4]) == (len("Ludwig van Beethoven"), len(shown))
+
+
+def _column(chart, style, border=None, tree=([], [], [])):
+    """A root over a group of the given style, every box's border optionally set; returns the scene, the root's
+    outline and the group's boxes' outlines, top down."""
+    edits = [f"set=0x0042#1:12:u16={style}"] + ([f"set=0x0053#*:2:u16={border}"] if border is not None else [])
+    data = mutate.edit(trees.build(list(tree), texts={1: ["Root"], 2: ["A"], 3: ["Bee"], 4: ["C"]}), edits)
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    rows = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    return scene, rows[0], rows[1:]
+
+
+def _branch(scene, box):
+    """The horizontal branch to a column's box at its middle: its length, and the x of its end away from the box."""
+    y = (box[1] + box[3]) // 2
+    for a, b in scene.horizontal():
+        if a[1] == y:
+            for end, other in ((a, b), (b, a)):
+                if end[0] in (box[0], box[2]) and not box[0] < other[0] < box[2]:
+                    return abs(other[0] - end[0]), other[0]
+    raise AssertionError(f"no branch to {box}")
+
+
+def _column_line(scene, root, boxes):
+    """The x of the vertical line beside a column's boxes: where the branches to them end."""
+    (x,) = {_branch(scene, b)[1] for b in boxes}
+    return x
+
+
+@pytest.mark.parametrize("border", [None, 1, 22, 51])
+def test_style_16_mirrors_style_2(chart, border):
+    """docs/rendering/columns.md#the-org-plus-columns: style 16's line is as far in from the parent's right as style
+    2's is from its left, and its boxes' right edges stand the near gap left of it."""
+    scene2, root2, boxes2 = _column(chart, 2, border)
+    scene16, root16, boxes16 = _column(chart, 16, border)
+    line2, line16 = _column_line(scene2, root2, boxes2), _column_line(scene16, root16, boxes16)
+    assert root16[2] - line16 == line2 - root2[0]
+    assert {line16 - b[2] for b in boxes16} == {b[0] - line2 for b in boxes2}
+
+
+def test_style_16_under_a_borderless_box_keeps_style_2s_line(chart):
+    """docs/rendering/columns.md#the-org-plus-columns: without a border, the line of style 16 isn't mirrored: it comes
+    down where style 2's does, the parent's left + ⌊width ÷ 8⌋, and the boxes hang left of it."""
+    scene, root, boxes = _column(chart, 16, border=0)
+    line = _column_line(scene, root, boxes)
+    assert line == root[0] + (root[2] - root[0]) // 8
+    assert {line - b[2] for b in boxes} == {22}
+
+
+@pytest.mark.parametrize("style", [12, 22])
+def test_styles_12_and_22_hang_the_line_from_under_the_parents_centre(chart, style):
+    """docs/rendering/columns.md#the-org-plus-columns: a stem from the parent's centre down to the height of a row's
+    joining line, a horizontal to the column's line, and the boxes lined up with the parent: their left edges with
+    its left (12), or their right edges with its right (22; one left of it when the parent's rectangle is an odd
+    width)."""
+    scene, root, boxes = _column(chart, style)
+    joining = root[3] + 23  # where a row's joining line would be: offset 10 (22) + half the outline below the parent
+    line = _column_line(scene, root, boxes)
+    stem = (root[0] + root[2]) // 2
+    assert ((stem, root[3]), (stem, joining)) in scene.lines
+    assert any({a, b} == {(stem, joining), (line, joining)} for a, b in scene.lines)
+    if style == 12:
+        assert {b[0] for b in boxes} == {root[0]} and {b[0] - line for b in boxes} == {23}
+    else:
+        odd = (root[2] - root[0] - 2) % 2  # the parent's rectangle is its outline less the border's unit each side
+        assert {b[2] for b in boxes} == {root[2] - odd} and {line - b[2] for b in boxes} == {23}
+
+
+def test_a_mirrored_column_stands_nearer_only_with_one_box(chart):
+    """docs/rendering/columns.md#the-org-plus-columns: a column of style 2 whose boxes all but the last have a column
+    of their own style below stands half a pen nearer its line (22, not 23); one of style 16 doesn't."""
+    for style, gap in ((2, 22), (16, 23)):
+        edits = [f"set=0x0042#1:12:u16={style}", f"set=0x0042#2:12:u16={style}"]
+        verdict = chart.open(mutate.edit(trees.build([[[]], []]), edits), metafile=True)
+        rows = sorted(Scene.of(verdict).boxes, key=lambda b: (b[1], b[0]))
+        assert _branch(Scene.of(verdict), rows[3])[0] == gap  # root, its first child, that one's child, the second
+
+
+@pytest.mark.parametrize("shape", [1, 2])
+@pytest.mark.parametrize("lines", [["N", "a", "b", "c", "d"], ["A much longer name"]])
+def test_style_16_leaves_a_shaped_parent_by_the_smaller_of_its_two_offsets(chart, shape, lines):
+    """docs/rendering/columns.md#style-16: under a rounded or octagonal parent, style 16's line is in from the right of
+    the parent's outline grown by half its outer width (rounded up) by the width ÷ 8 when the corner is at least that,
+    and otherwise by the corner + 3: the other way round from style 2."""
+    data = mutate.edit(trees.build([[[], []]], styles={2: 16}, texts={1: ["R"], 2: lines, 3: ["Q"], 4: ["Quentin"]}),
+                       ["set=0x0053#*:2:u16=1", f"set=0x0053#*:4:u16={shape}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    if shape == 1:
+        l, t, r, b, _, _ = sorted(scene.round_rects, key=lambda q: q[1])[1]
+        r, b = r - 1, b - 1
+    else:
+        quads = sorted((q for q, br in zip(scene.polygons, scene.polygon_brushes) if br["style"] == 0), key=lambda q: q[0][1])
+        q = quads[1]
+        l, t, r, b = min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q)
+    width, height = r - l + 2, b - t + 2  # the border's outer width is 1: grown by 1 each side
+    corner = _corner(width, height, 0.25 if shape == 1 else 0.2)
+    x = l - 1 + width - (width // 8 if corner >= width // 8 else corner + 3)
+    assert any(a[0] == bb[0] == x and min(a[1], bb[1]) in (b, b + 1, b + 2) for a, bb in scene.lines)

@@ -384,6 +384,18 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Text/FieldsSpread", None, [], edits=["set=0x0023#0:10:hex=0401000101060102060103060000"],
                       tree=[], texts={1: ["A", "Bee", "A much wider comment line", "x"]},
                       note="two short fields on a line of a box made wide by another line: their shares fill it"))
+    # The Org Plus column styles, greyed out on this edition's Styles menu but laid out: every group set by edit
+    # (0x0042 offset 12) on a root with four children, the first two with two of their own
+    tree = [[[], []], [[], []], [], []]
+    texts = {i: [f"Box {i}", "T"] for i in range(1, 10)}
+    for style, extra, label, note in (
+            (12, [], "12", "a column right of a line hung from under the parent's centre"),
+            (16, [], "16", "a column left of a line from the parent's right side"),
+            (22, [], "22", "a column left of a line hung from under the parent's centre"),
+            (16, ["set=0x0053#*:2:u16=0"], "16NoBorder", "style 16 under boxes without borders: the line stays where style 2 has it"),
+            (16, ["set=0x0053#*:4:u16=1"], "16Rounded", "style 16 under rounded boxes: the line is width / 8 in from the right, the corner being larger")):
+        out.append(Recipe(f"Style/OrgPlus{label}", None, [], edits=[f"set=0x0042#*:12:u16={style}"] + extra,
+                          tree=tree, texts=texts, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
     for shape, label in ((1, "Rounded"), (2, "Octagon")):
