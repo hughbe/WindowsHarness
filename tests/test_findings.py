@@ -2508,3 +2508,68 @@ def test_a_shape_stored_above_the_page_is_read_as_far_below_it(chart):
     scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
     ys = [l[0][1] for l in scene.lines if l[0][1] == l[1][1] and abs(l[0][0] - l[1][0]) > 200]
     assert ys and min(ys) > 1000
+
+
+@pytest.mark.parametrize("border, outer", [(10, 1), (12, 4), (13, 6), (14, 8)])
+def test_a_text_box_is_kept_on_the_page_with_its_whole_border(chart, border, outer):
+    """Display.md §10: a text box at the top left corner keeps its whole border pen 6 inside: its outline's top-left at
+    6 + floor(o/2), its rectangle at 6 + o."""
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "Layout", "Text.opx")))
+    shape = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
+    top, left, right, bottom = struct.unpack_from("<4i", shape.children[0].payload, 4)
+    shape.children[0].payload[4:20] = struct.pack("<4i", 2, 2, 2 + right - left, 2 + bottom - top)
+    for ch in shape.children:
+        if ch.id == 0x0053:
+            ch.payload[2:4] = struct.pack("<H", border)
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    corners = [p for line, pen in zip(scene.lines, scene.line_pens) if pen and pen["width"] == outer for p in line]
+    assert (min(p[0] for p in corners), min(p[1] for p in corners)) == (6 + outer // 2,) * 2
+
+
+@pytest.mark.parametrize("kind, edges, drawn", [(0, 0, False), (1, None, True), (2, None, True), (2, 0, True), (0, None, True)])
+def test_a_text_box_without_a_border_gets_one_with_a_shadow(chart, kind, edges, drawn):
+    """Display.md §10: border style 0 draws no border, unless the text box has a shadow record or the border record's
+    summary of one (offset 6), when it gets a 2-wide border."""
+    tree = opx.parse(read(os.path.join(REPO, "Samples", "TextBox", "Shadow", "ShadowBottomLeftBevel.opx")))
+    shape = next(s for s, path in _sections(tree) if path[-1] == 0x400E)
+    for ch in shape.children:
+        if ch.id == 0x0053:
+            ch.payload[2:4] = struct.pack("<H", 0)
+            if edges is not None:
+                ch.payload[6:8] = struct.pack("<H", edges)
+        if ch.id == 0x0092:
+            ch.payload[2:8] = struct.pack("<Hhh", kind, 4, 4)
+    scene = Scene.of(chart.open(opx.serialize(tree), metafile=True))
+    box = [line for line in scene.lines if line[0][0] > 800 and line[1][0] > 800]  # the text box is right of the chart
+    assert bool(box) == drawn
+
+
+@pytest.mark.parametrize("group, gap", [
+    ([[], []], 46),             # no groups below: the undrawn second line counts
+    ([[[]], []], 24),           # groups below: packed by the needs, which stop at the boxes
+    ([[], [], []], 46),         # three boxes: the second line counts
+    ([[], [], [[]]], 24),       # three with groups below: the second line only counts towards the reach
+])
+def test_a_small_fours_group_beside_a_row(chart, group, gap):
+    """Display.md §8.4: the gap from a fours group's last box to the first box of a row beside it."""
+    from orgharness import trees
+
+    data = trees.build([group, [[], [], []]], styles={1: 0, 2: 4, 3: 0}, texts={k: [f"Box {k}"] for k in range(1, 20)})
+    boxes = sorted(b for b in Scene.of(chart.open(data, metafile=True)).boxes if b[1] == 280)
+    last = boxes[len(group) - 1]
+    assert boxes[len(group)][0] - last[2] == gap
+
+
+def test_a_shaped_box_wraps_within_its_natural_insets_and_starts_a_wide_line_at_its_inset(chart):
+    """Display.md §4: a rounded box grown again to e = 8 (from 6) wraps its text within the insets its natural size
+    gave, so "a b c d e" fits on a line, and that line, wider than the space the grown insets leave, starts at the
+    inset rather than being centred."""
+    from orgharness import trees
+
+    data = trees.build([[], []], texts={1: ["a b c d e f", "Boss"], 2: ["Kid"], 3: ["Other kid"]})
+    data = mutate.edit(_wrapping(data, {(1, 0)}), ["set=0x0053#*:4:u16=1"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    (l, t, r, b, _, _), = [q for q in scene.round_rects if q[1] < 100]
+    first = next(x for x in scene.texts if x.text == "a b c d e")
+    assert first.x == l + 1 + 8 + 8
+    assert any(x.text == "f" for x in scene.texts)
