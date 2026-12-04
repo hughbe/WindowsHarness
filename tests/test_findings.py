@@ -2869,3 +2869,156 @@ def test_style_16_leaves_a_shaped_parent_by_the_smaller_of_its_two_offsets(chart
     corner = _corner(width, height, 0.25 if shape == 1 else 0.2)
     x = l - 1 + width - (width // 8 if corner >= width // 8 else corner + 3)
     assert any(a[0] == bb[0] == x and min(a[1], bb[1]) in (b, b + 1, b + 2) for a, bb in scene.lines)
+
+
+# docs/rendering/page.md#centred: the program centres the chart on its outline, which pagination reads at 0x4D2F8C
+
+
+def _page_outline(data):
+    """The chart's outline on the page, (left, right), as pagination centres it, and the printed scene. The hook
+    stays on the emulator, so each call has a program of its own."""
+    chart, seen = OrgChart(), []
+
+    def hook(emu):
+        obj, = struct.unpack("<I", emu.read(emu.reg("ebp") - 0x64, 4))
+        o = struct.unpack("<16i", emu.read(obj, 64))  # the width at +0, the origin's page x at +0x20, its offset at +0x28
+        seen.append((o[8] - o[10], o[8] - o[10] + o[0]))
+
+    chart.emu.watch(0x4D2FAE, hook)
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted and seen
+    return seen[0], Scene.of(verdict)
+
+
+@pytest.mark.parametrize("border, outer", [(0, 0), (0x01, 2), (0x0A, 1), (0x0C, 4), (0x0E, 8), (0x16, 4), (0x1F, 2)])
+def test_a_boxs_outline_is_its_outer_lines_outer_edges(border, outer):
+    """docs/rendering/page.md#centred: a single box's outline, which the chart is centred on, runs to the outer edges
+    of its border's outer line, ⌊o/2⌋ left of the line's centre and o − ⌊o/2⌋ right of it."""
+    (left, right), scene = _page_outline(mutate.edit(trees.build([], texts={1: ["Bo"]}), [f"set=0x0053#*:2:u16={border}"]))
+    (box,) = scene.boxes
+    assert (left, right) == (box[0] - outer // 2, box[2] + outer - outer // 2)
+
+
+def _chain(styles, pen):
+    tree = []
+    for _ in range(len(styles) - 1):
+        tree = [tree]
+    texts = {i: ["Frances Long-Name" if i % 2 else "Bo", "VP"] for i in range(1, len(styles) + 2)}
+    return mutate.edit(trees.build(tree, texts=texts),
+                       [f"set=0x0042#{k}:12:u16={s}" for k, s in enumerate(styles)] + [f"set=0x0056#*:4:u16={pen}"])
+
+
+@pytest.mark.parametrize("pen", [1, 2, 4, 6, 8])
+def test_a_top_level_mirrored_line_reaches_half_its_pen_further(pen):
+    """docs/rendering/columns.md#how-far-a-line-reaches: a top-level box hung left of its line (style 16) over a
+    column: the outline reaches 23 + ⌊w/2⌋ right of the box, as the line's reach of x − 1 + 2⌊w/2⌋ gives."""
+    (left, right), scene = _page_outline(_chain([16, 2], pen))
+    top = min(scene.boxes, key=lambda b: b[1])
+    assert right - top[2] == 23 + pen // 2
+
+
+@pytest.mark.parametrize("pen", [1, 3, 4, 6, 8])
+def test_a_hung_columns_overhang_is_kept_the_gap_and_half_its_pen_beyond_it(pen):
+    """docs/rendering/columns.md#overhang: a style 12 column hung under a style 2 column's box: what its boxes reach
+    left of the line above is kept clear left of their own line too, offset 14 + ⌊w/2⌋ beyond the outline, so the
+    chart's outline reaches 22 + 3⌊w/2⌋ left of the hung line."""
+    (left, right), scene = _page_outline(_chain([2, 12], pen))
+    lower = max(scene.boxes, key=lambda b: b[1])
+    top = min(b[1] for b in scene.boxes)
+    (line,) = {a[0] for a, b in scene.lines if a[0] == b[0] < lower[0] and min(a[1], b[1]) > top}
+    assert line - left == 22 + 3 * (pen // 2)
+
+
+@pytest.mark.parametrize("style", [12, 22])
+@pytest.mark.parametrize("border, pen", [(0, 2), (0x01, 1), (0x01, 2), (0x0A, 2), (0x0C, 2), (0x0E, 2), (0, 8)])
+def test_a_hung_line_clears_a_hung_group_below_by_the_gap_whatever_the_border(chart, style, border, pen):
+    """docs/rendering/columns.md#styles-12-and-22: a hung line over boxes with hung groups of their own stands offset
+    14 + ⌊w/2⌋ beyond those groups' lines, whatever the boxes' borders, though their near gap grows with the border."""
+    data = mutate.edit(trees.build([[[], []], [[], []], [], []], texts={i: [f"Box {i}", "T"] for i in range(1, 10)}),
+                       [f"set=0x0042#*:12:u16={style}", f"set=0x0053#*:2:u16={border}", f"set=0x0056#*:4:u16={pen}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    top = min(b[1] for b in scene.boxes)
+    boxes = [b for b in scene.boxes if b[1] > top]
+    edge = min(b[0] for b in boxes) if style == 12 else max(b[2] for b in boxes)
+    lines = sorted({a[0] for a, b in scene.lines if a[0] == b[0] and abs(a[1] - b[1]) > 50
+                    and (a[0] < edge - 4 if style == 12 else a[0] > edge + 4)}, reverse=style == 12)
+    inner, outer = lines[:2]
+    assert abs(inner - outer) == 22 + pen // 2
+
+
+# docs/rendering/columns.md#trunks: styles 8 and 15 hang their rows from joining lines across a trunk
+
+
+def _trunk_scene(chart, style, tree, border=None):
+    edits = [f"set=0x0042#*:12:u16={style}"] + ([f"set=0x0053#*:2:u16={border}"] if border is not None else [])
+    data = mutate.edit(trees.build(tree, texts={i: [f"Box {i}", "T"] for i in range(1, 12)}), edits)
+    scene = Scene.of(chart.open(data, metafile=True))
+    rows = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    return scene, rows[0], rows[1:]
+
+
+@pytest.mark.parametrize("style, per_row", [(15, 2), (8, 4)])
+def test_a_trunk_has_its_boxes_the_near_gap_either_side(chart, style, per_row):
+    """docs/rendering/columns.md#trunks: the trunk comes down from the parent's centre; the boxes nearest it stand the
+    near gap (23) either side, the others of a half 24 further out, as in a row; each row's joining line crosses the
+    trunk."""
+    scene, root, boxes = _trunk_scene(chart, style, [[], [], [], [], []])
+    trunk = (root[0] + root[2]) // 2
+    first = [b for b in boxes if b[1] == boxes[0][1]]
+    left, right = [b for b in first if b[2] < trunk], [b for b in first if b[0] > trunk]
+    assert len(left) == len(right) == per_row // 2
+    assert trunk - left[-1][2] == 23 and right[0][0] - trunk == 23
+    if per_row == 4:
+        assert left[1][0] - left[0][2] == 24 and right[1][0] - right[0][2] == 24
+    line = first[0][1] - 23
+    assert any(a[1] == b[1] == line and min(a[0], b[0]) <= trunk <= max(a[0], b[0]) for a, b in scene.lines)
+
+
+@pytest.mark.parametrize("style", [8, 15])
+def test_a_trunks_lone_box_goes_left_of_it(chart, style):
+    """docs/rendering/columns.md#trunks: with one box, or two in style 8, every box is left of the trunk, the nearest
+    the near gap from it."""
+    for tree in ([[]], [[], []]) if style == 8 else ([[]],):
+        scene, root, boxes = _trunk_scene(chart, style, tree)
+        trunk = (root[0] + root[2]) // 2
+        assert max(b[2] for b in boxes) == trunk - 23
+
+
+@pytest.mark.parametrize("border, outer", [(None, 2), (0, 0), (0x0C, 4)])
+def test_a_trunks_later_rows_hang_the_vertical_gap_and_half_the_border_lower(chart, border, outer):
+    """docs/rendering/columns.md#trunks: each later row's joining line is offset 16 (14) + ⌊o/2⌋ below the rectangles
+    of the row above, and its boxes hang as far below it as the first row's below theirs."""
+    scene, root, boxes = _trunk_scene(chart, 15, [[], [], []], border)
+    rows = sorted({b[1] for b in boxes})
+    horizontals = {a[1] for a, b in scene.lines if a[1] == b[1]}
+    first = max(y for y in horizontals if y < rows[0])  # the first row's joining line
+    line = max(b[3] for b in boxes if b[1] == rows[0]) + 14 + outer // 2
+    assert line in horizontals
+    assert rows[1] - line == rows[0] - first
+
+
+# docs/rendering/lists-and-stacks.md: text lists, and style 18, the mirrored one
+
+
+def test_style_18_hangs_a_text_list_left_of_its_line(chart):
+    """docs/rendering/lists-and-stacks.md#style-18: the line under a text-list parent is where style 5's is, its text's
+    left + ⌈its width ÷ 8⌉, and the branches run 23 left of it to the items' right."""
+    for style in (5, 18):
+        data = mutate.edit(trees.build([[], [], []], texts={i: [f"Box {i}", "T"] for i in range(1, 5)}), [f"set=0x0042#*:12:u16={style}"])
+        scene = Scene.of(chart.open(data, metafile=True))
+        verticals = {a[0] for a, b in scene.lines if a[0] == b[0]}
+        branches = [(a, b) for a, b in scene.lines if a[1] == b[1]]
+        (line,) = verticals
+        assert all(abs(a[0] - b[0]) == 23 for a, b in branches)
+        ends = {min(a[0], b[0]) if style == 18 else max(a[0], b[0]) for a, b in branches}
+        assert all((x < line) == (style == 18) for x in ends)
+
+
+@pytest.mark.parametrize("border", [0, 0x0A, 0x0C])
+def test_a_text_lists_text_stands_where_the_default_border_puts_it(chart, border):
+    """docs/rendering/lists-and-stacks.md: a text list's boxes are placed as if they had the default border, whatever
+    theirs; only their lines' ends follow their own border."""
+    def texts(edits):
+        data = mutate.edit(trees.build([[], [], []], texts={i: [f"Box {i}", "T"] for i in range(1, 5)}), ["set=0x0042#*:12:u16=5"] + edits)
+        return sorted((t.text, t.x, t.y) for t in Scene.of(chart.open(data, metafile=True)).texts if t.text.startswith("Box"))
+    assert texts([f"set=0x0053#*:2:u16={border}"]) == texts([])

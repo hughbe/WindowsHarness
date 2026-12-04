@@ -393,9 +393,19 @@ def _edited_recipes() -> List[Recipe]:
             (16, [], "16", "a column left of a line from the parent's right side"),
             (22, [], "22", "a column left of a line hung from under the parent's centre"),
             (16, ["set=0x0053#*:2:u16=0"], "16NoBorder", "style 16 under boxes without borders: the line stays where style 2 has it"),
-            (16, ["set=0x0053#*:4:u16=1"], "16Rounded", "style 16 under rounded boxes: the line is width / 8 in from the right, the corner being larger")):
+            (16, ["set=0x0053#*:4:u16=1"], "16Rounded", "style 16 under rounded boxes: the line is width / 8 in from the right, the corner being larger"),
+            (12, ["set=0x0053#*:2:u16=0"], "12NoBorder", "style 12 under boxes without borders: the hung lines clear those below by the gap, not the near gap"),
+            (22, ["set=0x0053#*:2:u16=22"], "22DoubleBorder", "style 22 under a 4 + 2 + 2 double border: the hung lines clear those below by the gap, not the near gap"),
+            (12, ["set=0x0056#*:4:u16=8"], "12Pen8", "style 12 with 8-wide lines: what the lines reach, and the space kept beyond them, grow with the pen"),
+            (16, ["set=0x0056#*:4:u16=8"], "16Pen8", "style 16 with 8-wide lines: the mirrored lines reach half the pen further"),
+            (8, [], "8", "rows of four hung from a trunk down from the parent's centre, two boxes either side"),
+            (15, [], "15", "pairs hung from a trunk, each pair from a joining line of its own"),
+            (15, ["set=0x0053#*:2:u16=0"], "15NoBorder", "style 15 without borders: each later row's line is the vertical gap + o/2 below the row above"),
+            (18, [], "18", "a text list hung left of its line: style 5 mirrored")):
         out.append(Recipe(f"Style/OrgPlus{label}", None, [], edits=[f"set=0x0042#*:12:u16={style}"] + extra,
                           tree=tree, texts=texts, note=note))
+    out.append(Recipe("Style/TextListNoBorder", None, [], edits=["set=0x0042#*:12:u16=5", "set=0x0053#*:2:u16=0"],
+                      tree=tree, texts=texts, note="a text list whose boxes have no border: placed as if they had the default one"))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
     for shape, label in ((1, "Rounded"), (2, "Octagon")):
