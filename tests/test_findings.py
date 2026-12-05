@@ -1881,6 +1881,19 @@ def test_a_top_level_text_list_is_centred_a_unit_left(chart):
     assert (line, right) == (461, 816)
 
 
+def test_a_hairline_frame_round_an_even_stack_starts_past_its_line(chart):
+    """docs/rendering/lists-and-stacks.md#exceptions: a hairline stack of two boxes as wide as their parent, 89 wide, so
+    the stack's width is even. The frame's outline starts a unit past its left line, as the parent's does, so the chart
+    is centred on 566..656 as a lone box would be, not a unit right as an outline from the line would put it."""
+    with open(os.path.join(REPO, "Samples", "Generated", "Style", "OrgPlus6HairlineEvenStack.opx"), "rb") as f:
+        verdict = chart.open(f.read(), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0]})
+    assert xs == [566, 611, 656]  # the parent's and the frame's side lines, and the line between them
+    assert min(b[0] for b in scene.boxes if b[1] > 150) == 567  # the stacked boxes' fill, inside the frame
+
+
 @pytest.mark.parametrize("name", ["N", LONG])
 def test_a_stacks_frame_takes_in_a_staggered_rows_outline_point(chart, name):
     """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a staggered row whose first box has a box below.
