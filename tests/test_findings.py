@@ -3531,3 +3531,31 @@ def test_the_sides_a_boxs_lines_take_by_internal_style(emulator):
                        2: "left", 5: "left", 12: "left", 29: "left", 16: "right", 18: "right", 22: "right", 23: "right",
                        24: "left and right", 26: "left and right", 32: "left and right", 34: "top and bottom",
                        6: "none", 7: "none", 9: "none", 19: "none", 28: "none", 33: "none"}
+
+
+@pytest.mark.parametrize("border", [13, 14, 22, 51])
+def test_a_frame_round_a_narrow_box_keeps_clear_of_its_columns_line(chart, border):
+    """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a column of one box. In styles 7 and 9 the
+    frame's left line is at most W - floor(o/2) + 2 left of the column's line, though the boxes stand off the stack's
+    line as before; in style 6 the frame round a box 51 or 65 wide is as wide either way, the subtree counted from
+    2 + (W - o)/2 left of the line, and centred under the parent."""
+    o, whole = _OUTER_WHOLE[border]
+
+    def scene(style, name):
+        ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}", f"set=0x0053#*:2:u16={border}")
+        boxes, scene = _filled_boxes(chart, [[[]]], ops, {2: ["B2", name], 3: ["B3"]})
+        box = boxes[2]
+        line = box[0] + (box[2] - box[0]) // 8  # a stacked box's column line
+        assert any(l[0][0] == l[1][0] == line and box[1] < min(l[0][1], l[1][1]) < box[3] for l in scene.lines)
+        xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and box[1] - 20 < min(l[0][1], l[1][1]) < box[1]
+                     and max(l[0][1], l[1][1]) > box[3]})
+        return line, xs[0], xs[-1]
+
+    for style in (7, 9):
+        line, left, _ = scene(style, "B")
+        assert left <= line - 2 - (whole - o // 2)
+    widths = set()
+    for name in ("B", "Box"):
+        line, left, right = scene(6, name)
+        widths.add(right - left)
+    assert len(widths) == 1

@@ -429,6 +429,13 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/OrgPlus6ShadowedNested", None, [], tree=[[[]], []], texts={1: [long], 2: [long], 3: ["x"], 4: [long]},
                       edits=["set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:6:i16=8"],
                       note="stacks in stacks with a drop shadow 8 right: each parent stands over its stack's frame and shadow"))
+    # A narrow stacked box over a column: the frame keeps clear of the column's line (docs/rendering/lists-and-stacks.md#exceptions)
+    for style, border, tree, label in ((6, 13, [[[]]], "6NarrowOverColumnThickBorder"), (6, 22, [[[]]], "6NarrowOverColumnDoubleBorder"),
+                                       (6, 13, [[[], []]], "6NarrowOverLongerColumn"), (7, 13, [[[]]], "7NarrowOverColumnThickBorder"),
+                                       (9, 22, [[[]]], "9NarrowOverColumnDoubleBorder")):
+        out.append(Recipe(f"Style/OrgPlus{label}", None, [], tree=tree, texts={1: ["B1"], 2: ["B"], 3: ["B3"], 4: ["B4"]},
+                          edits=["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}", f"set=0x0053#*:2:u16={border}"],
+                          note=f"a 51-wide style {style} box over a column, border {border}: the frame stays clear of the column's line"))
     # A shadow's room either side counts in the width that places a column's line (docs/rendering/columns.md#where-the-line-is)
     for kind, v, h, label in ((1, 0, 8, "DropShadowRight"), (1, 0, -12, "DropShadowLeft"), (4, 6, 8, "FlaredShadow")):
         out.append(Recipe(f"Style/ColumnUnder{label}", None, [], tree=[[]], texts={1: [long, "T"], 2: ["Box 2", "T"]},
