@@ -492,6 +492,12 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/TextListOverHungColumn", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
                       edits=["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=12", "set=0x0053#*:2:u16=22"],
                       note="a style 12 column under a text-list box with a double border"))
+    # In fours, a box right of its line in the last row whose subtree starts well inside it moves its column out
+    # from the line; one in an earlier row doesn't (docs/rendering/columns.md#the-right-columns-can-stand-off-further)
+    out.append(Recipe("Style/FoursLastRowStandsOff", None, [], tree=[[], [], [], [[]], [], [[]]],
+                      texts={**{i: [f"Box {i}"] for i in range(1, 10)}, 5: ["Box 5", "WWWWWWWW"], 7: ["Box 7", "WWWWWWWW"]},
+                      edits=["set=0x0042#1:12:u16=4", "set=0x0042#2:12:u16=5", "set=0x0042#3:12:u16=5"],
+                      note="fours of six with text lists under the fourth and sixth boxes: the sixth's column stands 27 from its line"))
     # A top-level text list with nothing left of its line is centred as if a unit wider on the right (docs/rendering/page.md#centred)
     out.append(Recipe("Style/TopTextListOverColumn", None, [], tree=[[[], []], [[[], []]], []],
                       texts={i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 11)},

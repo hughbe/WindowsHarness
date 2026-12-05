@@ -2185,6 +2185,20 @@ def test_only_the_last_pair_box_moves_the_right_side_out(chart, tree, styles, te
     assert boxes[3][0] - line == offset
 
 
+
+@pytest.mark.parametrize("tree, styles, texts, right, gap", [
+    ([[[]], [[]]], {1: 4, 2: 0, 3: 5}, {2: ["B2", "W" * 8], 3: ["B3", "W" * 8]}, 3, 50),
+    ([[[]], [[]], [], [], []], {1: 4, 2: 0, 3: 5}, {2: ["B2", "W" * 8], 3: ["B3", "W" * 8]}, 3, 46),  # an earlier row
+    ([[], [], [], [[]]], {1: 4, 2: 5}, {5: ["B5", "W" * 8]}, 5, 50),  # right of the second line
+    ([[], [], [], [[]], [], []], {1: 4, 2: 5}, {5: ["B5", "W" * 8]}, 5, 46),  # an earlier row
+    ([[], [], [], [], [], [[]]], {1: 4, 2: 5}, {7: ["B7", "W" * 8]}, 7, 50),  # the last row, though not the last box
+    ([[], [], [], [], [], [], [], [[]]], {1: 4, 2: 5}, {9: ["B9", "W" * 8]}, 9, 50),
+])
+def test_only_the_last_row_of_fours_moves_a_right_column_out(chart, tree, styles, texts, right, gap):
+    # docs/rendering/columns.md#the-right-columns-can-stand-off-further: 23 + 23 between the columns, or 23 + 27
+    boxes, scene = _labelled(chart, tree, styles, texts)
+    assert boxes[right][0] - boxes[right - 1][2] == gap
+
 # Drawing shapes (docs/rendering/shapes.md)
 
 
