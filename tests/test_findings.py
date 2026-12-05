@@ -1818,6 +1818,35 @@ def test_a_stacked_box_wider_than_its_groups_below_draws_its_frame_nearer(chart,
         assert _frame_round(scene, boxes[2][0]) == (boxes[2][0][0] - 1, boxes[2][0][2] + 1)
 
 
+@pytest.mark.parametrize("border, outside", [(1, 0), (12, 0), (22, 2), (51, 5)])
+def test_a_stacked_box_over_a_column_sizes_its_frame_by_the_whole_border(chart, border, outside):
+    """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a column counts, with the column, ceil(W/2)
+    narrower in its frame, whose outer line is then (W - o)/2 outside the box, and the parent stands over the frame's
+    middle; the box is placed as if they counted o/2 narrower."""
+    ops = ("set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=2", f"set=0x0053#*:2:u16={border}")
+    boxes, scene = _filled_boxes(chart, [[[], []]], ops, {1: ["B1"], 2: ["B2"], 3: ["B3"], 4: ["B4", "Quentin"]})
+    box, parent = boxes[2], boxes[1]
+    xs = [l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < box[1] < max(l[0][1], l[1][1])]
+    assert min(xs) == box[0] - outside
+    assert (parent[0] + parent[2]) // 2 == (min(xs) + max(xs)) // 2
+
+
+@pytest.mark.parametrize("border, outer, whole", [(0, 0, 0), (1, 2, 2), (12, 4, 4), (14, 8, 8), (22, 4, 8), (51, 2, 12)])
+def test_a_hung_columns_line_counts_nearer_a_stacked_box(chart, border, outer, whole):
+    """docs/rendering/lists-and-stacks.md#exceptions: under a stacked box a style 12 line, 22 left of the box, counts
+    outer/2 - 1 nearer it, so the parent stands at the middle, rounded down, of that and the column's right; in style 22
+    a box wider than its column puts its frame's outer line (W - o)/2 outside it."""
+    for style, name, check in ((12, "N", "parent"), (22, LONG, "frame")):
+        ops = ("set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", f"set=0x0053#*:2:u16={border}")
+        boxes, scene = _filled_boxes(chart, [[[], []]], ops, {1: ["B1"], 2: ["B2", name], 3: ["B3"], 4: ["B4", "Quentin"]})
+        box, parent = boxes[2], boxes[1]
+        if check == "parent":
+            assert (parent[0] + parent[2]) // 2 == box[0] + 46 + whole
+        elif outer:
+            xs = [l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < box[1] < max(l[0][1], l[1][1])]
+            assert min(xs) == box[0] - (whole - outer) // 2
+
+
 @pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
 def test_a_stacked_boxs_left_shadow_narrows_its_frame(chart, h):
     """docs/rendering/lists-and-stacks.md#exceptions: half the shadow's room on the left narrower again, the smaller half

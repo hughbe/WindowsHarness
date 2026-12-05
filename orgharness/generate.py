@@ -429,6 +429,18 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/OrgPlus6ShadowedNested", None, [], tree=[[[]], []], texts={1: [long], 2: [long], 3: ["x"], 4: [long]},
                       edits=["set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:6:i16=8"],
                       note="stacks in stacks with a drop shadow 8 right: each parent stands over its stack's frame and shadow"))
+    # A plain column under a stacked box: the frame is sized as if the box and the column were half the border's
+    # whole width narrower each side, the box centred as if half its outer width (docs/rendering/lists-and-stacks.md#exceptions)
+    for border, label in ((22, "DoubleBorder"), (51, "ThickInnerBorder"), (10, "Hairline")):
+        out.append(Recipe(f"Style/OrgPlus6OverColumn{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
+                          edits=["set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=2", f"set=0x0053#*:2:u16={border}"],
+                          note=f"a stacked box over a column, border {border}: the frame and the box's place count different narrowings"))
+    # A hung column (12, 22) under a stacked box: its line counts half the outer width, less one, nearer the box; in
+    # style 22 a box wider than its column sizes its frame half the whole width narrower each side (docs/rendering/lists-and-stacks.md#exceptions)
+    for style, label, name in ((12, "OrgPlus6OverHungColumn", "N"), (22, "OrgPlus6WideOverHungColumn", "A much longer name")):
+        out.append(Recipe(f"Style/{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: [name], 3: ["Q"], 4: ["Quentin"]},
+                          edits=["set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", "set=0x0053#*:2:u16=22"],
+                          note=f"a stacked box over a style {style} column under a double border"))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
