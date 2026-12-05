@@ -2258,6 +2258,20 @@ def test_a_style_9_frame_over_a_text_list_within_its_box_goes_as_far_in_as_the_l
     assert left - box[0] == inside
     assert inside == min(2, (box[2] - box[0]) // 8 - 13)
 
+
+def test_a_fields_trailing_spaces_dont_count(chart):
+    # docs/rendering/text.md#which-lines-a-box-has: "Box " is sized and drawn as "Box"; leading spaces are kept
+    from orgharness import trees
+
+    def laid(texts):
+        scene = Scene.of(chart.open(trees.build([[], []], texts=texts), metafile=True))
+        return sorted(r for r, p, b in scene.fills), sorted(t.text for t in scene.texts if t.y > 60)
+
+    spaced = laid({1: ["Box "], 2: ["Bo x  "], 3: ["Box two  ", "VP "]})
+    assert spaced == laid({1: ["Box"], 2: ["Bo x"], 3: ["Box two", "VP"]})
+    assert "Box" in spaced[1]
+    assert laid({1: ["Box"], 2: ["  Box"], 3: ["A"]})[1] != laid({1: ["Box"], 2: ["Box"], 3: ["A"]})[1]
+
 # Drawing shapes (docs/rendering/shapes.md)
 
 

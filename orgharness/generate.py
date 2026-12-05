@@ -372,6 +372,10 @@ def _edited_recipes() -> List[Recipe]:
         elif name == "WrapOctagonRoot":
             edits.append("set=0x0053#*:4:u16=2")
         out.append(Recipe(f"Text/{name}", None, [], edits=edits, tree=tree, texts=texts, note=note))
+    # Trailing spaces don't count in a field's width and aren't drawn (docs/rendering/text.md#which-lines-a-box-has)
+    out.append(Recipe("Text/TrailingSpaces", None, [], tree=[[], []],
+                      texts={1: ["Box "], 2: ["Bo x  "], 3: ["Box two  ", "VP "]},
+                      note="fields with trailing spaces: sized and drawn without them"))
     # Several fields on one template line (no menu edits templates in this edition): the master template's
     # instructions rewritten in place, padded to the same length
     for name, instructions, note in (("TwoFieldsOnALine", "0401000101060102060103060000", "Name and Title on one line"),
