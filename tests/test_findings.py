@@ -1963,9 +1963,10 @@ def _text_x(scene, label):
 @pytest.mark.parametrize("border", sorted(_OUTER_WHOLE))
 @pytest.mark.parametrize("tree, further", [([[[]]], 0), ([[[], []]], 1)])
 def test_a_frame_round_text_lists_is_m_outside_them(chart, border, tree, further):
-    """docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list reaching past it. With
-    m = W - ceil(o/2) - 2 (at least 0), the frame's left line is m outside the box, and its right line m + 1 outside
-    the list's boxes, less by how much further than a single box a list of two stands from its line."""
+    """docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box 51 wide over a text list reaching past it.
+    Its frame, widened to the list's width from its line, works out at m = W - ceil(o/2) - 2 (at least 0) outside the
+    box on the left and m + 1 outside the list's boxes on the right, less by how much further than a single box a list
+    of two stands from its line."""
     o, whole = _OUTER_WHOLE[border]
     m = max(0, whole - (o + 1) // 2 - 2)
     ops = _OVER_TEXT_LISTS + (f"set=0x0053#*:2:u16={border}",)
@@ -1986,6 +1987,43 @@ def test_a_text_list_in_a_stack_counts_its_own_border_at_its_right_and_bottom(ch
     assert _frame(scene)[1] == _text_x(scene, "B4").x + 42 + whole - o // 2 + 1
     boxes, scene = _filled_boxes(chart, [[[], []], [[], []]], ops, {})
     assert boxes[3][1] - _text_x(scene, "B5").y == 22
+
+
+@pytest.mark.parametrize("border", [13, 22, 51])
+def test_a_frame_round_a_text_list_is_as_wide_as_the_list_from_its_line(chart, border):
+    """docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list of one reaching past it. The
+    frame is a column's, d = (W - o)/2 outside the box and the list, widened, the larger half left, to the list's width
+    from its line + 2(W - floor(o/2) + 1); the line is floor(width/8) into the box. In style 7 the frame is as wide,
+    its right line W - floor(o/2) + 1 outside the list; in style 9 its left line is the near gap from the stack's line,
+    less one more than the widening, the box 21 from that line."""
+    o, whole = _OUTER_WHOLE[border]
+    d, r = (whole - o) // 2, whole - o // 2
+    item = "A much longer name"
+
+    def scene(style, name):
+        ops = ("set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}", f"set=0x0053#*:2:u16={border}")
+        boxes, scene = _filled_boxes(chart, [[[]]], ops, {2: ["B2", name], 3: [item]})
+        box = boxes[2]
+        # the frame's outer side lines, not a style 7 or 9 stack's line, which starts above it
+        xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and box[1] - 20 < min(l[0][1], l[1][1]) < box[1]
+                     and max(l[0][1], l[1][1]) > box[3]})
+        return box, (xs[0], xs[-1]), _text_x(scene, item).x, scene
+
+    box, (_, right), text, _ = scene(6, item)  # a wide box: no widening
+    reach = right - d - text  # the list's right, from its text
+    for name in ("B", "Box number two", item):  # boxes 51, 117 and 278 wide
+        box, (left, right), text, _ = scene(6, name)
+        line = box[0] + (box[2] - box[0]) // 8
+        column = text + reach + d - (box[0] - d)
+        extra = text + reach - line + 2 * r + 2 - column
+        widened = max(0, extra)
+        assert (left, right) == (box[0] - d - (widened - widened // 2), text + reach + d + widened // 2)
+        box7, (left7, right7), text7, _ = scene(7, name)
+        assert (right7 - text7, right7 - left7) == (reach + 1 - o // 2 + whole - 1, right - left)
+        box9, (left9, _), _, s9 = scene(9, name)
+        stack_line = next(l[0][0] for l in s9.lines if l[0][0] == l[1][0] and l[0][1] < box9[1] < l[1][1] and l[0][0] < box9[0])
+        assert box9[0] == stack_line + 21
+        assert left9 == stack_line + 22 + o // 2 - max(0, extra + 1)
 
 
 @pytest.mark.parametrize("name", ["N", LONG])

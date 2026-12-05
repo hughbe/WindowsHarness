@@ -498,10 +498,21 @@ def _edited_recipes() -> List[Recipe]:
             ("OrgPlus6OverTextListHairline", [[], [[], []]], 10, None,
              "the same under a hairline: the parent stands over the frame's middle with no extra unit"),
             ("OrgPlus6WideOverTextList", [[[]]], 51, {1: ["B1"], 2: ["A much longer name"], 3: ["B3"]},
-             "a stacked box wider than its text list of one, border 2 + 2 + 8: centred as wide as its own band, the list no narrower")):
+             "a stacked box wider than its text list of one, border 2 + 2 + 8: centred as wide as its own band, the list no narrower"),
+            ("OrgPlus6WideOverWideTextList", [[[]]], 22, {1: ["B1"], 2: ["A much longer name"], 3: ["A much longer name"]},
+             "a wide stacked box over a wider text list, border 22: the frame a column's would have, 2 outside the box and the list"),
+            ("OrgPlus7OverTextListsThickBorder", [[[], []], [[], []]], 13, None,
+             "style 7 boxes over text lists, border 6: the frame W - floor(o/2) + 1 outside the lists, as wide as in style 6"),
+            ("OrgPlus9OverTextListsDoubleBorder", [[[], []], [[], []]], 22, None,
+             "style 9 boxes over text lists, border 22: the boxes moved off the line to keep the frame the near gap from it"),
+            ("OrgPlus9OverTextListHairline", [[[]]], 10, None,
+             "a hairline style 9 box over a text list of one: the frame's left line the near gap from the line"),
+            ("OrgPlus9OverTextListAndBox", [[[], []], []], 22, None,
+             "a style 9 box over a text list above a childless one, border 22: the boxes stand off the line as if the list had its own frame")):
+        style = 7 if "OrgPlus7" in label else 9 if "OrgPlus9" in label else 6
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, note=note,
                           texts=texts or {i: [f"B{i}"] for i in range(1, str(tree).count("[") + 1)},
-                          edits=["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6",
+                          edits=["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}",
                                  f"set=0x0053#*:2:u16={border}"]))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
