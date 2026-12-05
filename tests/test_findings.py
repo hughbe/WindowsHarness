@@ -1952,6 +1952,42 @@ def test_a_hairline_frame_round_an_even_stack_starts_past_its_line(chart):
     assert min(b[0] for b in scene.boxes if b[1] > 150) == 567  # the stacked boxes' fill, inside the frame
 
 
+_OVER_TEXT_LISTS = ("set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6")
+_OUTER_WHOLE = {1: (2, 2), 12: (4, 4), 13: (6, 6), 14: (8, 8), 22: (4, 8), 51: (2, 12)}
+
+
+def _text_x(scene, label):
+    return next(t for t in scene.texts if t.text == label)
+
+
+@pytest.mark.parametrize("border", sorted(_OUTER_WHOLE))
+@pytest.mark.parametrize("tree, further", [([[[]]], 0), ([[[], []]], 1)])
+def test_a_frame_round_text_lists_is_m_outside_them(chart, border, tree, further):
+    """docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list reaching past it. With
+    m = W - ceil(o/2) - 2 (at least 0), the frame's left line is m outside the box, and its right line m + 1 outside
+    the list's boxes, less by how much further than a single box a list of two stands from its line."""
+    o, whole = _OUTER_WHOLE[border]
+    m = max(0, whole - (o + 1) // 2 - 2)
+    ops = _OVER_TEXT_LISTS + (f"set=0x0053#*:2:u16={border}",)
+    boxes, scene = _filled_boxes(chart, tree, ops, {})
+    left, right = _frame(scene)[:2]  # the outer lines
+    assert left == boxes[2][0] - m
+    assert right == _text_x(scene, "B3").x + 43 + max(m - further, 0)  # 43: the default border's, m = 0
+
+
+@pytest.mark.parametrize("border", sorted(_OUTER_WHOLE))
+def test_a_text_list_in_a_stack_counts_its_own_border_at_its_right_and_bottom(chart, border):
+    """docs/rendering/lists-and-stacks.md#a-text-list-below: beside a childless stacked box, the list's boxes count
+    floor(o/2) - 1 nearer than the default border's at their right, so the frame is W - floor(o/2) + 1 outside them
+    there; the next stacked box below a list stands 22 below its last text whatever the border."""
+    o, whole = _OUTER_WHOLE[border]
+    ops = _OVER_TEXT_LISTS + (f"set=0x0053#*:2:u16={border}",)
+    boxes, scene = _filled_boxes(chart, [[], [[], []]], ops, {})
+    assert _frame(scene)[1] == _text_x(scene, "B4").x + 42 + whole - o // 2 + 1
+    boxes, scene = _filled_boxes(chart, [[[], []], [[], []]], ops, {})
+    assert boxes[3][1] - _text_x(scene, "B5").y == 22
+
+
 @pytest.mark.parametrize("name", ["N", LONG])
 def test_a_stacks_frame_takes_in_a_staggered_rows_outline_point(chart, name):
     """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a staggered row whose first box has a box below.

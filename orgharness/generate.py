@@ -487,6 +487,22 @@ def _edited_recipes() -> List[Recipe]:
                       texts={i: [f"Box {i}", "VP"] for i in range(1, 6)},
                       edits=["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1"],
                       note="a stacked box over a staggered row whose first box has a box below: the frame's left line is at the row's outline point"))
+    # Stacked boxes over text lists under borders other than the default: the frame, the boxes' places and the spacing
+    # down the stack count the lists' boxes by their own border at their right and bottom
+    # (docs/rendering/lists-and-stacks.md#a-text-list-below)
+    for label, tree, border, texts, note in (
+            ("OrgPlus6OverTextListsThickBorder", [[[], []], [[], []]], 13, None,
+             "stacked boxes over text lists of two, border 6: the frame m = 1 outside the box on the left, m + 1 − 1 outside the lists on the right"),
+            ("OrgPlus6OverTextListDoubleBorder", [[], [[], []]], 22, None,
+             "a childless stacked box and one over a text list, border 22: the list counts its border's half less one nearer at its right"),
+            ("OrgPlus6OverTextListHairline", [[], [[], []]], 10, None,
+             "the same under a hairline: the parent stands over the frame's middle with no extra unit"),
+            ("OrgPlus6WideOverTextList", [[[]]], 51, {1: ["B1"], 2: ["A much longer name"], 3: ["B3"]},
+             "a stacked box wider than its text list of one, border 2 + 2 + 8: centred as wide as its own band, the list no narrower")):
+        out.append(Recipe(f"Style/{label}", None, [], tree=tree, note=note,
+                          texts=texts or {i: [f"B{i}"] for i in range(1, str(tree).count("[") + 1)},
+                          edits=["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6",
+                                 f"set=0x0053#*:2:u16={border}"]))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
