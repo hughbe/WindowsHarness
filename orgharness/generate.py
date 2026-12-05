@@ -457,6 +457,12 @@ def _edited_recipes() -> List[Recipe]:
                       texts={i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 11)},
                       edits=["set=0x0042#0:12:u16=5", "set=0x0042#1:12:u16=2", "set=0x0042#2:12:u16=2"],
                       note="a top-level text list over columns: centred a unit left of its outline's middle"))
+    # A staggered row whose first box has groups below, under a top-level stacked box: the frame takes in the row's outline
+    # point (docs/rendering/lists-and-stacks.md#exceptions)
+    out.append(Recipe("Style/OrgPlus6OverStaggeredRow", None, [], tree=[[[]], [], []],
+                      texts={i: [f"Box {i}", "VP"] for i in range(1, 6)},
+                      edits=["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1"],
+                      note="a stacked box over a staggered row whose first box has a box below: the frame's left line is at the row's outline point"))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):

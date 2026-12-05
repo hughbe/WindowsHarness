@@ -1881,6 +1881,18 @@ def test_a_top_level_text_list_is_centred_a_unit_left(chart):
     assert (line, right) == (461, 816)
 
 
+@pytest.mark.parametrize("name", ["N", LONG])
+def test_a_stacks_frame_takes_in_a_staggered_rows_outline_point(chart, name):
+    """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a staggered row whose first box has a box below.
+    The subtree counts as reaching a unit inside the row's outline point, the first box's left edge less half its width
+    and o (docs/rendering/rows.md#the-outline), so the frame's left line is W - 1 = 1 outside the point."""
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1")
+    boxes, scene = _filled_boxes(chart, [[[]], [], []], ops, {2: ["B2", name]})
+    first = boxes[2]
+    point = first[0] - (first[2] - first[0]) // 2 - 2
+    assert _frame_round(scene, boxes[1])[0] == point - 1
+
+
 @pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
 def test_a_stacked_boxs_left_shadow_narrows_its_frame(chart, h):
     """docs/rendering/lists-and-stacks.md#exceptions: half the shadow's room on the left narrower again, the smaller half
