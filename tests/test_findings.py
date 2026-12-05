@@ -3863,6 +3863,41 @@ def test_a_columns_line_counts_down_to_its_last_boxs_bottom(chart, tree, styles,
     assert (row[0][0] - last[2] if right else last[0] - row[-1][2]) == 47
 
 
+@pytest.mark.parametrize("style", [2, 16])
+def test_a_column_under_a_text_list_box_has_its_line_its_texts_width_over_8_plus_1_in(chart, style):
+    # docs/rendering/lists-and-stacks.md#below-a-text-list-box: the root's text, "Manager", is 112 wide, so the box is
+    # 126 and its text starts 7 in; the column's line is 112 / 8 + 1 = 15 in, 8 right of the text, not 14
+    rows, scene = _plain(chart, [[], []], {1: style}, ["set=0x0042#0:12:u16=5"])
+    text = next(t for t in scene.texts if t.text == "Manager")
+    top = sorted(rows)[-2]  # the column's first box
+    lines = {l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < top < max(l[0][1], l[1][1])}
+    assert lines == {text.x + 8}
+
+
+@pytest.mark.parametrize("border", [None, 1, 10, 14, 22, 51])
+def test_a_top_level_style_19_group_is_framed_as_a_stack_beside_a_style_22_column(chart, border):
+    # docs/rendering/lists-and-stacks.md#exceptions: a top-level style 19 group is a stack, and round a box over a style
+    # 22 column of two its frame and everything in it are the style 6 one's, under any border
+    edits = [f"set=0x0053#*:2:u16={border}"] if border is not None else []
+    drawn = []
+    for style in (6, 19):
+        rows, scene = _plain(chart, [[], []], {1: 22}, [f"set=0x0042#0:12:u16={style}"] + edits)
+        drawn.append((sorted(scene.boxes), sorted(str(l[:2]) for l in scene.lines)))
+    assert drawn[0] == drawn[1]
+
+
+def test_a_style_7_frame_beside_a_style_22_column_is_narrowed_but_its_boxes_keep_their_place(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the frame is a unit narrower each side, so the root's outline
+    # starts a unit left of the frame's left line, and the column's line stays W = 2 inside its right line
+    rows, scene = _plain(chart, [[], []], {1: 22}, ["set=0x0042#0:12:u16=7"])
+    root = rows[min(rows)][0]
+    frame = [l for l in scene.lines if l[0][1] == l[1][1] == root[1] - 1][0]
+    left, right = min(frame[0][0], frame[1][0]), max(frame[0][0], frame[1][0])
+    column = rows[max(rows)][0]
+    line = max(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and column[2] < l[0][0] < right)
+    assert (left - root[0], right - line) == (1, 2)
+
+
 _OVERHANG_ABOVE = [[[[]], [[], [], []], []], [[]]]        # a column of three whose second box's row reaches behind it
 _OVERHANG_LAST = [[[[]], [[], [], []]], [[]]]             # a column of two whose last box's row does
 _OVERHANG_MIRROR = [[[]], [[[]], [[], [], []], []]]       # the mirror image of the first, the column on the right
