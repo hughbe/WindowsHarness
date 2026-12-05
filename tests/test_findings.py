@@ -2297,6 +2297,20 @@ def test_a_style_16_line_to_one_box_reaches_twice_as_far_whatever_is_below(chart
     assert boxes[6][0] - line == 25
 
 
+@pytest.mark.parametrize("right, style, reach", [([[], []], 4, 24), ([[], []], 0, 24), ([[[]], []], 0, 24),
+                                                  ([[[]], [[]]], 0, 24), ([[[]], []], 4, 25), ([[[]], []], 8, 25),
+                                                  ([[], [[]]], 3, 25)])
+def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_only_for_a_column_routine_group_with_groups_below(
+        chart, right, style, reach):
+    # docs/rendering/columns.md#how-far-a-line-reaches: the first box right of the pairs line stands 24 from the
+    # style 16 line (x − 1 + 1) beside a row or childless pairs and fours, 25 (twice) beside pairs, fours or a trunk
+    # one of whose boxes has a group below
+    texts = {1: ["B1", "Frances Long-Name"], 2: ["B2", "Carla"], 3: ["B3", "G"], 4: ["B4", "Dominique Smith"]}
+    boxes, scene = _labelled(chart, [[[[]]], right], {1: 3, 2: 16, 4: style}, texts)
+    line = _verticals(scene, boxes[2][3])[0]
+    assert boxes[6][0] - line == reach
+
+
 def test_a_right_box_clears_the_subtree_beside_it_only_down_to_its_own(chart):
     # docs/rendering/columns.md#packing-against-other-columns: the row two levels under the left box hangs below all of
     # the right box's subtree, so the right box stays the near gap from the line though the row reaches past it
