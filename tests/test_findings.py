@@ -2311,6 +2311,39 @@ def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_only_for_a_column
     assert boxes[6][0] - line == reach
 
 
+def _line_beside(scene, box):
+    """The vertical line nearest a box on its left that runs past the box's middle."""
+    middle = (box[1] + box[3]) // 2
+    return max(l[0][0] for l in scene.lines
+               if l[0][0] == l[1][0] and l[0][0] < box[0] and min(l[0][1], l[1][1]) <= middle <= max(l[0][1], l[1][1]))
+
+
+@pytest.mark.parametrize("tree, style, texts, gap", [
+    ([[[]], []], 2, {4: ["B4"]}, 22),                          # a row narrower than the box: nearer
+    ([[[]], []], 2, {4: ["B4", "Dominique Smit"]}, 22),        # 8 inside it still is
+    ([[[]], []], 2, {4: ["B4", "Dominique Smith"]}, 23),       # as wide as the box: not
+    ([[[], []], []], 2, {}, 22),                               # a row of two narrow boxes
+    ([[[]], [], []], 2, {}, 23),                               # the second box has nothing below
+    ([[[]], []], 12, {4: ["B4"]}, 22),                         # style 12 alike
+    ([[[]], []], 12, {4: ["B4", "Dominique Smith"]}, 23)])
+def test_a_column_is_nearer_when_what_is_below_each_box_but_the_last_stays_inside_it(chart, tree, style, texts, gap):
+    # docs/rendering/columns.md#when-the-boxes-are-nearer: whatever the group below, it counts when it doesn't reach
+    # out to the box's left edge
+    boxes, scene = _labelled(chart, tree, {1: style}, {2: ["B2", "Dominique Smith"], **texts})
+    assert boxes[2][0] - _line_beside(scene, boxes[2]) == gap
+
+
+@pytest.mark.parametrize("texts, off", [({6: ["B6"]}, 28), ({6: ["B6", "Dominique Smith"]}, 29)])
+def test_a_pairs_right_side_over_a_nearer_column_stands_off_from_where_its_boxes_less_the_near_gap_start(
+        chart, texts, off):
+    # docs/rendering/columns.md#the-right-side-can-stand-off-further: the column's boxes stand 50 from the right box,
+    # or 51 when the row below its first box is as wide as it and so not nearer; the side is at the line + that − 23 + 1
+    boxes, scene = _labelled(chart, [[], [[[]], []]], {1: 3, 2: 2}, {4: ["B4", "Dominique Smith"], **texts})
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[3][0] - line == off
+    assert boxes[4][0] - boxes[3][0] == off + 22
+
+
 def test_a_right_box_clears_the_subtree_beside_it_only_down_to_its_own(chart):
     # docs/rendering/columns.md#packing-against-other-columns: the row two levels under the left box hangs below all of
     # the right box's subtree, so the right box stays the near gap from the line though the row reaches past it
