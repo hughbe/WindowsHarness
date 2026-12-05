@@ -3933,6 +3933,23 @@ def test_a_hairline_stack_frame_is_on_a_box_reaching_past_its_style_16_column(ch
     assert right == root[2]
 
 
+@pytest.mark.parametrize("name, left, right", [("Manager", 558, 686), ("Manag", 571, 674), ("Managers", 551, 693)])
+def test_a_hairline_listed_frames_outline_reaches_its_right_line(chart, name, left, right):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: a top-level style 9 stack under a hairline, over
+    # a column of two: the chart is centred on an outline reaching the frame's right line, not a unit inside it as a
+    # box's would, which moves it a unit left when the outline's width comes out odd
+    from orgharness import mutate, trees
+
+    texts = {1: ["A", name], **{i: ["x"] for i in range(2, 40)}}
+    data = mutate.edit(trees.build([[], []], texts=texts, styles={1: 2}),
+                       ["set=0x0042#0:12:u16=9", "set=0x0053#*:2:u16=10"])
+    verdict = chart.open(data, metafile=True)
+    scene = Scene.of(verdict)
+    root = min(scene.boxes, key=lambda b: b[1])
+    frame = [l for l in scene.lines if l[0][1] == l[1][1] == root[1] - 1][0]
+    assert (root[0], max(frame[0][0], frame[1][0])) == (left, right)
+
+
 _OVERHANG_ABOVE = [[[[]], [[], [], []], []], [[]]]        # a column of three whose second box's row reaches behind it
 _OVERHANG_LAST = [[[[]], [[], [], []]], [[]]]             # a column of two whose last box's row does
 _OVERHANG_MIRROR = [[[]], [[[]], [[], [], []], []]]       # the mirror image of the first, the column on the right
