@@ -403,11 +403,50 @@ def _edited_recipes() -> List[Recipe]:
             (15, ["set=0x0053#*:2:u16=0"], "15NoBorder", "style 15 without borders: each later row's line is the vertical gap + o/2 below the row above"),
             (18, [], "18", "a text list hung left of its line: style 5 mirrored"),
             (1, [], "1", "staggered rows: the second and fourth boxes a level lower, each lower box's drop the near gap from the boxes beside it"),
-            (2, ["set=0x0042#1:12:u16=1"], "1Columns", "a staggered row over columns: the outline reaches a box's width left of the first column line's mirror image")):
+            (2, ["set=0x0042#1:12:u16=1"], "1Columns", "a staggered row over columns: the outline reaches a box's width left of the first column line's mirror image"),
+            (19, [], "19", "stacked inside the parent's box: the top-level group framed as a stack, each child's own children inside its box below a hairline"),
+            (19, ["set=0x0042#1:12:u16=0"], "19UnderRow", "a row whose first two boxes enclose their children: each widened to its stack and the row's line meeting it at the top"),
+            (19, ["set=0x0053#*:4:u16=1"], "19Rounded", "style 19 under rounded boxes: a box enclosing others is drawn as a rectangle"),
+            (19, ["set=0x0092#*:2:u16=1", "set=0x0092#*:4:i16=-6", "set=0x0092#*:6:i16=-6"], "19Shadow",
+             "style 19 with shadows up and left: the frame takes the first box's shadow and stands its room lower"),
+            (6, ["set=0x0053#*:2:u16=22"], "6DoubleBorder", "stacks under a 4 + 2 + 2 double border: the frames are drawn double, a whole border width from the boxes"),
+            (7, [], "7", "stacks left of a column's line, joined halfway down the frame; the boxes' rectangles lined up"),
+            (9, [], "9", "stacks right of a column's line, joined halfway down the frame; the boxes' rectangles lined up"),
+            (2, ["set=0x0042#1:12:u16=9"], "9Columns", "a style 9 stack whose boxes have columns below: the boxes stand as near the line as a column's would")):
         out.append(Recipe(f"Style/OrgPlus{label}", None, [], edits=[f"set=0x0042#*:12:u16={style}"] + extra,
                           tree=tree, texts=texts, note=note))
     out.append(Recipe("Style/TextListNoBorder", None, [], edits=["set=0x0042#*:12:u16=5", "set=0x0053#*:2:u16=0"],
                       tree=tree, texts=texts, note="a text list whose boxes have no border: placed as if they had the default one"))
+    # A stacked box over narrower groups counts narrower in its frame, and a frame's shadow counts in the stack's reach
+    # (docs/rendering/lists-and-stacks.md#across)
+    long = "Frances Long-Name"
+    out.append(Recipe("Style/OrgPlus6OverNarrowStack", None, [], tree=[[[]]], texts={1: ["Bo"], 2: [long], 3: ["x"]},
+                      edits=["set=0x0042#*:12:u16=6", "set=0x0042#0:12:u16=0", "set=0x0053#*:2:u16=4"],
+                      note="a stack of one box over a narrower stack, under a double border: its frame is half the whole width nearer"))
+    out.append(Recipe("Style/OrgPlus6ShadowedOverStack", None, [], tree=[[], []], texts={1: [long], 2: ["x"], 3: ["y"]},
+                      edits=["set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:4:i16=5", "set=0x0092#*:6:i16=-3"],
+                      note="top-level stacks with a drop shadow 3 left and 5 down: the frame narrows by the shadow and reaches below the inner frame's shadow"))
+    out.append(Recipe("Style/OrgPlus6ShadowedNested", None, [], tree=[[[]], []], texts={1: [long], 2: [long], 3: ["x"], 4: [long]},
+                      edits=["set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:6:i16=8"],
+                      note="stacks in stacks with a drop shadow 8 right: each parent stands over its stack's frame and shadow"))
+    # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
+    for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
+                                      ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
+        out.append(Recipe(f"Layout/{label}", None, [], tree=[], texts={1: ["Bo", "VP"]}, note=note,
+                          edits=[f"set=0x0022#0:12:u32={left}", f"set=0x0022#0:16:u32={1224 - left - usable}"]))
+    # The assistant styles, which only an assistant group may have: three assistants, the second with two children,
+    # and two subordinates, the first with two children (docs/rendering/assistants-and-co-managers.md#other-assistant-styles)
+    helpers = ["A", ("A", [[], []]), "A", [[], []], []]
+    named = {i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 12)}
+    for style, note in ((23, "assistants in a column left of the manager's stem"),
+                        (29, "assistants in a column right of the manager's stem"),
+                        (24, "assistants in a chain left of the manager, at its height, each joined to the next"),
+                        (32, "assistants in a chain right of the manager"),
+                        (26, "assistants in a chain, the larger half left of the manager and the rest right"),
+                        (28, "assistants stacked in a frame under the manager, the subordinates hung below the frame"),
+                        (33, "assistants stacked inside the manager's box, the subordinates hung below it")):
+        out.append(Recipe(f"Style/Assistants{style}", None, [], edits=[f"set=0x0042#1:12:u16={style}", f"set=0x0042#1:14:u16={style}"],
+                          tree=helpers, texts=named, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
     for shape, label in ((1, "Rounded"), (2, "Octagon")):

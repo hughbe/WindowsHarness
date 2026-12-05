@@ -28,6 +28,9 @@ Point = Tuple[int, int]
 Rect = Tuple[int, int, int, int]
 
 
+UNBOUNDED = 1 << 26  # a clip reaching this far every way clips nothing
+
+
 @dataclass
 class Text:
     x: int
@@ -65,6 +68,8 @@ class Scene:
                 return x - ox, y - oy
 
             clip = transform[5] if transform and len(transform) > 5 else None
+            if clip is not None and clip[0] <= -UNBOUNDED and clip[1] <= -UNBOUNDED and clip[2] >= UNBOUNDED and clip[3] >= UNBOUNDED:
+                clip = None  # a region the program selects after some shadows, which clips nothing
             if clip is not None:
                 clip = (*at(clip[0], clip[1]), *at(clip[2], clip[3]))
 

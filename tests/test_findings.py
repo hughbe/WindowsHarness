@@ -1175,6 +1175,21 @@ def test_the_title_is_centred_across_the_pages_the_chart_needs(chart):
     assert [t.x for t in one] == [462] and [t.x for t in two] == [462 + 612]
 
 
+def test_the_title_wraps_to_the_page_less_an_inset_of_4_each_side(chart):
+    # "Organization Chart Title" is 299 wide at 14 points: it fits a page 307 wide between its margins, not 306.
+    def title(usable, left=300):
+        data = mutate.edit(trees.build([], texts={1: ["Bo"]}),
+                           [f"set=0x0022#0:12:u32={left}", f"set=0x0022#0:16:u32={1224 - left - usable}"])
+        scene = Scene.of(chart.open(data, metafile=True))
+        top = min(b[1] for b in scene.boxes)
+        return [t.text for t in sorted(scene.texts, key=lambda t: t.y) if t.y < top], top
+
+    assert title(306) == (["Organization Chart", "Title"], 119)  # between words, a line of 33 more
+    assert title(307) == (["Organization Chart Title"], 86)
+    # Within a word too long on its own; the chart starts below all eight lines.
+    assert title(58, left=583) == (["Org", "ani", "zati", "on", "Ch", "art", "Titl", "e"], 86 + 7 * 33)
+
+
 # docs/rendering/connecting-lines.md and docs/rendering/drawing.md: how boxes and lines are drawn
 
 
@@ -1762,6 +1777,71 @@ def test_a_stacks_frame_is_nearer_when_every_box_has_a_column_below(chart):
 
     c1 = [[]]
     assert margin([c1, c1], {1: 6, 2: 2, 3: 2}) == margin([c1, []], {1: 6, 2: 2}) - 1  # one nearer, at o = 2
+
+
+LONG = "Frances Long-Name"
+
+
+def _filled_boxes(chart, tree, ops, texts):
+    """A chart's scene, and each labelled box's fill: the smallest filled rectangle round its label, not a frame's or
+    a shadow's."""
+    found, scene = _stack_scene(chart, tree, {}, ops, texts)
+    fills = {}
+    for number, (_, _, text) in found.items():
+        fills[number] = min((b for b in scene.boxes if b[0] <= text.x <= b[2] and b[1] <= text.y <= b[3]),
+                            key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    return fills, scene
+
+
+def _frame_round(scene, box, inside=None):
+    """The innermost frame's side lines round a box's top: the vertical lines spanning it, not spanning `inside`'s."""
+    xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < box[1] < max(l[0][1], l[1][1])
+                 and (inside is None or not min(l[0][1], l[1][1]) < inside[1] < max(l[0][1], l[1][1]))})
+    left = max((x for x in xs if x <= box[0]), default=xs[0])  # a frame may stand inside its box
+    right = min((x for x in xs if x >= box[2]), default=xs[-1])
+    return left, right
+
+
+@pytest.mark.parametrize("ops, near", [((), 0), (("set=0x0053#*:2:u16=4",), -2)])
+def test_a_stacked_box_wider_than_its_groups_below_draws_its_frame_nearer(chart, ops, near):
+    """docs/rendering/lists-and-stacks.md#exceptions: it counts ceil(W/2) narrower each side, so a stack of one such box
+    has its frame at its rectangle (W = 2), or 2 outside it under a double border (W = 8), not W outside; a childless
+    box beside it keeps W."""
+    texts = {2: ["B2", LONG]}
+    boxes, scene = _stack_scene(chart, [[[]]], {1: 6, 2: 6}, ops, texts)
+    box = boxes[2][0]
+    assert _frame_round(scene, box) == (box[0] + near, box[2] - near)
+    boxes, scene = _stack_scene(chart, [[[], []]], {1: 6, 2: 6}, ops, texts)  # over a stack of two
+    assert _frame_round(scene, boxes[2][0]) == (boxes[2][0][0] + near, boxes[2][0][2] - near)
+    if not ops:
+        boxes, scene = _stack_scene(chart, [[[]], []], {1: 6, 2: 6}, ops, {2: ["B2", LONG], 3: ["B3", LONG]})
+        assert _frame_round(scene, boxes[2][0]) == (boxes[2][0][0] - 1, boxes[2][0][2] + 1)
+
+
+@pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
+def test_a_stacked_boxs_left_shadow_narrows_its_frame(chart, h):
+    """docs/rendering/lists-and-stacks.md#exceptions: half the shadow's room on the left narrower again, the smaller half
+    on the frame's left. A shadow to the right changes nothing."""
+    shadow = ("set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", f"set=0x0092#*:6:i16={h}")
+    boxes, scene = _filled_boxes(chart, [[], []], shadow, {1: ["B1", LONG]})
+    box = boxes[1]
+    s = max(-h, 0)
+    assert _frame_round(scene, box) == (box[0] + s // 2, box[2] - (s - s // 2))
+
+
+def test_a_frames_shadow_counts_in_its_stack(chart):
+    """docs/rendering/lists-and-stacks.md#across: a parent stands over the middle of its stack's frame and the frame's
+    shadow (8 right; the frame's outline is 1 outside its lines), and a frame ends W below a shadow (5 down) under its
+    last box."""
+    shadow = ("set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:6:i16=8")
+    boxes, scene = _filled_boxes(chart, [[[]], []], shadow, {1: ["B1", LONG], 2: ["B2", LONG], 4: ["B4", LONG]})
+    parent, child = boxes[2], boxes[4]  # B4 is B2's child: boxes are numbered group by group
+    left, right = _frame_round(scene, child, parent)
+    assert (parent[0] + parent[2]) // 2 == (left - 1 + right + 1 + 8) // 2
+    down = ("set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:4:i16=5")
+    _, scene = _filled_boxes(chart, [[], []], down, {1: ["B1", LONG]})
+    bottoms = sorted({max(l[0][1], l[1][1]) for l in scene.lines if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) > 60})
+    assert bottoms[-1] == bottoms[-2] + 5 + 2  # the outer frame, the inner's shadow, W
 
 
 def test_a_pairs_side_is_a_block_where_the_line_runs(chart):
@@ -3070,3 +3150,119 @@ def test_a_staggered_rows_outline_reaches_a_box_width_left_of_its_first_box(belo
         assert left < point  # the column's own reach, behind its line
     else:
         assert left == point
+
+
+# docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: stacks beside a column's line
+
+
+@pytest.mark.parametrize("style", [7, 9])
+@pytest.mark.parametrize("code, outer, whole", [(None, 2, 2), (10, 1, 1), (12, 4, 4), (22, 4, 8)])
+def test_a_listed_stack_hangs_beside_a_line_joined_halfway_down(chart, style, code, outer, whole):
+    """The line comes down to ⌊(first top + last bottom − W)/2⌋, and a horizontal runs from it to the frame, the gap
+    + the half of o on the frame's side away: left of the line in style 7, right in 9."""
+    ops = [f"set=0x0053#*:2:u16={code}"] if code is not None else []
+    boxes, scene = _stack_scene(chart, [[], [], []], {1: style}, ops)
+    first, last = boxes[2][0], boxes[4][0]
+    join = (first[1] + last[3] - whole) // 2
+    (branch,) = {tuple(sorted(l)) for l in scene.lines if l[0][1] == l[1][1] == join}
+    near = 22 + (outer - outer // 2 if style == 7 else outer // 2)
+    line = next(a[0] for a, b in scene.lines if a[0] == b[0] and max(a[1], b[1]) == join)
+    edge = line - near if style == 7 else line + near
+    assert {branch[0][0], branch[1][0]} == {line, edge}
+    if outer:
+        frame = {a[0] for a, b in scene.lines if a[0] == b[0] and a[0] != line}
+        assert edge in frame  # the frame's near line
+    # the boxes' rectangles are lined up
+    assert len({boxes[b][0][0] for b in (2, 3, 4)}) == 1
+
+
+def test_an_enclosed_stack_starts_2_below_a_hairline_under_its_parents_text(chart):
+    """docs/rendering/lists-and-stacks.md#enclosed-stack-style-19: a pen-1 hairline under the parent's text, and the
+    first stacked box's fill 2 below it, whatever the border."""
+    for code in (None, 12, 22):
+        ops = [f"set=0x0053#*:2:u16={code}"] if code is not None else []
+        boxes, scene = _stack_scene(chart, [[], []], {1: 19}, ops)
+        first = boxes[2][0]
+        hairlines = [l for l in scene.lines if l[0][1] == l[1][1] == first[1] - 2]
+        assert hairlines, code
+
+
+# docs/rendering/assistants-and-co-managers.md#other-assistant-styles
+
+
+def _assistant_scene(chart, style, tree=("A", "A", "A", [], []), edits=()):
+    """The boxes top down, the parent (the box holding "Chief") and the scene."""
+    from orgharness import trees
+
+    texts = {i: [f"Box {i}", "VP"] for i in range(2, 20)}
+    texts[1] = ["Chief", "VP"]
+    data = mutate.edit(trees.build(list(tree), texts=texts, styles={1: style}), list(edits))
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    boxes = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    label = next(t for t in scene.texts if t.text == "Chief")
+    manager = next(b for b in boxes if b[0] <= label.x <= b[2] and b[1] <= label.y <= b[3])
+    return boxes, manager, scene
+
+
+@pytest.mark.parametrize("style, left", [(24, 3), (32, 0), (26, 2)])
+def test_a_chain_stands_beside_its_parent_at_its_height(chart, style, left):
+    """Chains: the assistants' tops are level with the parent's, the larger half left of it in 26, and a link at their
+    middle joins each two neighbours, from outline to outline, stopping a unit off the parent's on its left."""
+    boxes, manager, scene = _assistant_scene(chart, style)
+    level = [b for b in boxes if b[1] == manager[1]]
+    assert len(level) == 4
+    assert sum(b[2] < manager[0] for b in level) == left
+    middle = (level[0][1] + level[0][3]) // 2
+    links = sorted({tuple(sorted((a[0], b[0]))) for a, b in scene.lines if a[1] == b[1] == middle})
+    assert len(links) == 3
+    edges = sorted(level)
+    expected = [(a[2] + (1 if a == manager else 0), b[0] - (1 if b == manager else 0)) for a, b in zip(edges, edges[1:])]
+    assert links == expected
+
+
+@pytest.mark.parametrize("style", [23, 29])
+def test_one_sided_assistants_stand_a_row_each_beside_the_stem(chart, style):
+    """Styles 23 and 29: each assistant a row of its own, all left (23) or right (29) of the parent's stem, 16 apart."""
+    boxes, manager, scene = _assistant_scene(chart, style)
+    helpers = [b for b in boxes if manager[3] < b[1] and b[3] < boxes[-1][1]]
+    centre = (manager[0] + manager[2]) // 2
+    assert len(helpers) == 3
+    assert all((b[0] > centre) == (style == 29) for b in helpers)
+    assert [b[1] - a[3] for a, b in zip(helpers, helpers[1:])] == [16, 16]
+
+
+@pytest.mark.parametrize("code, whole", [(None, 2), (10, 1), (12, 4), (22, 8)])
+def test_stacked_assistants_frame_stands_a_whole_border_further_out(chart, code, whole):
+    """Style 28: a stack whose frame stands W further outside its boxes than a stack's (style 6) does."""
+    from orgharness import trees
+
+    edits = [f"set=0x0053#*:2:u16={code}"] if code is not None else []
+
+    def gaps(scene):
+        stacked = min((b for b in scene.boxes if b[3] - b[1] < 70), key=lambda b: b[1])
+        xs = sorted({a[0] for a, b in scene.lines if a[0] == b[0] and abs(a[1] - b[1]) > 100})
+        return stacked[0] - xs[0], xs[-1] - stacked[2]
+
+    _, _, assistants = _assistant_scene(chart, 28, ("A", "A", []), edits)
+    data = mutate.edit(trees.build([[], []], texts={i: [f"Box {i}", "VP"] for i in range(1, 4)}, styles={1: 6}), edits)
+    stack = Scene.of(chart.open(data, metafile=True))
+    (al, ar), (sl, sr) = gaps(assistants), gaps(stack)
+    assert (al - sl, ar - sr) == (whole, whole)
+
+
+def test_the_sides_a_boxs_lines_take_by_internal_style(emulator):
+    """docs/rendering/connectors.md#which-sides-are-taken: 0x44EFF8 jumps through an index byte per internal style
+    (0x44F119) into its cases (0x44F0D1)."""
+    cases = {0x44F021: "top", 0x44F030: "pairs", 0x44F062: "right", 0x44F071: "left", 0x44F07F: "left and right",
+             0x44F097: "top and bottom", 0x44F13C: "none"}
+    index = emulator.read(0x44F119, 35)
+    taken = {i: cases[emulator.u32(0x44F0D1 + 4 * b)] for i, b in enumerate(index)}
+    internal = {0: 0, 1: 2, 2: 6, 3: 5, 4: 3, 5: 13, 6: 14, 7: 9, 8: 8, 9: 4, 12: 12, 15: 15, 16: 16, 18: 18, 19: 19,
+                22: 22, 23: 23, 24: 24, 25: 25, 26: 26, 28: 33, 29: 29, 32: 32, 33: 28, 34: 34}  # file code: internal
+    by_file = {code: taken[i] for code, i in internal.items()}
+    assert by_file == {0: "top", 1: "top", 8: "top", 15: "top", 3: "pairs", 4: "pairs", 25: "pairs",
+                       2: "left", 5: "left", 12: "left", 29: "left", 16: "right", 18: "right", 22: "right", 23: "right",
+                       24: "left and right", 26: "left and right", 32: "left and right", 34: "top and bottom",
+                       6: "none", 7: "none", 9: "none", 19: "none", 28: "none", 33: "none"}
