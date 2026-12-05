@@ -1867,6 +1867,20 @@ def test_a_text_list_under_a_box_follows_its_own_border(chart, border, across, d
     assert last.y - bordered[3] == down
 
 
+def test_a_top_level_text_list_is_centred_a_unit_left(chart):
+    """docs/rendering/page.md#centred: a top-level text list over columns, nothing left of its line. The outline runs
+    from the line to the widest box's outline, but the chart is centred as if it ran a unit further right: the space
+    left of the line is a unit less than the space right of the outline would make it."""
+    with open(os.path.join(REPO, "Samples", "Generated", "Style", "TopTextListOverColumn.opx"), "rb") as f:
+        verdict = chart.open(f.read(), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    top = min(min(l[0][1], l[1][1]) for l in scene.lines if l[0][0] == l[1][0])
+    line = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) == top)
+    right = max(b[2] for b in scene.boxes)  # the widest box's right line; its outline is a unit beyond
+    assert (line, right) == (461, 816)
+
+
 @pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
 def test_a_stacked_boxs_left_shadow_narrows_its_frame(chart, h):
     """docs/rendering/lists-and-stacks.md#exceptions: half the shadow's room on the left narrower again, the smaller half
