@@ -480,11 +480,14 @@ def _edited_recipes() -> List[Recipe]:
                       edits=["set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10"],
                       note="a hairline stack of two boxes as wide as their parent, an even width: centred by the frame's outline from a unit past its left line"))
     # A hung column (12, 22) under a stacked box: its line counts half the outer width, less one, nearer the box; in
-    # style 22 a box wider than its column sizes its frame half the whole width narrower each side (docs/rendering/lists-and-stacks.md#exceptions)
-    for style, label, name in ((12, "OrgPlus6OverHungColumn", "N"), (22, "OrgPlus6WideOverHungColumn", "A much longer name")):
+    # style 22 a box wider than its column sizes its frame half the whole width narrower each side; under a hairline
+    # such a box's frame ends at its reach (docs/rendering/lists-and-stacks.md#exceptions)
+    for style, label, name, border in ((12, "OrgPlus6OverHungColumn", "N", 22), (22, "OrgPlus6WideOverHungColumn", "A much longer name", 22),
+                                       (12, "OrgPlus6WideOverHungColumn12Hairline", "A much longer name", 10),
+                                       (22, "OrgPlus6WideOverHungColumn22Hairline", "A much longer name", 10)):
         out.append(Recipe(f"Style/{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: [name], 3: ["Q"], 4: ["Quentin"]},
-                          edits=["set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", "set=0x0053#*:2:u16=22"],
-                          note=f"a stacked box over a style {style} column under a double border"))
+                          edits=["set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", f"set=0x0053#*:2:u16={border}"],
+                          note=f"a stacked box over a style {style} column under " + ("a double border" if border == 22 else "a hairline")))
     # A text list under an ordinary box, under a border other than the default: its boxes stand off the line by their
     # own border, a row below a bordered subtree goes half the outer width less one lower, and a hung column below a
     # text-list box lines up with where its own border would put its edge (docs/rendering/lists-and-stacks.md#place)

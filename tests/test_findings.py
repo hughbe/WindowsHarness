@@ -1892,6 +1892,20 @@ def test_a_hung_columns_line_counts_nearer_a_stacked_box(chart, border, outer, w
             assert min(xs) == box[0] - (whole - outer) // 2
 
 
+@pytest.mark.parametrize("style, column", [(12, False), (22, True)])
+def test_a_hairline_stacked_box_wider_than_its_hung_column_ends_its_frame_at_its_reach(chart, style, column):
+    """docs/rendering/lists-and-stacks.md#exceptions: under a hairline, a stacked box wider than its hung column has
+    its frame's right line on its own right line in style 12, where the box reaches furthest itself, and on the
+    column's line in style 22, the frame a unit narrower than a hairline stack's would be."""
+    ops = ("set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", "set=0x0053#*:2:u16=10")
+    boxes, scene = _filled_boxes(chart, [[[], []]], ops, {1: ["B1"], 2: ["B2", LONG], 3: ["B3"], 4: ["B4", "Quentin"]})
+    box, below = boxes[2], boxes[3]
+    xs = [l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < box[1] < max(l[0][1], l[1][1])]
+    line = [l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < below[1] < max(l[0][1], l[1][1])
+            and not below[0] <= l[0][0] <= below[2]]
+    assert max(xs) == (max(line) if column else box[2])
+
+
 @pytest.mark.parametrize("border, across, down", [(0, 30, 39), (1, 32, 40), (10, 31, 40), (12, 34, 41), (22, 38, 41)])
 def test_a_text_list_under_a_box_follows_its_own_border(chart, border, across, down):
     """docs/rendering/lists-and-stacks.md#place: a text list under an ordinary box stands off its line by its own border
