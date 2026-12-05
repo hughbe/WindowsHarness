@@ -1881,6 +1881,17 @@ def test_a_top_level_text_list_is_centred_a_unit_left(chart):
     assert (line, right) == (461, 816)
 
 
+@pytest.mark.parametrize("name", ["Style22", "TopTextListThinLine"])
+def test_a_top_level_text_list_is_centred_from_its_line_whatever_its_pen(chart, name):
+    """docs/rendering/page.md#centred: the same top-level text list with its line 2 wide and 1 wide. The thin line counts
+    from a unit right of its x, but the outline starts at the line either way, so the line is at 489 in both."""
+    with open(os.path.join(REPO, "Samples", "Generated", "Style", name + ".opx"), "rb") as f:
+        verdict = chart.open(f.read(), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    assert min(l[0][0] for l in scene.lines if l[0][0] == l[1][0]) == 489
+
+
 def test_a_hairline_frame_round_an_even_stack_starts_past_its_line(chart):
     """docs/rendering/lists-and-stacks.md#exceptions: a hairline stack of two boxes as wide as their parent, 89 wide, so
     the stack's width is even. The frame's outline starts a unit past its left line, as the parent's does, so the chart

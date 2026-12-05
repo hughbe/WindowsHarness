@@ -462,6 +462,9 @@ def _edited_recipes() -> List[Recipe]:
                       texts={i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 11)},
                       edits=["set=0x0042#0:12:u16=5", "set=0x0042#1:12:u16=2", "set=0x0042#2:12:u16=2"],
                       note="a top-level text list over columns: centred a unit left of its outline's middle"))
+    # The same with a line 1 wide, which counts from a unit right of its x: no extra unit (docs/rendering/page.md#centred)
+    out.append(Recipe("Style/TopTextListThinLine", "Samples/Generated/Style/Style22.opx", [], edits=["set=0x0056#*:4:u16=1"],
+                      note="a top-level text list whose line is 1 wide: its outline starts a unit right of the line, and the chart is centred on it as it is"))
     # A staggered row whose first box has groups below, under a top-level stacked box: the frame takes in the row's outline
     # point (docs/rendering/lists-and-stacks.md#exceptions)
     out.append(Recipe("Style/OrgPlus6OverStaggeredRow", None, [], tree=[[[]], [], []],
