@@ -549,6 +549,8 @@ def _edited_recipes() -> List[Recipe]:
             ("PairsRightOverNearerColumn", [[], [[[]], []]], ["set=0x0042#1:12:u16=3", "set=0x0042#2:12:u16=2"],
              {4: ["Dominique Smith", "Manager"]},
              "pairs whose right box has a nearer column: the right side stands where the column's boxes less 23 start, + 1"),
+            ("OrgPlus16OneBoxBesideLowerRow", [[[[]]], [[[], []]]], ["set=0x0042#1:12:u16=3", "set=0x0042#2:12:u16=16"], {},
+             "pairs whose left box has a style 16 column of one box over a box, beside a row of two below the box: the row stands 25 from the line"),
             ("PairsRightBoxOverShallowerSubtree", [[[[], [], []]], [[]]], ["set=0x0042#1:12:u16=3"], {},
              "pairs of two whose left box's subtree hangs below the right one's: the right box stays the near gap from the line"),
             ("FoursOfThreeParentAfterPackedColumn", [[[], []], [[]], []], ["set=0x0042#1:12:u16=4"], {},

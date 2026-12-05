@@ -2311,6 +2311,19 @@ def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_only_for_a_column
     assert boxes[6][0] - line == reach
 
 
+@pytest.mark.parametrize("right, styles, first, beside", [([[[], []]], {}, 7, 25), ([[[], [], []]], {}, 7, 25),
+                                                            ([[[], []]], {5: 3}, 7, 25), ([[[[], []]]], {}, 8, None)])
+def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_below_the_box(chart, right, styles, first, beside):
+    # docs/rendering/columns.md#how-far-a-line-reaches: from below the box down to its subtree's bottom, the line
+    # counts x − 1 + 2⌊w/2⌋, so a row there beside it stands 24 past that; a row lower than the subtree doesn't
+    boxes, scene = _labelled(chart, [[[[]]], right], {1: 3, 2: 16, **styles}, {})
+    line = _verticals(scene, boxes[2][3])[0]
+    if beside is None:
+        assert boxes[first][0] - line < 24  # lower than the subtree, it may come nearer the line than its block would let it
+    else:
+        assert boxes[first][0] - line == beside
+
+
 def _line_beside(scene, box):
     """The vertical line nearest a box on its left that runs past the box's middle."""
     middle = (box[1] + box[3]) // 2
