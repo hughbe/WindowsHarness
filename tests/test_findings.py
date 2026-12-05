@@ -2214,6 +2214,27 @@ def test_only_the_last_row_of_fours_moves_a_right_column_out(chart, tree, styles
     assert boxes[right][0] - boxes[right - 1][2] == gap
 
 
+def _fours_lines(chart, tree):
+    """Lay out a fours group under a root; return its two lines' x and its first row's boxes, left to right."""
+    boxes, scene = _labelled(chart, tree, {1: 4}, {b: [f"B{b}", "Names"] for b in range(1, 30)})  # one width
+    stem = [l for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) == boxes[1][3]][0]
+    join = max(stem[0][1], stem[1][1])
+    row_top = min(b[1] for n, b in boxes.items() if n != 1)
+    return _verticals(scene, join), sorted((b for n, b in boxes.items() if n != 1 and b[1] == row_top), key=lambda b: b[0])
+
+
+@pytest.mark.parametrize("k1", [1, 3])
+def test_a_fours_second_line_leaves_out_the_push_from_its_middle_subtrees_reach_left(chart, k1):
+    # docs/rendering/columns.md#fours-style-4: with a row of k1 under the first box, the second box's row of three
+    # pushes its box further out than a single child does, but the second line stays where the single child puts it
+    single, single_row = _fours_lines(chart, [[[] for _ in range(k1)], [[]], []])
+    row, row_row = _fours_lines(chart, [[[] for _ in range(k1)], [[], [], []], []])
+    assert row[1] - row[0] == single[1] - single[0]
+    assert (row_row[1][0] - row[0]) - (single_row[1][0] - single[0]) > 0
+    if k1 == 3:
+        assert row[1] < row_row[2][2]  # through the third box
+
+
 def _centre(box):
     return (box[0] + box[2]) // 2
 

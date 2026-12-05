@@ -499,6 +499,11 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/TextListOverHungColumn", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
                       edits=["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=12", "set=0x0053#*:2:u16=22"],
                       note="a style 12 column under a text-list box with a double border"))
+    # In fours, the second line leaves out the push from the middle column's last-row subtrees reaching left of their
+    # boxes, so it can run through the box left of it (docs/rendering/columns.md#fours-style-4)
+    out.append(Recipe("Style/FoursSecondLineThroughBox", None, [], tree=[[[]], [[], []], []],
+                      texts={1: ["A"]}, edits=["set=0x0042#1:12:u16=4"],
+                      note="fours of three, a box under the first and a row of two under the second: the second line runs through the third box"))
     # In fours, a box right of its line in the last row whose subtree starts well inside it moves its column out
     # from the line; one in an earlier row doesn't (docs/rendering/columns.md#the-right-columns-can-stand-off-further)
     out.append(Recipe("Style/FoursLastRowStandsOff", None, [], tree=[[], [], [], [[]], [], [[]]],
