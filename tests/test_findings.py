@@ -1847,6 +1847,26 @@ def test_a_hung_columns_line_counts_nearer_a_stacked_box(chart, border, outer, w
             assert min(xs) == box[0] - (whole - outer) // 2
 
 
+@pytest.mark.parametrize("border, across, down", [(0, 30, 39), (1, 32, 40), (10, 31, 40), (12, 34, 41), (22, 38, 41)])
+def test_a_text_list_under_a_box_follows_its_own_border(chart, border, across, down):
+    """docs/rendering/lists-and-stacks.md#place: a text list under an ordinary box stands off its line by its own border
+    (its first text `across` right of the line), and a row after a box with bordered boxes below goes half its outer
+    width less one further down (its text `down` below the bordered box)."""
+    from orgharness import trees
+    ops = ["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=5", f"set=0x0053#*:2:u16={border}"]
+    labels = {b: [f"B{b}"] for b in range(1, 8)}
+    verdict = chart.open(mutate.edit(trees.build([[[], []], [[]], []], texts=labels), ops), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    text = {t.text: t for t in scene.texts}
+    first, last, below = text["B2"], text["B4"], text["B7"]
+    line = max(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and l[0][0] < first.x
+               and min(l[0][1], l[1][1]) <= first.y <= max(l[0][1], l[1][1]))
+    assert first.x - line == across
+    bordered = min((b for b in scene.boxes if b[0] <= below.x <= b[2] and b[1] <= below.y <= b[3]), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    assert last.y - bordered[3] == down
+
+
 @pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
 def test_a_stacked_boxs_left_shadow_narrows_its_frame(chart, h):
     """docs/rendering/lists-and-stacks.md#exceptions: half the shadow's room on the left narrower again, the smaller half

@@ -441,6 +441,17 @@ def _edited_recipes() -> List[Recipe]:
         out.append(Recipe(f"Style/{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: [name], 3: ["Q"], 4: ["Quentin"]},
                           edits=["set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", "set=0x0053#*:2:u16=22"],
                           note=f"a stacked box over a style {style} column under a double border"))
+    # A text list under an ordinary box, under a border other than the default: its boxes stand off the line by their
+    # own border, a row below a bordered subtree goes half the outer width less one lower, and a hung column below a
+    # text-list box lines up with where its own border would put its edge (docs/rendering/lists-and-stacks.md#place)
+    for border, label in ((0, "NoBorder"), (12, "ThickBorder")):
+        out.append(Recipe(f"Style/TextListUnderBox{label}", None, [], tree=[[[], []], [[]], []],
+                          texts={1: ["Bo", "VP"], 2: ["Box 2"], 3: ["Box 3"], 4: ["Box 4"], 5: ["Box 5"], 6: ["Frances Long-Name"], 7: ["Box 7"]},
+                          edits=["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=5", f"set=0x0053#*:2:u16={border}"],
+                          note=f"a text list under a box, border {border}, with a row of one below its second box"))
+    out.append(Recipe("Style/TextListOverHungColumn", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
+                      edits=["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=12", "set=0x0053#*:2:u16=22"],
+                      note="a style 12 column under a text-list box with a double border"))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
