@@ -2272,6 +2272,27 @@ def test_a_fields_trailing_spaces_dont_count(chart):
     assert "Box" in spaced[1]
     assert laid({1: ["Box"], 2: ["  Box"], 3: ["A"]})[1] != laid({1: ["Box"], 2: ["Box"], 3: ["A"]})[1]
 
+
+@pytest.mark.parametrize("border, name, tree, offset", [
+    (13, "B", [[[], []], []], 23), (14, "B", [[[], []], []], 25), (22, "B", [[[], []], []], 25),
+    (22, "Box", [[[], []], []], 23), (22, "Boxoo", [[[], []], []], 21), (23, "B", [[[], []], []], 27),
+    (51, "B", [[[], []], []], 29), (51, "Boxoo", [[[], []], []], 23),
+    (22, "B", [[[], []]], 21),  # the last box's column doesn't push
+])
+def test_a_style_9_box_over_a_column_keeps_its_columns_line_clear_of_the_line(chart, border, name, tree, offset):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: a box over a column, but the last, keeps its
+    # column's line, ⌊width/8⌋ into it, 23 + W from the line the stack hangs from; the boxes move out for a narrow one
+    from orgharness import mutate, trees
+
+    texts = {i: [f"B{i}"] for i in range(1, 6)}
+    texts[2] = [name]
+    data = mutate.edit(trees.build(tree, texts=texts, styles={1: 9, 2: 2}), [f"set=0x0053#*:2:u16={border}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    root = min((r for r, p, b in scene.fills), key=lambda r: r[1])
+    box = next(r for r, p, b in scene.fills if 190 < r[1] < 215)
+    line = next(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) == root[3])
+    assert box[0] - line == offset
+
 # Drawing shapes (docs/rendering/shapes.md)
 
 

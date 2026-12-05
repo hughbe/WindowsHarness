@@ -562,6 +562,11 @@ def _edited_recipes() -> List[Recipe]:
                           texts=texts or {i: [f"B{i}"] for i in range(1, str(tree).count("[") + 1)},
                           edits=["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}",
                                  f"set=0x0053#*:2:u16={border}"]))
+    # A style 9 box over a column beside the line keeps the column's line 23 + W from it (docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9)
+    out.append(Recipe("Style/OrgPlus9NarrowOverColumnBesideLine", None, [], tree=[[[], []], []],
+                      texts={i: [f"B{i}"] for i in range(1, 6)},
+                      edits=["set=0x0042#1:12:u16=9", "set=0x0042#2:12:u16=2", "set=0x0053#*:2:u16=22"],
+                      note="a style 9 box 51 wide over a column, above a childless box, border 22: the boxes stand 25 from the line, not 21"))
     # The title word-wraps to the page's width less the margins and an inset of 4 each side (docs/rendering/drawing.md#the-title)
     for label, left, usable, note in (("TitleWrapped", 300, 306, "a page 306 wide between its margins: the title wraps to 298, between its words"),
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
