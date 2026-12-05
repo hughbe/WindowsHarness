@@ -2324,6 +2324,20 @@ def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_below_the_box(cha
         assert boxes[first][0] - line == beside
 
 
+@pytest.mark.parametrize("tree, styles, beside, row_right, kept", [
+    ([[[[], []]], [[[]]]], {1: 3, 2: 16, 4: 3, 5: 3}, 8, 6, True),                # below the box: kept
+    ([[[[], [], []]], [[]]], {1: 3, 2: 16, 4: 3}, 8, 7, False),                    # at the line, beside its box: not
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 12, 3: 16, 5: 3, 6: 3}, 9, 7, True),        # at the line, under a column: kept
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 3, 3: 16, 5: 3, 6: 3}, 9, 7, True),         # under pairs of one: kept
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 0, 3: 16, 5: 3, 6: 3}, 9, 7, False)])       # under a row: not
+def test_a_style_16_overhang_is_kept_below_its_boxes_and_at_its_line_only_beyond_its_parents_group(
+        chart, tree, styles, beside, row_right, kept):
+    # docs/rendering/columns.md#overhang: the space kept runs 22 + ⌊w/2⌋ past the subtree's furthest outline, here a
+    # row under the style 16 box, and a box packed against it stands 24 further: 47 past the row
+    boxes, scene = _labelled(chart, tree, styles, {})
+    assert (boxes[beside][0] - boxes[row_right][2] == 47) == kept
+
+
 def _line_beside(scene, box):
     """The vertical line nearest a box on its left that runs past the box's middle."""
     middle = (box[1] + box[3]) // 2
