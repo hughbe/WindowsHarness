@@ -549,6 +549,8 @@ def _edited_recipes() -> List[Recipe]:
              "style 9 boxes over text lists, border 22: the boxes moved off the line to keep the frame the near gap from it"),
             ("OrgPlus9OverTextListHairline", [[[]]], 10, None,
              "a hairline style 9 box over a text list of one: the frame's left line the near gap from the line"),
+            ("OrgPlus9OverTextListWithinBox", [[[]]], 51, {1: ["B1"], 2: ["Box two"], 3: ["B3"]},
+             "a style 9 box 117 wide over a text list within it, border 0x33: the frame's left line a unit inside the box"),
             ("OrgPlus9OverTextListAndBox", [[[], []], []], 22, None,
              "a style 9 box over a text list above a childless one, border 22: the boxes stand off the line as if the list had its own frame")):
         style = 7 if "OrgPlus7" in label else 9 if "OrgPlus9" in label else 6

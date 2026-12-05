@@ -2240,6 +2240,24 @@ def test_a_fours_parent_counts_the_first_line_moved_with_its_packed_column(chart
     assert boxes[3][0] - boxes[2][2] > 46
     assert _centre(boxes[1]) == (boxes[3][0] - 23 + boxes[4][2] + 23) // 2
 
+
+@pytest.mark.parametrize("name, inside", [("Bo", -7), ("Box", -5), ("Boxo", -3), ("Boxoo", -1), ("Boxooo", 1),
+                                          ("Boxoooo", 2), ("Boxooooo", 2)])
+def test_a_style_9_frame_over_a_text_list_within_its_box_goes_as_far_in_as_the_list_lets_it(chart, name, inside):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: under border 0x33 the frame's left line is
+    # ⌊width/8⌋ − 13 from the box's rectangle, as over a list reaching past the box, until 2 inside it
+    from orgharness import mutate, trees
+
+    data = mutate.edit(trees.build([[[]]], texts={1: ["B1"], 2: [name], 3: ["B3"]}, styles={1: 9, 2: 5}),
+                       ["set=0x0053#*:2:u16=51"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    box = next(r for r, p, b in scene.fills if 200 < r[1] < 260)
+    frame = [l for l, p in zip(scene.lines, scene.line_pens)
+             if p and p["width"] == 2 and l[0][1] == l[1][1] == box[1] - 11]
+    left = min(min(l[0][0], l[1][0]) for l in frame)
+    assert left - box[0] == inside
+    assert inside == min(2, (box[2] - box[0]) // 8 - 13)
+
 # Drawing shapes (docs/rendering/shapes.md)
 
 
