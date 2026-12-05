@@ -3022,3 +3022,51 @@ def test_a_text_lists_text_stands_where_the_default_border_puts_it(chart, border
         data = mutate.edit(trees.build([[], [], []], texts={i: [f"Box {i}", "T"] for i in range(1, 5)}), ["set=0x0042#*:12:u16=5"] + edits)
         return sorted((t.text, t.x, t.y) for t in Scene.of(chart.open(data, metafile=True)).texts if t.text.startswith("Box"))
     assert texts([f"set=0x0053#*:2:u16={border}"]) == texts([])
+
+
+# docs/rendering/rows.md#staggered-rows: style 1, every second box a level lower
+
+def _staggered(chart, tree, edits=(), texts=None):
+    texts = texts or {i: [f"Box {i}", "T"] for i in range(1, 12)}
+    data = mutate.edit(trees.build(tree, texts=texts), ["set=0x0042#*:12:u16=1", *edits])
+    return data, Scene.of(chart.open(data, metafile=True))
+
+
+def _drop(scene, box):
+    """The x of the vertical line that comes down onto a box's top from above it."""
+    return next(a[0] for a, b in scene.lines
+                if a[0] == b[0] and box[0] < a[0] < box[2] and max(a[1], b[1]) == box[1] and min(a[1], b[1]) < box[1])
+
+
+@pytest.mark.parametrize("border, outer", [(None, 2), (0, 0), (0x0A, 1), (0x0C, 4), (0x16, 4)])
+def test_a_staggered_rows_lower_boxes_hang_the_vertical_gap_and_the_border_lower(chart, border, outer):
+    """docs/rendering/rows.md#staggered-rows: the second, fourth… boxes hang offset 16 (14) + o below the upper boxes'
+    rectangles, and each lower box's drop stands the near gap from the upper boxes either side: 22 + ⌈o/2⌉ right of
+    the one on its left, 22 + ⌊o/2⌋ left of the one on its right."""
+    _, scene = _staggered(chart, [[], [], [], [], []], [f"set=0x0053#*:2:u16={border}"] if border is not None else [])
+    boxes = sorted(scene.boxes, key=lambda b: (b[1], b[0]))[1:]
+    upper = [b for b in boxes if b[1] == boxes[0][1]]
+    lower = [b for b in boxes if b[1] > boxes[0][1]]
+    assert (len(upper), len(lower)) == (3, 2)
+    assert {b[1] - upper[0][3] for b in lower} == {14 + outer}
+    for k, box in enumerate(lower):
+        drop = _drop(scene, box)
+        assert (drop - upper[k][2], upper[k + 1][0] - drop) == (22 + outer - outer // 2, 22 + outer // 2)
+
+
+@pytest.mark.parametrize("below", [0, 2, 16])
+def test_a_staggered_rows_outline_reaches_a_box_width_left_of_its_first_box(below):
+    """docs/rendering/rows.md#staggered-rows: when the first box has a group below it, the outline pagination centres
+    reaches its left edge − ⌊width/2⌋ − o, moved left by as far as the line down from it is right of its drop. A
+    column's (style 2) own reach is further left, and nothing is packed against the point."""
+    texts = {i: ["Frances Long-Name", "VP"] for i in range(1, 6)}
+    data = mutate.edit(trees.build([[[]], [], []], texts=texts), [f"set=0x0042#*:12:u16={below}", "set=0x0042#1:12:u16=1"])
+    (left, _), scene = _page_outline(data)
+    first = sorted(scene.boxes, key=lambda b: (b[1], b[0]))[1]
+    stem = next(a[0] for a, b in scene.lines
+                if a[0] == b[0] and min(a[1], b[1]) == first[3] and first[0] <= a[0] <= first[2])
+    point = first[0] - (first[2] - first[0]) // 2 - 2 - (stem - _drop(scene, first))
+    if below == 2:
+        assert left < point  # the column's own reach, behind its line
+    else:
+        assert left == point
