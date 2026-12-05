@@ -499,6 +499,18 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/TextListOverHungColumn", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
                       edits=["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=12", "set=0x0053#*:2:u16=22"],
                       note="a style 12 column under a text-list box with a double border"))
+    # A style 8 group of one box with groups below counts its trunk in packing only down to its joining line, as drawn
+    # (docs/rendering/columns.md#trunks-styles-8-and-15)
+    out.append(Recipe("Style/TrunkOfOneBesideRow", None, [], tree=[[[[]]], [[], []]],
+                      texts={i: ["x"] for i in range(1, 8)},
+                      edits=["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=8", "set=0x0042#2:12:u16=8"],
+                      note="two boxes left of a trunk; the first has a trunk of one box over a box, the second a row of two that stands 12 from that trunk"))
+    # A fours group of three whose boxes have groups below keeps its second line clear of a line above beside it
+    # (docs/rendering/columns.md#fours-beside-a-neighbour)
+    out.append(Recipe("Style/FoursOfThreeBesidePairsLine", None, [], tree=[[], [], [[], [], [[]]], [], []],
+                      texts={i: ["x"] for i in range(1, 11)},
+                      edits=["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=3", "set=0x0042#2:12:u16=4"],
+                      note="pairs of five, the third over fours of three whose last box has a box below: the pairs line stands 22 from the fours' second line"))
     # In fours, the second line leaves out the push from the middle column's last-row subtrees reaching left of their
     # boxes, so it can run through the box left of it (docs/rendering/columns.md#fours-style-4)
     out.append(Recipe("Style/FoursSecondLineThroughBox", None, [], tree=[[[]], [[], []], []],

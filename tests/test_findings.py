@@ -2235,6 +2235,32 @@ def test_a_fours_second_line_leaves_out_the_push_from_its_middle_subtrees_reach_
         assert row[1] < row_row[2][2]  # through the third box
 
 
+def _vertical_spans(scene):
+    """The vertical connecting lines as (x, top, bottom): those that aren't a box's side."""
+    spans = {(l[0][0], min(l[0][1], l[1][1]), max(l[0][1], l[1][1])) for l in scene.lines if l[0][0] == l[1][0]}
+    return sorted(v for v in spans if not any(v[0] in (b[0], b[2]) and b[1] <= v[1] and v[2] <= b[3] for b in scene.boxes))
+
+
+def test_a_style_8_trunk_of_one_box_over_a_group_counts_only_down_to_its_joining_line(chart):
+    # docs/rendering/columns.md#trunks-styles-8-and-15: two boxes left of a trunk, the first over a style 8 group of one
+    # box over a box, the second over a row of two: the boxes stand a row's 24 apart, the row 12 from the trunk below
+    boxes, scene = _labelled(chart, [[[[]]], [[], []]], {1: 8, 2: 8})
+    second = sorted((b for b in boxes.values() if b[1] == boxes[2][1]), key=lambda b: b[0])
+    assert second[1][0] - second[0][2] == 24
+
+
+def test_a_fours_of_threes_second_line_keeps_a_line_above_clear(chart):
+    # docs/rendering/columns.md#fours-beside-a-neighbour: the third of five pairs boxes over fours of three whose last
+    # box has a box below: the pairs line stands 22 from the fours' second line, which only counts towards the reach
+    # for boxes beside it
+    wide = {b: [f"B{b}", "Frances Long-Name"] for b in (7, 8, 9)}  # the fours' boxes
+    boxes, scene = _labelled(chart, [[], [], [[], [], [[]]], [], []], {1: 3, 2: 4}, wide)
+    spans = _vertical_spans(scene)
+    pairs = max(spans, key=lambda v: v[2] - v[1])[0]
+    join = min(spans)[1]
+    assert pairs - max(v[0] for v in spans if v[1] == join) == 22
+
+
 def _centre(box):
     return (box[0] + box[2]) // 2
 
