@@ -3863,6 +3863,29 @@ def test_a_columns_line_counts_down_to_its_last_boxs_bottom(chart, tree, styles,
     assert (row[0][0] - last[2] if right else last[0] - row[-1][2]) == 47
 
 
+_OVERHANG_ABOVE = [[[[]], [[], [], []], []], [[]]]        # a column of three whose second box's row reaches behind it
+_OVERHANG_LAST = [[[[]], [[], [], []]], [[]]]             # a column of two whose last box's row does
+_OVERHANG_MIRROR = [[[]], [[[]], [[], [], []], []]]       # the mirror image of the first, the column on the right
+
+
+@pytest.mark.parametrize("pen", [1, 2, 4, 8])
+@pytest.mark.parametrize("tree, styles, right, base", [
+    (_OVERHANG_ABOVE, {2: 16, 5: 16}, True, 23),
+    (_OVERHANG_ABOVE, {2: 22, 5: 22}, True, 23),
+    (_OVERHANG_MIRROR, {2: 2, 3: 2}, False, 23),
+    (_OVERHANG_MIRROR, {2: 12, 3: 12}, False, 23),
+    (_OVERHANG_LAST, {2: 16, 5: 16}, True, None)])
+def test_a_columns_line_reaches_only_x_minus_1_above_a_box_whose_subtree_reaches_behind_it(chart, tree, styles, right, base, pen):
+    # docs/rendering/columns.md#how-far-a-line-reaches: above the second box, whose row reaches behind it towards the
+    # line, the line counts to x - 1 whatever its pen, so the box beside it at the first box's height stands 23 from
+    # it; with the row under the last box the line reaches as usual, 22 + 1 + half its pen
+    rows, scene = _plain(chart, tree, styles, [f"set=0x0056#*:4:u16={pen}"])
+    left, other = rows[313][0], rows[313][-1]
+    lines = [l[0][0] for l in scene.lines if l[0][0] == l[1][0] and left[2] < l[0][0] < other[0] and abs(l[0][1] - l[1][1]) > 60 and min(l[0][1], l[1][1]) > left[1] - 30]
+    gap = other[0] - max(lines) if right else min(lines) - left[2]
+    assert gap == (base if base is not None else 23 + pen // 2)
+
+
 @pytest.mark.parametrize("pen", [1, 2])
 def test_a_columns_block_runs_down_to_the_bottom_of_its_subtrees(chart, pen):
     # docs/rendering/columns.md#packing-against-other-columns: beside a style 2 column box whose only box below is a
