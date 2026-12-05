@@ -429,6 +429,18 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Style/OrgPlus6ShadowedNested", None, [], tree=[[[]], []], texts={1: [long], 2: [long], 3: ["x"], 4: [long]},
                       edits=["set=0x0042#*:12:u16=6", "set=0x0092#*:2:u16=1", "set=0x0092#*:6:i16=8"],
                       note="stacks in stacks with a drop shadow 8 right: each parent stands over its stack's frame and shadow"))
+    # A shadow's room either side counts in the width that places a column's line (docs/rendering/columns.md#where-the-line-is)
+    for kind, v, h, label in ((1, 0, 8, "DropShadowRight"), (1, 0, -12, "DropShadowLeft"), (4, 6, 8, "FlaredShadow")):
+        out.append(Recipe(f"Style/ColumnUnder{label}", None, [], tree=[[]], texts={1: [long, "T"], 2: ["Box 2", "T"]},
+                          edits=["set=0x0042#*:12:u16=2", f"set=0x0092#*:2:u16={kind}", f"set=0x0092#*:4:i16={v}", f"set=0x0092#*:6:i16={h}"],
+                          note=f"a column under a box with shadow type {kind}, {h} across and {v} down: the line moves an eighth of the shadow's room"))
+    # Style 22 lines its boxes up with the parent's right and the room its shadow keeps on its left (docs/rendering/columns.md#styles-12-and-22)
+    for style, h, label in ((22, 8, "Right"), (22, -12, "Left"), (12, 8, "Right"), (12, -12, "Left")):
+        side = "right edges line up with the parent's right" if style == 22 else "left edges line up with the parent's left"
+        out.append(Recipe(f"Style/OrgPlus{style}UnderDropShadow{label}", None, [], tree=[[], []],
+                          texts={1: [long, "T"], 2: ["Box 2", "T"], 3: ["Another box here"]},
+                          edits=[f"set=0x0042#*:12:u16={style}", "set=0x0092#1:2:u16=1", f"set=0x0092#1:6:i16={h}"],
+                          note=f"style {style} under a box with a drop shadow {h} across: the boxes' {side} and its shadow's room on its left"))
     # A plain column under a stacked box: the frame is sized as if the box and the column were half the border's
     # whole width narrower each side, the box centred as if half its outer width (docs/rendering/lists-and-stacks.md#exceptions)
     for border, label in ((22, "DoubleBorder"), (51, "ThickInnerBorder"), (10, "Hairline")):

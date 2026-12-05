@@ -1324,6 +1324,51 @@ def test_a_columns_line_is_an_eighth_of_the_parents_width_in(chart, n):
     assert _verticals(scene, root[3])[0] == rect_left + (width + 4) // 8 - 2  # round(width / 8), halves up
 
 
+@pytest.mark.parametrize("kind, v, h, room", [
+    (0, 0, 0, 0),
+    (1, 0, 8, 8),  # drop: |h| on the side it points to
+    (1, 0, -12, 12),
+    (1, 0, 16, 16),
+    (2, 6, 8, 8),  # block, as drop
+    (3, 6, 8, 0),  # tapered: nothing at the sides
+    (4, 6, 8, 16),  # flared: |h| on both sides
+])
+def test_a_columns_line_counts_the_parents_shadow_room_in_its_width(chart, kind, v, h, room):
+    from orgharness import trees
+
+    base = trees.build([[]], texts={1: ["Frances Long-Name", "T"], 2: ["Box 2", "T"]}, styles={1: 2})
+    scene = Scene.of(chart.open(_with_shadows(base, kind, v, h), metafile=True))
+    # The box, not its shadow: the outline with its left side drawn as a line from its bottom up.
+    root = next(b for b in scene.boxes if b[2] - b[0] == 276 and ((b[0], b[3]), (b[0], b[1])) in
+                {(tuple(l[0]), tuple(l[1])) for l in scene.lines})
+    rect_left, width = root[0] + 1, root[2] - root[0] - 2
+    assert _verticals(scene, root[3])[0] == rect_left + (width - 12 + room) // 8
+
+
+@pytest.mark.parametrize("style", [12, 22])
+@pytest.mark.parametrize("kind, v, h, beyond", [
+    (0, 0, 0, 0),
+    (1, 0, 8, 0),  # a drop shadow right keeps no room on the left
+    (1, 0, -12, 12),
+    (4, 6, 8, 8),  # flared: 8 each side
+])
+def test_hung_columns_line_their_boxes_up_with_the_parents_shadow_room_on_its_left(chart, style, kind, v, h, beyond):
+    from orgharness import trees
+
+    base = trees.build([[], []], texts={1: ["Frances Long-Name", "T"], 2: ["Box 2", "T"], 3: ["Another box here"]},
+                       styles={1: style})
+    scene = Scene.of(chart.open(_with_shadows(base, kind, v, h, boxes={1}), metafile=True))
+    lines = {(tuple(l[0]), tuple(l[1])) for l in scene.lines}
+    # The boxes, not their shadows: outlines with their left side drawn as a line from the bottom up.
+    boxes = sorted((b for b in scene.boxes if ((b[0], b[3]), (b[0], b[1])) in lines), key=lambda b: b[1])
+    root, children = boxes[0], boxes[1:]
+    assert len(children) == 2
+    if style == 22:  # right edges, mirrored but with the room on the left
+        assert {b[2] for b in children} == {root[2] + beyond}
+    else:
+        assert {b[0] for b in children} == {root[0] - beyond}
+
+
 @pytest.mark.parametrize("children, near", [(1, 22), (2, 23), (3, 23)])
 def test_a_columns_only_box_is_one_nearer_its_line(chart, children, near):
     boxes, scene = _labelled(chart, [[] for _ in range(children)], {1: 2})
