@@ -2249,6 +2249,17 @@ def test_a_style_8_trunk_of_one_box_over_a_group_counts_only_down_to_its_joining
     assert second[1][0] - second[0][2] == 24
 
 
+def test_a_style_8_trunk_of_one_box_over_a_group_counts_again_below_its_box(chart):
+    # docs/rendering/columns.md#trunks-styles-8-and-15: as above, but the first box's trunk of one is over a style 15
+    # trunk of one, and the second box over a box over pairs of one: the pairs box stands 23 from the first trunk two
+    # rows down, so the two boxes stand 46 apart
+    boxes, scene = _labelled(chart, [[[[]]], [[[]]]], {1: 8, 2: 8, 3: 15, 5: 3})
+    second = sorted((b for b in boxes.values() if b[1] == boxes[2][1]), key=lambda b: b[0])
+    assert second[1][0] - second[0][2] == 46
+    lowest = sorted((b for b in boxes.values() if b[1] == max(v[1] for v in boxes.values())), key=lambda b: b[0])
+    assert lowest[1][0] - _centre(second[0]) == 23
+
+
 def test_a_fours_of_threes_second_line_keeps_a_line_above_clear(chart):
     # docs/rendering/columns.md#fours-beside-a-neighbour: the third of five pairs boxes over fours of three whose last
     # box has a box below: the pairs line stands 22 from the fours' second line, which only counts towards the reach
