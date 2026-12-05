@@ -2324,18 +2324,23 @@ def test_a_style_16_line_to_one_box_over_a_group_reaches_twice_below_the_box(cha
         assert boxes[first][0] - line == beside
 
 
-@pytest.mark.parametrize("tree, styles, beside, row_right, kept", [
-    ([[[[], []]], [[[]]]], {1: 3, 2: 16, 4: 3, 5: 3}, 8, 6, True),                # below the box: kept
-    ([[[[], [], []]], [[]]], {1: 3, 2: 16, 4: 3}, 8, 7, False),                    # at the line, beside its box: not
-    ([[[[[], []]]], [[[]]]], {1: 3, 2: 12, 3: 16, 5: 3, 6: 3}, 9, 7, True),        # at the line, under a column: kept
-    ([[[[[], []]]], [[[]]]], {1: 3, 2: 3, 3: 16, 5: 3, 6: 3}, 9, 7, True),         # under pairs of one: kept
-    ([[[[[], []]]], [[[]]]], {1: 3, 2: 0, 3: 16, 5: 3, 6: 3}, 9, 7, False)])       # under a row: not
+@pytest.mark.parametrize("tree, styles, beside, row_right, past", [
+    ([[[[], []]], [[[]]]], {1: 3, 2: 16, 4: 3, 5: 3}, 8, 6, 47),                  # below the box: kept
+    ([[[[], [], []]], [[]]], {1: 3, 2: 16, 4: 3}, 8, 7, None),                     # at the line, beside its box: not
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 12, 3: 16, 5: 3, 6: 3}, 9, 7, 47),          # at the line, under a column: kept
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 3, 3: 16, 5: 3, 6: 3}, 9, 7, 47),           # under pairs of one: kept
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 0, 3: 16, 5: 3, 6: 3}, 9, 7, None),         # under a row: not
+    ([[[[[], []]]], [[[]]]], {1: 3, 2: 22, 3: 16, 5: 3, 6: 3}, 9, 7, 70)])         # under style 22: its own past that
 def test_a_style_16_overhang_is_kept_below_its_boxes_and_at_its_line_only_beyond_its_parents_group(
-        chart, tree, styles, beside, row_right, kept):
+        chart, tree, styles, beside, row_right, past):
     # docs/rendering/columns.md#overhang: the space kept runs 22 + ⌊w/2⌋ past the subtree's furthest outline, here a
-    # row under the style 16 box, and a box packed against it stands 24 further: 47 past the row
+    # row under the style 16 box, and a box packed against it stands 24 further: 47 past the row. A style 22 column
+    # above keeps its own overhang below its box too, 23 past the style 16 one's
     boxes, scene = _labelled(chart, tree, styles, {})
-    assert (boxes[beside][0] - boxes[row_right][2] == 47) == kept
+    if past is None:
+        assert boxes[beside][0] - boxes[row_right][2] != 47
+    else:
+        assert boxes[beside][0] - boxes[row_right][2] == past
 
 
 def _line_beside(scene, box):
@@ -3813,3 +3818,98 @@ def test_a_frame_round_a_narrow_box_keeps_clear_of_its_columns_line(chart, borde
         line, left, right = scene(6, name)
         widths.add(right - left)
     assert len(widths) == 1
+
+
+
+def _plain(chart, tree, styles, edits=()):
+    """Lay out a tree of "x" boxes (the root "A Manager"); return its boxes by level, each level's left to right, keyed
+    by their top, and the scene."""
+    from orgharness import mutate, trees
+
+    data = mutate.edit(trees.build(tree, texts={1: ["A", "Manager"], **{i: ["x"] for i in range(2, 40)}}, styles=styles), list(edits))
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    rows = {}
+    for box in sorted(scene.boxes):
+        rows.setdefault(box[1], []).append(box)
+    return rows, scene
+
+
+def _branch_end(scene, box):
+    """Where the branch from a box's right side to a line right of it ends."""
+    middle = (box[1] + box[3]) // 2
+    return max(max(l[0][0], l[1][0]) for l in scene.lines
+               if l[0][1] == l[1][1] and abs(l[0][1] - middle) <= 1 and min(l[0][0], l[1][0]) == box[2])
+
+
+@pytest.mark.parametrize("style", [2, 12])
+def test_a_column_overhang_is_not_kept_by_its_parents_neighbours_in_fours(chart, style):
+    # docs/rendering/columns.md#overhang: the row under the column's box reaches past the column's line, but the fours
+    # column beside the parent box packs against the line, 24 from the first box's row, not against the kept space
+    rows, scene = _plain(chart, [[[[], []], [[[], []]], []]], {2: 4, 4: style})
+    level = rows[410]
+    assert level[2][0] - level[1][2] == 46
+
+
+@pytest.mark.parametrize("tree, styles, right", [
+    ([[[[], []], [[[], []]], []]], {1: 4, 3: 16}, True),         # a style 16 column of two, the row beside on its right
+    ([[[[[], []]], [[], []], []]], {1: 4, 5: 2}, False)])        # a style 2 column of two, the row beside on its left
+def test_a_columns_line_counts_down_to_its_last_boxs_bottom(chart, tree, styles, right):
+    # docs/rendering/columns.md#how-far-a-line-reaches: the row starts below the column's last box's middle, where the
+    # line ends, but above its bottom, and still stands 24 from the line: 47 from the column's boxes
+    rows, scene = _plain(chart, tree, styles)
+    last, row = rows[477][0], rows[507]
+    assert (row[0][0] - last[2] if right else last[0] - row[-1][2]) == 47
+
+
+@pytest.mark.parametrize("pen", [1, 2])
+def test_a_columns_block_runs_down_to_the_bottom_of_its_subtrees(chart, pen):
+    # docs/rendering/columns.md#packing-against-other-columns: beside a style 2 column box whose only box below is a
+    # style 16 box, the style 16 box beside it two levels down stays 24 past the column box
+    rows, scene = _plain(chart, [[[[]]], [[[]]]], {2: 2, 3: 16, 5: 16}, [f"set=0x0056#*:4:u16={pen}"])
+    assert rows[410][1][0] - rows[313][0][2] == 24
+
+
+@pytest.mark.parametrize("count, style, gap", [(5, 22, 69), (5, 2, 46), (4, 22, 46)])
+def test_a_fours_second_line_keeps_a_middle_subtree_clear_where_the_first_line_runs(chart, count, style, gap):
+    # docs/rendering/columns.md#fours-style-4: with five boxes the first line runs down past the third box's subtree, so
+    # the fourth box stands 46 past it (past its style 22 line's reach, 23 right of the box); with four it doesn't
+    tree = [[[[], [], [[]]] + [[] for _ in range(count - 3)]]]
+    rows, scene = _plain(chart, tree, {0: 4, 1: 22, 2: 4, 3: 4, 4: style})
+    level = rows[410]
+    assert level[3][0] - rows[507][0][2] == gap
+
+
+def test_a_fours_parent_stands_over_its_middle_columns(chart):
+    # docs/rendering/columns.md#fours-style-4: the second box's pairs below reaches 41 left, pushing its column out; the
+    # parent stays over the middle of the two middle columns, not midway between the lines
+    rows, scene = _plain(chart, [[[[], [[]], [], [], []]]], {0: 12, 1: 12, 2: 3, 3: 4, 4: 4})
+    parent, level = rows[313][0], rows[410]
+    assert (parent[0] + parent[2]) // 2 == (level[1][0] + level[2][2]) // 2
+
+
+@pytest.mark.parametrize("below, branch", [([[]], 23), ([[[], []]], 15)])
+def test_a_fours_second_line_leaves_out_what_the_last_rows_subtree_reaches_left(chart, below, branch):
+    # docs/rendering/columns.md#fours-style-4: the second box is pushed 8 by the row under the first; a single box under
+    # it moves the second line with it, but a row under that box reaching 30 left of it takes the push off the line
+    rows, scene = _plain(chart, [[[[], []], below, []]], {2: 4})
+    assert _branch_end(scene, rows[313][2]) - rows[313][2][2] == branch
+
+
+@pytest.mark.parametrize("style, off", [(22, 24), (2, 26), (0, 23)])
+def test_a_fours_last_box_clears_the_box_beside_as_if_unpushed(chart, style, off):
+    # docs/rendering/columns.md#the-last-box-keeps-its-own-push: the fifth box's subtree reaches right of it (22: the
+    # line, 23; 2: its box, 25); the sixth, the last, moves its column out by that − 22, however far the first box's
+    # pairs pushed the first column
+    rows, scene = _plain(chart, [[[[[], []], [], [], [], [[]], [[]]]]], {3: 4, 4: 3, 5: style})
+    level = rows[410]
+    line = _line_beside(scene, level[1])
+    assert level[1][0] - line == off
+
+
+def test_a_fours_last_box_below_its_column_keeps_its_own_push(chart):
+    # docs/rendering/columns.md#the-last-box-keeps-its-own-push: the row under the sixth box reaches 30 left of it and
+    # packs against the style 22 line beside; the sixth box alone moves out, the second stays at its column
+    rows, scene = _plain(chart, [[[[], [], [], [], [[]], [[], []]]]], {0: 16, 1: 12, 3: 4, 4: 22})
+    assert rows[477][1][0] - rows[410][1][0] == 30
