@@ -435,6 +435,22 @@ def _edited_recipes() -> List[Recipe]:
         out.append(Recipe(f"Style/OrgPlus6OverColumn{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: ["N"], 3: ["Q"], 4: ["Quentin"]},
                           edits=["set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=2", f"set=0x0053#*:2:u16={border}"],
                           note=f"a stacked box over a column, border {border}: the frame and the box's place count different narrowings"))
+    # Listed stacks (styles 7 and 9) whose every box has a column or pairs below (docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9)
+    gen_texts = lambda n: {i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, n + 1)}
+    for label, style, below, tree, border, note in (
+            ("OrgPlus7OverColumnsDoubleBorder", 7, 2, [[[], []], [[], []]], 22,
+             "style 7 boxes over columns, border 22: W inside the frame's right line, the frame's left line at the boxes' reach, 2 inside them"),
+            ("OrgPlus7OverPairsHairline", 7, 3, [[[]]], 10,
+             "a hairline style 7 box over pairs, the box reaching furthest right: the stack's width counts it at its reach"),
+            ("OrgPlus9OverColumns", 9, 2, [[[], []], [[], []]], 1,
+             "style 9 boxes over columns: the boxes stand as near the line as a column's would, but the frame's left line stays the near gap from it"),
+            ("OrgPlus9OverPairsThickBorder", 9, 3, [[[]]], 12,
+             "a style 9 box over pairs reaching across its line, border 12: the outline keeps the near gap, 24, clear of the frame"),
+            ("OrgPlus9OverPairsHairline", 9, 3, [[[], []]], 10,
+             "a hairline style 9 box over pairs reaching past it on the right: the frame's outline reaches a unit further right")):
+        out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=gen_texts(str(tree).count("[")), note=note,
+                          edits=[f"set=0x0042#*:12:u16={below}", "set=0x0042#0:12:u16=0", f"set=0x0042#1:12:u16={style}",
+                                 f"set=0x0053#*:2:u16={border}"]))
     # A hairline frame round a stack whose width is even starts a unit further right in the outline the chart is centred
     # by (docs/rendering/lists-and-stacks.md#exceptions)
     out.append(Recipe("Style/OrgPlus6HairlineEvenStack", None, [], tree=[[], []], texts={1: ["Box 2"], 2: ["Box 2"], 3: ["Box 2"]},

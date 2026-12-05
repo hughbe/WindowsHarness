@@ -1892,6 +1892,53 @@ def test_a_top_level_text_list_is_centred_from_its_line_whatever_its_pen(chart, 
     assert min(l[0][0] for l in scene.lines if l[0][0] == l[1][0]) == 489
 
 
+def _spanning(scene, y):
+    return sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < y < max(l[0][1], l[1][1])})
+
+
+# Two listed-stack boxes, each over a column of two, the names as wide as the probes': the stacked boxes narrower
+# than the first column's long name.
+_LISTED_TEXTS = {b: [f"B{b}", LONG if b % 3 == 1 else f"Box {b}"] for b in range(1, 8)}
+
+
+@pytest.mark.parametrize("border, outer, whole", [(1, 2, 2), (10, 1, 1), (12, 4, 4), (22, 4, 8)])
+def test_a_style_7_frame_over_columns_narrows_on_its_left(chart, border, outer, whole):
+    """docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: two style 7 boxes, each over a column of two.
+    The columns' boxes stand the whole width inside the frame's right line, and the frame's left line is at the boxes'
+    reach, outer/2 inside their rectangles."""
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=7", f"set=0x0053#*:2:u16={border}")
+    boxes, scene = _filled_boxes(chart, [[[], []], [[], []]], ops, _LISTED_TEXTS)
+    xs = _spanning(scene, boxes[7][1] + 1)  # below the line's join: the frame's lines and the second column's
+    assert xs[0] == min(boxes[2][0], boxes[3][0]) + outer // 2
+    assert xs[-1] == max(boxes[b][2] for b in (4, 5, 6, 7)) + whole
+
+
+@pytest.mark.parametrize("border, outer", [(1, 2), (10, 1), (12, 4), (22, 4)])
+def test_a_style_9_frame_over_columns_stays_off_its_line(chart, border, outer):
+    """docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: two style 9 boxes, each over a column, so the
+    last box has groups below. The boxes stand 21 right of the line, as a column's would with a pen of 2, but the
+    frame's left line stays the near gap, 22 + outer/2, from it."""
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=9", f"set=0x0053#*:2:u16={border}")
+    boxes, scene = _filled_boxes(chart, [[[], []], [[], []]], ops, _LISTED_TEXTS)
+    line, frame = _spanning(scene, boxes[2][1] + 1)[:2]
+    assert frame - line == 22 + outer // 2
+    assert boxes[2][0] - line == boxes[3][0] - line == 21
+
+
+@pytest.mark.parametrize("name, left", [("OrgPlus7OverPairsHairline", 474), ("OrgPlus9OverPairsThickBorder", 496),
+                                        ("OrgPlus9OverPairsHairline", 431)])
+def test_a_listed_stack_over_pairs_is_centred_by_its_outline(chart, name, left):
+    """docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9 and page.md#centred: a hairline box reaching
+    furthest right counts at its reach; a style 9 frame reaching across its line keeps the near gap clear in the
+    outline; a hairline style 9 frame reaches a unit further right past pairs reaching past their box. Each puts the
+    parent's left edge where the program prints it."""
+    with open(os.path.join(REPO, "Samples", "Generated", "Style", name + ".opx"), "rb") as f:
+        verdict = chart.open(f.read(), metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    assert min(b[0] for b in scene.boxes if b[1] < 100) == left
+
+
 def test_a_hairline_frame_round_an_even_stack_starts_past_its_line(chart):
     """docs/rendering/lists-and-stacks.md#exceptions: a hairline stack of two boxes as wide as their parent, 89 wide, so
     the stack's width is even. The frame's outline starts a unit past its left line, as the parent's does, so the chart
