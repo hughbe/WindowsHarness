@@ -2199,6 +2199,47 @@ def test_only_the_last_row_of_fours_moves_a_right_column_out(chart, tree, styles
     boxes, scene = _labelled(chart, tree, styles, texts)
     assert boxes[right][0] - boxes[right - 1][2] == gap
 
+
+def _centre(box):
+    return (box[0] + box[2]) // 2
+
+
+@pytest.mark.parametrize("trunk, crosses", [(5, False), (4, True)])
+def test_a_trunks_outer_column_keeps_its_subtree_clear_of_the_trunk(chart, trunk, crosses):
+    # docs/rendering/columns.md#trunks-styles-8-and-15: the row under the first box, in the outer column, may not cross
+    # the trunk where it runs, down to the last box's middle; with one row of boxes it hangs below that and does
+    tree = [[[], [], [], []]] + [[] for _ in range(trunk - 1)]
+    boxes, scene = _labelled(chart, tree, {1: 8}, {1: ["B1", "Manager"]})
+    line = _verticals(scene, boxes[1][3])[0]
+    row_right = boxes[trunk + 5][2]
+    assert (row_right > line) if crosses else (line - row_right == 23)
+
+
+@pytest.mark.parametrize("below", [0, 2, 5])
+def test_a_style_16_line_to_one_box_reaches_twice_as_far_whatever_is_below(chart, below):
+    # docs/rendering/columns.md#how-far-a-line-reaches: the pairs side beside it stands 24 past x − 1 + 2, not x − 1 + 1
+    texts = {1: ["B1", "Frances Long-Name"], 2: ["B2", "Carla"], 3: ["B3", "G"], 4: ["B4", "Dominique Smith"],
+             5: ["B5", "G"], 6: ["B6", "Frances Long-Name"], 7: ["B7", "A"]}
+    boxes, scene = _labelled(chart, [[[[]]], [[[]]]], {1: 3, 2: 16, 3: below, 4: 4}, texts)
+    line = _verticals(scene, boxes[2][3])[0]
+    assert boxes[6][0] - line == 25
+
+
+def test_a_right_box_clears_the_subtree_beside_it_only_down_to_its_own(chart):
+    # docs/rendering/columns.md#packing-against-other-columns: the row two levels under the left box hangs below all of
+    # the right box's subtree, so the right box stays the near gap from the line though the row reaches past it
+    boxes, scene = _labelled(chart, [[[[], [], []]], [[]]], {1: 3}, {1: ["B1", "Manager"]})
+    line = _verticals(scene, boxes[1][3])[0]
+    assert boxes[3][0] - line == 23 and boxes[7][2] > boxes[3][0]
+
+
+def test_a_fours_parent_counts_the_first_line_moved_with_its_packed_column(chart):
+    # docs/rendering/columns.md#fours-style-4: the second box is packed out by the row beside it, and the parent stands
+    # midway between the second line and where the first line would be had it moved out with that column
+    boxes, scene = _labelled(chart, [[[], []], [[]], []], {1: 4}, {1: ["B1", "Manager"]})
+    assert boxes[3][0] - boxes[2][2] > 46
+    assert _centre(boxes[1]) == (boxes[3][0] - 23 + boxes[4][2] + 23) // 2
+
 # Drawing shapes (docs/rendering/shapes.md)
 
 

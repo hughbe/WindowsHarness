@@ -498,6 +498,23 @@ def _edited_recipes() -> List[Recipe]:
                       texts={**{i: [f"Box {i}"] for i in range(1, 10)}, 5: ["Box 5", "WWWWWWWW"], 7: ["Box 7", "WWWWWWWW"]},
                       edits=["set=0x0042#1:12:u16=4", "set=0x0042#2:12:u16=5", "set=0x0042#3:12:u16=5"],
                       note="fours of six with text lists under the fourth and sixth boxes: the sixth's column stands 27 from its line"))
+    # A style 8 trunk's outer column keeps its subtree clear of the trunk where it runs; a style 16 line to one box
+    # reaches twice as far whatever is below; a right box with groups below clears the subtree beside it only down to
+    # its own; a fours parent counts the first line moved out with its packed column (docs/rendering/columns.md)
+    for label, tree, edits, texts, note in (
+            ("TrunkOuterColumnClearsTrunk", [[[], [], [], []], [], [], [], []], ["set=0x0042#1:12:u16=8"], {},
+             "a trunk of five with a row of four under the first box: the trunk stands 23 clear of the row"),
+            ("OrgPlus16OneBoxOverRow", [[[[]]], [[[]]]],
+             ["set=0x0042#1:12:u16=3", "set=0x0042#2:12:u16=16", "set=0x0042#4:12:u16=4"],
+             {2: ["Carla", "VP"], 3: ["G", "T"], 4: ["Dominique Smith", "Manager"], 6: ["Frances Long-Name", "T"]},
+             "pairs whose left box has a style 16 column of one box over a row: the right side stands 25 from its line"),
+            ("PairsRightBoxOverShallowerSubtree", [[[[], [], []]], [[]]], ["set=0x0042#1:12:u16=3"], {},
+             "pairs of two whose left box's subtree hangs below the right one's: the right box stays the near gap from the line"),
+            ("FoursOfThreeParentAfterPackedColumn", [[[], []], [[]], []], ["set=0x0042#1:12:u16=4"], {},
+             "fours of three whose second box is packed out by the first's row: the parent counts the first line moved with it")):
+        all_texts = {i: ["x"] for i in range(2, 12)}
+        all_texts.update({1: ["Bo", "Manager"], **texts})
+        out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=all_texts, edits=edits, note=note))
     # A top-level text list with nothing left of its line is centred as if a unit wider on the right (docs/rendering/page.md#centred)
     out.append(Recipe("Style/TopTextListOverColumn", None, [], tree=[[[], []], [[[], []]], []],
                       texts={i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 11)},
