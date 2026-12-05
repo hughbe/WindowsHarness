@@ -49,6 +49,7 @@ class Scene:
     line_pens: List[dict] = field(default_factory=list)  # the pen of each of lines
     line_clips: List[Optional[Rect]] = field(default_factory=list)  # each line's clip rectangle, or None
     box_pens: List[dict] = field(default_factory=list)  # the pen and brush of each of boxes
+    fills: List[Tuple[Rect, Optional[dict], Optional[dict]]] = field(default_factory=list)  # every rectangle drawn, with its pen and brush, repeats included
     box_brushes: List[dict] = field(default_factory=list)
     polygon_brushes: List[dict] = field(default_factory=list)  # the brush of each of polygons
     polygon_pens: List[dict] = field(default_factory=list)  # the pen of each of polygons (an octagonal box's outline)
@@ -89,6 +90,9 @@ class Scene:
                 if len(pts) == 5 and pts[0] == pts[-1] and _is_rect(pts):
                     xs, ys = zip(*pts)
                     rect = (min(xs), min(ys), max(xs), max(ys))
+                    # A box's fill over a shadow drawn at the same rectangle is a second fill, not the same box
+                    if (rect, pen, brush) not in scene.fills:
+                        scene.fills.append((rect, pen, brush))
                     if rect not in scene.boxes:
                         scene.boxes.append(rect)
                         scene.box_pens.append(pen)

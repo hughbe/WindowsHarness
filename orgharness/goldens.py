@@ -154,7 +154,7 @@ def layout(chart: OrgChart, data: bytes) -> Dict[str, list]:
     polygons = sorted(zip(([list(p) for p in poly] for poly in scene.polygons), map(_brush, scene.polygon_brushes),
                           map(_pen, scene.polygon_pens)), key=key)
     return {
-        "boxes": sorted(([*b, _pen(p), _brush(r)] for b, p, r in zip(scene.boxes, scene.box_pens, scene.box_brushes)), key=key),
+        "boxes": sorted(([*b, _pen(p), _brush(r)] for b, p, r in scene.fills), key=key),
         "lines": sorted(([list(a), list(b), _pen(p)] + ([list(c)] if c else [])
                          for (a, b), p, c in zip(scene.lines, scene.line_pens, scene.line_clips)), key=key),
         "polygons": [p for p, _, _ in polygons],
