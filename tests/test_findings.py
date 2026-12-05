@@ -3874,14 +3874,16 @@ def test_a_column_under_a_text_list_box_has_its_line_its_texts_width_over_8_plus
     assert lines == {text.x + 8}
 
 
-@pytest.mark.parametrize("border", [None, 1, 10, 14, 22, 51])
-def test_a_top_level_style_19_group_is_framed_as_a_stack_beside_a_style_22_column(chart, border):
-    # docs/rendering/lists-and-stacks.md#exceptions: a top-level style 19 group is a stack, and round a box over a style
-    # 22 column of two its frame and everything in it are the style 6 one's, under any border
+@pytest.mark.parametrize("border", [None, 10, 14])
+@pytest.mark.parametrize("column", [2, 12, 16, 22])
+@pytest.mark.parametrize("tree", [[[], []], [[[], []], []]])
+def test_a_top_level_style_19_group_is_laid_out_as_a_style_6_stack(chart, border, column, tree):
+    # docs/rendering/lists-and-stacks.md#enclosed-stack-style-19: a top-level style 19 group is a stack, and over a
+    # column of two, of leaves or with a row below the first, it and everything in it are the style 6 one's
     edits = [f"set=0x0053#*:2:u16={border}"] if border is not None else []
     drawn = []
     for style in (6, 19):
-        rows, scene = _plain(chart, [[], []], {1: 22}, [f"set=0x0042#0:12:u16={style}"] + edits)
+        rows, scene = _plain(chart, tree, {1: column}, [f"set=0x0042#0:12:u16={style}"] + edits)
         drawn.append((sorted(scene.boxes), sorted(str(l[:2]) for l in scene.lines)))
     assert drawn[0] == drawn[1]
 
@@ -3896,6 +3898,39 @@ def test_a_style_7_frame_beside_a_style_22_column_is_narrowed_but_its_boxes_keep
     column = rows[max(rows)][0]
     line = max(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and column[2] < l[0][0] < right)
     assert (left - root[0], right - line) == (1, 2)
+
+
+@pytest.mark.parametrize("border, outer", [(0, 0), (10, 1), (1, 2), (14, 8), (22, 4), (51, 2)])
+def test_a_hung_line_under_a_stacked_box_clears_what_is_below_by_its_outline(chart, border, outer):
+    # docs/rendering/columns.md#styles-12-and-22: under a stacked box, a style 12 line clears the row below its first box
+    # by the gap + 1 beyond the row's outline, its rectangle + floor(o/2) - 1: 22 + floor(o/2) from the rectangle
+    rows, scene = _plain(chart, [[[], []], []], {1: 12}, ["set=0x0042#0:12:u16=6", f"set=0x0053#*:2:u16={border}"])
+    levels = sorted(rows)
+    first, row = rows[levels[1]][0], rows[levels[2]]
+    middle = (first[1] + first[3]) // 2
+    line = max(l[0][0] for l in scene.lines if l[0][0] == l[1][0] < first[0] and min(l[0][1], l[1][1]) <= middle <= max(l[0][1], l[1][1]))
+    assert row[0][0] - line == 22 + outer // 2
+
+
+@pytest.mark.parametrize("column", [2, 22])
+def test_a_top_level_style_9_stack_is_centred_as_with_the_default_pen(chart, column):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: a pen of 4 moves the frame's left line a unit
+    # in, but the chart's outline keeps the near gap from where the default pen puts it, so over a style 2 or 22
+    # column, whose lines don't reach that far, the boxes don't move
+    boxes = []
+    for pen in (2, 4):
+        rows, scene = _plain(chart, [[], []], {1: column}, ["set=0x0042#0:12:u16=9", f"set=0x0056#*:4:u16={pen}"])
+        boxes.append(sorted(scene.boxes))
+    assert boxes[0] == boxes[1]
+
+
+def test_a_hairline_stack_frame_is_on_a_box_reaching_past_its_style_16_column(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: under a hairline, a stacked box reaching furthest right itself
+    # over a style 16 column measures its frame at its reach, so the frame's right line is on the box's
+    rows, scene = _plain(chart, [[], []], {1: 16}, ["set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=10"])
+    root = rows[min(rows)][0]
+    right = max(max(l[0][0], l[1][0]) for l in scene.lines if l[0][1] == l[1][1] == root[1] - 1)
+    assert right == root[2]
 
 
 _OVERHANG_ABOVE = [[[[]], [[], [], []], []], [[]]]        # a column of three whose second box's row reaches behind it
