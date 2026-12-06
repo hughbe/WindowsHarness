@@ -771,7 +771,15 @@ def _edited_recipes() -> List[Recipe]:
             ("OrgPlus6NarrowOverLongerColumnBorder8", [[[], [], []]],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=14"],
              {i: ["x"] for i in range(1, 6)},
-             "a top-level stack of a narrow box over a column of one over a column of three, border 8: the box starts 3 inside the frame")):
+             "a top-level stack of a narrow box over a column of one over a column of three, border 8: the box starts 3 inside the frame"),
+            ("OrgPlus6OverColumnThickPen", [[[], [], []]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=12", "set=0x0056#*:4:u16=10"],
+             {i: ["x"] for i in range(1, 6)},
+             "a top-level stack of a narrow box over a column of one over a column of three, border 12, pen 10: the frame's left line is 31 left of the first column box"),
+            ("ColumnNearerOverThickColumn", [[[], []], []],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=14", "set=0x0056#*:4:u16=8"],
+             {i: ["x"] for i in range(1, 6)},
+             "a top-level stack over a column whose first box has a column of two, border 8, pen 8: the column stands 2 nearer its line, not 4")):
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"

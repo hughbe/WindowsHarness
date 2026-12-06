@@ -4338,6 +4338,46 @@ def test_a_narrow_stacked_box_over_a_longer_column_is_centred_by_its_narrowed_re
     assert root[0] - left == inside
 
 
+def _stacked_column(chart, tree, border, pen):
+    """A top-level stack (style 6) over columns (style 2): the second level's first box's left less the stacked
+    box's column line, and less the frame's left line."""
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", f"set=0x0053#*:2:u16={border}", f"set=0x0056#*:4:u16={pen}")
+
+    def count(t):
+        return 1 + sum(count(c) for c in t)
+
+    _, scene = _stack_scene(chart, tree, {}, ops, {b: ["x"] for b in range(1, count(tree) + 1)})
+    levels = sorted({b[1] for b in scene.boxes})
+    root = next(b for b in scene.boxes if b[1] == levels[0])
+    first = min((b for b in scene.boxes if b[1] == levels[1]), key=lambda b: b[0])
+    line = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and root[0] < l[0][0] < root[2]
+               and min(l[0][1], l[1][1]) >= root[3] - 4)
+    frame = min(min(l[0][0], l[1][0]) for l in scene.lines if l[0][1] == l[1][1] and l[0][1] < root[1])
+    return first[0] - line, first[0] - frame
+
+
+@pytest.mark.parametrize("tree, border, pen, moved", [
+    ([[[], []], []], 14, 4, -2), ([[[], []], []], 14, 6, -3), ([[[], []], []], 14, 8, -2),
+    ([[[], []], []], 1, 4, -2), ([[[], []], []], 1, 6, -1), ([[[], []], []], 1, 8, 0),
+    ([[[[]]], [[]]], 14, 6, 0), ([[[[]]], [[]]], 14, 8, 4), ([[[[]]], [[]]], 12, 6, 2), ([[[[]]], [[]]], 12, 8, 6),
+])
+def test_a_column_is_only_as_near_as_the_column_below_its_box_stays_inside_it(chart, tree, border, pen, moved):
+    # docs/rendering/columns.md#when-the-boxes-are-nearer: a column whose first box has a column below stands nearer
+    # its line by the least of half the pen and how far that column's reach (its line's drawn edge, or a childless
+    # box's outline less the gap and half the pen) stays inside the box's outline; past it, it moves out as far.
+    # `moved` is against the same chart with pen 1
+    assert _stacked_column(chart, tree, border, pen)[0] - _stacked_column(chart, tree, border, 1)[0] == moved
+
+
+@pytest.mark.parametrize("pen, frame", [(2, 28), (3, 28), (5, 27), (7, 27), (10, 31), (12, 33), (16, 37)])
+def test_a_stack_frame_over_a_column_clears_the_columns_reach_with_its_lines_pen(chart, pen, frame):
+    # docs/rendering/lists-and-stacks.md#exceptions: a top-level stack of one narrow box over a column of one box over
+    # a column of three, under border 12. The frame clears the column's reach: its line's drawn edge, and from pen 10
+    # the second column's line's edge less the gap and half the pen. `frame` is how far left of the first column
+    # box the frame's left line is; that box itself stands nearer the line as the pen grows
+    assert _stacked_column(chart, [[[], [], []]], 12, pen)[1] == frame
+
+
 @pytest.mark.parametrize("border, clear", [(10, 0), (1, 1), (12, 3), (14, 7)])
 def test_a_style_9_box_over_a_text_list_beside_the_line_moves_the_boxes_one_past_its_frames_widening(chart, border, clear):
     # docs/rendering/lists-and-stacks.md#a-text-list-below: a style 9 stack of a narrow box over a text list of one,
