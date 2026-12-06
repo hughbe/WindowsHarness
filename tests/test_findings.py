@@ -1907,10 +1907,11 @@ def test_a_hairline_stacked_box_wider_than_its_hung_column_ends_its_frame_at_its
 
 
 @pytest.mark.parametrize("border, across, down", [(0, 30, 39), (1, 32, 40), (10, 31, 40), (12, 34, 41), (22, 38, 41)])
-def test_a_text_list_under_a_box_follows_its_own_border(chart, border, across, down):
-    """docs/rendering/lists-and-stacks.md#place: a text list under an ordinary box stands off its line by its own border
-    (its first text `across` right of the line), and a row after a box with bordered boxes below goes half its outer
-    width less one further down (its text `down` below the bordered box)."""
+def test_a_text_list_under_a_box_follows_the_borders_below_it(chart, border, across, down):
+    """docs/rendering/lists-and-stacks.md#place: a text list under an ordinary box stands off its line far enough for
+    the row below its second box to stand its own border's near gap from the line (its first text `across` right of the
+    line), and a row after a box with bordered boxes below goes half its outer width less one further down (its text
+    `down` below the bordered box)."""
     from orgharness import trees
     ops = ["set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=5", f"set=0x0053#*:2:u16={border}"]
     labels = {b: [f"B{b}"] for b in range(1, 8)}
@@ -4148,6 +4149,31 @@ def _list_line(scene, first, last):
     return max(l[0][0] for l in verticals if at(l[0][0], a.y - 10) and at(l[0][0], b.y - 10))
 
 
+@pytest.mark.parametrize("border", [0, 10, 1, 12, 13, 14, 22])
+@pytest.mark.parametrize("tree", [[[], []], [[], [[]]]])
+def test_a_text_list_stands_off_its_line_as_with_the_default_border(chart, border, tree):
+    # docs/rendering/lists-and-stacks.md#place: a text list of two under a box, with nothing below or a row below its
+    # last box. Its boxes stand 23 from the line, the gap + 1, whatever their own border: each text 30 right of it
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, tree, {}, ops)
+    line = _list_line(scene, "B2", "B3")
+    assert [_text_x(scene, b).x - line for b in ("B2", "B3")] == [30, 30]
+
+
+@pytest.mark.parametrize("border, outer", [(0, 0), (10, 1), (1, 2), (12, 4), (14, 8), (22, 4)])
+def test_a_text_list_box_counts_what_hangs_below_at_that_groups_own_border(chart, border, outer):
+    # docs/rendering/lists-and-stacks.md#place: a text list of two under a box, the first over a group of one hanging
+    # left of its line, past the box. The box moves out until that group stands its own near gap from the list's line:
+    # a style 16 column's box 22 + floor(o/2), a style 18 text list's box 23, as with the default border
+    def distance(style):
+        ops = ("set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", f"set=0x0042#2:12:u16={style}", f"set=0x0053#*:2:u16={border}")
+        _, scene = _stack_scene(chart, [[[]], []], {}, ops, {4: ["Frances Long-Name"]})
+        line = _list_line(scene, "B2", "B3")
+        return (_fill_of(scene, "Frances Long-Name")[0] if style == 16 else _text_x(scene, "Frances Long-Name").x - 7) - line
+    assert distance(16) == 22 + outer // 2
+    assert distance(18) == 23
+
+
 @pytest.mark.parametrize("border, nearer", [(1, True), (13, True), (14, False), (22, False)])
 def test_a_text_lists_boxes_are_nearer_by_the_outer_edge_of_what_is_below(chart, border, nearer):
     # docs/rendering/columns.md#when-the-boxes-are-nearer: a stacked box over a text list of two, the first over a row
@@ -4297,3 +4323,29 @@ def test_a_parent_over_a_hairline_frame_whose_right_an_outline_sets_stands_over_
     left, right = _outer_frame(scene, stacked)
     centre = parent[0] + (parent[2] - parent[0]) // 2
     assert centre == (left + right) // 2
+
+
+@pytest.mark.parametrize("border, inside", [(1, 0), (12, 1), (13, 2), (14, 3)])
+def test_a_narrow_stacked_box_over_a_longer_column_is_centred_by_its_narrowed_reach(chart, border, inside):
+    # docs/rendering/lists-and-stacks.md#exceptions: a top-level stack of one narrow box over a column of one box over
+    # a column of three. The box is centred as if its subtree reached 1 left of the column's line, or 2 floor(o/2) - 1
+    # inside its rectangle where that is further right: under outer widths 6 and 8 it stands 1 and 2 further left in its
+    # frame than the line alone would put it
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[], [], []]], {}, ops, {b: ["x"] for b in range(1, 6)})
+    root = min(scene.boxes, key=lambda b: b[1])
+    left = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < root[1])
+    assert root[0] - left == inside
+
+
+@pytest.mark.parametrize("border, clear", [(10, 0), (1, 1), (12, 3), (14, 7)])
+def test_a_style_9_box_over_a_text_list_beside_the_line_moves_the_boxes_one_past_its_frames_widening(chart, border, clear):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a style 9 stack of a narrow box over a text list of one,
+    # and a childless box, under a box. The boxes stand off the line by one more than the box's own style 6 frame
+    # would be widened, by as much under a hairline: their rectangles `clear` further than a nearer column's box's 21
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=9", "set=0x0042#2:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[]], []], {}, ops, {2: ["x"], 3: ["x"], 4: ["Frances Long-Name 0"]})
+    root, box = _fill_of(scene, "B1"), _fill_of(scene, "x")
+    line = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and root[0] < l[0][0] < root[2]
+               and min(l[0][1], l[1][1]) >= root[3] - 4 and abs(l[0][1] - l[1][1]) > 40)
+    assert box[0] - line == 21 + clear
