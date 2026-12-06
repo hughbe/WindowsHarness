@@ -43,6 +43,11 @@ class Recipe:
     texts: Optional[Dict[int, Sequence[str]]] = None
 
 
+def _numbered(count, extra=None):
+    """Texts "B1" to "Bn", as the harness's probe trees are labelled, with some replaced."""
+    return {**{i: [f"B{i}"] for i in range(1, count + 1)}, **(extra or {})}
+
+
 def _menu_recipes() -> List[Recipe]:
     lots = "Samples/Lots.opx"
     one = "Samples/Layout/OneBox.opx"
@@ -638,6 +643,39 @@ def _edited_recipes() -> List[Recipe]:
             ("HairlineNestedStacks", [[[[]]], [[]], []],
              ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1", "set=0x0053#*:2:u16=10"], {2: ["x", "Frances Long-Name"]},
              "hairline stacks in stacks: a frame round an even-width hairline frame is W outside its lines"),
+            ("LineBesideRowBoxBorder14", [[[]], [[]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=14"], {},
+             "a row of two boxes over columns of one, border 8: the first column box stands 28 from the second box's line"),
+            ("HairlineStackOverPairsOfStack", [[[]], [], []],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=3", "set=0x0053#*:2:u16=10"], _numbered(5),
+             "a hairline stack over pairs whose first box has a stack below: the next row stands 15 below its frame, as below a box"),
+            ("HairlineStackOverPairsLeft", [[[]]],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=3", "set=0x0053#*:2:u16=10"], _numbered(3),
+             "a hairline stacked box over pairs of one hanging left of it: the frame's right line is on the box's right edge"),
+            ("HairlineStacksNestedInRow", [[[[]]], [[]], []],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=10"], _numbered(7, {2: ["B2", "N"]}),
+             "hairline stacks in a row, the first round a stack in a stack: the next frame stands 23 from it"),
+            ("HairlineStacksThreeDeep", [[[[]]]],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=10"], _numbered(4, {2: ["B2", "N"]}),
+             "hairline stacks nested three deep, each of one box: the frames stand a unit apart"),
+            ("TextListBoxOverRowBorder14", [[[]], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=14"], _numbered(4),
+             "a text list of two, the first over a row of one, border 8: the row's box stands 26 from the list's line"),
+            ("TextListBoxOverStackHairline", [[[]], []],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=10"], _numbered(4),
+             "a hairline text list of two, the first over a stack 52 wide: the frame's left line stands 22 from the list's line"),
+            ("TextListBoxOverStackBorder14", [[[]], []],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=14"], _numbered(4),
+             "a text list of two, the first over a stack, border 8: the chart is centred on the frame's outline, 3 beyond its reach"),
+            ("OrgPlus6OverTextListOverRowBorder14", [[[]], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=14"], _numbered(4),
+             "a stacked box over a text list of two, the first over a row of one, border 8: the frame is 5 outside the row's box"),
+            ("HairlineStackOverNarrowRow", [[]],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=10"], {},
+             "a hairline stacked box wider than its row of one: the frame a unit outside it on the left, a unit inside on the right"),
+            ("StackOverColumnThroughRowBorder14", [[[[]]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=14"], {},
+             "a stacked box over a row of one over columns, border 8: the frame is 4 outside the column reaching past the box"),
             ("PairsRightBoxOverShallowerSubtree", [[[[], [], []]], [[]]], ["set=0x0042#1:12:u16=3"], {},
              "pairs of two whose left box's subtree hangs below the right one's: the right box stays the near gap from the line"),
             ("FoursOfThreeParentAfterPackedColumn", [[[], []], [[]], []], ["set=0x0042#1:12:u16=4"], {},

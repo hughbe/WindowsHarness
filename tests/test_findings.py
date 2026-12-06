@@ -4084,3 +4084,216 @@ def test_a_fours_last_box_below_its_column_keeps_its_own_push(chart):
     # packs against the style 22 line beside; the sixth box alone moves out, the second stays at its column
     rows, scene = _plain(chart, [[[[], [], [], [], [[]], [[], []]]]], {0: 16, 1: 12, 3: 4, 4: 22})
     assert rows[477][1][0] - rows[410][1][0] == 30
+
+
+@pytest.mark.parametrize("border, gap", [(10, 25), (1, 25), (12, 26), (13, 27), (14, 28), (22, 26), (24, 28)])
+def test_a_column_line_counts_its_parents_border_toward_a_box_on_its_left(chart, border, gap):
+    # docs/rendering/columns.md#how-far-a-line-reaches: a row of two boxes, each over a column of one. Toward the
+    # first box's column box, the second box's line counts floor(o/2) - 1 further right, so the box stands
+    # 24 + floor(o/2) from it, rectangle to line, and 25 under a hairline
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=0", f"set=0x0053#*:2:u16={border}")
+    boxes, scene = _filled_boxes(chart, [[[]], [[]]], ops, {})
+    second, column_box = boxes[3], boxes[4]
+    line = next(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and second[0] < l[0][0] < second[2]
+                and max(l[0][1], l[1][1]) > second[3] + 20)
+    assert line - column_box[2] == gap
+
+
+@pytest.mark.parametrize("border", [10, 1])
+@pytest.mark.parametrize("style", [3, 5])
+def test_a_stack_under_a_pairs_or_text_list_box_counts_as_a_box_down_the_page(chart, border, style):
+    # docs/rendering/lists-and-stacks.md#down-the-page: a stack under the first box of pairs or a text list, inside
+    # a stack. What comes after it stands as far below its frame's bottom line as it would below a box's rectangle: a
+    # unit further than at the frame's line under a hairline
+    def after(sub):
+        ops = ("set=0x0042#*:12:u16=%d" % sub, "set=0x0042#0:12:u16=6", f"set=0x0042#1:12:u16={style}",
+               f"set=0x0053#*:2:u16={border}")
+        _, scene = _stack_scene(chart, [[[]], [], []], {}, ops)
+        label = _text_x(scene, "B5")
+        below = min((b for b in scene.boxes if b[0] <= label.x <= b[2] and b[1] <= label.y <= b[3]),
+                    key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        nxt = _text_x(scene, "B4" if style == 3 else "B3").y
+        bottom = max(l[0][1] for l in scene.lines if l[0][1] == l[1][1] and below[3] <= l[0][1] < nxt - (40 if style == 3 else 5)
+                     and min(l[0][0], l[1][0]) <= below[0] and max(l[0][0], l[1][0]) >= below[2]) if sub == 6 else below[3]
+        return nxt - bottom
+    assert after(6) == after(0)
+
+
+def _fill_of(scene, label):
+    """The smallest filled rectangle round a label: its box's fill."""
+    text = _text_x(scene, label)
+    return min((b for b in scene.boxes if b[0] <= text.x <= b[2] and b[1] <= text.y <= b[3]),
+               key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+
+
+@pytest.mark.parametrize("border, gap", [(10, 22), (1, 23), (12, 24), (13, 25), (14, 26), (22, 24), (24, 26)])
+def test_what_hangs_below_a_text_list_box_stands_its_own_borders_gap_from_the_line(chart, border, gap):
+    # docs/rendering/lists-and-stacks.md#place: a text list of two under a box, the first over a row of one box as
+    # wide as it. The list's box moves out until the row's box stands 22 + floor(o/2) from the line
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[]], []], {}, ops)
+    root, below = _fill_of(scene, "B1"), _fill_of(scene, "B4")
+    line = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and root[0] < l[0][0] < root[2]
+               and min(l[0][1], l[1][1]) >= root[3] - 4 and abs(l[0][1] - l[1][1]) > 40)
+    assert below[0] - line == gap
+
+
+def _list_line(scene, first, last):
+    """The x of a text list's line: the vertical line left of its first text, running down to its last text."""
+    a, b = _text_x(scene, first), _text_x(scene, last)
+    verticals = [l for l in scene.lines if l[0][0] == l[1][0] and l[0][0] < a.x]
+
+    def at(x, y):
+        return any(l[0][0] == x and min(l[0][1], l[1][1]) <= y <= max(l[0][1], l[1][1]) for l in verticals)
+    return max(l[0][0] for l in verticals if at(l[0][0], a.y - 10) and at(l[0][0], b.y - 10))
+
+
+@pytest.mark.parametrize("border, nearer", [(1, True), (13, True), (14, False), (22, False)])
+def test_a_text_lists_boxes_are_nearer_by_the_outer_edge_of_what_is_below(chart, border, nearer):
+    # docs/rendering/columns.md#when-the-boxes-are-nearer: a stacked box over a text list of two, the first over a row
+    # of one narrow box. That box's rectangle starts 4 inside the list box's left edge, but it counts at its border's
+    # outer edge, o - floor(o/2) outside it: inside under a border of 6, not under one of 8, outer width 4 with a gap
+    # and inner line (border 22) or not. Not inside, the list's boxes stand where they would with nothing below
+    def distance(tree):
+        ops = ("set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+        _, scene = _stack_scene(chart, tree, {}, ops, {4: ["x"]})
+        return _text_x(scene, "B2").x - _list_line(scene, "B2", "B3")
+    assert distance([[[]], []]) == distance([[], []]) - (1 if nearer else 0)
+
+
+@pytest.mark.parametrize("border", [13, 14, 22])
+def test_a_frame_round_a_text_list_measures_it_from_its_line_as_its_boxes_stand(chart, border):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list of two, the first with a long
+    # name over one narrow box, as a row or as a column. Either way the list's boxes are nearer their line, so the frame
+    # measures the list half the pen nearer and comes out the same
+    def frame(style):
+        ops = (f"set=0x0042#*:12:u16={style}", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+        _, scene = _stack_scene(chart, [[[]], []], {}, ops, {2: [LONG], 4: ["x"]})
+        left, right, _, _ = _frame(scene)
+        return right - left
+    assert frame(0) == frame(2)
+
+
+@pytest.mark.parametrize("sub", [0, 6])
+def test_a_hairline_stacked_box_setting_the_right_beside_groups_further_left_counts_at_its_reach(chart, sub):
+    # docs/rendering/lists-and-stacks.md#exceptions: a hairline stacked box over pairs of one, whose box hangs left of
+    # it over a row or a stack. The stacked box reaches furthest right itself, so the stack's width counts it at its
+    # reach, not one short: the frame's right line is on the box's right edge, the pairs' box a unit inside its left
+    ops = (f"set=0x0042#*:12:u16={sub}", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=3", "set=0x0053#*:2:u16=10")
+    boxes, scene = _filled_boxes(chart, [[[]]], ops, {})
+    left, right, _, _ = _frame(scene)
+    assert (right, left) == (boxes[1][2], boxes[2][0] - 1)
+
+
+@pytest.mark.parametrize("border, root", [(12, 570), (13, 569), (14, 567), (22, 565), (24, 563)])
+def test_a_stack_frame_below_a_box_counts_in_the_outline_as_a_box_would(chart, border, root):
+    # docs/rendering/page.md#centred: a box over a text list of two, the first over a stack of one. The stack's frame,
+    # furthest right, counts floor(o/2) - 1 beyond its reach in the outline the chart is centred on, which puts the
+    # root's rectangle at these lefts; counted at its reach, the chart would stand further right
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[]], []], {}, ops)
+    assert _fill_of(scene, "B1")[0] == root
+
+
+def _frame_lines_round(scene, box):
+    """The frame side lines nearest round a box's fill: (left, right)."""
+    xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) <= box[1] and max(l[0][1], l[1][1]) >= box[3]})
+    return max(x for x in xs if x <= box[0]), min(x for x in xs if x >= box[2])
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_a_hairline_frame_round_a_frame_in_a_row_keeps_its_neighbour_as_a_frame_round_boxes(chart, nested):
+    # docs/rendering/lists-and-stacks.md#exceptions: in a row under a hairline stacked box, the first box over a stack
+    # whose box has a stack below. Its frame's right is set by the frame inside it, yet in the row it counts a unit
+    # past its right line, as a frame round boxes alone does: the next box's frame stands 23 from it either way
+    tree = [[[[]]], [[]], []] if nested else [[[]], [[]], []]
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=10")
+    _, scene = _stack_scene(chart, tree, {}, ops)
+    first, second = _fill_of(scene, "B5"), _fill_of(scene, "B7" if nested else "B6")
+    outer = _frame_lines_round(scene, first)
+    assert _frame_lines_round(scene, second)[0] - outer[1] == 23
+
+
+@pytest.mark.parametrize("top", [0, 6])
+def test_a_hairline_frame_round_an_even_width_below_a_box_clears_a_line_from_its_left_line(chart, top):
+    # docs/rendering/lists-and-stacks.md#exceptions: a hairline text list of two, the first over a stack of one box 51
+    # wide. The frame is 52 wide, so its outline starts a unit past its left line, but it clears the list's line from
+    # that line: 22 from it, as a box below stands its rectangle
+    ops = ("set=0x0042#*:12:u16=6", f"set=0x0042#0:12:u16={top}", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=10")
+    _, scene = _stack_scene(chart, [[[]], []], {}, ops)
+    left, right = _frame_lines_round(scene, _fill_of(scene, "B4"))
+    assert (right - left, left - _list_line(scene, "B2", "B3")) == (52, 22)
+
+
+def _outer_frame(scene, box):
+    """The outermost frame lines spanning a box's top and bottom: (left, right)."""
+    xs = sorted({l[0][0] for l in scene.lines if l[0][0] == l[1][0] and min(l[0][1], l[1][1]) < box[1] and max(l[0][1], l[1][1]) > box[3]})
+    return xs[0], xs[-1]
+
+
+def test_hairline_frames_nested_three_deep_stand_a_unit_apart(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: a hairline stacked box over a row of one box over a stack over a
+    # stack. Each frame setting the right below a box it reaches past counts at its line, so each frame is a unit
+    # outside the one inside it on both sides
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=10")
+    _, scene = _stack_scene(chart, [[[[]]]], {}, ops, {2: ["B2", "N"]})
+    frames = [_frame_lines_round(scene, _fill_of(scene, b)) for b in ("B4", "B3")] + [_outer_frame(scene, _fill_of(scene, "B1"))]
+    assert [f[0] for f in frames] == [frames[0][0] - i for i in range(3)]
+    assert [f[1] for f in frames] == [frames[0][1] + i for i in range(3)]
+
+
+@pytest.mark.parametrize("border, outside", [(10, 0), (1, 1), (12, 2), (13, 3), (14, 5)])
+def test_a_frame_round_a_text_list_counts_what_hangs_below_at_its_outline(chart, border, outside):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list of two, the first over a
+    # row of one box reaching past the list. The frame's right is d outside that box counted at its outline,
+    # floor(o/2) - 1 beyond its reach
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[]], []], {}, ops)
+    below = _fill_of(scene, "B4")
+    assert _outer_frame(scene, _fill_of(scene, "B1"))[1] - below[2] == outside
+
+
+@pytest.mark.parametrize("border, whole", [(10, 1), (1, 2), (14, 8)])
+def test_a_text_list_with_a_box_below_its_last_box_ends_the_frame_w_below_it(chart, border, whole):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a stacked box over a text list of one over a row of one.
+    # The list's own border doesn't count at its bottom, since something hangs below its last box: the frame's bottom
+    # line is W below that box
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=5", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[]]], {}, ops)
+    below = _fill_of(scene, "B3")
+    bottom = max(l[0][1] for l in scene.lines if l[0][1] == l[1][1])
+    assert bottom - below[3] == whole
+
+
+@pytest.mark.parametrize("border, sides", [(10, (1, -1)), (1, (0, 0)), (14, (0, 0))])
+def test_a_stacked_box_wider_than_its_row_is_narrowed_by_w_the_smaller_half_left(chart, border, sides):
+    # docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a row of one narrower box counts W narrower,
+    # floor(W/2) on the left and the rest on the right: under a hairline its frame is a unit outside it on the left and
+    # a unit inside it on the right, and with an even W at its rectangle
+    ops = ("set=0x0042#*:12:u16=0", "set=0x0042#0:12:u16=6", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[]], {}, ops, {1: ["Bo", "Manager"], 2: ["x"]})
+    box = _fill_of(scene, "Bo")
+    left, right = _outer_frame(scene, box)
+    assert (box[0] - left, right - box[2]) == sides
+
+
+@pytest.mark.parametrize("border, outside", [(10, 0), (1, 1), (12, 2), (13, 3), (14, 4)])
+def test_a_stacked_box_over_a_column_through_a_row_of_one_counts_as_over_a_column(chart, border, outside):
+    # docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a row of one box over a column of one over a
+    # column of one, reaching past it. It counts as over a column, so the frame is floor(W/2) outside the column
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0042#1:12:u16=0", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[[]]]], {}, ops, {1: ["Bo", "Manager"], 2: ["x"], 3: ["x"], 4: ["x"]})
+    lowest = max((b for b in scene.boxes), key=lambda b: b[3])
+    assert _outer_frame(scene, _fill_of(scene, "Bo"))[1] - lowest[2] == outside
+
+
+def test_a_parent_over_a_hairline_frame_whose_right_an_outline_sets_stands_over_its_middle(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: a box over a hairline stack of one, over a row whose first box has
+    # a stack in a stack below and whose last box, childless, reaches furthest right. Measured at that box's outline,
+    # the reaches' middle is the frame's middle, rounded down, with no extra unit for the hairline
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#0:12:u16=0", "set=0x0042#2:12:u16=0", "set=0x0053#*:2:u16=10")
+    _, scene = _stack_scene(chart, [[[[[]]], [[]], []]], {}, ops, {3: ["B3", "N"]})
+    parent, stacked = _fill_of(scene, "B1"), _fill_of(scene, "B2")
+    left, right = _outer_frame(scene, stacked)
+    centre = parent[0] + (parent[2] - parent[0]) // 2
+    assert centre == (left + right) // 2
