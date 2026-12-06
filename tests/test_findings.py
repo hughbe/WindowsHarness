@@ -2085,16 +2085,77 @@ def test_a_frame_round_a_text_list_is_as_wide_as_the_list_from_its_line(chart, b
         assert left9 == stack_line + 22 + o // 2 - max(0, extra + 1)
 
 
+@pytest.mark.parametrize("border, o", [(1, 2), (12, 4), (14, 8)])
 @pytest.mark.parametrize("name", ["N", LONG])
-def test_a_stacks_frame_takes_in_a_staggered_rows_outline_point(chart, name):
+def test_a_stacks_frame_takes_in_a_staggered_rows_outline_point(chart, name, border, o):
     """docs/rendering/lists-and-stacks.md#exceptions: a stacked box over a staggered row whose first box has a box below.
-    The subtree counts as reaching a unit inside the row's outline point, the first box's left edge less half its width
-    and o (docs/rendering/rows.md#the-outline), so the frame's left line is W - 1 = 1 outside the point."""
-    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1")
+    The subtree counts as reaching floor(o/2) inside the row's outline point, the first box's left edge less half its
+    width and o (docs/rendering/rows.md#the-outline), so the frame's left line is W - floor(o/2) outside the point: under
+    a single border W = o."""
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1", f"set=0x0053#*:2:u16={border}")
     boxes, scene = _filled_boxes(chart, [[[]], [], []], ops, {2: ["B2", name]})
     first = boxes[2]
-    point = first[0] - (first[2] - first[0]) // 2 - 2
-    assert _frame_round(scene, boxes[1])[0] == point - 1
+    point = first[0] - (first[2] - first[0]) // 2 - o
+    assert _frame_round(scene, boxes[1])[0] == point - (o - o // 2)
+
+
+def test_a_hairline_stacks_frame_ends_w_below_a_stack_further_down(chart):
+    """docs/rendering/lists-and-stacks.md#down-the-page: what reaches lowest in the subtree is a stack's box two levels
+    down, under a row, so the frame is a unit below its reach, not at its outline."""
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=10")
+    found, scene = _stack_scene(chart, [[[]]], {}, ops)
+    assert _frame(scene)[3] == found[3][0][3] + 1
+
+
+def _hairline_y(scene, box, below):
+    """The top of the pen-1 horizontals across a box enclosing a group, above `below`."""
+    return min(l[0][1] for l in scene.lines if l[0][1] == l[1][1] and l[0][1] < below
+               and min(l[0][0], l[1][0]) <= box[0] + 1 and max(l[0][0], l[1][0]) >= box[2] - 1 and box[1] < l[0][1])
+
+
+ENCLOSED = ("set=0x0042#*:12:u16=19", "set=0x0042#0:12:u16=0")
+
+
+@pytest.mark.parametrize("border, o", [(0, 0), (1, 2), (12, 4), (13, 6), (14, 8)])
+def test_a_box_enclosing_a_group_in_a_row_draws_its_hairline_half_o_below_the_others(chart, border, o):
+    """docs/rendering/lists-and-stacks.md#down-the-page-1: the hairline is ceil(o/2) below the other boxes' rectangles
+    under a single border; docs/rendering/box-size.md#stacked-boxes: the enclosing box keeps its own height, one line
+    where the box beside it has two."""
+    ops = ENCLOSED + ("set=0x0042#1:12:u16=0", f"set=0x0053#*:2:u16={border}")
+    boxes, scene = _filled_boxes(chart, [[[]], [], []], ops, {3: ["B3", "N"]})
+    assert _hairline_y(scene, boxes[2], boxes[5][1]) == boxes[3][3] + (o + 1) // 2
+    assert boxes[2][3] - boxes[2][1] < boxes[3][3] - boxes[3][1]
+
+
+def test_an_upper_box_enclosing_a_group_in_a_staggered_row_counts_w_short(chart):
+    """docs/rendering/rows.md#levels: the lower box stands 16 below the enclosing box's fill, which ends W = 2 short of
+    its own rectangle, not 16 + o below that rectangle; docs/rendering/lists-and-stacks.md#down-the-page-1: the hairline
+    is one below the lower box."""
+    ops = ENCLOSED + ("set=0x0042#1:12:u16=1",)
+    boxes, scene = _filled_boxes(chart, [[[]], [], []], ops, {2: ["B2", "N"]})
+    assert boxes[3][1] - boxes[2][3] == 16
+    assert _hairline_y(scene, boxes[2], boxes[5][1]) == boxes[3][3] + 1
+
+
+def test_boxes_enclosing_groups_in_a_row_share_the_lowest_hairline(chart):
+    """docs/rendering/lists-and-stacks.md#down-the-page-1: the second box, a line shorter, draws its hairline where the
+    first draws its own."""
+    ops = ENCLOSED + ("set=0x0042#1:12:u16=0",)
+    boxes, scene = _filled_boxes(chart, [[[[]]], [[]], []], ops, {2: ["B2", "N"]})
+    first = _hairline_y(scene, boxes[2], boxes[5][1])
+    assert first == boxes[2][3] + 1
+    assert _hairline_y(scene, boxes[3], boxes[6][1]) == first
+
+
+def test_a_hairline_frame_round_an_even_width_frame_is_w_outside_its_lines(chart):
+    """docs/rendering/lists-and-stacks.md#exceptions: the frame round a stacked box over another hairline stack measures
+    that stack's even-width frame at its lines, though its outline starts a unit right of the left one."""
+    ops = ("set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1", "set=0x0053#*:2:u16=10")
+    boxes, scene = _filled_boxes(chart, [[[[]]], [[]], []], ops, {2: ["B2", LONG]})
+    stacked = sorted((b for n, b in boxes.items() if n > 4 and b[2] <= boxes[2][2]), key=lambda b: b[1])  # B2's below
+    outer_frame, inner_frame = _frame_round(scene, stacked[0]), _frame_round(scene, stacked[1])
+    assert (inner_frame[1] - inner_frame[0]) % 2 == 0
+    assert outer_frame == (inner_frame[0] - 1, inner_frame[1] + 1)
 
 
 @pytest.mark.parametrize("h", [-1, -3, -4, -8, 0, 8])
