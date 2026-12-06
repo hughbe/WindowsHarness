@@ -4378,6 +4378,26 @@ def test_a_stack_frame_over_a_column_clears_the_columns_reach_with_its_lines_pen
     assert _stacked_column(chart, [[[], [], []]], 12, pen)[1] == frame
 
 
+@pytest.mark.parametrize("tree, inside", [
+    ([[[], []], []], -1), ([[[]], [[], []]], 0), ([[[], [], []]], -1), ([[[[]]], [[]]], 0), ([[[], []], [[]], []], -1),
+])
+def test_a_column_whose_boxes_all_have_columns_below_reaches_only_half_the_pen_inside_its_line(chart, tree, inside):
+    # docs/rendering/columns.md#how-far-a-column-reaches: under border 12 with the default pen, a style 6 stack of
+    # one 34-wide box over a column. A childless box in that column reaches the gap and half the pen left of its
+    # outline, past the line, and the frame keeps clear of it; a column whose every box has a column below reaches
+    # only half the pen inside the line, so the frame is a unit nearer, and the box in it, centred as if its
+    # subtree reached no further, stays put. `inside` is the frame's left line less the stacked box's left
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=12")
+
+    def count(t):
+        return 1 + sum(count(c) for c in t)
+
+    _, scene = _stack_scene(chart, tree, {}, ops, {b: ["x"] for b in range(1, count(tree) + 1)})
+    stacked = min(b[0] for b in scene.boxes)  # the stacked box stands furthest left
+    frame = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) > 200)
+    assert frame - stacked == inside
+
+
 @pytest.mark.parametrize("border, clear", [(10, 0), (1, 1), (12, 3), (14, 7)])
 def test_a_style_9_box_over_a_text_list_beside_the_line_moves_the_boxes_one_past_its_frames_widening(chart, border, clear):
     # docs/rendering/lists-and-stacks.md#a-text-list-below: a style 9 stack of a narrow box over a text list of one,

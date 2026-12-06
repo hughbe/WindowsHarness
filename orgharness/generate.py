@@ -779,7 +779,11 @@ def _edited_recipes() -> List[Recipe]:
             ("ColumnNearerOverThickColumn", [[[], []], []],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=14", "set=0x0056#*:4:u16=8"],
              {i: ["x"] for i in range(1, 6)},
-             "a top-level stack over a column whose first box has a column of two, border 8, pen 8: the column stands 2 nearer its line, not 4")):
+             "a top-level stack over a column whose first box has a column of two, border 8, pen 8: the column stands 2 nearer its line, not 4"),
+            ("StackOverColumnOfColumns", [[[]], [[], []]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=12"],
+             {i: ["x"] for i in range(1, 7)},
+             "a stack over a column whose two boxes each have a column below, border 12: the column reaches half the pen inside its line, so the frame's left line is at the stacked box's left")):
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
