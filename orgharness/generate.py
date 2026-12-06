@@ -749,6 +749,30 @@ def _edited_recipes() -> List[Recipe]:
                         (33, "assistants stacked inside the manager's box, the subordinates hung below it")):
         out.append(Recipe(f"Style/Assistants{style}", None, [], edits=[f"set=0x0042#1:12:u16={style}", f"set=0x0042#1:14:u16={style}"],
                           tree=helpers, texts=named, note=note))
+    # A text list stands off its line as with the default border; what hangs below a box stands its own near gap from
+    # the line, a text list's at the default border's (docs/rendering/lists-and-stacks.md#place). A style 9 box over
+    # a text list beside the line moves the boxes one past its frame's widening (#a-text-list-below). A narrow stacked
+    # box over a longer column is centred no further left than a unit outside its narrowed reach (#exceptions)
+    for label, tree, edits, texts, note in (
+            ("TextListBorder8", [[], []], ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=14"], {},
+             "a text list of two under a box, every border 8 wide: the list's boxes stand 23 from the line, as with the default border"),
+            ("TextListOverStyle16Border8", [[[]], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=16", "set=0x0053#*:2:u16=14"],
+             {4: ["Frances Long-Name"]},
+             "a text list of two, the first over a style 16 column of one, every border 8 wide: the column's box stands 26 from the list's line"),
+            ("TextListOverStyle18Border8", [[[]], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0042#2:12:u16=18", "set=0x0053#*:2:u16=14"],
+             {4: ["Frances Long-Name"]},
+             "the same over a style 18 text list: its box stands 23 from the list's line"),
+            ("OrgPlus9OverTextListBesideLine", [[[]], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=9", "set=0x0042#2:12:u16=5", "set=0x0053#*:2:u16=14"],
+             {2: ["x"], 3: ["x"], 4: ["Frances Long-Name 0"]},
+             "a style 9 stack of a narrow box over a text list of one and a childless box, border 8: the boxes stand 28 from the line"),
+            ("OrgPlus6NarrowOverLongerColumnBorder8", [[[], [], []]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=14"],
+             {i: ["x"] for i in range(1, 6)},
+             "a top-level stack of a narrow box over a column of one over a column of three, border 8: the box starts 3 inside the frame")):
+        out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
     for shape, label in ((1, "Rounded"), (2, "Octagon")):
