@@ -4511,3 +4511,74 @@ def test_a_style_9_stack_over_text_lists_is_sized_by_the_programs_measure_of_the
     frame = sorted(l[0][0] for l in upright if abs(l[0][1] - l[1][1]) == tall)
     stem = min(l[0][0] for l in upright if min(l[0][1], l[1][1]) == boxes[0][3])
     assert (frame[-1] - frame[0], boxes[1][0] - frame[0], frame[0] - stem) == (width, inside, off)
+
+
+def _recipe_scene(chart, name):
+    """The program's printed picture of a generated sample's recipe, made afresh."""
+    recipe = next(r for r in generate.RECIPES if r.name == name)
+    data = mutate.edit(generate._base(recipe), list(recipe.edits))
+    verdict = chart.open(data, metafile=True)
+    assert verdict.accepted
+    scene = Scene.of(verdict)
+    tops = sorted({b[1] for b in scene.boxes})
+    levels = [sorted(b for b in scene.boxes if b[1] == top) for top in tops]
+    return scene, levels
+
+
+def _line_below(scene, box):
+    """The x of the vertical line that leaves a box's bottom."""
+    return min(l[0][0] for l in scene.vertical() if box[0] < l[0][0] < box[2] and abs(min(l[0][1], l[1][1]) - box[3]) <= 4)
+
+
+def test_a_top_level_text_list_clears_its_line_by_the_outline_of_what_hangs_below(chart):
+    # docs/rendering/lists-and-stacks.md#a-top-level-text-list: the row under the first of three top-level list boxes,
+    # border 12 (outer width 4), stands with its outline 24 from the list's line, the near gap and ⌊o/2⌋
+    scene, levels = _recipe_scene(chart, "Style/TopTextListOverRowBorder12")
+    line = min(l[0][0] for l in scene.vertical())
+    assert levels[0][0][0] - line == 24  # a text list's boxes draw no outline: the row is the first level drawn
+
+
+def test_a_top_level_text_list_of_several_boxes_counts_its_lines_left_half(chart):
+    # docs/rendering/page.md#centred: nothing reaches further left than the line's left half, so the outline starts
+    # there and counts a unit further right, which puts the line at 498
+    scene, _ = _recipe_scene(chart, "Style/TopTextListOverHungColumns")
+    assert min(l[0][0] for l in scene.vertical()) == 498
+
+
+def test_a_style_9_stack_under_a_box_is_placed_by_the_programs_measure(chart):
+    # docs/rendering/lists-and-stacks.md#a-style-9-stack-below: a single box over a column, border 12, stands
+    # g − ⌊pen/2⌋ = 21 right of its line
+    scene, levels = _recipe_scene(chart, "Style/Style9StackOverColumnUnderBox")
+    assert levels[1][0][0] - _line_below(scene, levels[0][0]) == 21
+
+
+def test_a_style_9_box_over_a_column_of_one_childless_box_stands_out_by_both_half_pens(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: under a parent, the column's line is
+    # g + W + ⌊pen/2⌋ + ⌊pen/2⌋ = 28 from the stack's line, so the 34-wide box stands 28 − ⌊34/8⌋ = 24 from it
+    scene, levels = _recipe_scene(chart, "Style/StackOverStyle9Stack")
+    stacked = levels[1][0]
+    assert levels[2][0][0] - _line_below(scene, stacked) == 24
+
+
+def test_a_column_over_an_enclosing_box_counts_it_as_childless(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: the column's box encloses a stack, which doesn't count, so
+    # the stacked box's frame keeps 5 clear of the column's line, as for a childless box
+    scene, levels = _recipe_scene(chart, "Style/ColumnOverEnclosingBox")
+    frame = min(l[0][0] for l in scene.vertical())
+    assert _line_below(scene, levels[1][0]) - frame == 5
+
+
+def test_nested_enclosures_widen_the_root(chart):
+    # docs/rendering/box-size.md#stacked-boxes: the stacked box encloses a stack whose box encloses another over a
+    # column, and gives the width its stack widened it to to the top level: the root is as wide as it, 67 outside
+    _, levels = _recipe_scene(chart, "Style/NestedEnclosuresWidenRoot")
+    root, stacked = levels[0][0], levels[1][0]
+    assert root[2] - root[0] == stacked[2] - stacked[0] == 67
+
+
+def test_an_enclosure_widens_the_stacked_box_above_but_not_the_root(chart):
+    # docs/rendering/box-size.md#stacked-boxes: the lower stacked box encloses a stack; the stacked box above takes the
+    # width it was widened to, 61, and the root keeps its own
+    _, levels = _recipe_scene(chart, "Style/EnclosureWidensStackedBoxAbove")
+    root, upper = levels[0][0], levels[1][0]
+    assert (upper[2] - upper[0], root[2] - root[0]) == (61, 36)

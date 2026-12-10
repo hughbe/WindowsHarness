@@ -683,6 +683,15 @@ def _edited_recipes() -> List[Recipe]:
         all_texts = {i: ["x"] for i in range(2, 12)}
         all_texts.update({1: ["Bo", "Manager"], **texts})
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=all_texts, edits=edits, note=note))
+    # A top-level text list of several boxes: beside its line, what hangs below a box but the last clears it by its
+    # outline, and the outline starts at the line's left half (docs/rendering/lists-and-stacks.md#a-top-level-text-list)
+    top_list = ["set=0x0042#0:12:u16=5", "set=0x0042#0:14:u16=5", "delete=0x4012", "set=0x0041#1:8:u16=1"]
+    out.append(Recipe("Style/TopTextListOverRowBorder12", "Samples/Generated/Connector/TopToTop.opx", [],
+                      edits=["set=0x0042#*:12:u16=0", "set=0x0042#*:14:u16=0", *top_list, "set=0x0053#*:2:u16=12"],
+                      note="a top-level text list whose first box has a row below, border 12: what hangs below it clears the line by its outline"))
+    out.append(Recipe("Style/TopTextListOverHungColumns", "Samples/Generated/Connector/TopToTop.opx", [],
+                      edits=["set=0x0042#*:12:u16=12", "set=0x0042#*:14:u16=12", *top_list, "set=0x0053#*:2:u16=1"],
+                      note="a top-level text list of three boxes over hung columns: its outline starts at its line's left half and counts a unit further right"))
     # A top-level text list with nothing left of its line is centred as if a unit wider on the right (docs/rendering/page.md#centred)
     out.append(Recipe("Style/TopTextListOverColumn", None, [], tree=[[[], []], [[[], []]], []],
                       texts={i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 11)},
@@ -776,6 +785,26 @@ def _edited_recipes() -> List[Recipe]:
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=12", "set=0x0056#*:4:u16=10"],
              {i: ["x"] for i in range(1, 6)},
              "a top-level stack of a narrow box over a column of one over a column of three, border 12, pen 10: the frame's left line is 31 left of the first column box"),
+            ("Style9StackOverColumnUnderBox", [[[[]], []]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=9", "set=0x0053#*:2:u16=12"],
+             {i: ["x"] for i in range(1, 6)},
+             "a style 9 stack under a box, its first box over a column, border 12: the stack's reach and frame by the program's measure"),
+            ("StackOverStyle9Stack", [[[[]], []]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=9", "set=0x0053#*:2:u16=12"],
+             {i: ["x"] for i in range(1, 6)},
+             "a stack under a box whose first box is over a style 9 stack, border 12: the stack is framed and centred by the program's measure"),
+            ("ColumnOverEnclosingBox", [[[[[]]]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0042#3:12:u16=19", "set=0x0053#*:2:u16=12"],
+             {i: ["x"] for i in range(1, 6)},
+             "a column whose box encloses a stack, under a stacked box, border 12: the enclosing box counts as a box with nothing below"),
+            ("NestedEnclosuresWidenRoot", [[[[[]]]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=19", "set=0x0042#3:12:u16=19", "set=0x0053#*:2:u16=1"],
+             {i: ["x"] for i in range(1, 6)},
+             "a stacked box enclosing a stack whose box encloses another over a column: the root takes the stacked box's widened width"),
+            ("EnclosureWidensStackedBoxAbove", [[[[[]]]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=6", "set=0x0042#3:12:u16=19", "set=0x0053#*:2:u16=1"],
+             {i: ["x"] for i in range(1, 6)},
+             "a stacked box over a stacked box that encloses a stack: the upper stacked box takes the enclosing box's widened width, the root doesn't"),
             ("ColumnNearerOverThickColumn", [[[], []], []],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=14", "set=0x0056#*:4:u16=8"],
              {i: ["x"] for i in range(1, 6)},
