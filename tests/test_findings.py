@@ -4473,3 +4473,18 @@ def test_a_hairline_stack_over_columns_is_centred_by_the_programs_measure(chart,
     fills = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
     below = sorted((b for b in fills[1:] if b[1] > fills[0][3] and b[0] < fills[0][0] + 5), key=lambda b: b[1])
     assert (frame[-1] - frame[0], below[0][0] - frame[0], below[1][0] - frame[0]) == (width, 1, inside)
+
+
+@pytest.mark.parametrize("border, width, inside", [(1, 109, 0), (12, 111, 1), (14, 115, 3), (22, 119, 5), (24, 123, 7), (31, 121, 6)])
+def test_a_stack_over_text_lists_is_framed_by_the_programs_measure(chart, border, width, inside):
+    # docs/rendering/lists-and-stacks.md#exceptions: a style 6 stack under a box, of a box over text lists three deep
+    # and a box over a text list of one (`v_6_5_d` cases). The program's group is its measure and W each side, its middle under the
+    # parent with the odd unit right; the frame's lines are ⌊o/2⌋ inside the group, so the frame is the measure
+    # + 2W − o wide, and the first box stands `inside` from its left line
+    ops = ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", f"set=0x0053#*:2:u16={border}"]
+    from orgharness import goldens, trees
+    drawn = goldens.layout(chart, mutate.edit(trees.build([[[[[]]]], [[]]], texts={b: ["x"] for b in range(1, 8)}), ops))
+    tall = max(abs(l[0][1] - l[1][1]) for l in drawn["lines"] if l[0][0] == l[1][0])
+    frame = sorted(l[0][0] for l in drawn["lines"] if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) == tall)
+    first = sorted(drawn["boxes"], key=lambda b: (b[1], b[0]))[1]  # below the parent: the stack's first box
+    assert (frame[-1] - frame[0], first[0] - frame[0]) == (width, inside)

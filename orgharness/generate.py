@@ -803,7 +803,11 @@ def _edited_recipes() -> List[Recipe]:
             ("HairlineStackOverColumnsPen6", [[[[]], [[], []]]],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10", "set=0x0056#*:4:u16=6"],
              {i: ["x"] for i in range(1, 8)},
-             "a hairline stack under a box of a box over a column of one and one over a column of two, pens 6: the frame is 90 wide and the stacked boxes stand a unit inside its left line")):
+             "a hairline stack under a box of a box over a column of one and one over a column of two, pens 6: the frame is 90 wide and the stacked boxes stand a unit inside its left line"),
+            ("StackOverTextListsBorder14", [[[[[]]]], [[]]],
+             ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=14"],
+             {i: ["x"] for i in range(1, 8)},
+             "a stack under a box of a box over text lists three deep and one over a text list, border 14: the frame is the program's measure + 2W - o, 115, wide, the first box 3 inside its left line")):
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
