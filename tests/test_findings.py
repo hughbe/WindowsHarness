@@ -4398,6 +4398,25 @@ def test_a_column_whose_boxes_all_have_columns_below_reaches_only_half_the_pen_i
     assert frame - stacked == inside
 
 
+@pytest.mark.parametrize("tree, border, width", [
+    ([[[], []], []], 13, 89), ([[[]], [[], []]], 13, 87), ([[[], []], []], 23, 97), ([[[]], [[], []]], 23, 95),
+])
+def test_a_stack_frame_over_a_text_list_is_as_wide_as_the_programs_measure_of_the_list(chart, tree, border, width):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a top-level style 6 stack of one box over a text list of
+    # two, each with a text list below. The program measures the list from its line's reach to its items' rectangles;
+    # a first item with a list of two reaches 2 further left than one with a list of one, so the frame's lines,
+    # that measure + 2W − o apart, are a unit further out each side
+    ops = ("set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=6", f"set=0x0053#*:2:u16={border}")
+
+    def count(t):
+        return 1 + sum(count(c) for c in t)
+
+    _, scene = _stack_scene(chart, tree, {}, ops, {b: ["x"] for b in range(1, count(tree) + 1)})
+    tall = max(abs(l[0][1] - l[1][1]) for l in scene.lines if l[0][0] == l[1][0])
+    frame = sorted(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) == tall)
+    assert frame[-1] - frame[0] == width
+
+
 @pytest.mark.parametrize("border, clear", [(10, 0), (1, 1), (12, 3), (14, 7)])
 def test_a_style_9_box_over_a_text_list_beside_the_line_moves_the_boxes_one_past_its_frames_widening(chart, border, clear):
     # docs/rendering/lists-and-stacks.md#a-text-list-below: a style 9 stack of a narrow box over a text list of one,
@@ -4409,3 +4428,48 @@ def test_a_style_9_box_over_a_text_list_beside_the_line_moves_the_boxes_one_past
     line = min(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and root[0] < l[0][0] < root[2]
                and min(l[0][1], l[1][1]) >= root[3] - 4 and abs(l[0][1] - l[1][1]) > 40)
     assert box[0] - line == 21 + clear
+
+
+@pytest.mark.parametrize("below, border, width, first, second", [
+    (2, 1, 89, 1, 0), (2, 10, 87, 1, 1), (2, 12, 95, 1, 1), (2, 14, 108, 3, 3), (2, 22, 112, 5, 5),
+    (2, 24, 125, 7, 7), (2, 31, 114, 6, 6), (5, 0, 85, 0, 0), (5, 12, 85, 1, 0)])
+def test_an_enclosed_stack_is_measured_and_centred_by_each_boxs_subtree(chart, below, border, width, first, second):
+    # docs/rendering/lists-and-stacks.md#enclosed-stack-style-19: a style 19 stack of two boxes, each over a column
+    # (or text list) whose box has a column of one, or of two. The enclosure runs from the boxes' rectangles W inside
+    # it, or a column's reach if further left, to the furthest right; each box is centred in it by its own subtree,
+    # halves rounded toward zero, so under border 1 the first box, whose subtree is a unit narrower, stands a unit
+    # right of the second. Fills are measured from the enclosing box's fill
+    ops = (f"set=0x0042#*:12:u16={below}", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=19", f"set=0x0053#*:2:u16={border}")
+    _, scene = _stack_scene(chart, [[[[]]], [[[], []]]], {}, ops, {b: ["x"] for b in range(1, 9)})
+    fills = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    root = fills[0]
+    stacked = sorted((b for b in fills[1:] if b[0] < root[0] + 10), key=lambda b: b[1])
+    assert (root[2] - root[0], stacked[0][0] - root[0], stacked[1][0] - root[0]) == (width, first, second)
+
+
+@pytest.mark.parametrize("tree", [[[[[]]], []], [[[[]]], [[[], []]]]])
+def test_a_hairline_stack_frames_outline_starts_a_unit_past_its_line(chart, tree):
+    # docs/rendering/lists-and-stacks.md#exceptions: a hairline style 6 stack of two wide boxes, one or both over a
+    # column within it. The stack's width is even in one and odd in the other, yet the chart is centred alike: the
+    # frame's outline starts a unit past its left line either way
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10")
+    texts = {b: ["Wide Wide Wide Name" if b in (2, 3) else "x", "VP"] for b in range(1, 9)}
+    _, scene = _stack_scene(chart, tree, {}, ops, texts)
+    root = sorted(scene.boxes, key=lambda b: (b[1], b[0]))[0]
+    assert (root[0], root[2]) == (457, 765)
+
+
+@pytest.mark.parametrize("pen, width, inside", [(1, 88, 27), (4, 88, 27), (6, 90, 29), (8, 93, 31)])
+def test_a_hairline_stack_over_columns_is_centred_by_the_programs_measure(chart, pen, width, inside):
+    # docs/rendering/lists-and-stacks.md#exceptions: a hairline style 6 stack under a box, of a box over a column of
+    # one and a box over a column of two, with pens 1 to 8. The program measures a childless box's reach from its
+    # rectangle under a hairline (⌊o/2⌋ outside it), and the frame stays a unit further clear of that; the stacked box
+    # stands a unit inside the frame's left line, its column's box `inside` from it
+    ops = ("set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10",
+           f"set=0x0056#*:4:u16={pen}")
+    _, scene = _stack_scene(chart, [[[[]], [[], []]]], {}, ops, {b: ["x"] for b in range(1, 8)})
+    tall = max(abs(l[0][1] - l[1][1]) for l in scene.lines if l[0][0] == l[1][0])
+    frame = sorted(l[0][0] for l in scene.lines if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) == tall)
+    fills = sorted(scene.boxes, key=lambda b: (b[1], b[0]))
+    below = sorted((b for b in fills[1:] if b[1] > fills[0][3] and b[0] < fills[0][0] + 5), key=lambda b: b[1])
+    assert (frame[-1] - frame[0], below[0][0] - frame[0], below[1][0] - frame[0]) == (width, 1, inside)

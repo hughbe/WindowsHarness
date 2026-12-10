@@ -783,7 +783,27 @@ def _edited_recipes() -> List[Recipe]:
             ("StackOverColumnOfColumns", [[[]], [[], []]],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=12"],
              {i: ["x"] for i in range(1, 7)},
-             "a stack over a column whose two boxes each have a column below, border 12: the column reaches half the pen inside its line, so the frame's left line is at the stacked box's left")):
+             "a stack over a column whose two boxes each have a column below, border 12: the column reaches half the pen inside its line, so the frame's left line is at the stacked box's left"),
+            ("StackOverNestedTextList", [[[], []], []],
+             ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=6", "set=0x0053#*:2:u16=13"],
+             {i: ["x"] for i in range(1, 6)},
+             "a stack over a text list whose first box has a text list of two, border 13: the frame's lines are the program's measure of the list + 2W - o, 89, apart"),
+            ("EnclosedStackOverColumns", [[[[]]], [[[], []]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=19", "set=0x0053#*:2:u16=1"],
+             {i: ["x"] for i in range(1, 9)},
+             "an enclosed stack of two boxes over columns, border 1: each box is centred by its own subtree, so the first, a unit narrower, stands a unit right of the second"),
+            ("EnclosedStackOverTextLists", [[[[]]], [[[], []]]],
+             ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=19", "set=0x0053#*:2:u16=12"],
+             {i: ["x"] for i in range(1, 9)},
+             "an enclosed stack of two boxes over text lists, border 12: the enclosure runs from the lists' reach to their items' rectangles"),
+            ("HairlineStackOfWideBoxes", [[[[]]], [[[], []]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10"],
+             {i: ["Wide Wide Wide Name" if i in (2, 3) else "x", "VP"] for i in range(1, 9)},
+             "a hairline stack of two wide boxes over columns, an odd width: the frame's outline starts a unit past its left line, so the chart is centred as the parent alone"),
+            ("HairlineStackOverColumnsPen6", [[[[]], [[], []]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=10", "set=0x0056#*:4:u16=6"],
+             {i: ["x"] for i in range(1, 8)},
+             "a hairline stack under a box of a box over a column of one and one over a column of two, pens 6: the frame is 90 wide and the stacked boxes stand a unit inside its left line")):
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"
