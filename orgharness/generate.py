@@ -807,7 +807,11 @@ def _edited_recipes() -> List[Recipe]:
             ("StackOverTextListsBorder14", [[[[[]]]], [[]]],
              ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=6", "set=0x0053#*:2:u16=14"],
              {i: ["x"] for i in range(1, 8)},
-             "a stack under a box of a box over text lists three deep and one over a text list, border 14: the frame is the program's measure + 2W - o, 115, wide, the first box 3 inside its left line")):
+             "a stack under a box of a box over text lists three deep and one over a text list, border 14: the frame is the program's measure + 2W - o, 115, wide, the first box 3 inside its left line"),
+            ("Style9OverNestedTextList", [[[[], []]], []],
+             ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=9", "set=0x0053#*:2:u16=24"],
+             {i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] for i in range(1, 6)},
+             "a style 9 stack under a box, of a box over a text list whose item has a list of two and a childless box, border 24: the lists count by the program's measure, so the frame is 322 wide, 15 from the parent's line, the first box 8 inside it")):
         out.append(Recipe(f"Style/{label}", None, [], tree=tree, texts=texts, edits=edits, note=note))
     # Microsoft's edition has no command for a box's shape (0x0053 offset 4): rounded and octagonal boxes by edit
     lots = "Samples/Lots.opx"

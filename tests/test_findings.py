@@ -4488,3 +4488,26 @@ def test_a_stack_over_text_lists_is_framed_by_the_programs_measure(chart, border
     frame = sorted(l[0][0] for l in drawn["lines"] if l[0][0] == l[1][0] and abs(l[0][1] - l[1][1]) == tall)
     first = sorted(drawn["boxes"], key=lambda b: (b[1], b[0]))[1]  # below the parent: the stack's first box
     assert (frame[-1] - frame[0], first[0] - frame[0]) == (width, inside)
+
+
+@pytest.mark.parametrize("shape, long, border, width, inside, off", [
+    ("d", False, 1, 109, -1, 22), ("d", False, 10, 108, -1, 22), ("d", False, 12, 111, 0, 22),
+    ("d", False, 14, 115, 2, 24), ("a", True, 1, 308, 1, 20), ("a", True, 24, 322, 8, 15)])
+def test_a_style_9_stack_over_text_lists_is_sized_by_the_programs_measure_of_the_lists(chart, shape, long, border, width, inside, off):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: a style 9 stack under a box, of a box over text lists three
+    # deep and a box over a text list of one (`d`), or of a box over a text list whose item has a list of two and a
+    # childless box, long names (`a`). Every box's lists count by the program's measure of them, for its frame and for
+    # how far the stack stands off the line: the frame is `width` wide, the first box `inside` its left line, and
+    # that line `off` from the parent's line
+    from orgharness import goldens, trees
+    tree = [[[[[]]]], [[]]] if shape == "d" else [[[[], []]], []]
+    n = str(tree).count("[")
+    texts = {i: ["Frances Long-Name" if i % 3 == 1 else f"Box {i}", "VP"] if long else ["x"] for i in range(1, n + 1)}
+    ops = ["set=0x0042#*:12:u16=5", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=9", f"set=0x0053#*:2:u16={border}"]
+    drawn = goldens.layout(chart, mutate.edit(trees.build(tree, texts=texts), ops))
+    boxes = sorted(drawn["boxes"], key=lambda b: (b[1], b[0]))
+    upright = [l for l in drawn["lines"] if l[0][0] == l[1][0]]
+    tall = max(abs(l[0][1] - l[1][1]) for l in upright)
+    frame = sorted(l[0][0] for l in upright if abs(l[0][1] - l[1][1]) == tall)
+    stem = min(l[0][0] for l in upright if min(l[0][1], l[1][1]) == boxes[0][3])
+    assert (frame[-1] - frame[0], boxes[1][0] - frame[0], frame[0] - stem) == (width, inside, off)
