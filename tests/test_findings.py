@@ -4934,3 +4934,23 @@ def test_a_hairline_enclosure_is_measured_at_its_outline(chart):
     scene, _ = _recipe_scene(chart, "Style/HairlineEncloserInStack")
     assert (593, 181, 630, 230) in scene.boxes
     assert (594, 334, 630, 367) in scene.boxes
+
+
+def test_a_top_column_keeps_clear_to_a_unit_inside_a_hung_columns_measure(chart):
+    # docs/rendering/columns.md#overhang: no border, 4-wide pens, anchored left. The hung column's measure is its
+    # box's column's reach, 48, less the gap and half the pen, 24; the chart keeps clear to a unit inside it less the
+    # gap and half the pen again, so the hung line is at 28
+    scene, _ = _recipe_scene(chart, "Style/TopColumnOverHungColumnOverColumnOfOne")
+    assert (48, 85, 82, 134) in scene.boxes
+    assert ((28, 156), (28, 202)) in scene.vertical()
+    # a hung box over a column of two counts where the column reaches, 2 right of its own edge at 46
+    scene, _ = _recipe_scene(chart, "Style/TopColumnOverHungColumnOverColumn")
+    assert (46, 178, 80, 227) in scene.boxes
+    assert ((26, 156), (26, 202)) in scene.vertical()
+
+
+def test_a_top_column_keeps_clear_of_what_is_below_a_mirrored_hung_box(chart):
+    # docs/rendering/columns.md#overhang: border 14, 8-wide pens, anchored left: the column below the style 22 box
+    # reaches 2 further left than the boxes, and the chart keeps clear to a unit inside it
+    scene, _ = _recipe_scene(chart, "Style/TopColumnOverMirroredHungColumnOverColumn")
+    assert (32, 89, 74, 146) in scene.boxes
