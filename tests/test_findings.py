@@ -5082,3 +5082,19 @@ def test_a_stacked_box_with_nothing_between_its_markers_is_placed_from_values_ne
                        ["truncate=0x0023#*:10", "extend=0x0023#*:0100060504010106010206010306" + "00"])
     picture = goldens.layout(chart, data)
     assert any(b[3] > 1_000_000 for b in picture["boxes"])
+
+
+def test_a_line_after_a_column_beside_its_parent_in_the_same_run_passes_the_lines_below(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the first box's group is a column, which sets the row routine's
+    # flag (0x42360B) for the rest of its run; the third box's stem starts below its line under the frame, at 300,
+    # and the second's, with no text there, at its frame, 267
+    picture = _recipe_layout(chart, "Style/MarkersStemAfterSideColumn")
+    assert ((766, 300), (766, 323)) in _lines(picture)
+    assert ((580, 267), (580, 323)) in _lines(picture)
+
+
+def test_pairs_before_their_last_row_hang_each_boxs_groups_from_that_box(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the column routine hands the row routine one box at a time
+    # before the last row, so the second box's group hangs from its own frame (234 + 23), not its row's lower first box
+    picture = _recipe_layout(chart, "Style/MarkersPairsHangFromOwnBox")
+    assert ((661, 234), (661, 257)) in _lines(picture)
