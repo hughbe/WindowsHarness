@@ -4830,3 +4830,15 @@ def test_the_program_refuses_a_style33_encloser_shorter_than_its_row(chart, encl
     texts = {i: ["x"] * n for i, n in ((1, 1), (2, encloser), (3, beside), (4, enclosed)) if n}
     edits = ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=0"]
     assert (_style33_scene(chart, trees.build([[[]], []], texts=texts), edits) is not None) == accepted
+
+
+@pytest.mark.parametrize("style, last, others", [(24, 624, [547]), (32, 547, [624])])
+def test_an_ordinary_group_in_a_chain_style_draws_its_last_box_on_its_parent(chart, style, last, others):
+    # docs/format/layout-styles.md#an-assistant-style-on-an-ordinary-group: the last box is taken for the silent
+    # position, drawn on the parent's rectangle, and the others chain beside it at its height
+    data = mutate.edit(trees.build([[], []], texts={1: ["B1"], 2: ["B2"], 3: ["B3"]}),
+                       ["set=0x0042#*:12:u16=0", f"set=0x0042#1:12:u16={style}"])
+    scene = Scene.of(chart.open(data, metafile=True))
+    tops = {t.text: t for t in scene.texts if t.text.startswith("B")}
+    assert tops["B1"].x == tops["B3"].x and tops["B1"].y == tops["B3"].y == tops["B2"].y
+    assert sorted(b[0] for b in scene.boxes) == sorted([last] + others)
