@@ -396,6 +396,54 @@ def _edited_recipes() -> List[Recipe]:
     for name, instructions, note in (("TwoFieldsOnALine", "0401000101060102060103060000", "Name and Title on one line"),
                                      ("ThreeFieldsOnALine", "0401000101010206010306000000", "Name, Title and Comment1 on one line")):
         out.append(Recipe(f"Text/{name}", one, [], edits=[f"set=0x0023#0:10:hex={instructions}"], note=note))
+    # Lines inside boxes, template opcodes 02 (a vertical line after a field) and 03 (a horizontal line under its row),
+    # with operand 01 kept inside the insets and 00 run to the border (no command makes them in this edition): every
+    # template's instructions replaced (docs/rendering/drawing.md#lines-inside-boxes)
+    for name, program, shape, note in (
+            ("HorizontalInset", "0401000301060101060102060000", 0, "a line under the name, inside the insets"),
+            ("HorizontalFull", "0401000300060101060102060000", 0, "a line under the name, to the border"),
+            ("HorizontalMiddle", "0401000601010301060102060000", 0, "a line under the second of three rows, inside the insets"),
+            ("HorizontalTwo", "040100030106010103010601020600", 0, "lines under the first two of three rows, inside the insets"),
+            ("HorizontalLast", "0401000601010301060000", 0, "a line under the last row, inside the insets: the program keeps its room but doesn't draw it, and saves the template without it"),
+            ("HorizontalLastFull", "0401000601010300060000", 0, "a line under the last row, to the border: the program keeps its room but doesn't draw it, and saves the template without it"),
+            ("VerticalUneven", "040100020101010601020600", 0, "a line between the name and the title, a row of two over a row of one: the program ignores it, and saves the template without it"),
+            ("VerticalOneRow", "04010002010101060000", 0, "a line between the name and the title on the only row, inside the insets"),
+            ("VerticalOneRowFull", "04010002000101060000", 0, "a line between the name and the title on the only row, to the border"),
+            ("VerticalTable", "04010002010101060102020101030600", 0, "two rows of two fields, a line after the first of each, inside the insets"),
+            ("VerticalTableFull", "04010002000101060102020001030600", 0, "two rows of two fields, a line after the first of each, to the border"),
+            ("VerticalTableFirstRow", "04010002010101060102010306000000", 0, "two rows of two fields, a line after the first field of the first row only"),
+            ("VerticalTableLastField", "04010001010201060102010302010600", 0, "two rows of two fields, a line after the last field of each"),
+            ("Grid", "040100020003000101030006010202000103060000", 0, "two rows of two fields, lines after the first of each and under the first row, to the border"),
+            ("GridInset", "040100020103010101030106010202010103060000", 0, "two rows of two fields, lines after the first of each and under the first row, inside the insets"),
+            ("HorizontalFullRounded", "0401000300060101060102060000", 1, "a line under the name to the border of a rounded box"),
+            ("HorizontalFullOctagon", "0401000300060101060102060000", 2, "a line under the name to the border of an octagonal box"),
+            ("VerticalTableFullRounded", "04010002000101060102020001030600", 1, "two rows of two fields, lines to the border of a rounded box"),
+            ("VerticalTableFullOctagon", "04010002000101060102020001030600", 2, "two rows of two fields, lines to the border of an octagonal box"),
+            ("HorizontalFullThick", "0401000300060101060102060000", 3, "a line under the name to the border of a box with a thick border"),
+            ("VerticalTableFullThick", "04010002000101060102020001030600", 3, "two rows of two fields, lines to the border of a box with a thick border")):
+        edits = ["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"]
+        edits += ["set=0x0053#*:4:u16=%d" % shape] if shape in (1, 2) else ["set=0x0053#*:2:u16=4"] if shape == 3 else []
+        out.append(Recipe(f"Text/LinesInside{name}", None, [], edits=edits, tree=[[]],
+                          texts={1: ["Anna Smith", "Chief", "Note", "Room 4"], 2: ["Bo", "Vice President", "x", "Annex"]}, note=note))
+    shadow = ["set=0x0092#*:2:u16=1", "set=0x0092#*:4:i16=6", "set=0x0092#*:6:i16=6"]
+    for name, program, edits, texts, note in (
+            ("HorizontalAfterEmptyField", "0401000101030106010206000000", [], ["Anna Smith", "", "Note"],
+             "a line after an empty field on the name's row, inside the insets: it lies along the row's top"),
+            ("HorizontalEmptyRows", "0401000301060101030106010203010601030600", [], ["Anna Smith", "", "", ""],
+             "lines under the name and two empty rows below it: each is drawn 4 below the last, the box measured for the first"),
+            ("HorizontalOneRow", "04010003010600", [], ["Anna Smith"],
+             "a line under the only row, inside the insets: drawn, the frame having one line"),
+            ("HorizontalShadow", "0401000301060101060102060000", shadow, ["Anna Smith", "Chief", "Note"],
+             "a line under the name of a box with a drop shadow: its clip takes in the shadow"),
+            ("HorizontalInsetRounded", "0401000301060101060102060000", ["set=0x0053#*:4:u16=1"], ["Anna Smith", "Chief", "Note"],
+             "a line under the name of a rounded box, inside the insets but not the shape's"),
+            ("VerticalTableInsetOctagon", "04010002010101060102020101030600", ["set=0x0053#*:4:u16=2"], ["Anna Smith", "Chief", "Note", "Room 4"],
+             "two rows of two fields in an octagonal box, lines after the first of each inside the insets but not the shape's")):
+        out.append(Recipe(f"Text/LinesInside{name}", None, [], edits=["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"] + edits,
+                          tree=[[]], texts={1: texts, 2: ["Bo", "Vice President", "x", "Annex"]}, note=note))
+    out.append(Recipe("Text/EmptyFieldKeepsItsShare", None, [], edits=["truncate=0x0023#*:10", "extend=0x0023#*:0401000101010206010306000000"],
+                      tree=[], texts={1: ["Anna Smith", "", "Note", "Room 4"]},
+                      note="three fields on a line, the middle one empty: it takes no height but keeps its share, so Note stays in the third"))
     out.append(Recipe("Text/NarrowText", None, [], edits=[], tree=[], texts={1: ["x"]},
                       note="a box holding only an x: its text is measured 18 wide"))
     out.append(Recipe("Shape/OctagonNarrowText", None, [], edits=["set=0x0053#*:4:u16=2"], tree=[], texts={1: ["x"]},

@@ -4513,6 +4513,66 @@ def test_a_style_9_stack_over_text_lists_is_sized_by_the_programs_measure_of_the
     assert (frame[-1] - frame[0], boxes[1][0] - frame[0], frame[0] - stem) == (width, inside, off)
 
 
+def _box_rules(scene):
+    """The lines a pen of 1 draws inside the boxes, as (start, end, clip) and sorted."""
+    return sorted((l, c) for l, pen, c in zip(scene.lines, scene.line_pens, scene.line_clips) if pen.get("width") == 1)
+
+
+def test_a_line_under_a_row_takes_4_below_it_and_is_dropped_under_the_last(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: at the row's bottom between the insets, or 2 lower to the border;
+    # the box 4 taller for it
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideHorizontalInset")
+    assert levels[0] == [(511, 86, 712, 207)]
+    assert (((520, 128), (703, 128)), (510, 85, 713, 208)) in _box_rules(scene)
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideHorizontalFull")
+    assert (((511, 130), (712, 130)), (510, 85, 713, 208)) in _box_rules(scene)
+    # under the frame's last line its room is kept but it isn't drawn; the program then saves the template without it
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideHorizontalLast")
+    assert _box_rules(scene) == [] and levels[0] == [(511, 86, 712, 174)]
+    with open(os.path.join(GENERATED, "Text", "LinesInsideHorizontalLast.opx"), "rb") as f:
+        saved = opx.parse(f.read())
+    assert all(3 not in _template_opcodes(t.payload) for t in saved.find(0x0023))
+
+
+def _template_opcodes(payload):
+    """The opcodes of a box template's layout program (docs/format/records/0x0023-box-template.md)."""
+    out, i = [], 10
+    while i < len(payload) and payload[i] != 0:
+        out.append(payload[i])
+        i += 2 if payload[i] in (1, 2, 3) else 1
+    return out
+
+
+def test_a_line_after_a_field_is_drawn_only_when_every_row_holds_as_many_fields(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: a column line, the field 4 apart from the next; 1 left of the box's
+    # middle when that is just beyond the field's share
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideVerticalOneRow")
+    assert levels[0] == [(418, 86, 806, 137)]
+    assert (((611, 95), (611, 128)), (417, 85, 807, 138)) in _box_rules(scene)
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideVerticalTableFull")
+    assert _box_rules(scene).count((((611, 85), (611, 171)), (417, 85, 807, 171))) == 2
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideVerticalUneven")
+    assert _box_rules(scene) == [] and levels[0] == [(419, 86, 804, 170)]
+
+
+def test_a_line_under_a_row_lies_under_the_field_before_it_and_empty_rows_draw_theirs_4_apart(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: after an empty field it lies along the row's top
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideHorizontalAfterEmptyField")
+    assert (((428, 95), (795, 95)), (418, 85, 805, 175)) in _box_rules(scene)
+    # under empty rows each moves the next 4 down, but the box is measured for the room under rows that show text
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideHorizontalEmptyRows")
+    assert levels[0] == [(511, 86, 712, 141)]
+    assert [l[0][0][1] for l in _box_rules(scene) if l[1][1] == 85] == [128, 132, 136]
+    # a frame of one line keeps the line under it (0x42A9BD clears it only under the last of several)
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideHorizontalOneRow")
+    assert (((538, 128), (685, 128)), (528, 85, 695, 142)) in _box_rules(scene)
+    # the clip takes in the box's shadow; a shape's inset doesn't move a line inside the insets
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideHorizontalShadow")
+    assert (((517, 128), (700, 128)), (507, 85, 716, 214)) in _box_rules(scene)
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideHorizontalInsetRounded")
+    assert any(l[0] == ((510, 138), (713, 138)) for l in _box_rules(scene))
+
+
 def _recipe_scene(chart, name):
     """The program's printed picture of a generated sample's recipe, made afresh."""
     recipe = next(r for r in generate.RECIPES if r.name == name)
