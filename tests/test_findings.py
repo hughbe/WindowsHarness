@@ -4730,3 +4730,21 @@ def test_a_hairline_style_7_frame_over_a_list_over_a_column_is_a_unit_wider(char
     # docs/rendering/lists-and-stacks.md#a-text-list-below: the left line at the box's rectangle
     _, xs = _top_frame(chart, "Style/TopStyle7StackOverTextListOverColumnHairline")
     assert xs[0] == 0
+
+
+def test_a_stacked_box_counts_a_wide_list_line_where_it_packs(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: border 14, 12-wide lines: the frame 6 left of the box
+    scene, levels = _recipe_scene(chart, "Style/StackOverTextListOfTwoWidePen")
+    assert levels[1][0][0] - min(l[0][0] for l in scene.vertical()) == 6
+
+
+def test_a_list_line_counts_at_its_reach_toward_a_box_without_a_border(chart):
+    # docs/rendering/columns.md#how-far-a-line-reaches: the stacked box at 558, not 559
+    _, levels = _recipe_scene(chart, "Style/Style7StackOverTextListNoBorderWidePen")
+    assert levels[1][0][0] == 558
+
+
+def test_a_wide_style_7_line_counts_for_centring(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: the parent at 620, not 621
+    _, levels = _recipe_scene(chart, "Style/Style7StackLineWidePen")
+    assert levels[0][0][0] == 620
