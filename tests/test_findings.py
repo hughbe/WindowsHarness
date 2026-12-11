@@ -4842,3 +4842,27 @@ def test_an_ordinary_group_in_a_chain_style_draws_its_last_box_on_its_parent(cha
     tops = {t.text: t for t in scene.texts if t.text.startswith("B")}
     assert tops["B1"].x == tops["B3"].x and tops["B1"].y == tops["B3"].y == tops["B2"].y
     assert sorted(b[0] for b in scene.boxes) == sorted([last] + others)
+
+
+def test_a_wide_encloser_in_a_column_lets_the_boxes_stand_nearer(chart):
+    # docs/rendering/columns.md#when-the-boxes-are-nearer: its enclosure stays inside it, k < W, so the boxes stand
+    # 22 from the line, not 23
+    scene, _ = _recipe_scene(chart, "Style/EnclosedInColumnNearer")
+    assert (487, 216, 796, 298) in scene.boxes
+    assert ((465, 257), (465, 556)) in scene.vertical()
+
+
+def test_an_enclosure_reaching_an_odd_k_past_the_frame_stands_a_unit_left_of_its_middle(chart):
+    # docs/rendering/lists-and-stacks.md#across-1: F 315, k 3, R 106, x 8: the box's rectangle −3 + 8 + 102 = 107 from
+    # the frame's left, at 593 where centring the enclosure in the box would put it at 594
+    scene, _ = _recipe_scene(chart, "Style/EnclosedOddReach")
+    assert (593, 319, 647, 385) in scene.boxes
+
+
+def test_a_hung_line_clears_a_style33_group_by_the_gap(chart):
+    # docs/rendering/lists-and-stacks.md#style-33: in a style 12 column the line stands 22 left of the enclosure's
+    # group, k left of its frame: 36 from the encloser's outline at 605
+    recipe = next(r for r in generate.RECIPES if r.name == "Style/EnclosedInHungColumn")
+    scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
+    assert (605, 183, 641, 232) in scene.boxes
+    assert ((569, 160), (569, 207)) in scene.vertical()
