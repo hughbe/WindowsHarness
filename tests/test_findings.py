@@ -4576,6 +4576,25 @@ def test_nested_enclosures_widen_the_root(chart):
     assert root[2] - root[0] == stacked[2] - stacked[0] == 67
 
 
+def test_nested_enclosures_leave_the_root_its_width_when_the_inner_encloser_is_wider_than_its_stack(chart):
+    # docs/rendering/box-size.md#stacked-boxes: each frame is left empty by the name above it, so the inner encloser
+    # is 180 wide, wider than the 178 its stack measures, and isn't widened: the root keeps the 180 its level shares
+    # (182 outside) where the stacked box is 183 (185 outside)
+    _, levels = _recipe_scene(chart, "Style/NestedEnclosuresKeepRoot")
+    assert levels[0] == [(520, 119, 702, 146)]
+    assert levels[1] == [(519, 194, 704, 230)]
+
+
+def test_an_encloser_wider_than_its_stack_counts_less_than_its_border_left_of_its_rectangle(chart):
+    # docs/rendering/lists-and-stacks.md#across-1: the 180-wide encloser's frame is 182, its middle 91 along where its
+    # rectangle and borders' half is 92, so it counts 1 left of its rectangle, not 2: the stacked box above is 183 wide
+    # and stands under the root
+    _, levels = _recipe_scene(chart, "Style/WideEncloserInEnclosure")
+    assert levels[0] == [(520, 119, 702, 146)]
+    assert levels[1] == [(521, 193, 701, 229)]
+    assert levels[2] == [(521, 276, 703, 312)]
+
+
 def test_an_enclosure_widens_the_stacked_box_above_but_not_the_root(chart):
     # docs/rendering/box-size.md#stacked-boxes: the lower stacked box encloses a stack; the stacked box above takes the
     # width it was widened to, 61, and the root keeps its own
