@@ -403,6 +403,43 @@ def _edited_recipes() -> List[Recipe]:
     out.append(Recipe("Text/FieldsSpread", None, [], edits=["set=0x0023#0:10:hex=0401000101060102060103060000"],
                       tree=[], texts={1: ["A", "Bee", "A much wider comment line", "x"]},
                       note="two short fields on a line of a box made wide by another line: their shares fill it"))
+    # The template markers 04 and 05 (no menu edits templates in this edition): every template's instructions
+    # replaced, so the lines before 04 stand above the box's frame and those from 05 on below it
+    # (docs/rendering/text.md#lines-outside-the-markers)
+    def markers(program: str) -> List[str]:
+        return ["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"]
+
+    frame = markers("010006040101060501020601030600")  # Name / 04 Title / 05 Comment1 / Comment2
+    above = markers("0100060401010601020601030600")  # Name / 04 Title / Comment1 / Comment2
+    first = markers("040100060501010601020601030600")  # 04 Name / 05 Title / Comment1 / Comment2
+    for name, base, tree, texts, edits, note in (
+            ("Text/MarkersFrame", None, [[], []],
+             {1: ["Boss", "Chief", "Notes"], 2: ["Kid", "VP", "A"], 3: ["Other", "VP", "B"]}, frame,
+             "Name above each box's frame, Title in it, the comments below: the stem leaves from the frame"),
+            ("Style/MarkersPairsMeetHighestMiddle", None, [[], []], {1: ["Boss", "VP"], 2: ["Left", "VP"], 3: ["", "VP"]},
+             above + ["set=0x0042#1:12:u16=3", "set=0x0042#1:14:u16=3"],
+             "pairs whose left box has a line above its frame and the right none: the line meets both at the higher middle"),
+            ("Style/MarkersColumnPassesLinesBelow", None, [[], []],
+             {1: ["Boss", "VP", "Note", "More"], 2: ["Kid", "T"], 3: ["Other", "T"]}, frame + ["set=0x0042#1:12:u16=2"],
+             "a column under a box with two lines below its frame: its line starts below them"),
+            ("Style/MarkersOrgPlus16StartsAtFrame", None, [[], []],
+             {1: ["Boss", "VP", "Note"], 2: ["Kid", "T"], 3: ["Other", "T"]}, frame + ["set=0x0042#1:12:u16=16"],
+             "style 16 under a box whose second line below its frame is empty: its line starts at the frame"),
+            ("Style/MarkersEncloserGivesOrdinaryWidth", None, [[[], []], []],
+             {1: ["Box 1", "VP", "C"], 2: ["B2", ""], 3: ["Box 3", "VP", "C"], 4: ["Box 4", "VP", "C"], 5: ["Box 5", "VP", "C"]},
+             markers("010006040101060501020600") + ["set=0x0042#2:12:u16=19", "set=0x0042#2:14:u16=19"],
+             "a box enclosing a group, nothing between its markers: drawn as an empty box, it widens the root only as an ordinary box"),
+            ("Connector/MarkersHeadsSwapped", "Samples/Generated/Arrow/ConnectorStart.opx", None, None, frame,
+             "the arrowhead sample with markers that leave its start box's bottom the lower: the head goes to the other box"),
+            ("Connector/MarkersRoundAbove", "Samples/Generated/Connector/LeftToRight.opx", None, None, above,
+             "the left-to-right connector sample with markers that leave its end box the higher: the route goes round above"),
+            ("Draw/MarkersAnchoredLine", "Samples/Generated/Draw/AnchoredLine.opx", None, None, first,
+             "the anchored line sample with lines below its box's frame: the line follows the whole box"),
+            ("Text/MarkersWrapOutside", "Samples/Generated/Text/WrapOctagonRoot.opx", None, None, above,
+             "the wrapping octagon sample with its name above the frame: it wraps across the box, the octagon fits the frame"),
+            ("Style/MarkersChainLinksWholeMiddle", "Samples/Generated/Style/Assistants24.opx", None, None, first,
+             "a chain of assistants with lines below their frames: the links meet each box's whole middle")):
+        out.append(Recipe(name, base, [], edits=list(edits), tree=tree, texts=texts, note=note))
     # The Org Plus column styles, greyed out on this edition's Styles menu but laid out: every group set by edit
     # (0x0042 offset 12) on a root with four children, the first two with two of their own
     tree = [[[], []], [[], []], [], []]

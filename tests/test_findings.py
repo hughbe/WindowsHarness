@@ -4989,3 +4989,96 @@ def test_a_fours_box_right_of_the_second_line_clears_it_as_far_down_as_the_first
     boxes = [tuple(b[:4]) for b in picture["boxes"]]
     assert (2741, 216, 2998, 333) in boxes
     assert (2297, 379, 2554, 496) in boxes
+
+
+def _recipe_layout(chart, name):
+    """The program's printed picture of a generated sample's recipe, as goldens records it."""
+    recipe = next(r for r in generate.RECIPES if r.name == name)
+    return goldens.layout(chart, mutate.edit(generate._base(recipe), list(recipe.edits)))
+
+
+def _lines(picture):
+    return {tuple(sorted((tuple(a), tuple(b)))) for a, b, *_ in picture["lines"]}
+
+
+def test_lines_outside_the_template_markers_stand_above_and_below_the_frame(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: Name before 04 stands above the root's frame (119 to 170),
+    # Title between the markers in it, Comment1 from 05 below it; the stem leaves the frame's bottom
+    picture = _recipe_layout(chart, "Text/MarkersFrame")
+    assert [566, 119, 659, 170] in [b[:4] for b in picture["boxes"]]
+    assert {(t[2], t[1]) for t in picture["texts"]} >= {("Boss", 110), ("Chief", 153), ("Notes", 196)}
+    assert ((612, 170), (612, 226)) in _lines(picture)
+
+
+def test_pairs_meet_their_row_at_its_highest_middle(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the left box's frame (249 to 300) is lower than the right's
+    # (216 to 267), its name standing above it; the pairs line meets both at the right's middle, 241
+    picture = _recipe_layout(chart, "Style/MarkersPairsMeetHighestMiddle")
+    assert {((589, 241), (612, 241)), ((612, 241), (635, 241))} <= _lines(picture)
+
+
+def test_a_column_line_starts_below_its_parents_lines_under_the_frame(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: two lines below the root's frame (bottom 170) with text, the
+    # column's line on the left starts below them, at 236
+    picture = _recipe_layout(chart, "Style/MarkersColumnPassesLinesBelow")
+    assert ((560, 236), (560, 340)) in _lines(picture)
+
+
+def test_a_style_16_line_starts_at_the_frame_when_no_odd_line_below_it_shows_text(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: below the frame "Note" (an even number of lines from 05's) and
+    # an empty Comment2 (odd); a line on the box's right counts the odd ones (0x421C7C), so it starts at the frame, 170
+    picture = _recipe_layout(chart, "Style/MarkersOrgPlus16StartsAtFrame")
+    assert ((663, 170), (663, 307)) in _lines(picture)
+
+
+def test_an_enclosing_box_gives_the_levels_above_its_width_as_an_ordinary_box(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the enclosing box shows nothing between its markers and is
+    # drawn as an empty box, 182 wide, but its name "B2" is all it would show as an ordinary box: the root stays 92
+    picture = _recipe_layout(chart, "Style/MarkersEncloserGivesOrdinaryWidth")
+    boxes = [b[:4] for b in picture["boxes"]]
+    assert [566, 119, 658, 170] in boxes and [463, 249, 645, 285] in boxes
+
+
+def test_a_connectors_heads_change_ends_when_its_start_is_the_outer_of_two_alike(chart):
+    # docs/rendering/connectors.md#before-routing: two bottoms, the start's (254) the lower: the head stored at the start
+    # is drawn at the other end's box, 221
+    picture = _recipe_layout(chart, "Connector/MarkersHeadsSwapped")
+    assert [[[726, 221], [731, 229], [721, 229]]] == picture["polygons"]
+
+
+def test_a_connector_goes_round_above_when_its_end_is_higher(chart):
+    # docs/rendering/connectors.md#two-sides: from the left of a box whose frame's middle is 261 to the right of one
+    # whose middle is 228: round above both, the middle offset (18) and the taken side's 4 above the higher, 170
+    picture = _recipe_layout(chart, "Connector/MarkersRoundAbove")
+    assert any(a[1] == b[1] == 148 and abs(a[0] - b[0]) > 400 for a, b in _lines(picture))
+
+
+def test_an_anchored_shape_follows_the_whole_box_with_its_outside_lines(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the box's frame is 86 to 137 with three lines below it; the
+    # anchored line is centred on the whole box, 50 lower than on the frame
+    picture = _recipe_layout(chart, "Draw/MarkersAnchoredLine")
+    assert ((201, 117), (501, 267)) in _lines(picture)
+
+
+def test_a_wrapping_line_outside_the_markers_wraps_across_the_box(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the name above the frame wraps at the box's width less 1, not
+    # within the octagon's insets, and the octagon is sized from the frame's one line
+    picture = _recipe_layout(chart, "Text/MarkersWrapOutside")
+    assert {(t[2], t[0], t[1]) for t in picture["texts"]} >= {("The quick", 550, 110), ("brown fox", 550, 143)}
+    assert [[542, 230], [554, 218], [670, 218], [682, 230], [682, 269], [670, 281], [554, 281], [542, 269], [542, 230]] in picture["polygons"]
+
+
+def test_a_chain_of_assistants_links_at_each_boxs_whole_middle(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the frames are 86 to 137 with a line below; the links are at the
+    # middle of the whole box, 128, and the stem from the silent position still leaves the root's frame
+    picture = _recipe_layout(chart, "Style/MarkersChainLinksWholeMiddle")
+    assert ((799, 128), (823, 128)) in _lines(picture)
+
+
+def test_a_stacked_box_with_nothing_between_its_markers_is_placed_from_values_never_set(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: both markers on one line leave a stacked box no lines; the
+    # program then draws it to a bottom it never computed, here an address
+    data = mutate.edit(open(os.path.join(REPO, "Samples/Generated/Style/StackOverNestedTextList.opx"), "rb").read(),
+                       ["truncate=0x0023#*:10", "extend=0x0023#*:0100060504010106010206010306" + "00"])
+    picture = goldens.layout(chart, data)
+    assert any(b[3] > 1_000_000 for b in picture["boxes"])
