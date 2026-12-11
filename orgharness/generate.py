@@ -387,6 +387,20 @@ def _edited_recipes() -> List[Recipe]:
         elif name == "WrapOctagonRoot":
             edits.append("set=0x0053#*:4:u16=2")
         out.append(Recipe(f"Text/{name}", None, [], edits=edits, tree=tree, texts=texts, note=note))
+    # Wrapping fields on a line of several: each wraps within its own share, the others at the line's top
+    for name, program, texts, fields, note in (
+            ("WrapInRow", "0401000101060102060103060000", {1: [quick, "Title"]}, {(1, 0)},
+             "a wrapping name beside a title on one line: it wraps within its half, the title at the line's top"),
+            ("WrapInRowSecond", "0401010100060102060103060000", {1: [quick, "Title"]}, {(1, 0)},
+             "the same with the wrapping field second"),
+            ("WrapInRowOverRow", "04010001010601020600000000", {1: [quick, "Title", "Comment here"]}, {(1, 0)},
+             "a wrapping name beside a title, over a comment: the comment below the name's last line"),
+            ("WrapInRowBoth", "0401000101060102060103060000", {1: [quick, "Title is long one"]}, {(1, 0), (1, 1)},
+             "two wrapping fields on one line, each within its half"),
+            ("WrapInRowOfThree", "0401000101010206010306000000", {1: [quick, "Title", "Comm"]}, {(1, 0)},
+             "a wrapping name on a line of three")):
+        out.append(Recipe(f"Text/{name}", None, [], edits=_wrap_edits([], texts, fields)
+                          + ["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"], tree=[], texts=texts, note=note))
     # Trailing spaces don't count in a field's width and aren't drawn (docs/rendering/text.md#which-lines-a-box-has)
     out.append(Recipe("Text/TrailingSpaces", None, [], tree=[[], []],
                       texts={1: ["Box "], 2: ["Bo x  "], 3: ["Box two  ", "VP "]},
@@ -441,6 +455,21 @@ def _edited_recipes() -> List[Recipe]:
              "two rows of two fields in an octagonal box, lines after the first of each inside the insets but not the shape's")):
         out.append(Recipe(f"Text/LinesInside{name}", None, [], edits=["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"] + edits,
                           tree=[[]], texts={1: texts, 2: ["Bo", "Vice President", "x", "Annex"]}, note=note))
+    four = ["Anna Smith", "Chief", "Note", "Room 4"]
+    for name, program, tree, edits, texts, note in (
+            ("VerticalOverEmptyRow", "04010001010201060102060000", [[]], [], {1: ["Anna Smith", "Chief", ""], 2: ["Bo", "Vice President", ""]},
+             "a line after the title on a row of two over a row whose only field is empty: the rows hold different numbers of fields, so no line and no gap"),
+            ("Stacked", "0401000301060101030006010206000000", [[]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=9", "set=0x0042#1:12:u16=9", "set=0x0053#*:2:u16=14"],
+             {1: four, 2: four}, "lines under the name, inside the insets, and the title, to the border, in style 9 stacked boxes with 8-wide borders: they lie inside the border though it isn't drawn"),
+            ("TextList", "0401000301060101030006010206000000", [[], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5", "set=0x0053#*:2:u16=14"],
+             {1: four, 2: four, 3: four}, "the same lines in a text list's boxes with 8-wide borders: placed from a rectangle 1 wider each side and 1 lower than the list box's"),
+            ("Encloser", "0401000201010106010202010103060000", [[[]]],
+             ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#2:12:u16=19"],
+             {1: four, 2: four, 3: four}, "lines after the name and comment in rows of two, in a box enclosing a style 19 group: clipped to the box's own part")):
+        out.append(Recipe(f"Text/LinesInside{name}", None, [], edits=["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"] + edits,
+                          tree=tree, texts=texts, note=note))
     out.append(Recipe("Text/EmptyFieldKeepsItsShare", None, [], edits=["truncate=0x0023#*:10", "extend=0x0023#*:0401000101010206010306000000"],
                       tree=[], texts={1: ["Anna Smith", "", "Note", "Room 4"]},
                       note="three fields on a line, the middle one empty: it takes no height but keeps its share, so Note stays in the third"))

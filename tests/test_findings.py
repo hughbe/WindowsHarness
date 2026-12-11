@@ -4573,6 +4573,33 @@ def test_a_line_under_a_row_lies_under_the_field_before_it_and_empty_rows_draw_t
     assert any(l[0] == ((510, 138), (713, 138)) for l in _box_rules(scene))
 
 
+def test_lines_inside_boxes_follow_the_field_its_shape_and_the_line_below(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: flat boxes keep inside the 8-wide border they would have
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideStacked")
+    assert any(l[0] == ((570, 285), (701, 285)) for l in _box_rules(scene))
+    assert any(l[0] == ((558, 324), (713, 324)) for l in _box_rules(scene))
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideTextList")
+    assert any(l[0] == ((568, 301), (699, 301)) for l in _box_rules(scene))
+    # over a column the line below leaves the root far left of its middle: the line after the name stays 2 right of
+    # its share; the encloser's lines are clipped to its own part
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideEncloser")
+    assert any(l[0] == ((582, 95), (582, 161)) for l in _box_rules(scene))
+    assert any(l[1] == (483, 215, 801, 299) for l in _box_rules(scene))
+    # template lines of two and one fields: no line after a field
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideVerticalOverEmptyRow")
+    assert not _box_rules(scene) and levels[0] == [(419, 86, 804, 137)]
+
+
+def test_a_wrapping_field_on_a_line_of_several_wraps_within_its_share(chart):
+    # docs/rendering/text.md#several-fields-on-a-line: a word a line in its half, the title at the line's top
+    scene, levels = _recipe_scene(chart, "Text/WrapInRow")
+    texts = {t.text: (t.x, t.y) for t in scene.texts}
+    assert levels[0] == [(517, 86, 706, 302)]
+    assert (texts["The"], texts["over"], texts["Title"]) == ((544, 120), (541, 285), (628, 120))
+    scene, levels = _recipe_scene(chart, "Text/WrapInRowOverRow")
+    assert {t.text: (t.x, t.y) for t in scene.texts}["Comment here"] == (518, 318)
+
+
 def _recipe_scene(chart, name):
     """The program's printed picture of a generated sample's recipe, made afresh."""
     recipe = next(r for r in generate.RECIPES if r.name == name)
