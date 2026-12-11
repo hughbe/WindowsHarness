@@ -4866,3 +4866,30 @@ def test_a_hung_line_clears_a_style33_group_by_the_gap(chart):
     scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
     assert (605, 183, 641, 232) in scene.boxes
     assert ((569, 160), (569, 207)) in scene.vertical()
+
+
+def test_nested_enclosures_without_a_border_leave_the_root_its_width(chart):
+    # docs/rendering/box-size.md: both enclosing boxes are 59 wide, neither narrower, so the root keeps its 34
+    scene, _ = _recipe_scene(chart, "Style/NestedEnclosuresNoBorder")
+    assert (594, 85, 628, 134) in scene.boxes
+    assert (582, 178, 641, 227) in scene.boxes
+
+
+def test_a_stacked_box_enclosing_by_style33_is_as_wide_as_the_boxes_it_encloses(chart):
+    # docs/rendering/lists-and-stacks.md#style-33: the stacked box is 61 wide, as the box it encloses, against an
+    # enclosure of 65, and the root keeps its 34; the enclosed box, enclosing by style 19, is drawn round its own part
+    recipe = next(r for r in generate.RECIPES if r.name == "Style/NestedEnclosuresWidenRoot")
+    scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
+    assert (593, 86, 629, 137) in scene.boxes
+    assert (580, 185, 643, 234) in scene.boxes
+    assert (580, 238, 643, 287) in scene.boxes
+    assert not [t for t in scene.texts if t.text == "x" and 238 < t.y < 287]
+
+
+def test_a_column_keeps_clear_behind_a_style33_enclosure_from_its_group(chart):
+    # docs/rendering/lists-and-stacks.md#style-33: the chart is centred on an outline 7 further left than the enclosed
+    # box's, a unit inside the group's left, under border 14
+    recipe = next(r for r in generate.RECIPES if r.name == "Style/EnclosedLeafInColumn")
+    scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
+    assert (575, 89, 617, 146) in scene.boxes
+    assert (602, 198, 644, 247) in scene.boxes
