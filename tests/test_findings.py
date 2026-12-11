@@ -4917,3 +4917,20 @@ def test_a_column_below_a_box_its_stack_widens_is_laid_out_again(chart):
     assert (564, 355, 606, 388) in scene.boxes
     assert ((569, 386), (569, 460)) in scene.vertical()
     assert ((562, 188), (661, 188)) in scene.horizontal()
+
+
+def test_a_hairline_frame_round_a_stack_counts_it_at_its_right_line(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the innermost frame's column box reaches to 642, its frame's right
+    # line; each frame stands 1 outside the one within it
+    scene, _ = _recipe_scene(chart, "Style/HairlineStackInStack")
+    assert (607, 414, 642, 464) in scene.boxes
+    for line in (((579, 180), (644, 180)), ((580, 258), (643, 258)), ((581, 336), (642, 336))):
+        assert line in scene.horizontal()
+
+
+def test_a_hairline_enclosure_is_measured_at_its_outline(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the enclosing box and its stack-mate both stand from 594, the
+    # encloser's hairline outline a unit outside it
+    scene, _ = _recipe_scene(chart, "Style/HairlineEncloserInStack")
+    assert (593, 181, 630, 230) in scene.boxes
+    assert (594, 334, 630, 367) in scene.boxes
