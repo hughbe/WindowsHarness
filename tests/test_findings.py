@@ -4679,3 +4679,23 @@ def test_a_style_9_frame_stays_by_its_boxes_as_a_lists_line_reaches_into_them(ch
     # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: 6-wide lines, border 14: W − ⌊o/2⌋ = 4
     levels, _, frame = _listed_stack(chart, "Style/Style9StackOverTextListOfTwoWidePen")
     assert levels[1][0][0] - frame[0] == 4
+
+
+def test_a_top_level_style_9_frame_goes_with_a_box_whose_only_group_it_encloses(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: border 1, the frame's left line W = 2 outside the
+    # box's border line
+    scene, _ = _recipe_scene(chart, "Style/TopStyle9StackOverEnclosure")
+    xs = sorted({l[0][0] for l in scene.vertical()})
+    assert xs[1] - xs[0] == 2
+
+
+def test_a_top_level_text_list_over_an_enclosure_counts_no_further_unit(chart):
+    # docs/rendering/page.md#centred: border 12, the enclosed box at 606 on a page 1224 wide, not 605
+    _, levels = _recipe_scene(chart, "Style/TopTextListOverEnclosure")
+    assert levels[-1][0][0] == 606
+
+
+def test_a_top_level_style_9_frame_reaches_past_the_stack_below(chart):
+    # docs/rendering/lists-and-stacks.md#a-style-9-stack-below: double border 4, the frame's outer line 12 left of the box
+    scene, levels = _recipe_scene(chart, "Style/TopStyle9StackOverStyle9Stack")
+    assert levels[0][0][0] - min(l[0][0] for l in scene.vertical()) == 12
