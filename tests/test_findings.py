@@ -4675,6 +4675,15 @@ def test_a_style_7_frame_round_a_box_wider_than_its_row_over_a_column_comes_w_ne
     assert levels[1][0][0] - frame[0] == -2
 
 
+def test_a_stack_over_stacks_is_measured_under_a_hairline_at_its_frames_outline(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: the top stack's frame is sized by the program's measure of the
+    # column or text list below, which counts a stack whose boxes have stacks below a unit past its frame's right line
+    scene, _ = _recipe_scene(chart, "Style/StackOverColumnOverStacksHairline")
+    assert ((724, 85), (724, 627)) in scene.vertical() and ((498, 627), (498, 85)) in scene.vertical()
+    scene, _ = _recipe_scene(chart, "Style/StackOverTextListOverStackHairline")
+    assert ((643, 85), (643, 480)) in scene.vertical() and ((579, 480), (579, 85)) in scene.vertical()
+
+
 def test_a_column_box_below_a_text_list_sets_a_style_9_frame_as_any_box(chart):
     # docs/rendering/lists-and-stacks.md#a-text-list-below: the frame's right line W = 4 outside the column's box,
     # not a unit nearer for the list's border
