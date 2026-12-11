@@ -4748,3 +4748,27 @@ def test_a_wide_style_7_line_counts_for_centring(chart):
     # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: the parent at 620, not 621
     _, levels = _recipe_scene(chart, "Style/Style7StackLineWidePen")
     assert levels[0][0][0] == 620
+
+
+def test_a_top_level_style_9_box_over_a_row_frames_at_the_box_below(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: 8-wide lines, no border: the root at 608
+    _, levels = _recipe_scene(chart, "Style/TopStyle9StackOverRowWidePen")
+    assert levels[0][0][0] == 608
+
+
+def test_a_column_line_below_its_last_box_counts_toward_a_packed_box_as_above_it(chart):
+    # docs/rendering/columns.md#how-far-a-line-reaches: the frame's left line 8 left of the row's box, not 9
+    scene, levels = _recipe_scene(chart, "Style/TopStyle9StackOverRowOverColumnOfTwo")
+    assert levels[1][0][0] - min(l[0][0] for l in scene.vertical()) == 8
+
+
+def test_a_column_line_reaching_just_to_its_box_is_not_behind_it(chart):
+    # docs/rendering/columns.md#overhang: 6-wide lines, border 14: nothing kept, the frame 8 left of the row's box
+    scene, levels = _recipe_scene(chart, "Style/ColumnBelowNotBehindItsBox")
+    assert levels[1][0][0] - min(l[0][0] for l in scene.vertical()) == 8
+
+
+def test_space_kept_beyond_a_line_is_counted_from_what_is_below_the_box(chart):
+    # docs/rendering/columns.md#overhang: 8-wide lines, border 14: the frame 12 left of the row's box, not 13
+    scene, levels = _recipe_scene(chart, "Style/ColumnBelowBehindItsBox")
+    assert levels[1][0][0] - min(l[0][0] for l in scene.vertical()) == 12
