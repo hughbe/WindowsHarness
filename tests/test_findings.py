@@ -4619,3 +4619,63 @@ def test_a_top_level_row_centres_its_parent_across_the_outline(chart):
     _, levels = _recipe_scene(chart, "Style/RowOverNestedHungColumnsBorder14")
     root, first = levels[0][0], levels[1][0]
     assert (root[0] + root[2]) // 2 - (first[0] + first[2]) // 2 == 13
+
+
+def _listed_stack(chart, name):
+    """A generated listed stack under the root: its scene's levels, the stack's line and its frame's vertical lines."""
+    scene, levels = _recipe_scene(chart, name)
+    line = _line_below(scene, levels[0][0])
+    frame = sorted({l[0][0] for l in scene.vertical() if abs(l[0][1] - l[1][1]) > 60} - {line})
+    return levels, line, frame
+
+
+def test_a_style_7_frame_over_a_box_whose_only_group_is_enclosed_keeps_its_whole_width(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the enclosed group is within the box, so the frame isn't drawn
+    # nearer as over groups within it: border 12, the frame's left line is W = 4 outside the box
+    levels, _, frame = _listed_stack(chart, "Style/Style7StackOverNestedEnclosures")
+    assert levels[1][0][0] - frame[0] == 4
+
+
+def test_a_style_9_box_enclosing_a_group_stands_by_its_outer_edge(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: W further from the line than a stacked box
+    levels, line, _ = _listed_stack(chart, "Style/Style9StackOverEnclosingBox")
+    assert levels[1][0][0] - line == 23
+
+
+def test_a_style_7_frame_over_a_row_over_a_column_keeps_its_whole_width(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: only a column right below each box brings the
+    # frame's left line in to the boxes' reach
+    levels, _, frame = _listed_stack(chart, "Style/Style7StackOverRowOverColumn")
+    assert levels[1][0][0] - frame[0] == 6
+
+
+def test_a_column_box_below_a_text_list_sets_a_style_9_frame_as_any_box(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: the frame's right line W = 4 outside the column's box,
+    # not a unit nearer for the list's border
+    levels, _, frame = _listed_stack(chart, "Style/Style9StackOverTextListOverColumn")
+    assert frame[-1] - levels[-1][0][2] == 4
+
+
+def test_a_style_7_frame_over_a_text_list_over_a_column_is_no_wider_for_its_outline(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: the frame's left line stays ⌊o/2⌋ = 2 inside the box
+    levels, _, frame = _listed_stack(chart, "Style/Style7StackOverTextListOverColumn")
+    assert frame[0] - levels[1][0][0] == 2
+
+
+def test_a_style_9_box_over_a_text_list_keeps_it_clear_of_the_line(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: as over a column of one childless box, 4-wide
+    # lines: the box stands 26 from the line
+    levels, line, _ = _listed_stack(chart, "Style/Style9StackOverTextListWidePen")
+    assert levels[1][0][0] - line == 26
+
+
+def test_a_style_9_box_over_a_text_list_keeps_no_unit_under_a_pen_of_one(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below
+    levels, line, _ = _listed_stack(chart, "Style/Style9StackOverTextListPen1")
+    assert levels[1][0][0] - line == 22
+
+
+def test_a_style_9_frame_stays_by_its_boxes_as_a_lists_line_reaches_into_them(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: 6-wide lines, border 14: W − ⌊o/2⌋ = 4
+    levels, _, frame = _listed_stack(chart, "Style/Style9StackOverTextListOfTwoWidePen")
+    assert levels[1][0][0] - frame[0] == 4
