@@ -4772,3 +4772,21 @@ def test_space_kept_beyond_a_line_is_counted_from_what_is_below_the_box(chart):
     # docs/rendering/columns.md#overhang: 8-wide lines, border 14: the frame 12 left of the row's box, not 13
     scene, levels = _recipe_scene(chart, "Style/ColumnBelowBehindItsBox")
     assert levels[1][0][0] - min(l[0][0] for l in scene.vertical()) == 12
+
+
+def test_a_top_level_column_is_centred_on_the_programs_measure(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: border 12, the root's fill at 594, not 595
+    _, levels = _recipe_scene(chart, "Style/TopColumnOverStyle9Stack")
+    assert levels[0][0][0] == 594
+
+
+def test_a_top_level_text_list_is_centred_on_the_programs_measure(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: border 1, the stacked box at 618
+    _, levels = _recipe_scene(chart, "Style/TopTextListOverStyle9Stack")
+    assert levels[-1][0][0] == 618
+
+
+def test_an_uncentred_top_level_column_starts_at_the_programs_measure(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: 8-wide lines, the root at 30, not 22
+    _, levels = _recipe_scene(chart, "Style/TopColumnOverStyle9StackWidePen")
+    assert levels[0][0][0] == 30
