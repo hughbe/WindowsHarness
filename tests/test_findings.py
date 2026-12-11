@@ -5098,3 +5098,13 @@ def test_pairs_before_their_last_row_hang_each_boxs_groups_from_that_box(chart):
     # before the last row, so the second box's group hangs from its own frame (234 + 23), not its row's lower first box
     picture = _recipe_layout(chart, "Style/MarkersPairsHangFromOwnBox")
     assert ((661, 234), (661, 257)) in _lines(picture)
+
+
+def test_a_row_is_packed_from_its_joining_line_down_to_its_runs_lowest_box(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the row below N7 hangs from N7's lines under its frame, its
+    # joining line at 420, above the bottom of N6 (428) beside it at the same level: the row stands 24 right of N6
+    picture = _recipe_layout(chart, "Style/MarkersRowPackedFromJoiningLine")
+    assert [600, 443, 670, 494] in [b[:4] for b in picture["boxes"]]
+    # with the joining line at 453, below N6 but above the line under N5's frame (461), N6 still counts down to 461
+    picture = _recipe_layout(chart, "Style/MarkersRowPackedToRunBottom")
+    assert [600, 476, 670, 527] in [b[:4] for b in picture["boxes"]]
