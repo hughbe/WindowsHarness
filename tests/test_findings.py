@@ -4893,3 +4893,18 @@ def test_a_column_keeps_clear_behind_a_style33_enclosure_from_its_group(chart):
     scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
     assert (575, 89, 617, 146) in scene.boxes
     assert (602, 198, 644, 247) in scene.boxes
+
+
+def test_an_enclosed_encloser_counts_from_its_rectangles_left(chart):
+    # docs/rendering/lists-and-stacks.md#enclosed-stack-style-19: beside a box whose subtree reaches 4 past the floor,
+    # the stacked box is 46 wide where counting the encloser W each side would make it 42
+    scene, _ = _recipe_scene(chart, "Style/EnclosedEncloserBesideSubtree")
+    assert (587, 192, 637, 241) in scene.boxes
+
+
+def test_an_enclosure_first_measured_before_its_boxes_share_widens_the_root(chart):
+    # docs/rendering/box-size.md#stacked-boxes: measured while the enclosed boxes are 42 and 34 wide, lined up on the
+    # left, the stacked box is 54 wide, which the root keeps; laid out again with them both 42, it is 50
+    scene, _ = _recipe_scene(chart, "Style/EnclosureFirstMeasureWidensRoot")
+    assert (583, 87, 641, 140) in scene.boxes
+    assert (585, 192, 639, 241) in scene.boxes
