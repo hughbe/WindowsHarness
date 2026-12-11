@@ -4668,6 +4668,13 @@ def test_a_style_7_frame_over_a_row_over_a_column_keeps_its_whole_width(chart):
     assert levels[1][0][0] - frame[0] == 6
 
 
+def test_a_style_7_frame_round_a_box_wider_than_its_row_over_a_column_comes_w_nearer(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: with its frame left empty by the name above it, the stacked box is
+    # wider than the row and column below it, so the frame's left line comes W = 4 nearer: 2 inside the box, not 6 out
+    levels, _, frame = _listed_stack(chart, "Style/Style7WideBoxOverRowOverColumn")
+    assert levels[1][0][0] - frame[0] == -2
+
+
 def test_a_column_box_below_a_text_list_sets_a_style_9_frame_as_any_box(chart):
     # docs/rendering/lists-and-stacks.md#a-text-list-below: the frame's right line W = 4 outside the column's box,
     # not a unit nearer for the list's border
