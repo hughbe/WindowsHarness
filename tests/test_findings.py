@@ -4699,3 +4699,34 @@ def test_a_top_level_style_9_frame_reaches_past_the_stack_below(chart):
     # docs/rendering/lists-and-stacks.md#a-style-9-stack-below: double border 4, the frame's outer line 12 left of the box
     scene, levels = _recipe_scene(chart, "Style/TopStyle9StackOverStyle9Stack")
     assert levels[0][0][0] - min(l[0][0] for l in scene.vertical()) == 12
+
+
+def _top_frame(chart, name):
+    """A generated chart's top box and the x of its long vertical lines, relative to the box's left."""
+    scene, levels = _recipe_scene(chart, name)
+    root = levels[0][0]
+    return root, sorted({l[0][0] - root[0] for l in scene.vertical() if abs(l[0][1] - l[1][1]) > 40})
+
+
+def test_a_top_level_style_7_frame_over_a_style_9_stack_is_as_over_a_column(chart):
+    # docs/rendering/lists-and-stacks.md#listed-stacks-styles-7-and-9: border 12, the left line a unit inside the box
+    _, xs = _top_frame(chart, "Style/TopStyle7StackOverStyle9Stack")
+    assert xs[0] == 1
+
+
+def test_a_top_level_style_7_frame_reaches_past_the_stack_below(chart):
+    # docs/rendering/lists-and-stacks.md#a-style-9-stack-below: border 12, 4 left of the box
+    _, xs = _top_frame(chart, "Style/TopStyle7StackOverStyle9StackOfOne")
+    assert xs[0] == -4
+
+
+def test_a_hairline_style_7_frame_counts_the_frame_below_at_its_line(chart):
+    # docs/rendering/lists-and-stacks.md#a-style-9-stack-below: the right lines a unit apart, not 2
+    _, xs = _top_frame(chart, "Style/TopStyle7StackOverStyle9StackHairline")
+    assert xs[-1] - xs[-2] == 1
+
+
+def test_a_hairline_style_7_frame_over_a_list_over_a_column_is_a_unit_wider(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: the left line at the box's rectangle
+    _, xs = _top_frame(chart, "Style/TopStyle7StackOverTextListOverColumnHairline")
+    assert xs[0] == 0
