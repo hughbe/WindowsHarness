@@ -4954,3 +4954,10 @@ def test_a_top_column_keeps_clear_of_what_is_below_a_mirrored_hung_box(chart):
     # reaches 2 further left than the boxes, and the chart keeps clear to a unit inside it
     scene, _ = _recipe_scene(chart, "Style/TopColumnOverMirroredHungColumnOverColumn")
     assert (32, 89, 74, 146) in scene.boxes
+
+
+def test_a_top_text_list_of_one_box_counts_a_unit_narrower_towards_the_pages(chart):
+    # docs/rendering/page.md#centred: its outline from the line is 80 with the unit right, yet it fits on a page 1,144
+    # wide, which leaves 80 between the margins: one page, the title wrapped and the stacked box at 46, 294
+    scene, _ = _recipe_scene(chart, "Style/TopTextListOnANarrowPage")
+    assert scene.boxes == [(46, 294, 80, 327)]
