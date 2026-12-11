@@ -4790,3 +4790,9 @@ def test_an_uncentred_top_level_column_starts_at_the_programs_measure(chart):
     # docs/rendering/columns.md#how-far-a-column-reaches: 8-wide lines, the root at 30, not 22
     _, levels = _recipe_scene(chart, "Style/TopColumnOverStyle9StackWidePen")
     assert levels[0][0][0] == 30
+
+
+def test_a_row_of_one_below_a_top_level_box_is_measured_as_its_box(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: border 14, 8-wide lines: the root's fill at 593, not 591
+    _, levels = _recipe_scene(chart, "Style/TopColumnOverRowWidePen")
+    assert levels[0][0][0] == 593
