@@ -4582,3 +4582,40 @@ def test_an_enclosure_widens_the_stacked_box_above_but_not_the_root(chart):
     _, levels = _recipe_scene(chart, "Style/EnclosureWidensStackedBoxAbove")
     root, upper = levels[0][0], levels[1][0]
     assert (upper[2] - upper[0], root[2] - root[0]) == (61, 36)
+
+
+def test_a_column_counts_nested_hung_columns_again_beyond_the_outer_line(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: the column's first box is over a hung column whose last box
+    # is over another; the program counts each 23 left of its box, so the column's boxes stand 22 + 46 from its line
+    scene, levels = _recipe_scene(chart, "Style/ColumnOverNestedHungColumns")
+    assert levels[1][0][0] - _line_below(scene, levels[0][0]) == 68
+
+
+def test_a_text_list_over_hung_columns_stands_by_the_programs_measure(chart):
+    # docs/rendering/lists-and-stacks.md#a-text-list-below: the list's items stand 23 + 46 from its line, and the hung
+    # boxes, border 12, line up a unit further in: their outlines 70 from the line
+    scene, levels = _recipe_scene(chart, "Style/TextListOverNestedHungColumns")
+    assert levels[1][0][0] - _line_below(scene, levels[0][0]) == 70
+
+
+def test_a_hung_line_under_a_stacked_box_clears_hung_lines_below_by_the_gap(chart):
+    # docs/rendering/columns.md#the-org-plus-columns: under border 12, the hung line stands 23 left of the hung lines
+    # below its boxes, the gap and half the pen from them, not the 24 an outline would need
+    scene, levels = _recipe_scene(chart, "Style/StackOverHungColumnsOfHungColumns")
+    stacked, hung = levels[1][0], levels[2][0]
+    xs = sorted({l[0][0] for l in scene.vertical() if min(l[0][1], l[1][1]) > stacked[3] and l[0][0] < hung[0]})
+    assert xs[-1] - xs[-2] == 23
+
+
+def test_a_mirrored_column_is_measured_on_its_right(chart):
+    # docs/rendering/columns.md#how-far-a-column-reaches: the mirror image of a column over nested hung columns
+    scene, levels = _recipe_scene(chart, "Style/MirroredColumnOverNestedHungColumns")
+    assert _line_below(scene, levels[0][0]) - levels[1][0][2] == 68
+
+
+def test_a_top_level_row_centres_its_parent_across_the_outline(chart):
+    # docs/rendering/rows.md: a hung line at the row's left, a box at its right, border 14: the root stands 13 right of
+    # the first box's centre, centred across the program's outline rather than the packing contour
+    _, levels = _recipe_scene(chart, "Style/RowOverNestedHungColumnsBorder14")
+    root, first = levels[0][0], levels[1][0]
+    assert (root[0] + root[2]) // 2 - (first[0] + first[2]) // 2 == 13
