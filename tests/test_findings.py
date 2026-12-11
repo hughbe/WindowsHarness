@@ -4796,3 +4796,37 @@ def test_a_row_of_one_below_a_top_level_box_is_measured_as_its_box(chart):
     # docs/rendering/columns.md#how-far-a-column-reaches: border 14, 8-wide lines: the root's fill at 593, not 591
     _, levels = _recipe_scene(chart, "Style/TopColumnOverRowWidePen")
     assert levels[0][0][0] == 593
+
+
+def test_an_enclosed_hairline_runs_across_the_frame(chart):
+    # docs/rendering/lists-and-stacks.md#enclosed-stack-style-19: the column below the enclosed box reaches 6 past W
+    # inside the frame, so the hairline runs 3 outside the parent's rectangle (its outline less 4) each side
+    scene, _ = _recipe_scene(chart, "Style/EnclosedHairlineFrame")
+    hairlines = [line for line, pen in zip(scene.lines, scene.line_pens) if pen["width"] == 1]
+    assert hairlines == [((406, 292), (596, 292))]
+
+
+def _style33_scene(chart, data, edits):
+    """The program's picture of a chart with its group 2 set to the Org Plus style 33, or None if it refuses it."""
+    verdict = chart.open(mutate.edit(data, list(edits) + ["set=0x0042#2:12:u16=33"]), metafile=True)
+    return Scene.of(verdict) if verdict.accepted else None
+
+
+def test_a_style33_divider_is_drawn_in_the_groups_pen_below_the_rows_height(chart):
+    # docs/rendering/lists-and-stacks.md#style-33: the enclosing box's own part is the row's height, and the divider
+    # runs where 19's hairline would, in the group's 2-wide pen
+    recipe = next(r for r in generate.RECIPES if r.name == "Style/EnclosedHairlineFrame")
+    scene = _style33_scene(chart, generate._base(recipe), recipe.edits)
+    assert (405, 231, 597, 280) in scene.boxes
+    dividers = [(line, pen["width"]) for line, pen in zip(scene.lines, scene.line_pens) if line[0][1] == line[1][1] == 292]
+    assert dividers == [(((406, 292), (596, 292)), 2)]
+
+
+@pytest.mark.parametrize("encloser, beside, enclosed, accepted", [
+    (1, 1, 1, True), (1, 2, 5, False), (0, 1, 0, False), (0, 3, 1, True), (0, 0, 0, True)])
+def test_the_program_refuses_a_style33_encloser_shorter_than_its_row(chart, encloser, beside, enclosed, accepted):
+    # docs/rendering/lists-and-stacks.md#style-33: refused when a box beside the encloser is taller than it, or when an
+    # empty encloser's enclosed boxes are empty too beside a box with text. The counts are lines of text.
+    texts = {i: ["x"] * n for i, n in ((1, 1), (2, encloser), (3, beside), (4, enclosed)) if n}
+    edits = ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=0"]
+    assert (_style33_scene(chart, trees.build([[[]], []], texts=texts), edits) is not None) == accepted
