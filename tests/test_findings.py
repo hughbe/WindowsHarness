@@ -4908,3 +4908,12 @@ def test_an_enclosure_first_measured_before_its_boxes_share_widens_the_root(char
     scene, _ = _recipe_scene(chart, "Style/EnclosureFirstMeasureWidensRoot")
     assert (583, 87, 641, 140) in scene.boxes
     assert (585, 192, 639, 241) in scene.boxes
+
+
+def test_a_column_below_a_box_its_stack_widens_is_laid_out_again(chart):
+    # docs/rendering/lists-and-stacks.md#the-boxes: the stacked box widened from 34 to 42 has its column's line
+    # ⌊42/8⌋ = 5 inside it, at 569; the frame is the measure of the stack, its lines at 562 and 661
+    scene, _ = _recipe_scene(chart, "Style/StackedEncloserBesideColumn")
+    assert (564, 355, 606, 388) in scene.boxes
+    assert ((569, 386), (569, 460)) in scene.vertical()
+    assert ((562, 188), (661, 188)) in scene.horizontal()
