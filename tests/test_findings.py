@@ -5108,3 +5108,20 @@ def test_a_row_is_packed_from_its_joining_line_down_to_its_runs_lowest_box(chart
     # with the joining line at 453, below N6 but above the line under N5's frame (461), N6 still counts down to 461
     picture = _recipe_layout(chart, "Style/MarkersRowPackedToRunBottom")
     assert [600, 476, 670, 527] in [b[:4] for b in picture["boxes"]]
+
+
+def test_fields_on_a_line_outside_the_frame_have_a_gap_after_the_first_only(chart):
+    # docs/rendering/text.md#several-fields-on-a-line: 0x42A5D6 gives a line outside the markers gaps of 1 after its
+    # first field and 0 after its second; the shares are the inset width less the gaps, the outer ones taking the insets
+    def texts(name):
+        picture = _recipe_layout(chart, name)
+        return picture["boxes"][0][:4], {t[2]: t[0] for t in picture["texts"]}
+    box, x = texts("Text/MarkersFourFieldsOutside")
+    assert box == [322, 86, 902, 113]  # 4 × 140 + gaps 1, 0, 1 + insets 16, and the border
+    assert [x["Widermm"], x["Narrowishx"], x["Comment1"], x["iiiimm"]] == [337, 472, 613, 792]
+    box, x = texts("Text/MarkersThreeFieldsOutside")
+    assert [x["Name"], x["Title"], x["Comment1"]] == [431, 585, 685]
+    # a field above the frame leaves the gaps of the frame's line alone
+    box, x = texts("Text/MarkersFieldAboveFieldsInFrame")
+    assert box == [326, 119, 898, 170]
+    assert [x["abcx"], x["Comment1mm"], x["Comment1"]] == [397, 520, 728]
