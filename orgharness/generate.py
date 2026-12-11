@@ -256,6 +256,16 @@ def _structure_recipes() -> List[Recipe]:
         # a connector the other way round makes one.
         Recipe("Connector/ColumnUpBottomToTop", tree, [SELECT_ALL, 306, _connect_column("bottom", "top", reverse=True)],
                note="Styles > 23 (columns), then a connector from the lower box's bottom to the upper's top"),
+        # The column sample with every group made an enclosed stack (style 19) or fours, and its connector's sides set.
+        Recipe("Connector/EnclosedLeftToLeft", "Samples/Generated/Connector/ColumnTopToBottom.opx", [],
+               edits=["set=0x0042#*:12:u16=19", "set=0x0042#*:14:u16=19", "set=0x0055#0:6:u16=1", "set=0x0055#0:12:u16=1"],
+               note="the column connector sample's groups made style 19, its connector from the left of an enclosed box to the left of one enclosing a group"),
+        Recipe("Connector/EnclosedBottomToLeft", "Samples/Generated/Connector/ColumnTopToBottom.opx", [],
+               edits=["set=0x0042#*:12:u16=19", "set=0x0042#*:14:u16=19", "set=0x0055#0:6:u16=1", "set=0x0055#0:12:u16=4"],
+               note="the column connector sample's groups made style 19, its connector from the bottom of a box enclosing a group to the left of an enclosed box above it"),
+        Recipe("Style/FoursOuterColumnClearsSecondLine", "Samples/Generated/Connector/ColumnTopToBottom.opx", [],
+               edits=["set=0x0042#*:12:u16=4", "set=0x0042#*:14:u16=4"],
+               note="the column connector sample's groups made fours: a box right of the second line in the first row, its subtree reaching left, stands clear of that line down to where the first line runs"),
         Recipe("Connector/Two", lots, [_connect("bottom", "bottom"), _connect("top", "top")],
                note="two connectors between the same boxes"),
     ]

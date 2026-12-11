@@ -10,7 +10,7 @@ import struct
 
 import pytest
 
-from orgharness import generate, mutate, opx, trees
+from orgharness import generate, goldens, mutate, opx, trees
 from orgharness.app import OrgChart
 from orgharness.scene import Scene
 from orgharness.ui import UI
@@ -4961,3 +4961,31 @@ def test_a_top_text_list_of_one_box_counts_a_unit_narrower_towards_the_pages(cha
     # wide, which leaves 80 between the margins: one page, the title wrapped and the stacked box at 46, 294
     scene, _ = _recipe_scene(chart, "Style/TopTextListOnANarrowPage")
     assert scene.boxes == [(46, 294, 80, 327)]
+
+
+def test_a_connector_leaves_a_box_enclosing_a_group_from_its_own_part(chart):
+    # docs/rendering/connectors.md#where-an-end-leaves-its-box: the enclosing box's outline runs 221 to 390, its own
+    # part to 303; a left end leaves at 262, the middle of its own part, and a bottom end at 303
+    scene, _ = _recipe_scene(chart, "Connector/EnclosedLeftToLeft")
+    assert any(line == ((465, 262), (467, 262)) for line in scene.horizontal())
+    scene, _ = _recipe_scene(chart, "Connector/EnclosedBottomToLeft")
+    assert ((611, 303), (611, 305)) in scene.vertical()
+
+
+def test_a_side_stub_clears_the_start_box_when_the_side_end_is_within_it(chart):
+    # docs/rendering/connectors.md#a-top-or-bottom-with-a-side: the enclosed box's left end, 485, is within the box
+    # below's outline, 483 to 740, so the route runs down the second offset beyond that box, at 465, not 467
+    scene, _ = _recipe_scene(chart, "Connector/EnclosedBottomToLeft")
+    assert any(a[0] == b[0] == 465 for a, b in scene.vertical())
+    assert not any(a[0] == b[0] == 467 for a, b in scene.vertical())
+
+
+def test_a_fours_box_right_of_the_second_line_clears_it_as_far_down_as_the_first_runs(chart):
+    # docs/rendering/columns.md#fours-style-4: the second line runs only to the first row, the first to the second;
+    # the box right of the second line, whose subtree reaches 444 left of it, stands so that subtree is 23 right of
+    # the second line at 2274
+    recipe = next(r for r in generate.RECIPES if r.name == "Style/FoursOuterColumnClearsSecondLine")
+    picture = goldens.layout(chart, mutate.edit(generate._base(recipe), list(recipe.edits)))
+    boxes = [tuple(b[:4]) for b in picture["boxes"]]
+    assert (2741, 216, 2998, 333) in boxes
+    assert (2297, 379, 2554, 496) in boxes
