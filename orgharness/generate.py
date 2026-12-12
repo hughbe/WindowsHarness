@@ -467,7 +467,20 @@ def _edited_recipes() -> List[Recipe]:
              {1: four, 2: four, 3: four}, "the same lines in a text list's boxes with 8-wide borders: placed from a rectangle 1 wider each side and 1 lower than the list box's"),
             ("Encloser", "0401000201010106010202010103060000", [[[]]],
              ["set=0x0042#*:12:u16=2", "set=0x0042#0:12:u16=0", "set=0x0042#2:12:u16=19"],
-             {1: four, 2: four, 3: four}, "lines after the name and comment in rows of two, in a box enclosing a style 19 group: clipped to the box's own part")):
+             {1: four, 2: four, 3: four}, "lines after the name and comment in rows of two, in a box enclosing a style 19 group: clipped to the box's own part"),
+            ("OverwrittenRoom", "010003000604010106050102060103060000", [], [], {1: ["Boss", "VP", "Note", ""]},
+             "a line under the name, above the frame, and the last field on a line below it: the program overwrites the name's room with 0, so the frame isn't moved down"),
+            ("VerticalOutsideGaps", "0405010002000101020001020200010302000600", [], [], {1: ["Anna", "Chief", "Note", "Room 4"]},
+             "lines after four fields on a line outside the frame: the first two have gaps of 1 and 0, the last two keep their gaps of 4"),
+            ("VerticalAloneOutside", "010002000604010106010206000000", [], [], {1: ["Anna Smith", "Chief", "Note"]},
+             "a line after the name, alone on its line above the frame: 1 right of the box's rectangle"),
+            ("EmptyFrame", "010003000604010103010601020300060103060000", [[]], [], {1: ["Boss", "", "", ""], 2: ["Kid", "", "", ""]},
+             "lines under the frame's rows, all empty: the frame counts 9 tall, as with no rows"),
+            ("DrawnFrameBelowEmptyRow", "0401010301060100060501020103060000", [[]], [], {1: ["Boss", "", "Note", "Room"], 2: ["Kid", "", "Note", "Room"]},
+             "a line under an empty row in the frame, the second marker on a later line: the program draws the frame, the line below it and the stem 4 lower than it lays the box out"),
+            ("TextListMarkerMidLine", "0100020004010102000605010206000000", [[], []],
+             ["set=0x0042#*:12:u16=0", "set=0x0042#1:12:u16=5"], {1: four, 2: four, 3: four},
+             "a text list whose first marker follows the name on its line: the whole line shows, and both its lines after fields are drawn with their gaps")):
         out.append(Recipe(f"Text/LinesInside{name}", None, [], edits=["truncate=0x0023#*:10", f"extend=0x0023#*:{program}"] + edits,
                           tree=tree, texts=texts, note=note))
     out.append(Recipe("Text/EmptyFieldKeepsItsShare", None, [], edits=["truncate=0x0023#*:10", "extend=0x0023#*:0401000101010206010306000000"],
@@ -641,6 +654,13 @@ def _edited_recipes() -> List[Recipe]:
         out.append(Recipe(f"Style/{label}", None, [], tree=[[[], []]], texts={1: ["R"], 2: [name], 3: ["Q"], 4: ["Quentin"]},
                           edits=["set=0x0042#1:12:u16=6", f"set=0x0042#2:12:u16={style}", f"set=0x0053#*:2:u16={border}"],
                           note=f"a stacked box over a style {style} column under " + ("a double border" if border == 22 else "a hairline")))
+    # A hairline stacked box reaching furthest right itself over a hung column: the parent over the frame's middle,
+    # rounded as if a unit wider (docs/rendering/lists-and-stacks.md#exceptions)
+    out.append(Recipe("Style/OrgPlus6WideOverHungColumn12HairlineOdd", None, [], tree=[[[], []]],
+                      texts={1: ["R"], 2: ["A much longer name"], 3: ["Q"], 4: ["Quentin"]},
+                      edits=["set=0x0042#1:12:u16=6", "set=0x0042#2:12:u16=12", "set=0x0053#*:2:u16=10",
+                             "truncate=0x0023#*:10", "extend=0x0023#*:04010001010600"],
+                      note="a hairline stacked box over a style 12 column, two fields to a line: the box reaches furthest right itself, so the parent stands over the odd frame's middle rounded up"))
     # A text list under an ordinary box, under a border other than the default: its boxes stand off the line by their
     # own border, a row below a bordered subtree goes half the outer width less one lower, and a hung column below a
     # text-list box lines up with where its own border would put its edge (docs/rendering/lists-and-stacks.md#place)
@@ -775,6 +795,10 @@ def _edited_recipes() -> List[Recipe]:
             ("StackOverStaggeredRowBorder14", [[[]], [], []],
              ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1", "set=0x0053#*:2:u16=14"], {2: ["x", "N"]},
              "a stack over a staggered row under a border of 8: the frame's left line is W - o/2 outside the outline point"),
+            ("StackWideOverStaggeredRowBorder14", [[[]], [], []],
+             ["set=0x0042#*:12:u16=6", "set=0x0042#1:12:u16=1", "set=0x0053#*:2:u16=14"],
+             {1: ["Director of Finance and Planning"], 2: ["x", "N"]},
+             "a stacked box wider than the staggered row below it, under a border of 8: the row's outline point keeps the frame W outside the box on its right"),
             ("EnclosedInRowBorder14", [[[]], [], []],
              ["set=0x0042#*:12:u16=19", "set=0x0042#0:12:u16=0", "set=0x0042#1:12:u16=0", "set=0x0053#*:2:u16=14"],
              {3: ["x", "N"]},
@@ -967,6 +991,11 @@ def _edited_recipes() -> List[Recipe]:
                                       ("TitleWrappedInWords", 583, 58, "a page 58 wide between its margins: the title wraps to 50, breaking within words")):
         out.append(Recipe(f"Layout/{label}", None, [], tree=[], texts={1: ["Bo", "VP"]}, note=note,
                           edits=[f"set=0x0022#0:12:u32={left}", f"set=0x0022#0:16:u32={1224 - left - usable}"]))
+    # As many pages as hold the chart and both margins (docs/rendering/page.md#centred)
+    out.append(Recipe("Layout/MarginsTwoPagesWide", None, [], tree=[[], [], [], []],
+                      texts={i: ["Director of Finance and Planning East"] for i in range(1, 6)},
+                      edits=["set=0x0022#0:12:u32=200", "set=0x0022#0:16:u32=100"],
+                      note="a row more than twice the space between margins of 200 and 100, but narrower than two pages less them: centred across two pages"))
     # The assistant styles, which only an assistant group may have: three assistants, the second with two children,
     # and two subordinates, the first with two children (docs/rendering/assistants-and-co-managers.md#other-assistant-styles)
     helpers = ["A", ("A", [[], []]), "A", [[], []], []]

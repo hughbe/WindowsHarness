@@ -4600,6 +4600,57 @@ def test_a_wrapping_field_on_a_line_of_several_wraps_within_its_share(chart):
     assert {t.text: (t.x, t.y) for t in scene.texts}["Comment here"] == (518, 318)
 
 
+def test_the_program_overwrites_a_room_and_keeps_gaps_outside_the_frame(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: the last field alone on a line below the frame has the field after
+    # it past the last, so 0x42A5D6 writes 0 over line 0's room: the line under the name at 120, the frame from 119
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideOverwrittenRoom")
+    assert levels[0] == [(571, 119, 653, 170)]
+    assert any(l[0] == ((571, 120), (653, 120)) for l in _box_rules(scene))
+    # outside the frame the first two fields' gaps are overwritten with 1 and 0, the others keep 4
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideVerticalOutsideGaps")
+    assert levels[0] == [(400, 86, 823, 113)]
+    assert sorted(l[0][0][0] for l in _box_rules(scene)) == [510, 610, 709, 820]
+    # a field alone on its line: the line after it at the row's width less its gap, + 2
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideVerticalAloneOutside")
+    assert any(l[0] == ((695, 118), (695, 204)) for l in _box_rules(scene))
+    # empty rows kept only for their lines don't fill the frame: it counts 9 tall
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideEmptyFrame")
+    assert levels[0] == [(571, 123, 653, 150)]
+    # a text list shows all of the first marker's line, and its frame ends at the second marker's
+    scene, _ = _recipe_scene(chart, "Text/LinesInsideTextListMarkerMidLine")
+    assert sum(t.text == "Anna Smith" and t.x == 492 for t in scene.texts) == 2
+    assert any(l[0] == ((641, 215), (641, 248)) for l in _box_rules(scene))
+
+
+def test_a_stacked_box_wider_than_a_staggered_row_is_narrowed_by_the_room_its_point_leaves(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the point well inside a 430-wide box: the frame on its rectangle
+    scene, levels = _recipe_scene(chart, "Style/StackWideOverStaggeredRowBorder14")
+    assert levels[0] == [(397, 93, 827, 126)]
+    assert {a[0] for a, b in scene.lines if a[0] == b[0] and sorted((a[1], b[1])) == [89, 477]} == {397, 827}
+
+
+def test_a_hairline_box_reaching_past_its_hung_column_has_its_parent_over_the_middle_rounded_up(chart):
+    # docs/rendering/lists-and-stacks.md#exceptions: the frame 329 to 894, an odd width: the parent's stem at 612
+    scene, levels = _recipe_scene(chart, "Style/OrgPlus6WideOverHungColumn12HairlineOdd")
+    assert levels[0] == [(341, 85, 883, 135)]
+    assert ((612, 135), (612, 180)) in scene.lines
+
+
+def test_the_frame_is_drawn_where_the_placed_lines_put_it(chart):
+    # docs/rendering/drawing.md#lines-inside-boxes: the room under an empty row isn't measured but is placed: the frame
+    # is drawn 4 below the box's layout, the stem from there, the lines inside clipped by the layout
+    scene, levels = _recipe_scene(chart, "Text/LinesInsideDrawnFrameBelowEmptyRow")
+    assert levels[0] == [(527, 86, 696, 141)]
+    assert ((611, 141), (611, 216)) in scene.lines
+    assert any(l == ((536, 95), (687, 95)) and c[3] == 171 for l, c in _box_rules(scene))
+
+
+def test_a_chart_takes_as_many_pages_as_hold_it_and_both_margins(chart):
+    # docs/rendering/page.md#centred: 2,062 wide, more than twice the 924 between margins of 200 and 100: two pages
+    scene, levels = _recipe_scene(chart, "Layout/MarginsTwoPagesWide")
+    assert levels[1][0][0] == 244
+
+
 def _recipe_scene(chart, name):
     """The program's printed picture of a generated sample's recipe, made afresh."""
     recipe = next(r for r in generate.RECIPES if r.name == name)
