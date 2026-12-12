@@ -5313,3 +5313,201 @@ def test_fields_on_a_line_outside_the_frame_have_a_gap_after_the_first_only(char
     box, x = texts("Text/MarkersFieldAboveFieldsInFrame")
     assert box == [326, 119, 898, 170]
     assert [x["abcx"], x["Comment1mm"], x["Comment1"]] == [397, 520, 728]
+
+
+# .ORG import (docs/format/org.md)
+
+from orgharness import orgfile  # noqa: E402
+
+ORG_NAME = "C:\\CHART.ORG"
+ORG_SHOWN = {0x2E: "1", 7: "1", 8: "1", 9: "1", 0x12: "1"}  # fields 0-3 shown; amounts need no recalculating
+
+
+class _SkipConversion:
+    """Skip the edition conversion OEMOpenChart runs after every import (its call at 0x4B3E11), to see what the
+    .ORG reader itself built."""
+
+    def start(self, emu):
+        self.old = emu.read(0x4B3E11, 5)
+        emu.write(0x4B3E11, b"\x31\xc0\x90\x90\x90")  # xor eax, eax
+
+    def stop(self, emu):
+        emu.write(0x4B3E11, self.old)
+
+
+def _org_import(chart, items=None, records=(), version="400", raw=False):
+    data = orgfile.build({**ORG_SHOWN, **(items or {})}, records, version)
+    verdict = chart.open(data, name=ORG_NAME, probes=[_SkipConversion()] if raw else [])
+    assert verdict.error is None
+    return verdict, opx.parse(chart.save())
+
+
+def _org_texts(saved):
+    return [bytes(r.payload[:-1]).decode("cp1252") for r in saved.find(0x0060)]
+
+
+def _u16(item, offset):
+    return struct.unpack_from("<H", item.payload, offset)[0]
+
+
+_ORG_TREE = [orgfile.record({1: 1}, ["Ann", "", "Chief"]), orgfile.record({1: 2, 2: 1}, ["Bob"]),
+             orgfile.record({1: 3, 2: 1}, ["Cy"]), orgfile.record({1: 4, 2: 2}, ["Di"])]
+
+
+@pytest.mark.parametrize("version, accepted", [("300", True), ("400", True), ("499", True), ("299", False),
+                                               ("401", False), ("abc", False)])
+def test_org_versions(chart, version, accepted):
+    # Only 300, 400 and 499 are read; any other gets "Invalid file format".
+    data = orgfile.build(ORG_SHOWN, _ORG_TREE, "400")
+    data = b"ORG\x00" + version.encode() + b"\x00" + data[8:]
+    verdict = chart.open(data, name=ORG_NAME)
+    refused = any("Invalid file format" in m for m in verdict.shown)
+    assert refused != accepted
+
+
+def test_org_signature_is_matched_in_any_case(chart):
+    data = b"org" + orgfile.build(ORG_SHOWN, _ORG_TREE)[3:]
+    verdict = chart.open(data, name=ORG_NAME)
+    assert not any("Invalid file format" in m for m in verdict.shown)
+    assert "Ann" in _org_texts(opx.parse(chart.save()))
+
+
+@pytest.mark.parametrize("version", ["300", "400", "499"])
+def test_org_records_build_the_tree_from_manager_ids(chart, version):
+    _, saved = _org_import(chart, records=_ORG_TREE, version=version)
+    assert [_u16(g, 10) for g in saved.find(0x0041)] == [1, 2, 1]  # Ann; Bob and Cy; Di
+    assert {"Ann", "Chief", "Bob", "Cy", "Di"} <= set(_org_texts(saved))
+
+
+def test_org_text_is_code_page_437_and_field_names_lose_their_brackets(chart):
+    # A nameless field that has text is called "Untitled" and chr(0x30 + k), k its place among the nameless fields:
+    # line 2 fills field 1, the first; line 1 fills field 6, the sixth; the amount field 12, the twelfth ("<").
+    record = orgfile.record({1: 1}, ["Caf\u00e9 \u00a35", "L1", "L2"], ["5"])
+    _, saved = _org_import(chart, {0xB4: "<N\u00e4me>"}, [record], raw=True)
+    assert _org_texts(saved)[:4] == ["N\u00e4me", "Untitled1", "Untitled6", "Untitled<"]
+    assert "Caf\u00e9 \u00a35" in _org_texts(saved)
+
+
+def test_org_box_kind_line_and_box_style_fields(chart):
+    rec = orgfile.record
+    _, saved = _org_import(chart, records=[
+        rec({1: 1}), rec({1: 2, 2: 1, 5: 2}), rec({1: 3, 2: 1, 6: 2, 7: 6, 8: 1}), rec({1: 4, 2: 1, 6: 1, 7: 7}),
+        rec({1: 5, 2: 1, 5: 1})], raw=True)
+    boxes = saved.find(0x0051)
+    assert [_u16(b, 2) for b in boxes].count(2) == 1  # an assistant
+    assert sum(1 for b in boxes if _u16(b, 6)) == 1  # a hidden box
+    borders = saved.find(0x0053)
+    shadows = [_u16(s, 2) for s in saved.find(0x0092)]
+    assert 1 in shadows  # field 7 = 6, with field 8 set: a drop shadow
+    assert all(_u16(b, 2) != 0 for b in borders)  # field 7 = 7 without field 8 leaves the border
+    lines = {_u16(l, 6): _u16(l, 2) for l in saved.find(0x0056) if _u16(l, 6) != 0}
+    assert 3 in lines.values()  # field 6 = 2: a dotted drop
+    assert 0 in lines.values()  # field 6 = 0: a drop with no line
+
+
+@pytest.mark.parametrize("code, style", [(1, 1), (2, 5), (3, 6), (4, 2), (5, 3), (6, 4), (7, 0)])
+def test_org_group_style_codes(chart, code, style):
+    rec = orgfile.record
+    _, saved = _org_import(chart, records=[rec({1: 1}), rec({1: 2, 2: 1, 12: code, 13: 1}), rec({1: 3, 2: 2}),
+                                           rec({1: 4, 2: 2})], raw=True)
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == [0, 0, style]
+
+
+@pytest.mark.parametrize("code, above, lowest", [(1, 0, 1), (4, 0, 2), (7, 2, 2), (8, 2, 5), (12, 3, 6), (13, 4, 2)])
+def test_org_lowest_level_style_codes(chart, code, above, lowest):
+    _, saved = _org_import(chart, {0x0F: str(code)}, _ORG_TREE + [orgfile.record({1: 5, 2: 4})], raw=True)
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == [0, 0, above, lowest]
+
+
+def test_org_font_styles_by_field(chart):
+    # Item 0x70's digits style the name, the title and the other fields: 1 bold, 2 underline, 3 italic.
+    _, saved = _org_import(chart, {0x70: "123"}, [orgfile.record({1: 1}, ["N", "", "T", "", "O"])], raw=True)
+    styles = []
+    for item, _ in saved.root.walk():
+        if item.id == 0x0060 and item.payload[:-1] in (b"N", b"T", b"O"):
+            styles.append(item.payload[:-1].decode())
+        elif item.id == 0x0061 and _u16(item, 0) == 1:
+            styles.append(struct.unpack_from("<I", item.payload, 2)[0])
+    assert styles[styles.index("N"):] == ["N", 1, "T", 4, "O", 2]
+
+
+def test_org_line_ending_in_bracket_takes_the_next_line_over_the_bracket(chart):
+    # The join writes its NUL one byte late, which a following empty line shows: "T[" stays "T[".
+    _, saved = _org_import(chart, records=[orgfile.record({1: 1}, ["Ann[", "Lee", "T[", "", "X"])], raw=True)
+    texts = _org_texts(saved)
+    assert "AnnLee" in texts and "Lee" in texts and "T[" in texts
+
+
+def test_org_marker_lines(chart):
+    # "#S" and a first ")" are blanked; 0xED is compared sign-extended, so it never blanks the record.
+    _, saved = _org_import(chart, records=[orgfile.record({1: 1}, ["\u03c6x", "", "#S", "", ")p", "", "#x"])], raw=True)
+    texts = _org_texts(saved)
+    assert "?x" in texts and "#x" in texts and "#S" not in texts and ")p" not in texts
+
+
+def test_org_gaps_and_printer_edge(chart):
+    _, raw = _org_import(chart, {0x0C: "1", 0x0E: "1"}, _ORG_TREE, raw=True)
+    assert [_u16(b, 10) for b in raw.find(0x0054)][:1] == [11]  # item 0xC halves the gaps
+    _, converted = _org_import(chart, {0x0C: "1", 0x0E: "1"}, _ORG_TREE)
+    assert [_u16(b, 10) for b in converted.find(0x0054)][:1] == [22]  # which the conversion puts back
+    assert struct.unpack_from("<I", converted.find(0x0022)[0].payload, 28)[0] == 36  # item 0xE: an edge of 36
+
+
+def test_org_conversion_keeps_only_the_shown_fields_text(chart):
+    # Every import is converted: the program asks to "Change the arrangement of fields in boxes", keeps the text of
+    # the fields the boxes show and renames the first four Name, Title, Comment 1 and Comment 2.
+    rec = [orgfile.record({1: 1}, ["Ann", "Odd", "Chief"])]
+    verdict = chart.open(orgfile.build({0x2E: "1", 7: "1"}, rec), name=ORG_NAME)
+    assert any("Change the arrangement of fields in boxes" in m for m in verdict.shown)
+    texts = _org_texts(opx.parse(chart.save()))
+    assert "Ann" in texts and "Odd" not in texts and "Chief" not in texts and "Name" in texts
+
+
+@pytest.mark.parametrize("items, shown", [({}, "1234568"), ({0x3B: "2"}, "1234567.89"), ({0x35: "1"}, "$1234568"),
+                                          ({0x4B: "1", 0x3B: "1"}, "1,234,567.9")])
+def test_org_amount_formats(chart, items, shown):
+    # Items 0x3B-0x40 give each amount's decimal places, 0x35-0x3A a currency sign, 0x4B thousands separators.
+    record = orgfile.record({1: 1}, ["A"], ["1234567.891"])
+    _, saved = _org_import(chart, {0x41: "1", **items}, [record], raw=True)
+    assert shown in _org_texts(saved)
+
+
+@pytest.mark.parametrize("value, message", [("1", False), ("2", True), ("3", True)])
+def test_org_consolidated_amounts_are_refused(chart, value, message):
+    verdict, _ = _org_import(chart, {0x41: value}, [orgfile.record({1: 1}, ["A"], ["5"])], raw=True)
+    assert any("will not import the consolidated amounts" in m for m in verdict.shown) == message
+
+
+def _org_styles(saved, prop):
+    """Each text's value of text-style property `prop`, in file order (None if its style section doesn't set it)."""
+    out = []
+    for item, _ in saved.root.walk():
+        if item.id == 0x0060:
+            out.append([bytes(item.payload[:-1]).decode("cp1252"), None])
+        elif item.id == 0x0061 and out and _u16(item, 0) == prop:
+            out[-1][1] = struct.unpack_from("<I", item.payload, 2)[0]
+    return {text: value for text, value in out if text}
+
+
+@pytest.mark.parametrize("items, text, amount", [({}, 0, 0), ({0x28: "1"}, 1, 1), ({0x28: "2"}, 2, 2), ({0x28: "3"}, 1, 1),
+                                                 ({0x48: "1"}, 0, 2)])
+def test_org_alignment_items(chart, items, text, amount):
+    # Item 0x28 aligns the text (0 left, 2 right, else centred); item 0x48 right-aligns the amounts.
+    _, saved = _org_import(chart, {0x41: "1", **items}, [orgfile.record({1: 1}, ["Ann"], ["5"])], raw=True)
+    styles = _org_styles(saved, 7)
+    assert (styles["Ann"], styles["5"]) == (text, amount)
+
+
+@pytest.mark.parametrize("item, text, amount", [(0x49, 1, None), (0x47, None, 1)])
+def test_org_label_items(chart, item, text, amount):
+    # Item 0x49 shows the field labels of the text lines, 0x47 those of the amounts (text-style property 5).
+    _, saved = _org_import(chart, {0x41: "1", item: "1"}, [orgfile.record({1: 1}, ["Ann"], ["5"])], raw=True)
+    styles = _org_styles(saved, 5)
+    assert (styles["Ann"], styles["5"]) == (text, amount)
+
+
+@pytest.mark.parametrize("value, size, bold", [("", 14, None), ("1", 14, 1), ("2", 18, 1), ("3", 14, None)])
+def test_org_title_style(chart, value, size, bold):
+    _, saved = _org_import(chart, {0x7B: "Org", 0x4C: value}, _ORG_TREE, raw=True)
+    assert (_org_styles(saved, 9)["Org"], _org_styles(saved, 1).get("Org")) == (size, bold)
+

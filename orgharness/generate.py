@@ -2,6 +2,8 @@
 
 Each recipe starts from a sample, runs menu commands through orgharness.ui
 (optionally answering dialogs), and saves with the program's own save code.
+An `org` recipe instead has the program import a .ORG chart built by
+orgharness.orgfile, and keeps that file beside the .opx it saves.
 The files are what the 1995 program writes for each feature, so they
 document the format and give the C# reader real files to test against.
 
@@ -21,7 +23,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
-from . import mutate, opx, trees
+from . import mutate, opx, orgfile, trees
 from .app import OrgChart
 from .binary import REPO_DIR
 from .emu import EmuError
@@ -41,6 +43,7 @@ class Recipe:
     edits: Sequence[str] = ()  # mutate operations applied to the base before the program opens it
     tree: Optional[list] = None  # instead of a base: a tree built by orgharness.trees, with these texts
     texts: Optional[Dict[int, Sequence[str]]] = None
+    org: Optional[dict] = None  # instead of a base: a .ORG chart to import, as orgfile.build's arguments
 
 
 def _numbered(count, extra=None):
@@ -1282,11 +1285,67 @@ def _picture_recipes() -> List[Recipe]:
     ]
 
 
+def _org(items=None, records=(), version="400") -> dict:
+    # Items 7, 8, 9 and 0x12 show fields 0-3 (text lines 0, 2, 4 and 6) in the boxes, so the text survives
+    # the conversion every import goes through; item 0x2E = 1 says the amounts need no recalculating
+    # (docs/format/org.md).
+    return {"version": version, "items": {0x2E: "1", 7: "1", 8: "1", 9: "1", 0x12: "1", **(items or {})},
+            "records": [list(r) for r in records]}
+
+
+def _org_recipes() -> List[Recipe]:
+    rec = orgfile.record
+    tree = [rec({1: 1}, ["Ann", "", "President", "", "Head office", "", "Room 1"]),
+            rec({1: 2, 2: 1}, ["Bob", "", "Sales"]), rec({1: 3, 2: 1}, ["Cy", "", "Finance"]),
+            rec({1: 4, 2: 2}, ["Di"]), rec({1: 5, 2: 2}, ["Ed"]), rec({1: 6, 2: 3}, ["Flo"])]
+    names = {0xB4: "<Name>", 0xB5: "<Phone>", 0xB6: "<Title>", 0xB7: "<Room>"}
+
+    def kids(fields):
+        """A manager with two subordinates, the manager's record given these fields."""
+        return [rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, **fields}, ["Mid"]), rec({1: 3, 2: 2}, ["Low A"]),
+                rec({1: 4, 2: 2}, ["Low B"])]
+
+    out = [Recipe("Org/Tree", "", [], note="a .ORG chart of six boxes on three levels, with field names", org=_org(names, tree))]
+    for version in ("300", "499"):
+        out.append(Recipe(f"Org/Version{version}", "", [], note=f"a version {version} .ORG chart",
+                          org=_org(records=tree, version=version)))
+    out += [
+        Recipe("Org/OemText", "", [], note="text in code page 437: bytes 0x82, 0x81 and 0x9C for é, ü and £",
+               org=_org(records=[rec({1: 1}, ["Caf\u00e9 M\u00fcller", "", "\u00a35"])])),
+        Recipe("Org/HiddenBox", "", [], note="record field 5 = 1: a hidden box, which the conversion after the import removes",
+               org=_org(records=[rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, 5: 1}, ["Hidden"]), rec({1: 3, 2: 1}, ["Shown"])])),
+        Recipe("Org/Assistant", "", [], note="record field 5 = 2: an assistant",
+               org=_org(records=[rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, 5: 2}, ["Assistant"]), rec({1: 3, 2: 1}, ["Staff"])])),
+        Recipe("Org/LineStyles", "", [], note="record field 6: 0 no drop line to the box, 2 a dotted one, 1 the group's line",
+               org=_org(records=[rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, 6: 0}, ["No line"]), rec({1: 3, 2: 1, 6: 2}, ["Dotted"]),
+                                 rec({1: 4, 2: 1, 6: 1}, ["Solid"])])),
+        Recipe("Org/BoxStyles", "", [], note="record fields 7 and 8: box styles 2 to 7, one box each",
+               org=_org(records=[rec({1: 1}, ["Top"])] + [rec({1: n, 2: 1, 7: n, 8: 1}, [f"Style {n}"]) for n in range(2, 8)])),
+        Recipe("Org/DefaultBoxStyle", "", [], note="item 0x22 = 2: every box dashed",
+               org=_org({0x22: "2"}, tree)),
+        Recipe("Org/FontStyles", "", [], note="item 0x70 = 132: the name field bold, the title italic, the other fields underlined (the conversion drops the underline)",
+               org=_org({0x70: "132"}, tree)),
+        Recipe("Org/Title", "", [], note="items 0x7B-0x7D: the chart title's three lines",
+               org=_org({0x7B: "Company", 0x7C: "Organization", 0x7D: "1995"}, tree)),
+        Recipe("Org/PrinterEdge", "", [], note="item 0xE = 1: a printer edge allowance of 36",
+               org=_org({0xE: "1"}, tree)),
+        Recipe("Org/LowestLevelStyle", "", [], note="item 0xF = 8: the lowest level as a text list, the level above as a column",
+               org=_org({0xF: "8"}, tree)),
+    ]
+    for code in range(1, 7):
+        out.append(Recipe(f"Org/GroupStyle{code}", "", [], note=f"record fields 12 and 13: style code {code} for the middle box's subordinates"
+                          + (" (the conversion makes style 1 a row)" if code == 1 else ""),
+                          org=_org(records=kids({12: code, 13: 1}))))
+    return out
+
+
 RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
-                         + _picture_recipes() + _edited_recipes())
+                         + _picture_recipes() + _edited_recipes() + _org_recipes())
 
 
 def _base(recipe: Recipe) -> bytes:
+    if recipe.org is not None:
+        return orgfile.build(**recipe.org)
     if recipe.tree is not None:
         return trees.build(recipe.tree, texts=dict(recipe.texts or {}))
     with open(os.path.join(REPO_DIR, recipe.base), "rb") as f:
@@ -1297,7 +1356,14 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
     data = _base(recipe)
     if recipe.edits:
         data = mutate.edit(data, list(recipe.edits))
-    verdict = chart.open(data)
+    if recipe.org is not None:
+        # The program picks the importer by the extension. An import returns no loader code, so the
+        # chart is taken once the open ran without error.
+        verdict = chart.open(data, name="C:\\CHART.ORG")
+        accepted = verdict.error is None
+    else:
+        verdict = chart.open(data)
+        accepted = verdict.accepted
     result = {"name": recipe.name, "base": recipe.base, "note": recipe.note,
               "commands": [getattr(c, "__doc__", None) or repr(c) if callable(c) else c for c in recipe.commands]}
     if recipe.tree is not None:
@@ -1305,7 +1371,14 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
         result["texts"] = {str(b): list(lines) for b, lines in sorted((recipe.texts or {}).items())}
     if recipe.edits:
         result["edits"] = list(recipe.edits)
-    if not verdict.accepted:
+    if recipe.org is not None:
+        result["org"] = {"version": recipe.org["version"],
+                         "items": {f"0x{n:02X}": v for n, v in sorted(recipe.org["items"].items())},
+                         # each record's non-empty fields, by number
+                         "records": [{str(i): f for i, f in enumerate(r, 1) if f} for r in recipe.org["records"]]}
+        result["source"] = recipe.name + ".org"
+        result["data"] = data
+    if not accepted:
         result["error"] = f"base not accepted: {verdict}"
         return result
     ui = UI(chart)
@@ -1350,6 +1423,12 @@ def main(argv: Sequence[str] = None) -> int:
             continue
         result = make(chart, recipe)
         saved = result.pop("saved", None)
+        source = result.pop("data", None)
+        if source is not None:
+            path = os.path.join(args.outdir, result["source"])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(source)
         if saved:
             path = os.path.join(args.outdir, recipe.name + ".opx")
             os.makedirs(os.path.dirname(path), exist_ok=True)
