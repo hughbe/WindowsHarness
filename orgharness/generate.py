@@ -551,6 +551,12 @@ def _edited_recipes() -> List[Recipe]:
              "a field above the frame and three in it: the frame's line keeps its gaps"),
             ("Text/MarkersWrapOutside", "Samples/Generated/Text/WrapOctagonRoot.opx", None, None, above,
              "the wrapping octagon sample with its name above the frame: it wraps across the box, the octagon fits the frame"),
+            ("Text/MarkersSecondLineFirst", None, [[], []], {1: ["Frances Long-Name", "VP"], 2: ["Box 2", "VP"], 3: ["Box 3", "VP"]},
+             markers("050100060401010601020601030600"),
+             "05 on the name's line, 04 on the title's after it: every line is below the frame, which is drawn upside down, from the title's line up to the name's"),
+            ("Style/MarkersSecondLineFirstTextList", None, [[], []], {1: ["Frances Long-Name", "VP"], 2: ["Box 2", "VP"], 3: ["Box 3", "VP"]},
+             markers("050100060401010601020601030600") + ["set=0x0042#*:12:u16=18"],
+             "the same template in a text list: nothing shows, the list ending at 05's line before 04's"),
             ("Style/MarkersChainLinksWholeMiddle", "Samples/Generated/Style/Assistants24.opx", None, None, first,
              "a chain of assistants with lines below their frames: the links meet each box's whole middle")):
         out.append(Recipe(name, base, [], edits=list(edits), tree=tree, texts=texts, note=note))

@@ -4645,6 +4645,21 @@ def test_the_frame_is_drawn_where_the_placed_lines_put_it(chart):
     assert any(l == ((536, 95), (687, 95)) and c[3] == 171 for l, c in _box_rules(scene))
 
 
+def test_a_frame_whose_second_marker_comes_first_is_drawn_upside_down(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: 05 on the name's line, 04 on the title's: the frame is drawn
+    # from the title's line up to the name's, the stem leaving its upper edge and a child's line ending at its lower
+    scene, levels = _recipe_scene(chart, "Text/MarkersSecondLineFirst")
+    assert levels[0] == [(473, 103, 750, 138)]
+    assert ((611, 103), (611, 202)) in scene.lines
+    assert ((553, 202), (553, 277)) in scene.lines
+
+
+def test_a_text_list_whose_second_marker_comes_first_shows_nothing(chart):
+    # docs/rendering/text.md#lines-outside-the-markers: the list ends at 05's line, before 04's
+    scene, _ = _recipe_scene(chart, "Style/MarkersSecondLineFirstTextList")
+    assert [t.text for t in scene.texts] == ["Organization Chart Title"]
+
+
 def test_a_chart_takes_as_many_pages_as_hold_it_and_both_margins(chart):
     # docs/rendering/page.md#centred: 2,062 wide, more than twice the 924 between margins of 200 and 100: two pages
     scene, levels = _recipe_scene(chart, "Layout/MarginsTwoPagesWide")
