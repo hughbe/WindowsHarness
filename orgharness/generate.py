@@ -1332,6 +1332,44 @@ def _org_recipes() -> List[Recipe]:
         Recipe("Org/LowestLevelStyle", "", [], note="item 0xF = 8: the lowest level as a text list, the level above as a column",
                org=_org({0xF: "8"}, tree)),
     ]
+    only = {7: "1", 8: "0", 9: "0", 0x12: "0"}  # the ordinary template shows field 0 alone
+    staff = [rec({1: 1}, ["Top", "", "President", "", "Room 1"]),
+             rec({1: 2, 2: 1, 5: 2}, ["Asst", "", "Helper", "", "Desk"]),
+             rec({1: 3, 2: 1, 12: 4, 13: 1}, ["Mid", "", "Manager", "", "Room 2"]),
+             rec({1: 4, 2: 3}, ["Low A", "", "Clerk", "", "Room 3"]), rec({1: 5, 2: 3}, ["Low B", "", "Typist", "", "Room 4"])]
+    paid = [rec({1: 1}, ["Top"], ["100", "200"]), rec({1: 2, 2: 1, 5: 2}, ["Asst"], ["10", "20"]),
+            rec({1: 3, 2: 1}, ["Mid"], ["30", "40"]), rec({1: 4, 2: 3}, ["Low"], ["50", "60"])]
+    deep = [rec({1: 1}, ["L1"]), rec({1: 2, 2: 1}, ["L2"]), rec({1: 3, 2: 2}, ["L3a"]), rec({1: 4, 2: 2}, ["L3b"]),
+            rec({1: 5, 2: 3}, ["L4a"]), rec({1: 6, 2: 3}, ["L4b"])]
+    out += [
+        Recipe("Org/TemplateSets", "", [], note="items 7, 0x16 and 0x1D: ordinary boxes show field 0, boxes in a column "
+               "(the middle box's subordinates, field 12 = 4) field 1, assistants field 2",
+               org=_org({**only, 0x16: "1", 0x1D: "1"}, staff)),
+        Recipe("Org/TextListBranch", "", [], note="record field 12 = 2: the middle box's branch is a text list, whose "
+               "boxes show field 0 alone though the ordinary template shows fields 0 and 1",
+               org=_org({8: "1", 9: "0", 0x12: "0"}, [rec({1: 1}, ["Top", "", "President"]),
+                                                    rec({1: 2, 2: 1, 12: 2, 13: 1}, ["Mid", "", "Manager"]),
+                                                    rec({1: 3, 2: 2}, ["Low", "", "Clerk"]),
+                                                    rec({1: 4, 2: 3}, ["Lower", "", "Typist"])])),
+        Recipe("Org/NameLast", "", [], note="item 0x2C = 1: the title comes before the name, and the conversion makes "
+               "the title its Name field",
+               org=_org({**only, 8: "1", 0x2C: "1"}, tree)),
+        Recipe("Org/AmountLevels", "", [], note="items 0x41, 0x42 show two amounts; 0x75 = 1 leaves amount 0 out of the "
+               "top box and 0x76 = 2 amount 1 out of the lowest level's boxes and the assistant",
+               org=_org({**only, 0x1B: "1", 0x41: "1", 0x42: "1", 0x75: "1", 0x76: "2"}, paid)),
+        Recipe("Org/HidesAmounts", "", [], note="record field 17 = 1 on the middle box: it shows no amounts",
+               org=_org({**only, 0x1B: "1", 0x41: "1", 0x42: "1"},
+                        [r if r[0] != "3" else r[:16] + ["1"] + r[17:] for r in paid])),
+        Recipe("Org/FiveFields", "", [], note="items 7, 8, 9, 0x12 and 0x41: the boxes show four text fields and an "
+               "amount, and the conversion keeps the first four",
+               org=_org({0x41: "1"}, [rec({1: 1}, ["Ann", "", "President", "", "Room 1", "", "Ext 1"], ["5"]),
+                                      rec({1: 2, 2: 1}, ["Bob", "", "Sales", "", "Room 2", "", "Ext 2"], ["6"])])),
+        Recipe("Org/NameFormat", "", [], note="version 499, item 0x55 = 4 and field 0 named Name: the import shows "
+               "\"J. Q. Public, Jr.\", but the conversion drops the name format",
+               org=_org({0x55: "4", 0xB4: "Name"}, [rec({1: 1}, ["John Quincy Public, Jr.", "", "President"])], "499")),
+        Recipe("Org/LowestLevelStyle14", "", [], note="item 0xF = 14 on four levels: the three lowest a column, a column "
+               "and a stack", org=_org({0xF: "14"}, deep)),
+    ]
     for code in range(1, 7):
         out.append(Recipe(f"Org/GroupStyle{code}", "", [], note=f"record fields 12 and 13: style code {code} for the middle box's subordinates"
                           + (" (the conversion makes style 1 a row)" if code == 1 else ""),

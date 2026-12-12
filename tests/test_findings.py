@@ -5511,3 +5511,169 @@ def test_org_title_style(chart, value, size, bold):
     _, saved = _org_import(chart, {0x7B: "Org", 0x4C: value}, _ORG_TREE, raw=True)
     assert (_org_styles(saved, 9)["Org"], _org_styles(saved, 1).get("Org")) == (size, bold)
 
+
+def _org_drawn(chart, items, records, version="400", raw=True):
+    """Each box's texts as the program prints the imported chart, top to bottom, joined by "," and sorted.
+
+    raw skips the conversion after the import, to show the importer's own templates."""
+    from orgharness.scene import Scene
+
+    data = orgfile.build({0x2E: "1", **items}, records, version)
+    verdict = chart.open(data, name=ORG_NAME, probes=[_SkipConversion()] if raw else [])
+    assert verdict.error is None
+    start = len(chart.emu.gdi_log)
+    metafiles = chart.render_metafile()
+
+    class _Drawn:
+        drawing = {"metafile": [call for call in chart.emu.gdi_log[start:] if call[1] in metafiles]}
+
+    scene = Scene.of(_Drawn)
+    boxes = []
+    for left, top, right, bottom in scene.boxes:
+        inside = sorted((t.y, t.x, t.text.strip()) for t in scene.texts
+                        if left <= t.x <= right and top <= t.y <= bottom and t.text.strip())
+        boxes.append(",".join(text for _, _, text in inside))
+    return sorted(boxes)
+
+
+def _org_lines(name, *fields):
+    """Text lines that fill fields 0-5 with name.field."""
+    lines = [""] * 12
+    for field in fields:
+        lines[2 * field] = f"{name}.{field}"
+    return lines
+
+
+_ORG_ONLY_NAME = {7: "1"}  # the ordinary template shows field 0 alone
+
+
+@pytest.mark.parametrize("subordinates, shown", [(0, "1.0"), (4, "1.1"), (5, "1.1"), (6, "1.1"), (2, "1.0"), (3, "1.0")])
+def test_org_template_sets(chart, subordinates, shown):
+    # The ordinary set (items 7...) shows field 0, the second (0x15-0x1A) field 1 and the third (0x1B-0x20) field 2.
+    # Boxes in a column, pairs or fours group take the second set; assistants the third; boxes in a text list or a
+    # stack, and every box below them, a template of field 0 alone whatever the sets show.
+    rec = orgfile.record
+    records = [rec({1: 1}, _org_lines("t", 0, 1, 2)), rec({1: 2, 2: 1, 5: 2}, _org_lines("a", 0, 1, 2)),
+               rec({1: 3, 2: 1, 12: subordinates, 13: 1}, _org_lines("m", 0, 1, 2)),
+               rec({1: 4, 2: 3}, _org_lines("1", 0, 1, 2))]
+    drawn = _org_drawn(chart, {**_ORG_ONLY_NAME, 0x12: "1", 0x16: "1", 0x1D: "1"}, records)
+    # A text list draws its boxes without an outline, so its text is outside every box.
+    assert drawn == sorted(["a.2", "m.0", "t.0"] + ([] if subordinates == 2 else [shown]))
+
+
+def test_org_text_list_branch_shows_only_names(chart):
+    rec = orgfile.record
+    records = [rec({1: 1}, ["T", "", "t"]), rec({1: 2, 2: 1, 12: 2, 13: 1}, ["M", "", "m"]),
+               rec({1: 3, 2: 2}, ["L", "", "l"]), rec({1: 4, 2: 3}, ["X", "", "x"])]
+    _, saved = _org_import(chart, {8: "1", 9: "0", 0x12: "0"}, records)
+    texts = _org_texts(saved)
+    assert {"T", "t", "M", "m", "L", "X"} <= set(texts) and "l" not in texts and "x" not in texts
+
+
+@pytest.mark.parametrize("code, styles", [(14, [0, 2, 2, 6]), (15, [0, 3, 2, 6])])
+def test_org_lowest_level_codes_style_three_levels(chart, code, styles):
+    # Codes 14 and 15 style the three lowest levels: a column or pairs, then a column, then a stack.
+    rec = orgfile.record
+    tree = [rec({1: 1}), rec({1: 2, 2: 1}), rec({1: 3, 2: 2}), rec({1: 4, 2: 2}), rec({1: 5, 2: 3}), rec({1: 6, 2: 3})]
+    _, saved = _org_import(chart, {0x0F: str(code)}, tree, raw=True)
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == styles
+
+
+@pytest.mark.parametrize("items, order", [({8: "1"}, ["a.0", "a.1", "a.10"]), ({8: "1", 0x2C: "1"}, ["a.1", "a.10", "a.0"])])
+def test_org_item_2c_puts_the_name_last(chart, items, order):
+    lines = _org_lines("a", 0, 1)
+    lines[10] = "a.10"  # line 10 fills field 5; item 0x2A shows field 10, which line 9 fills
+    lines[9] = "a.10"
+    drawn = _org_drawn(chart, {**_ORG_ONLY_NAME, 0x2A: "1", **items}, [orgfile.record({1: 1}, lines)])
+    assert drawn == [",".join(order)]
+
+
+_ORG_PAID = [orgfile.record({1: 1}, ["t"], ["1"]), orgfile.record({1: 2, 2: 1, 5: 2}, ["a"], ["2"]),
+             orgfile.record({1: 3, 2: 1}, ["m"], ["3"]), orgfile.record({1: 4, 2: 3}, ["l"], ["4"])]
+
+
+@pytest.mark.parametrize("level, hidden", [("1", {"t"}), ("2", {"a", "l"}), ("3", set()), ("0", set())])
+def test_org_amount_levels(chart, level, hidden):
+    # Items 0x75-0x7A: 1 leaves the amount out of the top box (id 1), 2 out of the lowest level's boxes and the
+    # assistants; any other value out of none.
+    items = {**_ORG_ONLY_NAME, 0x1B: "1", 0x41: "1", 0x75: level}
+    drawn = _org_drawn(chart, items, _ORG_PAID)
+    shown = {box.split(",")[0] for box in drawn if "," in box}
+    assert shown == {"t", "a", "m", "l"} - hidden
+
+
+def test_org_field_17_hides_amounts_but_not_at_the_top_or_the_lowest_level(chart):
+    records = [r[:16] + ["1"] + r[17:] for r in _ORG_PAID]
+    drawn = _org_drawn(chart, {**_ORG_ONLY_NAME, 0x1B: "1", 0x41: "1"}, records)
+    assert drawn == ["a", "l,4", "m", "t,1"]
+    # With field 9 (amounts only) the box shows nothing.
+    records[2] = records[2][:8] + ["1"] + records[2][9:]
+    assert "" in _org_drawn(chart, {**_ORG_ONLY_NAME, 0x1B: "1", 0x41: "1"}, records)
+
+
+@pytest.mark.parametrize("version, name, shown", [("499", "Name", "J. Q. Public, Jr."), ("499", "<NAME>", "J. Q. Public, Jr."),
+                                                  ("499", "Who", "John Quincy Public, Jr."),
+                                                  ("400", "Name", "John Quincy Public, Jr.")])
+def test_org_item_55_is_the_name_format(chart, version, name, shown):
+    # Version 499 only: item 0x55 is field 0's name format when field 0 is named Name. The conversion drops it.
+    record = [orgfile.record({1: 1}, ["John Quincy Public, Jr."])]
+    items = {**_ORG_ONLY_NAME, 0x55: "4", 0xB4: name}
+    assert _org_drawn(chart, items, record, version) == [shown]
+    assert _org_drawn(chart, items, record, version, raw=False) == ["John Quincy Public, Jr."]
+
+
+def test_org_fields_no_record_fills_are_deleted(chart):
+    # Field 1 is shown but empty in every record: the importer deletes it, so field 2 is the second field.
+    records = [orgfile.record({1: 1}, ["a0", "", "", "", "a2"])]
+    _, saved = _org_import(chart, {7: "1", 8: "1", 9: "1", 0x12: "0"}, records, raw=True)
+    assert _org_texts(saved)[:2] == ["Untitled1", "Untitled3"]
+
+
+@pytest.mark.parametrize("items, drawn", [
+    # The top box shows field 0 and amount 1, then template 0's fields 1 and 2 fill the four: amount 0 is lost.
+    ({0x75: "1"}, ["a,3", "l,5", "m,4", "t,2"]),
+    # The top box's template holds four text fields, which fill the four the conversion keeps: no amounts survive.
+    ({8: "1", 9: "1", 0x12: "1"}, ["a", "l,l1,l2,l3", "m,m1,m2,m3", "t,t1,t2,t3"]),
+    # With only field 0 filled, the amounts survive, the top box's amount 1 picked before amount 0.
+    ({0x75: "1", "names_only": True}, ["a,3,2", "l,5,4", "m,4,3", "t,2"]),
+])
+def test_org_conversion_keeps_four_fields_the_top_box_first(chart, items, drawn):
+    items = dict(items)
+    names_only = items.pop("names_only", False)
+    records = [orgfile.record({1: i, 2: m, 5: k}, [n] if names_only else [n, "", n + "1", "", n + "2", "", n + "3"],
+                              [str(i), str(i + 1)])
+               for n, i, m, k in [("t", 1, 0, 0), ("a", 2, 1, 2), ("m", 3, 1, 0), ("l", 4, 3, 0)]]
+    base = {**_ORG_ONLY_NAME, 0x1B: "1", 0x41: "1", 0x42: "1"}
+    assert _org_drawn(chart, {**base, **items}, records, raw=False) == drawn
+
+
+class _PrinterSettings:
+    """Reads the DEVMODE's orientation and paper size as soon as the .ORG reader has set them (0x4858F9)."""
+
+    def start(self, emu):
+        from unicorn import UC_HOOK_CODE
+        from unicorn.x86_const import UC_X86_REG_ECX
+
+        self.seen = []
+
+        def read(uc, address, size, _):
+            devmode = uc.reg_read(UC_X86_REG_ECX)
+            self.seen.append((devmode, struct.unpack("<hh", emu.read(devmode + 0x2C, 4))))
+
+        self.hook = emu.uc.hook_add(UC_HOOK_CODE, read, begin=0x4858F9, end=0x4858F9)
+
+    def stop(self, emu):
+        emu.uc.hook_del(self.hook)
+
+
+@pytest.mark.parametrize("orientation, expected", [("2", 1), ("1", 2), ("", 2)])
+def test_org_paper_and_orientation_reach_the_printer_settings_only_while_reading(chart, orientation, expected):
+    # Item 0x6C = 2 is A4 (DEVMODE paper 9); item 0x6B = 2 is portrait (1), any other value landscape (2). The
+    # program puts landscape Letter back before the open ends.
+    probe = _PrinterSettings()
+    data = orgfile.build({0x2E: "1", 7: "1", 0x6B: orientation, 0x6C: "2"}, [orgfile.record({1: 1}, ["A"])])
+    assert chart.open(data, name=ORG_NAME, probes=[probe]).error is None
+    devmode, set_while_reading = probe.seen[0]
+    assert set_while_reading == (expected, 9)
+    assert struct.unpack("<hh", chart.emu.read(devmode + 0x2C, 4)) == (2, 1)
+
