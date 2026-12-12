@@ -86,7 +86,7 @@ How it works:
 
 Things the stubs do on purpose:
 
-- **Moveable memory works as on Windows.** `GlobalAlloc(GMEM_MOVEABLE)` returns a handle separate from the block, `GlobalReAlloc` keeps the handle, and a size-0 reallocation discards the block. The program's object store depends on all of this.
+- **Moveable memory works as on Windows.** `GlobalAlloc(GMEM_MOVEABLE)` returns a handle separate from the block, `GlobalReAlloc` keeps the handle, shrinks a block where it is and moves it only to grow it, and a size-0 reallocation discards the block. The program's object store depends on all of this, and its box delete (`0x4294D2`) keeps a pointer across a shrink ([`.ORG`](../docs/format/org.md#evidence)).
 - **Window messages are delivered synchronously.** `SendMessage` and window creation run the window procedure as a nested emulated call.
 - **Results are reproducible.** Memory is zeroed, and the time and tick count are fixed.
 - **Fonts are real.** Text is measured with the metrics of the TrueType core fonts that ship with macOS: Arial, Times New Roman, Courier New and others (`orgharness.fonts`). A face that isn't installed is replaced as Windows would, by Arial or Courier New. The fonts are listed to the program when it enumerates them. Measurements are in the logical units the program asks for, so they can differ from real GDI by a unit of rounding.

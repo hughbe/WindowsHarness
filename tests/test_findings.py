@@ -5709,19 +5709,26 @@ _ORG_NAMES_EVERYWHERE = {0x15: "1", 0x1B: "1"}  # the grouped and assistant temp
 
 
 @pytest.mark.parametrize("items, spec, expected", [
-    # A row re-numbers the lines when neither side's branches reach deeper.
+    # A row moves the group below's lines down over the assistants (0x426956 from the split, 0x417E0C).
     ({}, "A:1::0:0,S:2:1:2:2,C:3:1:0:0,D:4:1:0:1", [("A", {}), ("S", {1: 3}), ("C D", {1: 0})]),
-    # The assistant's branch reaches deeper: the group below keeps the whole group's lines, S's first.
+    # Branches below make no difference: each side keeps its own boxes' lines (the box delete, 0x4294D2, shrinks the
+    # group's block, and Windows shrinks it where it is).
     ({}, "A:1::0:0,S:2:1:2:2,C:3:1:0:0,D:4:1:0:1,X:9:2:0:1",
-     [("A", {}), ("S", {1: 3}), ("X", {}), ("C D", {1: 3, 2: 0})]),
-    # The other boxes' branches reach deeper: the assistant keeps the first line, C's.
+     [("A", {}), ("S", {1: 3}), ("X", {}), ("C D", {1: 0})]),
     ({}, "A:1::0:0,C:3:1:0:2,D:4:1:0:0,S:2:1:2:1,X:9:3:0:1",
-     [("A", {}), ("S", {1: 3}), ("C D", {1: 3, 2: 0}), ("X", {})]),
+     [("A", {}), ("S", {}), ("C D", {1: 3, 2: 0}), ("X", {})]),
     # A stack (item 0x0F = 3) moves nothing.
     ({0x0F: "3"}, "A:1::0:0,B:7:1:0:1,S:2:7:2:2,C:3:7:0:0,D:4:7:0:1",
      [("A", {}), ("B", {}), ("S", {1: 3}), ("C D", {1: 3, 2: 0})]),
     ({0x0F: "3"}, "A:1::0:0,B:7:1:0:1,C:3:7:0:2,D:4:7:0:0,S:2:7:2:1",
      [("A", {}), ("B", {}), ("S", {1: 3}), ("C D", {1: 3, 2: 0})]),
+    # Pairs (item 0x0F = 5) lay out 1 + k + (k - 1) / 2 segments, so the lines past those stay where they were.
+    ({0x0F: "5"}, "A:1::0:1,M:2:1:0:1,B:3:2:0:2,S:4:2:2:0", [("A", {}), ("M", {}), ("S", {1: 0}), ("B", {1: 3, 2: 0})]),
+    ({0x0F: "5"}, "A:1::0:1,M:2:1:0:1,S:4:2:2:0,B:3:2:0:2", [("A", {}), ("M", {}), ("S", {1: 0}), ("B", {1: 3, 2: 3})]),
+    ({0x0F: "5"}, "A:1::0:1,M:2:1:0:1,B:3:2:0:2,S:4:2:2:0,T:5:2:2:2,U:6:2:2:0",
+     [("A", {}), ("M", {}), ("S T U", {1: 0, 2: 3, 3: 0}), ("B", {1: 3, 3: 3, 4: 0})]),
+    ({0x0F: "5"}, "A:1::0:1,M:2:1:0:1,B:3:2:0:2,S:4:2:2:0,C:5:2:0:0",
+     [("A", {}), ("M", {}), ("S", {1: 0}), ("B C", {1: 3, 2: 0})]),
 ])
 def test_org_assistant_split_lines(chart, items, spec, expected):
     _, saved = _org_import(chart, {**_ORG_NAMES_EVERYWHERE, **items}, _org_spec(spec))
@@ -5743,6 +5750,36 @@ def test_org_hidden_box_subordinates(chart, items, spec, expected):
     assert sorted(_org_groups(saved)) == sorted(expected)
 
 
+@pytest.mark.parametrize("spec, expected", [
+    # A hidden box's subordinates go in after it and take the lines their own group's layout gave them (0x426956 from
+    # 0x4194BA): a row of two lays out both, so E and F keep theirs; the deletes come after.
+    ("A:2,B:3:2,C:4:3,D:5:3:1,E:6:5,F:7:5", [("A", {}), ("B", {1: 0}), ("C E F", {1: 0, 2: 0, 3: 0})]),
+    # In a group whose boxes are all hidden, the first hidden box's subordinates' group takes the group's place with
+    # its own lines, and the later ones go in at its end: J's place 2 is past H's group's laid-out count, so J has the
+    # default line.
+    ("A:1,C:3:1,D:4:3:1,E:5:3:1,H:8:4,J:9:5", [("A", {}), ("C", {1: 0}), ("H J", {1: 0})]),
+    ("A:1,C:3:1,D:4:3:1,E:5:3:1,H:8:4,K:7:4,J:9:5,L:10:5", [("A", {}), ("C", {1: 0}), ("H K J L", {1: 0, 2: 0, 3: 0, 4: 0})]),
+    # ... when that group is an assistant group, other boxes go below its silent position ...
+    ("A:2,B:3:2,C:5:3:1,D:6:5:2,E:8:3:1,F:9:8,H:10:8", [("A", {}), ("B", {1: 0}), ("D", {1: 0}), ("F H", {1: 0, 2: 0})]),
+    ("A:2,B:3:2,C:5:3:1,D:6:5:2,G:7:5,E:8:3:1,F:9:8,K:4:3:1,L:11:4",
+     [("A", {}), ("B", {1: 0}), ("D", {1: 0}), ("G F L", {1: 0})]),
+    # ... and when it isn't, the program loses later assistants.
+    ("A:2,B:3:2,E:8:3:1,F:9:8,H:10:8,C:5:3:1,D:6:5:2", [("A", {}), ("B", {1: 0}), ("F H", {1: 0, 2: 0})]),
+    # Assistants joining the assistants above go in after them and take the lines of their own group's laid-out
+    # count (pairs over its assistants): the first two of E F H keep theirs.
+    ("A:2,B:3:2,C:4:3:2,G:9:3:2,D:5:3:1,E:6:5:2,F:7:5:2,H:8:5:2",
+     [("A", {}), ("B", {1: 0}), ("C G E F H", {1: 0, 2: 0, 3: 0, 4: 0})]),
+    # The hidden boxes are deleted before the assistants move, so the boxes that go below the silent position have
+    # their lines moved already: G is alone there and loses its line when D goes in ahead of it.
+    ("A:2,B:3:2,C:4:3:2,D:5:3:1,E:7:5,F:8:5:2,G:9:3", [("A", {}), ("B", {1: 0}), ("C F", {1: 0}), ("G E", {1: 0})]),
+    # Ordinary subordinates go in before the assistants of another hidden box move: G is past F's group's count.
+    ("A:2,B:3:2:1,C:4:3:2,D:10:2,E:13:2:1,F:14:13,G:18:13", [("A", {}), ("C", {1: 0}), ("D F G", {1: 0, 2: 0})]),
+])
+def test_org_hidden_box_lines(chart, spec, expected):
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
+    assert _org_groups(saved) == expected
+
+
 @pytest.mark.parametrize("spec, expected, parent", [
     # Under the first box without subordinates in the reader's group order: the top group, then each manager's group
     # at its first subordinate's record. The orphan D goes under B (box 2), or under X (box 4) when X's record comes
@@ -5758,11 +5795,61 @@ def test_org_orphans_go_under_the_first_leaf(chart, spec, expected, parent):
     assert parents["D"] == parent
 
 
-def test_org_orphans_group_ignores_its_new_managers_style(chart):
+@pytest.mark.parametrize("items, fields, styles", [
     # The top box's fields 12 and 13 make its subordinates a stack, but the orphan under it is in a row.
-    records = [orgfile.record({1: 1, 12: 3, 13: 1}, ["A"]), orgfile.record({1: 9, 2: 3}, ["O"])]
-    _, saved = _org_import(chart, records=records)
-    assert [_u16(g, 12) for g in saved.find(0x0042)] == [0, 0]  # rows, not 6 (a stack)
+    ({}, {12: 3, 13: 1}, [0, 0]),
+    # Item 0x0F = 2 makes the lowest level a text list, but the orphan's group is a row ...
+    ({0x0F: "2"}, {}, [0, 0]),
+])
+def test_org_orphans_group_is_a_row(chart, items, fields, styles):
+    records = [orgfile.record({1: 1, **fields}, ["A"]), orgfile.record({1: 9, 2: 3}, ["O"])]
+    _, saved = _org_import(chart, items, records)
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == styles  # rows, not 6 (a stack) or 5 (a text list)
+
+
+def test_org_orphans_count_for_the_levels_above_them(chart):
+    # ... and still counts as a level: B's group, above it, is not the lowest, so it is a row too.
+    records = [orgfile.record({1: 1}, ["A"]), orgfile.record({1: 2, 2: 1}, ["B"]), orgfile.record({1: 9, 2: 3}, ["O"])]
+    _, saved = _org_import(chart, {0x0F: "2"}, records)
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("order, styles", [
+    ([1, 2, 3, 4], [0, 0, 5, 5]),
+    ([1, 4, 2, 3], [0, 0, 5, 5]),  # a box before its manager is still in the branch ...
+    ([1, 4, 3, 2], [0, 0, 5, 0]),  # ... but a box before its manager passes it on to nobody: 3 comes before 2
+    ([1, 8, 7, 2, 3, 4, 5, 6], [0, 0, 5, 5, 5, 5, 5, 0]),  # 7 before 6
+    ([1, 8, 7, 6, 5, 4, 3, 2], [0, 0, 5, 0, 0, 0, 0, 0]),
+    ([1, 3, 2, 4], [0, 0, 5, 0]),  # 3 comes before 2: the text list is made before 2 is read, so it starts no branch
+    ([1, 3, 2, 4, 5], [0, 0, 5, 0, 0]),
+])
+def test_org_text_list_branch_follows_record_order(chart, order, styles):
+    # Box 2 makes its subordinates' group a text list; each box below is under the one before. The reader decides whether
+    # a box's subordinates' group is in a branch once it has read the box and made the group: it is in the branch the
+    # box's group is in by then, and box 2's own text list starts one only if 2 was read first. Groups are listed top down.
+    records = {1: orgfile.record({1: 1}, ["A"]), 2: orgfile.record({1: 2, 2: 1, 12: 2, 13: 1}, ["B"])}
+    for i in range(3, len(order) + 1):
+        records[i] = orgfile.record({1: i, 2: i - 1}, ["N%d" % i])
+    _, saved = _org_import(chart, {}, [records[i] for i in order])
+    assert [_u16(g, 12) for g in saved.find(0x0042)] == styles
+
+
+@pytest.mark.parametrize("order, message", [
+    ("XBC", "Unable to complete operation."),  # the orphan B, then its subordinate C
+    ("XCB", "Unable to complete operation."),  # C before B
+    ("BC", "Unable to complete operation."),   # B would go under A
+    ("CBX", "\nPress F1 for Help."),          # C is the first box without subordinates, so B would go under C
+])
+def test_org_orphan_with_subordinates_is_refused(chart, order, message):
+    # An orphan (B: no record has its manager, 18) with a subordinate of its own stops the import with a message,
+    # and the program opens nothing; an orphan alone goes under the first box without subordinates.
+    named = {"X": orgfile.record({1: 2, 2: 1}, ["X"]), "B": orgfile.record({1: 21, 2: 18}, ["B"]),
+             "C": orgfile.record({1: 30, 2: 21}, ["C"])}
+    records = [orgfile.record({1: 1}, ["A"])] + [named[n] for n in order]
+    verdict = chart.open(orgfile.build(ORG_SHOWN, records), name=ORG_NAME)
+    assert verdict.error is None
+    assert verdict.shown[-1].startswith(message)
+    assert chart.save() is None
 
 
 @pytest.mark.parametrize("default, styles, lines", [
@@ -5782,3 +5869,134 @@ def test_org_alignment_outside_the_markers(chart):
     _, saved = _org_import(chart, {0x29: "1", 0x28: "1"}, [orgfile.record({1: 1}, ["Ann", "Six", "", "Seven"])])
     styles = _org_styles(saved, 7)
     assert (styles["Six"], styles["Seven"], styles["Ann"]) == (0, 2, 1)
+
+
+def _org_boxes(saved):
+    """Each box's texts as (text, alignment, size), in file order; size None when the text keeps the default."""
+    boxes, text = [], None
+    for item, depth in saved.root.walk():
+        if item.id == 0x0051:
+            boxes.append([])
+        elif item.id == 0x0060 and boxes and depth > 6:
+            text = [bytes(item.payload[:-1]).decode("cp1252"), None, None]
+            boxes[-1].append(text)
+        elif item.id == 0x0061 and text is not None and _u16(item, 0) in (7, 9):
+            text[1 if _u16(item, 0) == 7 else 2] = struct.unpack_from("<I", item.payload, 2)[0]
+    return [[tuple(t) for t in box] for box in boxes]
+
+
+@pytest.mark.parametrize("lines, kept, gone", [
+    # An @ line on the frame's first line keeps its text, its @ (or @@) made spaces, at font size code 1.
+    (["@at", "", "Ti"], [(" at", 1), ("Ti", None)], []),
+    (["@@at", "", "Ti"], [("  at", 1)], []),
+    # Any other @ line, and every ] line, takes its field out of the box; a ^ line is emptied.
+    (["Ann", "", "@at"], [("Ann", None)], ["@at", " at"]),
+    (["Ann", "", "]x"], [("Ann", None)], ["]x", "x"]),
+    (["^c", "", "Ti"], [("Ti", None)], ["^c", "c"]),
+])
+def test_org_marker_lines_in_a_box(chart, lines, kept, gone):
+    # The box is below the top box, whose text gives the chart its default size.
+    _, saved = _org_import(chart, records=[orgfile.record({1: 1}, ["Top"]), orgfile.record({1: 2, 2: 1}, lines)])
+    texts = {text: size for text, _, size in _org_boxes(saved)[1]}
+    assert [(text, texts.get(text, "missing")) for text, _ in kept] == kept
+    assert not set(gone) & set(texts)
+
+
+@pytest.mark.parametrize("fields, lines, kept", [
+    ({}, ["C"], True),  # no box at its level fills field 1, so field 0 is the frame's first line
+    ({}, ["C", "", "T"], False),  # another box at its level fills field 1, the frame's first line
+    ({5: 2}, ["C", "", "T"], True),  # assistants count apart from the other boxes at their level
+    ({}, ["C", "", "^T"], True),  # a ^ line's text doesn't count
+])
+def test_org_at_line_on_the_first_line_its_level_uses(chart, fields, lines, kept):
+    # Item 0x2C puts field 0 last: the frame shows fields 1, 2, 3 and 0. The top box, a level up, fills field 1.
+    records = [orgfile.record({1: 1}, ["Top", "", "t1"]), orgfile.record({1: 2, 2: 1}, ["@x"]),
+               orgfile.record({1: 3, 2: 1, **fields}, lines)]
+    _, saved = _org_import(chart, {0x2C: "1"}, records)
+    assert (" x" in _org_texts(saved)) == kept
+
+
+def test_org_greater_than_lines_make_a_text_list(chart):
+    # B has no subordinates: its > line, and each later line that starts with >, become boxes of a text list below
+    # it, each showing its line's text with the > moved to the end. C has subordinates, so its > line stays text.
+    rec = orgfile.record
+    records = [rec({1: 1}, ["A"]), rec({1: 2, 2: 1}, ["B", "", ">x", "", "y", "", ">z"]), rec({1: 3, 2: 1}, [">w"]),
+               rec({1: 4, 2: 3}, ["D"])]
+    _, saved = _org_import(chart, records=records)
+    texts = _org_texts(saved)
+    assert {"B", "y", "x ", "z ", ">w", "D"} <= set(texts) and ">x" not in texts and ">z" not in texts
+    styles = {name: _u16(g, 12) for (name, _), g in zip(_org_groups(saved), saved.find(0x0042))}
+    assert styles["x  z "] == 5  # a text list
+
+
+def test_org_close_bracket_lines_never_hide_a_box(chart):
+    # A ) line is emptied unless the line before was one too, and the box stays: C is still below B.
+    rec = orgfile.record
+    records = [rec({1: 1}, ["A"]), rec({1: 2, 2: 1}, [")p", ")q"]), rec({1: 3, 2: 2}, ["C"])]
+    _, saved = _org_import(chart, records=records)
+    assert len(saved.find(0x0041)) == 3
+
+
+@pytest.mark.parametrize("spec, parent", [
+    # A manager id names the first box with that id, taking the groups in the order their manager ids first appear
+    # and each group's boxes in record order: Shallow's group (manager 1) comes before Deep's (manager 5) ...
+    ("Top:1::0:0,X:5:1:0:0,Deep:6:5:0:0,Shallow:6:1:0:0,W:9:6:0:0", "Shallow"),
+    # ... unless Deep's record comes before any record managed by 1.
+    ("Top:1::0:0,Deep:6:5:0:0,W:9:6:0:0,X:5:1:0:0,Shallow:6:1:0:0", "Deep"),
+])
+def test_org_shared_ids_name_the_first_box_in_group_order(chart, spec, parent):
+    _, saved = _org_import(chart, {7: "1"}, _org_spec(spec))
+    names = [name for names, _ in _org_groups(saved) for name in names.split(" ")]
+    parents = {names_.split(" ")[0]: _u16(g, 8) for (names_, _), g in zip(_org_groups(saved), saved.find(0x0041))}
+    assert names[parents["W"] - 1] == parent
+
+
+def test_org_amount_levels_count_from_the_charts_deepest_level(chart):
+    # Item 0x75 = 2 leaves amount 0 out at the lowest level: the chart's deepest (b2), not the bottom of a branch (a1).
+    rec = orgfile.record
+    records = [rec({1: 1}, ["t"], ["1"]), rec({1: 2, 2: 1}, ["a"], ["2"]), rec({1: 3, 2: 2}, ["a1"], ["3"]),
+               rec({1: 4, 2: 1}, ["b"], ["4"]), rec({1: 5, 2: 4}, ["b1"], ["5"]), rec({1: 6, 2: 5}, ["b2"], ["6"])]
+    drawn = _org_drawn(chart, {**_ORG_ONLY_NAME, 0x41: "1", 0x75: "2"}, records)
+    assert drawn == sorted(["t,1", "a,2", "a1,3", "b,4", "b1,5", "b2"])
+
+
+@pytest.mark.parametrize("style, shown", [
+    (None, "l,4"),  # at the chart's deepest level field 17 hides nothing ...
+    ("0", "l"),  # ... unless the manager's field 13 sets the group's style ...
+    ("4", "l,4"),  # ... to one that isn't a column, pairs or fours: those take the deepest level's template regardless.
+])
+def test_org_field_17_at_the_deepest_level(chart, style, shown):
+    records = [r[:16] + ["1"] + r[17:] for r in _ORG_PAID]
+    if style is not None:
+        records[2] = records[2][:11] + [style, "1"] + records[2][13:]
+    drawn = _org_drawn(chart, {**_ORG_ONLY_NAME, 0x15: "1", 0x1B: "1", 0x41: "1"}, records)
+    assert shown in drawn
+
+
+@pytest.mark.parametrize("other, aligns", [
+    (["C", "", "c"], [1, 2, 1, 1]),  # beside an assistant that shows text
+    (["C"], [1, 1, 1, 1]),  # beside one that shows nothing
+    (None, [1, 1, 1, 1]),  # alone
+])
+def test_org_empty_assistant_in_a_text_list(chart, other, aligns):
+    # Item 0x0F = 2 makes the group a text list. Assistant x shows none of the fields kept (Name, Title and two new
+    # ones). Beside another assistant that shows text, the empty text of the field its template shows (item 0x1C:
+    # field 1, the Title) is right-aligned, as in a text list; otherwise, and for its other empty texts, they are
+    # centred, as in the assistant group it is written in.
+    records = [orgfile.record({1: 1}, ["Top"]), orgfile.record({1: 2, 2: 1, 5: 2}, ["x"]),
+               orgfile.record({1: 3, 2: 1}, ["B", "", "b"])]
+    if other is not None:
+        records.append(orgfile.record({1: 4, 2: 1, 5: 2}, other))
+    _, saved = _org_import(chart, {7: "1", 8: "1", 0x0F: "2", 0x1C: "1"}, records)
+    assert [align for _, align, _ in _org_boxes(saved)[1]] == aligns
+
+
+def test_org_hidden_boxes_go_after_the_boxes_below_them(chart):
+    # H1 and H2 are hidden, H2 below H1 though H1's record comes first. H2 goes first, so the group C's group moves
+    # into keeps its number, 2; in record order it would be a new group, 5.
+    rec = orgfile.record
+    records = [rec({1: 1}, ["A"]), rec({1: 6, 2: 2, 5: 1}, ["H1"]), rec({1: 7, 2: 6, 5: 2, 6: 2}, ["S"]),
+               rec({1: 2, 2: 1}, ["B"]), rec({1: 11, 2: 6, 5: 1}, ["H2"]), rec({1: 9, 2: 2, 6: 0}, ["C"])]
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, records)
+    groups = [(name, _u16(g, 2)) for (name, _), g in zip(_org_groups(saved), saved.find(0x0041))]
+    assert groups == [("A", 1), ("B", 4), ("S", 3), ("C", 2)]

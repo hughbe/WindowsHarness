@@ -1374,6 +1374,65 @@ def _org_recipes() -> List[Recipe]:
         out.append(Recipe(f"Org/GroupStyle{code}", "", [], note=f"record fields 12 and 13: style code {code} for the middle box's subordinates"
                           + (" (the conversion makes style 1 a row)" if code == 1 else ""),
                           org=_org(records=kids({12: code, 13: 1}))))
+    out += [
+        Recipe("Org/MarkerLines", "", [], note="marker lines: an @ line on the frame's first line keeps its text at font size "
+               "code 1, a later @ line and a ] line lose their field, a ^ line is emptied, and a ) line hides nothing",
+               org=_org(records=[rec({1: 1}, ["Top"]), rec({1: 2, 2: 1}, ["@at", "", "Title"]),
+                                 rec({1: 3, 2: 1}, ["Ann", "", "@at", "", "]x"]), rec({1: 4, 2: 1}, ["^c", "", "Clerk"]),
+                                 rec({1: 5, 2: 1}, [")p", ")q"]), rec({1: 6, 2: 5}, ["Below"])])),
+        Recipe("Org/GreaterThanLines", "", [], note="> lines: a box without subordinates gets a text list below it, a box "
+               "for each > line; a box with subordinates keeps its > line as text",
+               org=_org(records=[rec({1: 1}, ["Top"]), rec({1: 2, 2: 1}, ["Mid", "", ">One", "", "Room", "", ">Two"]),
+                                 rec({1: 3, 2: 1}, [">Kept"]), rec({1: 4, 2: 3}, ["Low"])])),
+        Recipe("Org/AtLineLevel", "", [], note="item 0x2C = 1 puts field 0 last; no ordinary box at its level fills "
+               "fields 1-3, so an @ line in field 0 is the frame's first line and keeps its text",
+               org=_org({0x2C: "1"}, [rec({1: 1}, ["Top", "", "Chief"]), rec({1: 2, 2: 1}, ["@at"]),
+                                      rec({1: 3, 2: 1, 5: 2}, ["Asst", "", "Helper"]), rec({1: 4, 2: 1}, ["Staff", "", "^gone"])])),
+        Recipe("Org/DeepestLevel", "", [], note="item 0x75 = 2 leaves amount 0 out at the chart's deepest level only: "
+               "A1, at the bottom of a shorter branch, keeps it",
+               org=_org({**only, 0x41: "1", 0x75: "2"}, [rec({1: 1}, ["T"], ["1"]), rec({1: 2, 2: 1}, ["A"], ["2"]),
+                                                         rec({1: 3, 2: 2}, ["A1"], ["3"]), rec({1: 4, 2: 1}, ["B"], ["4"]),
+                                                         rec({1: 5, 2: 4}, ["B1"], ["5"]), rec({1: 6, 2: 5}, ["B2"], ["6"])])),
+        Recipe("Org/Field17DeepestLevel", "", [], note="record field 17 at the deepest level: Low A, whose manager sets its "
+               "group's style with field 13, shows no amount; Low B, in a group styled by item 0x0F, does",
+               org=_org({**only, 0x41: "1"}, [rec({1: 1}, ["Top"], ["1"]), rec({1: 2, 2: 1, 12: 0, 13: 1}, ["Mid A"], ["2"]),
+                                             rec({1: 3, 2: 2, 17: 1}, ["Low A"], ["3"]), rec({1: 4, 2: 1}, ["Mid B"], ["4"]),
+                                             rec({1: 5, 2: 4, 17: 1}, ["Low B"], ["5"])])),
+        Recipe("Org/OrphanRow", "", [], note="item 0xF = 2 makes the lowest level a text list, but the orphan's group is "
+               "a row, and the group above it is no longer the lowest",
+               org=_org({0xF: "2"}, [rec({1: 1}, ["Top"]), rec({1: 2, 2: 1}, ["Mid"]), rec({1: 9, 2: 7}, ["Orphan"])])),
+        Recipe("Org/BranchOrder", "", [], note="B makes its subordinates' group a text list; Low's record comes before "
+               "its manager Mid's, so Low passes the branch on to nobody and Below's group is a row",
+               org=_org({}, [rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, 12: 2, 13: 1}, ["B"]), rec({1: 5, 2: 4}, ["Below"]),
+                             rec({1: 4, 2: 3}, ["Low"]), rec({1: 3, 2: 2}, ["Mid"])])),
+        Recipe("Org/PairsSplit", "", [], note="item 0xF = 5: pairs with an ordinary box first and three assistants; the "
+               "group below keeps the whole group's lines past its first places",
+               org=_org({0xF: "5"}, [rec({1: 1}, ["Top"]), rec({1: 2, 2: 1}, ["Mid"]), rec({1: 3, 2: 2, 6: 2}, ["Staff"]),
+                                     rec({1: 4, 2: 2, 5: 2, 6: 0}, ["Asst 1"]), rec({1: 5, 2: 2, 5: 2, 6: 2}, ["Asst 2"]),
+                                     rec({1: 6, 2: 2, 5: 2, 6: 0}, ["Asst 3"])])),
+        Recipe("Org/SharedIds", "", [], note="two records with id 6: W's manager is Shallow, the first in group order "
+               "(manager 1's group before manager 5's), though Deep's record comes first",
+               org=_org({**only}, [rec({1: 1}, ["Top"]), rec({1: 5, 2: 1}, ["X"]), rec({1: 6, 2: 5}, ["Deep"]),
+                                   rec({1: 6, 2: 1}, ["Shallow"]), rec({1: 9, 2: 6}, ["W"])])),
+        Recipe("Org/HiddenOrder", "", [], note="two hidden boxes, H2 below H1 though H1's record comes first: H2 goes "
+               "first, so the group C's group moves into keeps its number",
+               org=_org({**only, 0x15: "1", 0x1B: "1"}, [rec({1: 1}, ["A"]), rec({1: 6, 2: 2, 5: 1}, ["H1"]),
+                                                       rec({1: 7, 2: 6, 5: 2, 6: 2}, ["S"]), rec({1: 2, 2: 1}, ["B"]),
+                                                       rec({1: 11, 2: 6, 5: 1}, ["H2"]), rec({1: 9, 2: 2, 6: 0}, ["C"])])),
+        Recipe("Org/HiddenLines", "", [], note="a hidden box's assistants join the assistants above, going in after them "
+               "with the lines their own group laid out: E and F keep their dotted drops, H, past the pairs layout of "
+               "three assistants, has the default line",
+               org=_org({**only, 0x15: "1", 0x1B: "1"}, [rec({1: 2}, ["Top"]), rec({1: 3, 2: 2}, ["Mid"]),
+                                                       rec({1: 4, 2: 3, 5: 2}, ["Asst C"]), rec({1: 9, 2: 3, 5: 2}, ["Asst G"]),
+                                                       rec({1: 5, 2: 3, 5: 1}, ["Hidden"]), rec({1: 6, 2: 5, 5: 2, 6: 2}, ["E"]),
+                                                       rec({1: 7, 2: 5, 5: 2, 6: 2}, ["F"]), rec({1: 8, 2: 5, 5: 2, 6: 2}, ["H"])])),
+        Recipe("Org/EmptyAssistant", "", [], note="item 0xF = 2: an assistant in a text list that shows none of the kept "
+               "fields, beside another assistant that shows text, right-aligns the empty text of the field its template "
+               "shows (item 0x1C: field 1)",
+               org=_org({7: "1", 8: "1", 9: "0", 0x12: "0", 0xF: "2", 0x1C: "1"},
+                        [rec({1: 1}, ["Top"]), rec({1: 2, 2: 1, 5: 2}, ["x"]), rec({1: 3, 2: 1}, ["B", "", "b"]),
+                         rec({1: 4, 2: 1, 5: 2}, ["C", "", "c"])])),
+    ]
     return out
 
 

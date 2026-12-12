@@ -110,6 +110,17 @@ def test_moveable_handle_survives_realloc(emu):
     assert call_import(emu, "GlobalHandle", moved) == handle
 
 
+@pytest.mark.parametrize("flags", [2, 0])  # GMEM_MOVEABLE, GMEM_FIXED
+def test_realloc_shrinks_in_place(emu, flags):
+    # Windows' heap shrinks a block where it is; ORGCHART's box delete (0x4294D2) keeps a pointer across such a shrink.
+    handle = call_import(emu, "GlobalAlloc", flags, 64)
+    ptr = call_import(emu, "GlobalLock", handle)
+    emu.write(ptr, b"abcd")
+    assert call_import(emu, "GlobalReAlloc", handle, 16, 2) == handle
+    assert call_import(emu, "GlobalLock", handle) == ptr and emu.read(ptr, 4) == b"abcd"
+    assert call_import(emu, "GlobalSize", handle) == 16
+
+
 def test_discarded_block_reports_it(emu):
     handle = call_import(emu, "GlobalAlloc", 0x102, 16)
     call_import(emu, "GlobalReAlloc", handle, 0, 2)

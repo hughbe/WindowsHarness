@@ -38,7 +38,8 @@ def _signed(value: int) -> int:
 # ----- memory ---------------------------------------------------------------
 # A fixed block's handle is its address. A moveable block (GMEM_MOVEABLE) gets
 # a separate handle that stays the same when GlobalReAlloc moves the block,
-# as on Windows: the program relies on this. Handles start at 0x00A00000,
+# as on Windows: the program relies on this. As on Windows, a block that shrinks
+# stays where it is and only a block that grows moves. Handles start at 0x00A00000,
 # which is unmapped, so using one as a pointer faults.
 
 GMEM_MOVEABLE = 0x2
@@ -78,12 +79,20 @@ def GlobalReAlloc(emu, handle, size, flags):
         if size == 0:
             block["ptr"], block["size"] = 0, 0  # discarded
             return handle
+        if block["ptr"] and size <= block["size"]:
+            # Windows' heap shrinks a block where it is, and ORGCHART relies on it: its box delete (0x4294D2) keeps a
+            # pointer to the group across a shrink and moves the group's line segments through it.
+            block["size"] = size
+            return handle
         new = emu.alloc(size)
         if block["ptr"]:
             emu.copy(block["ptr"], new, min(block["size"], size))
         block["ptr"], block["size"] = new, size
         return handle
     old = emu.heap_sizes.get(handle, 0)
+    if handle and old and 0 < size <= old:
+        emu.heap_sizes[handle] = size  # shrunk where it is, as above
+        return handle
     new = emu.alloc(size)
     if handle and old:
         emu.copy(handle, new, min(old, size))
