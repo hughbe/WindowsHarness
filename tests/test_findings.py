@@ -6242,3 +6242,151 @@ def test_org_plus_3_exclude_amounts_dialog_has_two_lists():
     assert texts[1002] == ("listbox", "") and texts[1007] == ("listbox", "")
     assert [texts[i][1] for i in (1003, 1004, 1005, 1006)] == ["Exclude A&ll", "&Exclude", "&Include", "Include &All"]
     assert texts[1001] == ("button", "Exclude from &counts")
+
+
+# docs/reverse-engineering/program.md#org-plus-for-windows-30: OPW.EXE's code, read statically
+
+_NO_DISC = pytest.mark.skipif(not orgplus3.available(), reason="the Org Plus 3.0 disc isn't here: set ORGPLUS3_ISO")
+
+
+def _opw(segment, offset, count):
+    """OPW.EXE's instructions from segment:offset, as (address, text) with the annotation dropped."""
+    lines = orgplus3.program().disassemble(segment, offset, count, stop=False)
+    return [(line.split()[0], " ".join(line.split(";")[0].split()[1:])) for line in lines]
+
+
+def _opw_text(segment, offset, count):
+    return [text for _, text in _opw(segment, offset, count)]
+
+
+@_NO_DISC
+def test_org_plus_3_writes_class_0x6f_objects_below_1000_as_records_0x1000_on():
+    # docs/format/records/0x1000-preserved.md: the writer counts class 0x6F, skips ids from 1000, adds 0x1000
+    code = _opw_text(9, 0x5E92, 120)
+    assert code.count("push 0x6f") == 3
+    assert "cmp word ptr [bp - 0x10], 0x3e8" in code
+    assert code[code.index("add ax, 0x1000") - 1] == "mov ax, word ptr [bp - 0x10]"
+    assert "lcall 9, 0xaab0" in code
+
+
+@_NO_DISC
+def test_org_plus_3_calculation_order_is_1864_bytes_reset_to_ffff_and_no_order():
+    # docs/format/records/0x1000-preserved.md: object 0's size, and its reset
+    assert "push 0x748" in _opw_text(24, 0x0974, 30)
+    reset = _opw_text(24, 0x0A78, 80)
+    assert "mov word ptr es:[bx + 0x746], 1" in reset
+    assert reset.count("mov word ptr es:[bx], 0xffff") == 2
+    strings = orgplus3.strings(orgplus3.files()["OPW.EXE"])
+    assert strings[9041].startswith("OPW has detected a circular reference among formulas")
+
+
+@_NO_DISC
+def test_org_plus_3_formula_functions_are_numbered_from_1_and_named():
+    # docs/format/records/0x0013-formula.md: 2 counts every box, 3 only non-zero values
+    strings = orgplus3.strings(orgplus3.files()["OPW.EXE"])
+    assert [strings[9000 + n] for n in range(1, 11)] == [
+        "Average", "Count", "Non-zero Count", "Fraction of Total", "Maximum", "Minimum", "Product",
+        "Standard Deviation", "Total", "Variance"]
+    assert [strings[9016 + n] for n in range(11)] == [
+        "All Mgrs Exclusive", "All Mgrs Inclusive", "Branch and Mgr", "Branch Excl. Mgr", "Co-workers",
+        "Current Mgr", "Dir Subordinates", "Dir Sub and Mgr", "Entire Chart", "Level", "Top of Chart"]
+    # the formula composer switches on function - 1 and on the scope to the names
+    ne = orgplus3.program()
+
+    def names(table, count):
+        targets = struct.unpack_from(f"<{count}H", ne.code(24), table)
+        return [ne.disassemble(24, target, 1)[0].split("'")[1] for target in targets]
+
+    assert _opw_text(24, 0x5F8D, 1) == ["sub ax, 1"]
+    assert names(0x5FA1, 10) == [
+        f"@{name}(" for name in ["avg", "cnt", "cmp", "fot", "max", "min", "prd", "std", "sum", "var"]]
+    assert names(0x60F9, 11) == [
+        f"{name}," for name in ["ame", "ami", "brn", "bre", "sib", "mgr", "sub", "sui", "all", "lvl", "top"]]
+    # the accumulator's jump table is indexed by function - 1; its count cases test 2 and 3
+    assert _opw_text(24, 0x1C18, 2) == ["sub ax, 1", "cmp ax, 9"]
+    count = dict(_opw(24, 0x1C63, 30))
+    assert count["24:1C66"] == "add word ptr [bx + 0x1e], 1"  # 2: every box
+    assert count["24:1C6E"] == "fld qword ptr [0x326e]"  # 3: compared with 0.0 first
+    assert count["24:1C8F"] == "cmp ax, 2" and count["24:1C97"] == "cmp ax, 3"
+    assert ne.code(26)[0x326E:0x3276] == bytes(8)
+
+
+def test_the_1995_build_numbers_formula_functions_from_1():
+    # docs/format/records/0x0013-formula.md: the accumulator decrements before its jump table
+    from orgharness import disasm
+    lines = [line.split(": ", 1)[1] for line in disasm.lines(0x502E7B, 5)]
+    assert lines[0] == "dec dword ptr [ebp - 0x10]" and lines[1] == "cmp dword ptr [ebp - 0x10], 9"
+    # docs/format/records/0x0ffc-print-time-code.md: the head-count fields are @cnt(brn) and @cnt(bre)
+    for address, scope in [(0x5074B7, 2), (0x5074F0, 3)]:
+        text = [line.split(": ", 1)[1] for line in disasm.lines(address, 30)]
+        assert "mov dword ptr [eax], 2" in text and f"mov dword ptr [eax + 4], {scope}" in text
+
+
+@_NO_DISC
+def test_org_plus_3_predefined_formulas_are_sum_and_average_of_branch_and_product_of_managers():
+    # docs/format/records/0x0013-formula.md: (function, scope) pairs stored as codes 2, 3, 4
+    code = _opw_text(24, 0x50B0, 60)
+    pairs, function, scope = [], None, None
+    for text in code:
+        if text.startswith("cmp word ptr [bp + 0xc], "):
+            function = int(text.rsplit(", ", 1)[1])
+        elif text.startswith("cmp word ptr [bp + 0xe], "):
+            scope = int(text.rsplit(", ", 1)[1])
+        elif text.startswith("mov word ptr es:[bx + 2], ") and text[-1] in "234":
+            pairs.append((int(text[-1]), function, scope))
+    assert pairs == [(2, 9, 2), (3, 1, 2), (4, 7, 1)]
+
+
+@_NO_DISC
+def test_org_plus_3_opens_opw_files_as_its_object_store():
+    # docs/format/opw.md: OPW is kind 3, and the store's header must start 2, -1
+    ne = orgplus3.program()
+    assert [ne.string(0xA63 + 4 * n) for n in range(4)] == ["OPW", "TAB", "OPS", "OPX"]
+    code = dict(_opw(16, 0x4573, 10))
+    assert code["16:4587"] == "mov word ptr [bp - 0x252], 3"
+    opener = _opw_text(10, 0x7A2E, 100)
+    assert "mov word ptr [bp - 6], 0xca" in opener
+    assert "cmp word ptr es:[bx], 2" in opener and "cmp ax, 0xffff" in opener
+    strings = orgplus3.strings(orgplus3.files()["OPW.EXE"])
+    assert strings[2036] == "Organization Chart (OPX) (*.OPX;*.OPW)|*.opx;*.opw|"
+    assert strings[88].startswith("This file will be saved in the OPX format")
+
+
+@_NO_DISC
+def test_org_plus_3_native_data_is_opx_when_bytes_4_to_7_are_uocf():
+    # docs/format/embedding.md#microsoft-organization-chart-10
+    ne = orgplus3.program()
+    assert ne.string(0x14D6) == "UOCF"
+    code = orgplus3.program().disassemble(18, 0x6D2A, 40, stop=False)
+    assert any("0x14d6" in line for line in code) and any("lstrcmpi" in line for line in code)
+
+
+@_NO_DISC
+def test_org_plus_3_writes_writer_id_2_no_password_and_no_print_time_code():
+    # docs/format/versions.md#what-org-plus-for-windows-30-writes
+    versions = dict(_opw(9, 0x55A5, 20))
+    assert versions["9:55B5"] == "mov word ptr es:[bx + 2], 2"
+    assert versions["9:55C6"] == "mov word ptr es:[bx + 4], 0x3f2"
+    password = dict(_opw(9, 0x54FD, 20))
+    assert password["9:550D"] == "mov word ptr es:[bx], 0x90"
+    assert password["9:5515"] == "mov word ptr es:[bx + 2], 0"
+    writer = orgplus3.program().listing(9)
+    assert not any("push   0xffc" in line for line in writer)
+    assert any("push   0xffd" in line for line in writer)
+
+
+@_NO_DISC
+def test_org_plus_3_converts_print_time_codes_to_count_formulas():
+    # docs/format/records/0x0ffc-print-time-code.md: @cnt(brn) and @cnt(bre), labelled CntBrnMgr and CntBrnNoMgr
+    for offset, scope in [(0x62CE, 2), (0x6322, 3)]:
+        code = _opw_text(24, offset, 30)
+        assert "mov word ptr es:[bx], 2" in code and f"mov word ptr es:[bx + 2], {scope}" in code
+    strings = orgplus3.strings(orgplus3.files()["OPW.EXE"])
+    assert (strings[1560], strings[1561]) == ("CntBrnMgr", "CntBrnNoMgr")
+    assert strings[131] == "Print time codes were encountered in your file, and their fields have been replaced by counts."
+
+
+def test_the_1995_build_refuses_an_opw_file_that_is_not_a_store(chart):
+    # docs/format/opw.md: .OPW goes to the store opener, not the OPX reader
+    verdict = chart.open(b"UOCF" + bytes(200), name="C:\\CHART.OPW")
+    assert "probably not an Org Plus file" in " ".join(verdict.shown)
