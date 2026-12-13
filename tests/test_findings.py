@@ -1713,6 +1713,160 @@ def test_a_chart_from_another_edition_gets_insets_of_8(chart):
     assert saved_insets(["set=0x0002:2:u16=2"]) == {(8, 8, 8, 8)}
 
 
+def _as_another_edition(chart, data, ops=()):
+    """The program's save of a chart marked as another edition's (writer id 2), and the lines of its message."""
+    result = chart.open(mutate.edit(data, list(ops) + ["set=0x0002:2:u16=2"]), save=True)
+    lines = [line for message in result.shown or [] for line in message.split("\n")[1:] if line.strip()]
+    return opx.parse(result.saved), lines
+
+
+def _boxes_by_group_style(saved, record_id, read):
+    """Per box in file order: its group's style (0x0042 offset 12) and `read` of its record `record_id`, or None."""
+    out, style = [], None
+    for item, depth in saved.root.walk():
+        if item.is_section:
+            continue
+        if item.id == 0x0042:
+            style = _u16(item, 12)
+        elif item.id == 0x0051:
+            out.append([style, None, depth])
+        elif item.id == record_id and out and depth >= out[-1][2]:
+            out[-1][1] = read(item, out[-1][1])
+    return [(style, value) for style, value, _ in out]
+
+
+def test_another_editions_spacing_is_checked_per_group(chart):
+    """docs/format/versions.md#the-spacing: a group's spacing is its last box's 0x0054 offsets 10-16; when it isn't the
+    default, the group is reset (0x42A1AF from 0x49B1F1) and a text list's boxes keep a 0x0054 with a stacking gap of 0.
+    Other groups are left alone."""
+    data = trees.build([[[], []], [[], []]], styles={2: 5})
+    canvas = next(r for r in opx.parse(data).records() if r.id == 0x0054)
+    wide = bytearray(canvas.payload)
+    struct.pack_into("<H", wide, 10, 40)
+    spacing = lambda item, _: struct.unpack_from("<4H", item.payload, 10)  # noqa: E731
+
+    saved, message = _as_another_edition(chart, data)
+    assert "Change the spacing between boxes" not in message
+    assert all(value is None for _, value in _boxes_by_group_style(saved, 0x0054, spacing))
+
+    saved, message = _as_another_edition(chart, data, [f"insert=0x0092#4:0x0054:{wide.hex()}"])  # the text list's last box
+    assert "Change the spacing between boxes" in message
+    assert _boxes_by_group_style(saved, 0x0054, spacing) == [
+        (0, None), (0, None), (0, None), (5, (22, 22, 22, 0)), (5, (22, 22, 22, 0)), (0, None), (0, None)]
+
+
+def test_another_editions_new_texts_follow_the_text_list(chart):
+    """docs/format/versions.md#the-texts-made-anew: a field the conversion makes anew is aligned 2 (text-style property 7)
+    in a text list's box and 1 elsewhere (0x499E67)."""
+    tree = opx.parse(trees.build([[[], []]], styles={2: 5}))
+    for item, _ in list(tree.root.walk()):
+        if item.is_section and item.id == 0x4008:  # every box loses its last field
+            del item.children[max(i for i, c in enumerate(item.children) if c.id == 0x0011):]
+
+    def last_alignment(item, value):
+        return _u32(item, 2) if _u16(item, 0) == 7 else value
+
+    saved, _ = _as_another_edition(chart, opx.serialize(tree))
+    assert _boxes_by_group_style(saved, 0x0061, last_alignment) == [(0, 1), (0, 1), (5, 2), (5, 2)]
+
+
+def _named_groups(saved):
+    """Each group: its boxes' first texts, its parent box's, and its line records {segment: style}, in file order."""
+    groups, names, box = [], {}, None
+    for item, depth in saved.root.walk():
+        if item.id == 0x0041:
+            groups.append([[], _u16(item, 8), {}])
+        elif item.id == 0x0050:
+            box = _u16(item, 0)
+        elif item.id == 0x0060 and box is not None and groups:
+            names[box] = bytes(item.payload[:-1]).decode("cp1252")
+            groups[-1][0].append(names[box])
+            box = None
+        elif item.id == 0x0056 and depth > 4 and groups:
+            groups[-1][2][_u16(item, 6)] = _u16(item, 2)
+    return [(" ".join(boxes), names.get(parent), lines) for boxes, parent, lines in groups]
+
+
+def _named_tree(tree, names, **kwargs):
+    """A tree whose boxes, numbered as trees numbers them, show these names; "-" for a silent position."""
+    return trees.build(tree, texts={n + 1: name for n, name in enumerate(names) if name != "-"}, **kwargs)
+
+
+@pytest.mark.parametrize("tree, names, hide, expected", [
+    # An assistant group that loses its assistants goes, and the group below its silent position hangs from the manager.
+    ([[("A", []), []]], "R X A - C", [2], [("R", None, {}), ("X", "R", {}), ("C", "X", {})]),
+    # Co-managers whose box is hidden go in its place as ordinary boxes; their group's silent position isn't written,
+    # so the group below hangs from the first of them.
+    ([["M", "M", [], []], []], "R X Y M N C D", [1], [("R", None, {}), ("M N Y", "R", {}), ("C D", "M", {})]),
+])
+def test_another_editions_hidden_boxes(chart, tree, names, hide, expected):
+    """docs/format/versions.md#the-hidden-boxes: the hidden boxes go as in a .ORG import, from groups already split."""
+    saved, message = _as_another_edition(chart, _named_tree(tree, names.split()), [f"set=0x0051#{i}:6:u16=1" for i in hide])
+    assert "Exclude hidden boxes" in message
+    assert _named_groups(saved) == expected
+
+
+def test_another_editions_hidden_assistants_go_before_others_join_them(chart):
+    """docs/format/versions.md#the-hidden-boxes: a hidden manager's assistants join the assistants above only after
+    those have lost their hidden boxes. When that leaves none, the group they were in goes, and the hidden manager's
+    assistants' group takes its place with its own id."""
+    data = _named_tree(["A", [["A", []], []]], "R A - B C D A2 - E".split())  # groups 0 to 5, in that order
+    ids = lambda saved: [_u16(r, 2) for r in saved.records() if r.id == 0x0041]  # noqa: E731
+    saved, _ = _as_another_edition(chart, data, [f"set=0x0051#{i}:6:u16=1" for i in (1, 3, 4)])  # A, B and C
+    assert [g[0] for g in _named_groups(saved)] == ["R", "A2", "D E"]
+    assert ids(saved) == [0, 4, 5]
+    saved, _ = _as_another_edition(chart, data, [f"set=0x0051#{i}:6:u16=1" for i in (3, 4)])  # B and C
+    assert [g[0] for g in _named_groups(saved)] == ["R", "A A2", "D E"]
+    assert ids(saved) == [0, 1, 5]
+
+
+def test_another_editions_hidden_boxes_move_their_lines(chart):
+    """docs/format/org.md#moving-lines: a group of two loses its second box; the row laid out 5 segments, so those from 5
+    become default, segments 3 and 4 move down over 2, and the group is cut to 8 segments, keeping a copy of 4 at 4."""
+    tree = opx.parse(_named_tree([[], [[], []]], "R A B C D".split()))
+    groups = [s for s, path in _sections(tree) if path[-1] == 0x400C]
+    for segment in range(1, 8):
+        groups[2].children.append(opx.Item(id=0x0056, offset=0, payload=bytearray(
+            struct.pack("<4H6x", 14, 3 if segment % 2 else 0, 2, segment))))
+    saved, _ = _as_another_edition(chart, opx.serialize(tree), ["set=0x0051#4:6:u16=1"])
+    assert _named_groups(saved)[2] == ("C", "B", {1: 3, 2: 3, 3: 0, 4: 0})
+
+
+def test_another_editions_hidden_top_box_and_connectors(chart):
+    """docs/format/versions.md#the-hidden-boxes: a hidden top-level box's subordinates take its place among the top boxes,
+    and a connector to a box taken out goes with it."""
+    data = read(os.path.join(REPO, "Samples", "Generated", "Connector", "BottomToBottom.opx"))  # top boxes 1-3; 4, 5 below 2
+    counts = lambda saved: [_u16(r, 10) for r in saved.records() if r.id == 0x0041]  # noqa: E731
+    connectors = lambda saved: sum(r.id == 0x0055 for r in saved.records())  # noqa: E731
+    saved, _ = _as_another_edition(chart, data, ["set=0x0051#1:6:u16=1"])
+    assert (counts(saved), connectors(saved)) == ([4], 1)
+    saved, _ = _as_another_edition(chart, data, ["set=0x0051#3:6:u16=1"])
+    assert (counts(saved), connectors(saved)) == ([3, 1], 0)
+
+
+def test_another_editions_hidden_boxes_counts_and_selections(chart):
+    """docs/format/versions.md#the-hidden-boxes: segments that move are no longer selected, while a group whose segments
+    stay keeps its selection; and 0x0020 offset 2 counts the boxes numbered, a co-managers' unwritten silent position too
+    (docs/format/records/0x0020-page-info.md)."""
+    def selections(saved):  # per group, the 0x0088 records in its lines section
+        return [sum(r.id == 0x0088 for r in s.children) for s, path in _sections(saved) if path[-1] == 0x400C]
+
+    def box_count(saved):
+        return _u16(next(r for r in saved.records() if r.id == 0x0020), 2)
+
+    data = read(os.path.join(REPO, "Samples", "Generated", "Lines", "StyleDotted.opx"))  # every segment selected
+    assert selections(opx.parse(data)) == [7, 3]
+    saved, _ = _as_another_edition(chart, data, ["set=0x0051#3:6:u16=1"])  # in the second group
+    assert selections(saved) == [7, 0]
+    saved, _ = _as_another_edition(chart, data, ["set=0x0051#1:6:u16=1"])  # the middle top box
+    assert selections(saved) == [0]
+
+    data = read(os.path.join(REPO, "Samples", "Generated", "Structure", "CoManagers.opx"))  # a top box and two co-managers
+    assert box_count(opx.parse(data)) == 4
+    saved, _ = _as_another_edition(chart, data, ["set=0x0051#1:6:u16=1"])
+    assert (sum(r.id == 0x0050 for r in saved.records()), box_count(saved)) == (2, 3)
+
+
 def test_a_text_list_box_is_two_narrower_than_an_ordinary_one(chart):
     """docs/rendering/lists-and-stacks.md: a text-list box is its text + 14, so a row of one box under it reaches two left of it and
     pushes the column: its boxes stand 25 from the line when a box above the last has such a row, 23 otherwise."""
@@ -5402,6 +5556,10 @@ def _org_texts(saved):
 
 def _u16(item, offset):
     return struct.unpack_from("<H", item.payload, offset)[0]
+
+
+def _u32(item, offset):
+    return struct.unpack_from("<I", item.payload, offset)[0]
 
 
 _ORG_TREE = [orgfile.record({1: 1}, ["Ann", "", "Chief"]), orgfile.record({1: 2, 2: 1}, ["Bob"]),
