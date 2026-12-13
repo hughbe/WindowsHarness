@@ -197,3 +197,93 @@ def _unwind_return(emu, _p):
 
 
 assert "RaiseException" in HANDLERS and "RtlUnwind" in HANDLERS
+
+
+# ----- Visual C++'s frame handler ------------------------------------------------------------------------------
+# A function with __try blocks puts this frame on the stack (its EBP is frame + 0x10):
+#   frame - 8: ESP when the frame was set up      frame + 4: the handler, _except_handler3
+#   frame - 4: the exception's EXCEPTION_POINTERS   frame + 8: the scope table
+#   frame + 0: the next frame                       frame + 0xC: the current try level (-1: none)
+# Each scope table entry is (enclosing level, filter, handler); a __try/__finally has no filter.
+TRY_NONE = 0xFFFFFFFF
+EXCEPTION_EXECUTE_HANDLER = 1
+
+
+def _funclet(emu, frame: int, address: int) -> int:
+    """Run a filter or __finally block of the function that owns `frame`: these use the function's EBP."""
+    from unicorn.x86_const import UC_X86_REG_EBP
+
+    emu.uc.reg_write(UC_X86_REG_EBP, frame + 0x10)
+    return emu.call(address)
+
+
+def local_unwind(emu, frame: int, stop: int) -> None:
+    """_local_unwind2: run the __finally blocks from the frame's current try level out to `stop`."""
+    table = emu.u32(frame + 8)
+    while True:
+        level = emu.u32(frame + 0xC)
+        if level == TRY_NONE or level == stop:
+            return
+        enclosing, filt, handler = struct.unpack("<3I", emu.read(table + 12 * level, 12))
+        emu.put_u32(frame + 0xC, enclosing)
+        if not filt:
+            _funclet(emu, frame, handler)
+
+
+def global_unwind(emu, target: int, record: int = 0) -> None:
+    """RtlUnwind's work from inside a handler: call each frame's handler above `target` with EXCEPTION_UNWINDING
+    and unlink it."""
+    area = (emu.reg("esp") - 0x1000) & ~0xF
+    if not record:
+        record = area
+        emu.write(record, struct.pack("<5I", STATUS_UNWIND, 0, 0, 0, 0) + bytes(60))
+    emu.put_u32(record + 4, emu.u32(record + 4) | EXCEPTION_UNWINDING | (EXCEPTION_EXIT_UNWIND if target in (0, END_OF_CHAIN) else 0))
+    context, dispatcher = area + 0x60, area + 0x60 + CONTEXT_SIZE + 4
+    emu.write(context, bytes(CONTEXT_SIZE))
+    emu.write(dispatcher, bytes(4))
+    while True:
+        frame = _head(emu)
+        if frame in (target, END_OF_CHAIN, 0):
+            return
+        emu.call(emu.u32(frame + 4), record, frame, context, dispatcher)
+        emu.put_u32(TEB_BASE, emu.u32(frame))
+
+
+def except_handler3(emu, argp):
+    record, frame, context, dispatcher = struct.unpack("<4I", emu.read(argp, 16))
+    flags = emu.u32(record + 4)
+    if flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND):
+        local_unwind(emu, frame, TRY_NONE)
+        return ExceptionContinueSearch
+    pointers = (emu.reg("esp") - 0x40) & ~0xF
+    emu.write(pointers, struct.pack("<2I", record, context))
+    emu.put_u32(frame - 4, pointers)
+    table = emu.u32(frame + 8)
+    level = emu.u32(frame + 0xC)
+    while level != TRY_NONE:
+        enclosing, filt, handler = struct.unpack("<3I", emu.read(table + 12 * level, 12))
+        if filt:
+            verdict = _signed32(_funclet(emu, frame, filt))
+            if verdict < 0:
+                return ExceptionContinueExecution
+            if verdict > 0:
+                global_unwind(emu, frame, record)
+                for d in list(_dispatches(emu)):
+                    if d["record"] == record:
+                        _dispatches(emu).remove(d)
+                local_unwind(emu, frame, level)
+                emu.put_u32(frame + 0xC, enclosing)
+                return Redirect(handler, emu.u32(frame - 8), {"ebp": frame + 0x10})
+        level = enclosing
+    return ExceptionContinueSearch
+
+
+def _signed32(value: int) -> int:
+    return value - (1 << 32) if value & 0x80000000 else value
+
+
+HANDLERS["_except_handler3"] = (except_handler3, None)
+HANDLERS["__except_handler3"] = (except_handler3, None)
+HANDLERS["_local_unwind2"] = ((lambda emu, argp: local_unwind(emu, emu.u32(argp), emu.u32(argp + 4)) or 0), None)
+HANDLERS["_global_unwind2"] = ((lambda emu, argp: global_unwind(emu, emu.u32(argp)) or 0), None)
+HANDLERS["_abnormal_termination"] = ((lambda emu, argp: 0), None)

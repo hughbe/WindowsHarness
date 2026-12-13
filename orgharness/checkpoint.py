@@ -1,0 +1,294 @@
+"""Checkpoints of a whole running setup: one or more emulators, the Python objects they and their stand-ins use, and
+any other roots given (an Exchange server, say), put back exactly as they were, as often as needed.
+
+Emulator.snapshot() saves an emulator's memory, registers and `state`, which is enough for a program that keeps
+all its Python state there. A started Outlook keeps more: threads, windows, COM objects and the server it talks to,
+reachable from closures and hooks as well as from the emulator. A deep copy can't be put back, because those closures
+would still hold the old objects. So a checkpoint records the contents of every mutable object reachable from its
+roots (dicts, lists, sets, bytearrays, closure cells, slots) and restore() puts those contents back into the same
+objects. Objects made after the checkpoint are simply dropped by whatever held them.
+
+Each emulator found also has its memory saved (the heap up to its top), its registers and its hooks: restore()
+writes back only the pages that changed, unmaps memory mapped since, and removes hooks added since. Read-only
+objects (cached DLL images, logged calls) aren't walked.
+"""
+from __future__ import annotations
+
+import ctypes
+import types
+from typing import Any, Dict, List, Tuple
+
+PAGE = 0x1000
+# Objects not walked: they never change once made, or aren't the program's state.
+_OPAQUE_MODULES = ("pefile", "unicorn", "ctypes", "_ctypes", "threading", "socket", "_io", "_thread")
+_ATOMIC = (int, float, complex, str, bytes, bool, type(None), range, slice, type, types.ModuleType,
+           types.BuiltinFunctionType, types.CodeType)
+
+
+def _opaque(o) -> bool:
+    if isinstance(o, _ATOMIC):
+        return True
+    module = type(o).__module__ or ""
+    if module.split(".")[0] in _OPAQUE_MODULES:
+        return True
+    from .emu import ApiCall, Snapshot
+
+    return isinstance(o, (ApiCall, Snapshot))
+
+
+def _views(emu) -> Dict[int, Tuple[int, int, Any]]:
+    """The emulator's mapped views of file-mapping sections, by address: (host address, size, the section's buffer).
+    Unicorn maps each onto its section's host buffer (winapi.MapViewOfFileEx), shared with the other views."""
+    objects = emu.state.get("kernel_state", {})
+    views = {}
+    for base, (handle, offset, length, _) in emu.state.get("mapped_views", {}).items():
+        buffer = objects.get(handle, {}).get("buffer")
+        if buffer is not None:
+            views[base] = (ctypes.addressof(buffer) + offset, length, buffer)
+    return views
+
+
+class _Memory:
+    """One emulator's memory, registers and hooks."""
+
+    def __init__(self, emu):
+        from .emu import HEAP_BASE
+
+        self.emu = emu
+        uc = emu.uc
+        self.views = _views(emu)
+        self.context = uc.context_save()
+        self.regions: List[Tuple[int, int, int, bytes]] = []
+        for begin, end, perms in uc.mem_regions():
+            last = end
+            if HEAP_BASE <= begin < emu.heap_end:
+                last = min(end, emu.heap_top - 1)
+            data = uc.read_bytes(begin, last - begin + 1) if last >= begin else b""
+            self.regions.append((begin, end, perms, data))
+        self.hooks = set(uc._callbacks)
+
+    def restore(self) -> None:
+        from unicorn import UC_PROT_ALL
+
+        uc = self.emu.uc
+        # Views first: one that isn't the same host buffer as at the checkpoint is unmapped, and each view of the
+        # checkpoint is mapped onto its buffer again, so it stays shared with the section's other views.
+        saved = {base: (host, length) for base, (host, length, _) in self.views.items()}
+        for base, (host, length, _) in _views(self.emu).items():
+            if saved.get(base) != (host, length):
+                uc.mem_unmap(base, length)
+        now = {base: (host, length) for base, (host, length, _) in _views(self.emu).items()}
+        for base, (host, length) in saved.items():
+            if now.get(base) != (host, length):
+                for begin, end, _ in list(uc.mem_regions()):
+                    if begin < base + length and base <= end:
+                        uc.mem_unmap(begin, end - begin + 1)
+                uc.mem_map_ptr(base, length, UC_PROT_ALL, host)
+        in_view = lambda address: any(b <= address < b + n for b, (_, n) in saved.items())
+        kept = {begin for begin, _, _, _ in self.regions}
+        for begin, end, _ in list(uc.mem_regions()):
+            if begin not in kept and not in_view(begin):
+                uc.mem_unmap(begin, end - begin + 1)
+        mapped = {begin: (end, perms) for begin, end, perms in uc.mem_regions()}
+        for begin, end, perms, data in self.regions:
+            now_at = mapped.get(begin)
+            if now_at is None and not in_view(begin):
+                uc.mem_map(begin, end - begin + 1, perms)
+            elif (now_at is not None and now_at[1] != perms) or (in_view(begin) and now_at != (end, perms)):
+                uc.mem_protect(begin, end - begin + 1, perms)
+            if not data:
+                continue
+            current = uc.read_bytes(begin, len(data))
+            if current == data:
+                continue
+            # Write back only the pages that changed, so code that didn't change keeps its translations.
+            for at in range(0, len(data), PAGE):
+                page = data[at:at + PAGE]
+                if current[at:at + PAGE] != page:
+                    uc.mem_write(begin + at, page)
+                    uc.ctl_remove_cache(begin + at, begin + at + len(page))
+        for handle in set(uc._callbacks) - self.hooks:
+            uc.hook_del(handle)
+        uc.context_restore(self.context)
+
+    def unchanged(self) -> bool:
+        uc = self.emu.uc
+        if set(uc._callbacks) != self.hooks:
+            return False
+        if [(b, e, p) for b, e, p in uc.mem_regions()] != [(b, e, p) for b, e, p, _ in self.regions]:
+            return False
+        return all(not data or uc.read_bytes(begin, len(data)) == data for begin, _, _, data in self.regions)
+
+
+class Checkpoint:
+    """Everything reachable from `roots`, and the memory of every emulator among it, as it is now."""
+
+    def __init__(self, *roots: Any):
+        from .emu import Emulator
+
+        self.roots = roots
+        self.contents: List[Tuple[str, Any, Any]] = []
+        self.memories: List[_Memory] = []
+        seen = set()
+        stack = list(roots)
+        while stack:
+            o = stack.pop()
+            if id(o) in seen or _opaque(o):
+                continue
+            seen.add(id(o))
+            if isinstance(o, Emulator):
+                self.memories.append(_Memory(o))
+            if isinstance(o, dict):
+                self.contents.append(("dict", o, dict(o)))
+                stack.extend(o.keys())
+                stack.extend(o.values())
+            elif isinstance(o, list):
+                self.contents.append(("list", o, list(o)))
+                stack.extend(o)
+            elif isinstance(o, set):
+                self.contents.append(("set", o, set(o)))
+                stack.extend(o)
+            elif isinstance(o, bytearray):
+                self.contents.append(("bytearray", o, bytes(o)))
+            elif isinstance(o, ctypes.Array) and o._type_ is ctypes.c_char:
+                self.contents.append(("buffer", o, o.raw))  # a host buffer, as a file mapping's section has
+            elif isinstance(o, (tuple, frozenset)):
+                stack.extend(o)
+            elif isinstance(o, types.FunctionType):
+                for cell in o.__closure__ or ():
+                    try:
+                        value = cell.cell_contents
+                    except ValueError:
+                        continue
+                    self.contents.append(("cell", cell, value))
+                    stack.append(value)
+                stack.extend(o.__defaults__ or ())
+            elif isinstance(o, types.MethodType):
+                stack.append(o.__self__)
+                stack.append(o.__func__)
+            elif isinstance(o, (types.GeneratorType, types.CoroutineType)):
+                raise TypeError(f"a checkpoint can't save a running {type(o).__name__}")
+            else:
+                if hasattr(o, "__dict__"):
+                    stack.append(o.__dict__)
+                slots = [s for k in type(o).__mro__ for s in getattr(k, "__slots__", ()) if s != "__dict__"]
+                if slots:
+                    values = {s: getattr(o, s) for s in slots if hasattr(o, s)}
+                    self.contents.append(("slots", o, values))
+                    stack.extend(values.values())
+
+    def unchanged(self, ignore: Tuple[Tuple[Any, str], ...] = ()) -> bool:
+        """Whether everything is as it was at the checkpoint: the same objects in every container, and the same
+        memory and hooks. `ignore` names (object, attribute) pairs that may differ."""
+        skip = {(id(o.__dict__), name) for o, name in ignore}
+        for memory in self.memories:
+            if not memory.unchanged():
+                return False
+        for kind, o, saved in self.contents:
+            if kind == "dict":
+                keys = set(o) ^ set(saved)
+                if any((id(o), k) not in skip for k in keys):
+                    return False
+                if any(not _same(o[k], v) and (id(o), k) not in skip for k, v in saved.items() if k in o):
+                    return False
+            elif kind == "list":
+                if len(o) != len(saved) or not all(map(_same, o, saved)):
+                    return False
+            elif kind == "set":
+                if o != saved:
+                    return False
+            elif kind == "bytearray":
+                if o != saved:
+                    return False
+            elif kind == "buffer":
+                if o.raw != saved:
+                    return False
+            elif kind == "cell":
+                try:
+                    if not _same(o.cell_contents, saved):
+                        return False
+                except ValueError:
+                    return False
+            else:
+                if any(not hasattr(o, k) or not _same(getattr(o, k), v) for k, v in saved.items()):
+                    return False
+        return True
+
+    def restore(self) -> None:
+        for memory in self.memories:
+            memory.restore()
+        for kind, o, saved in self.contents:
+            if kind == "dict":
+                o.clear()
+                o.update(saved)
+            elif kind == "list":
+                o[:] = saved
+            elif kind == "set":
+                o.clear()
+                o.update(saved)
+            elif kind == "bytearray":
+                o[:] = saved
+            elif kind == "buffer":
+                if o.raw != saved:
+                    ctypes.memmove(o, saved, len(saved))
+            elif kind == "cell":
+                o.cell_contents = saved
+            else:
+                for name, value in saved.items():
+                    object.__setattr__(o, name, value)
+
+
+def _same(a, b) -> bool:
+    return a is b or (type(a) is type(b) and isinstance(a, _ATOMIC) and a == b)
+
+
+# ----- reusing a setup -----------------------------------------------------
+
+_REUSED = {}  # key: (roots, the checkpoint when made, {what was run from it: a later checkpoint}), oldest use first
+_BY_EMULATOR = {}  # id(emulator): its _REUSED entry
+KEEP = 2  # setups kept per process: each holds its emulators (hundreds of MB once Outlook has started)
+
+
+def reuse(key, make) -> tuple:
+    """The roots make() returns (an emulator and the server it uses, say), made once per process for `key`; each
+    later call puts them back as make() left them, in far less time than making them again. With the environment
+    variable HARNESS_NO_REUSE set, every call makes them afresh (to compare, or to rule reuse out)."""
+    import os
+
+    if os.environ.get("HARNESS_NO_REUSE"):
+        return tuple(make())
+    entry = _REUSED.pop(key, None)
+    if entry is None:
+        while len(_REUSED) >= KEEP:
+            _forget(next(iter(_REUSED)))
+        roots = tuple(make())
+        entry = _REUSED[key] = (roots, Checkpoint(*roots), {})
+        from .emu import Emulator
+
+        for root in roots:
+            if isinstance(root, Emulator):
+                _BY_EMULATOR[id(root)] = entry
+    else:
+        entry[1].restore()
+    _REUSED[key] = entry
+    return entry[0]
+
+
+def _forget(key) -> None:
+    roots = _REUSED.pop(key)[0]
+    for root in roots:
+        _BY_EMULATOR.pop(id(root), None)
+
+
+def made(emu):
+    """For an emulator from reuse(), still just as make() left it apart from `on_idle` (a driver's steps): its
+    (roots, dict of later checkpoints by what was run). Otherwise None."""
+    entry = _BY_EMULATOR.get(id(emu))
+    if entry is None or not entry[1].unchanged(ignore=((emu, "on_idle"),)):
+        return None
+    return entry[0], entry[2]
+
+
+def reuse_restore(emu) -> None:
+    """Put an emulator from reuse(), and the other roots made with it, back as make() left them."""
+    _BY_EMULATOR[id(emu)][1].restore()

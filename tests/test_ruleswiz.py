@@ -247,6 +247,87 @@ def test_refusal_resets_the_settings(wizard):
     assert saved[36:38] == b"\x00\x00"
 
 
+def test_refusal_takes_outlook_s_rules_off_the_server(wizard):
+    """After a refusal Outlook 97 updates the first Exchange mailbox it finds, default store or not, with no rules:
+    its own server rules (PR_RULE_PROVIDER "RuleOrganizer") go and the others stay. With no Exchange mailbox
+    nothing is updated."""
+    from orgharness import mapi
+    from orgharness.mapi import StoreSpec
+
+    g0, _, _, first, _ = subject_contains()
+    bad = profile_stream(put(g0, first, "<I", 0x7777))
+    own = {RULE_ID: 7, PROVIDER: "RuleOrganizer", NAME: "old", STATE: 1}
+    other = {RULE_ID: 9, PROVIDER: "MSFT:MR", NAME: "other", STATE: 1}
+    personal = StoreSpec(b"STORE-2", "Personal Folders", default=True)
+    exchange = StoreSpec(STORE, "Mailbox", exchange=True, server_rules=[own, other])
+    shown = {}
+    try:
+        for name, stores in (("personal", [personal]), ("exchange", [personal, exchange])):
+            wizard.stores = stores
+            mapi.server_rule_changes(wizard.emu).clear()
+            start = len(wizard.emu.events)
+            assert wizard.load(bad).messages == [BAD_FORMAT]
+            shown[name] = [e[2] for e in wizard.emu.events[start:] if e[0] == "CreateDialogIndirectParamA"]
+            if name == "personal":
+                assert list(mapi.server_rule_changes(wizard.emu)) == []
+    finally:
+        wizard.stores = []
+    assert shown == {"personal": [], "exchange": ["Updating the server"]}
+    assert [r[NAME] for r in exchange.server_rules] == ["other"]
+
+
+def test_stream_cut_short_gives_the_same_result_whatever_is_in_memory(wizard):
+    """A stream that ends early is refused, accepted or crashes according to where it ends. Filling the heap, the
+    stack and the memory after the stream's buffer with other bytes changes nothing."""
+    from orgharness import emu as emu_module
+
+    emu, data = wizard.emu, profile_stream(sample("BodyContains"))
+    heap_alloc, more_name = emu.handlers["HeapAlloc"], "MAPI32#15"
+    more = emu.handlers[more_name]
+    restore = emu.restore
+    fill = [b""]
+
+    def filled(size):
+        return (fill[0] * (size // len(fill[0]) + 1))[:size] if fill[0] else bytes(size)
+
+    def new_heap_block(e, heap, flags, size):
+        p = e.alloc(size)
+        if not flags & 8:  # HEAP_ZERO_MEMORY
+            e.write(p, filled(size))
+        return p
+
+    def new_mapi_block(e, size, base, p_out):  # with 256 bytes after it that a read past its end would see
+        p = e.alloc(size + 256)
+        e.write(p, filled(size + 256))
+        e.put_u32(p_out, p)
+        return 0
+
+    def restore_and_fill(snapshot):
+        restore(snapshot)
+        emu.write(emu.stack_base, filled(emu_module.STACK_SIZE - 0x200))
+
+    def result(cut):
+        verdict = wizard.load(data[:cut])
+        if verdict.error is not None:
+            return verdict.error.kind
+        return verdict.messages[0].rsplit(":", 1)[1].strip() if verdict.messages else "accepted"
+
+    cuts = (30, 32, 63, 74, 95, 99, 127)
+    seen = {}
+    emu.handlers["HeapAlloc"], emu.handlers[more_name] = (new_heap_block, 3), (new_mapi_block, more[1])
+    emu.restore = restore_and_fill
+    try:
+        for pattern in (b"", b"\xcd", b"\xff\x00"):
+            fill[0] = pattern
+            seen[pattern] = [result(cut) for cut in cuts]
+    finally:
+        emu.handlers["HeapAlloc"], emu.handlers[more_name] = heap_alloc, more
+        del emu.restore
+    assert seen[b""] == ["has a bad format.", "An attempt was made to access  past its end.", "accepted",
+                         "contained an unexpected object.", "exception", "exception", "has a bad format."]
+    assert seen[b"\xcd"] == seen[b""] and seen[b"\xff\x00"] == seen[b""]
+
+
 # ----- Import Rules and Export Rules, through the Rules Wizard dialog ---------------------------------------
 
 IMPROPER_FORMAT = "The file you are trying to import has an improper format. No rules were added."
@@ -402,6 +483,20 @@ def with_copy(g0):
     return g0[:at] + struct.pack("<H", count + 1) + g0[at + 2 :] + struct.pack("<HII", 0x8001, 0x0139, 1) + param
 
 
+PSETID_COMMON = bytes.fromhex("0820060000000000c000000000000046")
+
+
+def named(wizard, name, kind: int) -> int:
+    """The tag of a named property of type `kind`: a string name in PS_PUBLIC_STRINGS, or a number in PSETID_Common
+    (0x8530 is PidLidFlagRequest, 0x8503 PidLidReminderSet). The store gives IDs from 0x8000 in the order names are
+    first asked for, so earlier runs decide them; a name not asked for yet gets the next one, as it would."""
+    from orgharness.mapi import PS_PUBLIC_STRINGS
+
+    key = (PS_PUBLIC_STRINGS, 1, name) if isinstance(name, str) else (PSETID_COMMON, 0, name)
+    names = wizard.emu.__dict__.setdefault("_named_props", {})
+    return (names.setdefault(key, 0x8000 + len(names)) << 16) | kind
+
+
 def matches(wizard, sample, props, recipients=(), g0=None):
     from orgharness.mapi import StoreSpec
 
@@ -428,7 +523,7 @@ def test_words_are_substrings_ignoring_case(wizard):
 
 def test_flagged_needs_flag_status_2_and_the_same_text(wizard):
     """The sample's flag is "Do not Forward": PR_FLAG_STATUS must be 2 and the text equal, ignoring case."""
-    status, text = 0x10900003, 0x8001001E  # PR_FLAG_STATUS; PidLidFlagRequest as the harness names it
+    status, text = 0x10900003, named(wizard, 0x8530, 0x001E)  # PR_FLAG_STATUS, PidLidFlagRequest
     assert matches(wizard, "Flagged", {status: 2, text: "Do not Forward"})
     assert matches(wizard, "Flagged", {status: 2, text: "DO NOT FORWARD"})
     assert not matches(wizard, "Flagged", {status: 2, text: "Do not Forward please"})
@@ -477,7 +572,7 @@ def test_message_classes(wizard):
 def test_importance_sensitivity_and_category(wizard):
     assert matches(wizard, "Importance", {0x00170003: 2}) and not matches(wizard, "Importance", {0x00170003: 1})
     assert matches(wizard, "Sensitivity", {0x00360003: 1}) and not matches(wizard, "Sensitivity", {})
-    keywords = 0x8000101E  # Keywords, the first named property the run asks for
+    keywords = keywords_tag(wizard)
     assert matches(wizard, "AssignedToCategory", {keywords: ["x", "Category"]})
     assert not matches(wizard, "AssignedToCategory", {keywords: ["categoryx"]})
 
@@ -574,7 +669,7 @@ def set_props(run):
 
 
 def test_message_changing_actions(wizard):
-    keywords = 0x8000101E
+    keywords = keywords_tag(wizard)
     assert set_props(run_on(wizard, sample("AssignToCategory"))) == {keywords: ["category"]}
     assert set_props(run_on(wizard, sample("MarkAsImportance"))) == {0x00170003: 2}
     assert set_props(run_on(wizard, sample("NotifyRead"), mode=2)) == {0x0029000B: 1}
@@ -585,17 +680,19 @@ def test_message_changing_actions(wizard):
 def test_flags(wizard):
     flag = set_props(run_on(wizard, sample("FlagForFollowUp")))
     due = NOW + DAY  # Days is 1
-    assert flag[0x8001001E] == "Follow up" and flag[0x00300040] == due and flag[0x10900003] == 2
-    assert flag[0x0C17000B] == 1 and flag[0x0063000B] == 1 and flag[0x8005000B] == 1
+    request, reminder = named(wizard, 0x8530, 0x001E), named(wizard, 0x8503, 0x000B)
+    assert flag[request] == "Follow up" and flag[0x00300040] == due and flag[0x10900003] == 2
+    assert flag[0x0C17000B] == 1 and flag[0x0063000B] == 1 and flag[reminder] == 1
     assert set_props(run_on(wizard, sample("FlagForAction"), mode=2))[0x00300040] == NOW + 20 * DAY
     cleared = run_on(wizard, sample("ClearFlag"))
-    assert set_props(cleared) == {0x8005000B: 0}
+    assert set_props(cleared) == {reminder: 0}
     removed = {a[1] >> 16 for a in cleared.actions if a[0] == "DeleteProps"}
-    assert {0x0030, 0x0C17, 0x0063, 0x1090, 0x8001, 0x8002, 0x8003, 0x8004} <= removed
+    flags = {named(wizard, n, 0) >> 16 for n in (0x8530, 0x8531, 0x8560, 0x8502)}
+    assert {0x0030, 0x0C17, 0x0063, 0x1090} | flags <= removed
 
 
 def test_categories_are_added_once(wizard):
-    keywords = 0x8000101E
+    keywords = keywords_tag(wizard)
     g0 = sample("AssignToCategory")
     assert set_props(run_on(wizard, g0, {CLASS: "IPM.Note", keywords: ["Old"]})) == {keywords: ["Old", "category"]}
     assert set_props(run_on(wizard, g0, {CLASS: "IPM.Note", keywords: ["CATEGORY"]})) == {}
@@ -635,7 +732,7 @@ def test_play_sound(wizard):
 
 
 def test_processing(wizard):
-    keywords = 0x8000101E
+    keywords = keywords_tag(wizard)
     category = one_rule("AssignToCategory")
     assert set_props(run_on(wizard, rule_set(category), mode=2)) == {}  # a rule for arriving messages
     assert set_props(run_on(wizard, sample("NotifyRead"), mode=0)) == {}  # a rule for sent messages
@@ -647,6 +744,117 @@ def test_processing(wizard):
     # delete ends the run; the rules before it still run
     assert set_props(run_on(wizard, rule_set(one_rule("Delete"), category))) == {}
     assert set_props(run_on(wizard, rule_set(category, one_rule("Delete")))) == {keywords: ["category"]}
+
+
+def event_flags(g0, flags):
+    """A stream's first 0x0190 ("apply this rule after the message arrives") with these flags."""
+    return put(g0, g0.find(b"\x90\x01\x00\x00") + 12, "<I", flags)
+
+
+def item_types(g0, value):
+    """A stream's first 0x0064 ("for each message") with this ItemTypes."""
+    return put(g0, g0.find(b"\x01\x80\x64\x00\x00\x00") + 14, "<I", value)
+
+
+def test_event_flags_in_each_mode(wizard):
+    """Flag 0x1 matches only in mode 0 (new mail), and 0x4 only in mode 2 (a message being sent). Other bits and
+    other modes match nothing."""
+    for name in ("AssignToCategory", "NotifyRead"):
+        for flags in (0, 1, 2, 4, 5, 8, 0xFFFFFFFF):
+            for mode in (0, 1, 2, 3, 4, 6):
+                ran = bool(set_props(run_on(wizard, event_flags(sample(name), flags), mode=mode)))
+                assert ran == bool((mode == 0 and flags & 1) or (mode == 2 and flags & 4)), (name, flags, mode)
+
+
+@pytest.mark.parametrize("flags, text", [
+    (1, "after the message arrives"),
+    (4, "after I send the message"),
+    (5, "after the message arrives or after I send the message"),
+    (8, "after the server receives the message"),
+    (0xD, "after the message arrives or after I send the message or after the server receives the message"),
+    (0xFFFFFFFF, "after the message arrives or after I send the message or after the server receives the message"),
+    (2, "after arrival"),  # the placeholder: no bit with a text
+    (0, "after arrival"),
+])
+def test_event_text_in_the_window(wizard, flags, text):
+    """The window's description names bits 0x1, 0x4 and 0x8, joined by " or "; ItemTypes changes nothing."""
+    try:
+        for value in (1, 0, 2):
+            open_window(wizard, item_types(event_flags(sample("AssignToCategory"), flags), value))
+            assert wizard.window_description(0) == ["Apply this rule " + text, "assign it to the ", "category",
+                                                    " category"]
+    finally:
+        wizard.stores = []
+
+
+@pytest.mark.parametrize("flags, event, saved", [
+    (1, "received", 1), (4, "sent", 4), (5, "received", 1), (9, "received", 1), (0xD, "received", 1),
+    (0xFFFFFFFF, "received", 1), (0xC, "sent", 4),
+])
+def test_modify_keeps_one_event(wizard, flags, event, saved):
+    """Modify shows "received" when the flags have 0x1, else "sent" when they have 0x4; finishing saves 1 or 4.
+    (With neither bit the start page's choice is never set, so what it shows depends on leftover memory.)"""
+    out = {}
+
+    def script(rule):
+        out["event"] = rule.event()
+        rule.next()
+        out["offered"] = len(rule.offered())
+        rule.next()
+        rule.next()
+        rule.next()
+        rule.draw()
+        out["finished"] = rule.finish()
+
+    try:
+        open_window(wizard, event_flags(sample("AssignToCategory"), flags))
+        wizard.modify_rule(0, script)
+        data = wizard.close_dialog()
+    finally:
+        wizard.stores = []
+    assert out["event"] == event and out["finished"] and out["offered"] > 0
+    assert struct.unpack_from("<I", data, data.find(b"\x90\x01\x00\x00") + 12)[0] == saved
+
+
+@pytest.mark.parametrize("flags, uploaded", [(1, True), (4, False), (5, True), (8, True), (9, True), (0xC, False),
+                                             (0, True), (2, True), (0xFFFFFFFF, True)])
+def test_event_flags_and_upload(wizard, flags, uploaded):
+    """A rule isn't uploaded only when its flags have 0x4 without 0x1."""
+    update, _ = upload(wizard, event_flags(sample("Delete"), flags))
+    assert bool(update.added) == uploaded
+
+
+def test_item_type_is_never_shown(wizard):
+    """0x0064's text, placeholder and prompt (strings 3100, 4100, 5100) are never loaded: no description shows it,
+    whatever its ItemTypes. Load and save keep ItemTypes; Modify saves 1."""
+    loaded = []
+    wizard.emu.call_observers.append(lambda name, args, caller, esp: name == "LoadStringA" and loaded.append(args[1]))
+    try:
+        for value in (1, 0, 2, 4, 0xFFFFFFFF):
+            g0 = item_types(sample("SubjectContains"), value)
+            assert wizard.load(profile_stream(g0)).messages == [] and wizard.save() == profile_stream(g0)
+            open_window(wizard, g0)
+            assert wizard.window_description(0) == ["Apply this rule after the message arrives", "with ", "word",
+                                                    " in the subject"]
+            texts = []
+
+            def script(rule):
+                for _ in range(4):
+                    rule.next()
+                rule.draw()
+                texts.extend(c[2][1] for c in wizard.emu.gdi_log if c[0] == "Text" and c[2][1].strip())
+                rule.finish()
+
+            wizard.emu.gdi_log.clear()
+            wizard.modify_rule(0, lambda rule: script(rule))
+            data = wizard.close_dialog()
+            assert not any(b"each" in t for t in texts)
+            assert struct.unpack_from("<I", data, data.find(b"\x01\x80\x64\x00\x00\x00") + 14)[0] == 1
+            wizard.stores = []
+        new_rule(wizard, lambda rule: (make(rule, [0xC8], [0x12D]), rule.draw(), rule.next(), rule.finish()))
+    finally:
+        wizard.stores = []
+    assert not {3100, 4100, 5100} & set(loaded) and 3400 in loaded
 
 
 def test_exceptions_invert_their_condition(wizard):
@@ -730,8 +938,6 @@ def test_client_parts_are_handed_back(wizard):
     ("NameInToOrCcBox", ("PROPERTY", 4, RECIP_ME, 1)),
     ("SentOnlyToMe", ("AND", [("PROPERTY", 4, TO_ME, 1), ("NOT", ("CONTENT", 0x10001, 0x0E04001E, ";")),
                               ("PROPERTY", 4, 0x0E03001E, "")])),
-    ("From", ("CONTENT", 0x50001, 0x0C1A001E, "Display")),
-    ("SentTo", ("SUBRESTRICTION", 0x0E12000D, ("CONTENT", 0x50001, 0x3001001E, "Display"))),
     ("SubjectContains", ("CONTENT", 0x10001, SUBJECT, "word")),
     ("BodyContains", ("CONTENT", 0x10001, BODY, "word")),
     ("SubjectOrBodyContains", ("OR", [("CONTENT", 0x10001, SUBJECT, "word"), ("CONTENT", 0x10001, BODY, "word")])),
@@ -749,6 +955,28 @@ def test_server_form(wizard, name, condition):
     update, _ = upload(wizard, sample(name))
     (row,) = update.added
     assert row[CONDITION] == condition
+
+
+@pytest.mark.parametrize("name, wrap", [
+    ("From", lambda comment: comment),
+    ("SentTo", lambda comment: ("SUBRESTRICTION", 0x0E12000D, comment)),  # PR_MESSAGE_RECIPIENTS
+])
+def test_people_server_form(wizard, name, wrap):
+    """The sample's address is a one-off entry ID, which the address book opens (MAPI opens one-offs itself), so
+    the test is its search key (PR_SENDER_SEARCH_KEY, or a recipient's PR_SEARCH_KEY), RELOP_EQ, inside a
+    RES_COMMENT that carries the address: a count of 1, the entry ID, the display name and PR_DISPLAY_TYPE."""
+    from orgharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
+
+    g0 = sample(name)
+    at = g0.find(MAPI_ONE_OFF_UID) - 4
+    display, addrtype, address, _ = parse_one_off(g0[at:])
+    entry_id = g0[at:at + 24 + sum(len(t) + 1 for t in (display, addrtype, address))]
+    key = f"{addrtype}:{address}".upper().encode() + b"\0"
+    tested = 0x0C1D0102 if name == "From" else 0x300B0102
+    update, _ = upload(wizard, g0)
+    (row,) = update.added
+    assert row[CONDITION] == wrap(("COMMENT", ("PROPERTY", 4, tested, key),
+                                   [(0x60000003, 1), (0x00010102, entry_id), (0x0001001E, display), (0x39000003, 0)]))
 
 
 def test_flagged_server_form(wizard):
@@ -1076,7 +1304,6 @@ def test_callback_refuses_other_interfaces(wizard):
 # ----- deferred action messages: the server hands a message back to Outlook 97 -------------------------------------
 PR_DAM_ORIGINAL_ENTRYID, PR_DAM_BACK_PATCHED, PR_RULE_IDS = 0x66460102, 0x6647000B, 0x66750102
 DEFERRED_ACTION = "IPC.Microsoft Exchange 4.0.Deferred Action"
-KEYWORDS = 0x8000101E  # the named property Keywords gets in the harness
 
 
 def deferred_action(wizard, store, n, provider="RuleOrganizer", message_class=DEFERRED_ACTION, data=b"1", subject="hello"):
@@ -1112,6 +1339,52 @@ def start_with_deferred_actions(wizard, g0, messages):
     return store, originals
 
 
+
+PR_PROFILE_TRANSPORT_FLAGS, TRANSPORT_DOWNLOAD = 0x66050003, 0x1
+
+
+@pytest.mark.parametrize("download, mailbox_default, back_patched_only", [
+    (False, True, False), (True, True, False), (False, False, False), (True, False, True)])
+@pytest.mark.parametrize("when", ["start", "added", "modified"])
+@pytest.mark.parametrize("back_patched", [False, True])
+def test_deferred_actions_back_patched_only(wizard, download, mailbox_default, back_patched_only, when, back_patched):
+    """With TRANSPORT_DOWNLOAD in MAPI's global profile section and the mailbox not the default store, a deferred
+    action message whose PR_DAM_BACK_PATCHED is false is left in the folder, at start-up too, and a modified row is
+    handled. The rules run only at start-up, as always."""
+    from orgharness import mapi
+    from orgharness.mapi import PB_GLOBAL_PROFILE_SECTION_GUID, StoreSpec
+    from orgharness.ruleswiz import DEFERRED_ACTION_HANDLER
+
+    emu = wizard.emu
+    store = mailbox()
+    store.default = mailbox_default
+    wizard.stores = [store, StoreSpec(bytes(20) + b"PST", "Personal", {}, default=not mailbox_default)]
+    try:
+        wizard.load(profile_stream(sample("AssignToCategory")))
+        if download:
+            wizard.session.section(PB_GLOBAL_PROFILE_SECTION_GUID).props[PR_PROFILE_TRANSPORT_FLAGS] = TRANSPORT_DOWNLOAD
+        emu.put_u32(DEFERRED_ACTION_HANDLER, 0)
+        if when == "start":
+            original, row = deferred_action(wizard, store, 0)
+            row[PR_DAM_BACK_PATCHED] = back_patched
+        mapi.actions(emu).clear()
+        wizard.open_main_window()
+        if when != "start":
+            table = [t for t in mapi.tables(emu) if getattr(t, "folder", "") == "Deferred Action" and getattr(t, "sinks", None)][-1]
+            original, row = deferred_action(wizard, store, 0)
+            row[PR_DAM_BACK_PATCHED] = back_patched
+            mapi.actions(emu).clear()
+            if when == "added":
+                table.notify_row_added(emu, dict(row))
+            else:
+                table.rows.append(dict(row))
+                table.notify(emu, mapi.TABLE_ROW_MODIFIED, dict(row))
+    finally:
+        wizard.stores = []
+    handled = (back_patched or not back_patched_only) and (when != "modified" or back_patched_only)
+    assert deleted_deferred_actions(wizard) == ([b"DAM-0"] if handled else [])
+    assert (keywords_tag(wizard) in original.props) == (handled and when == "start")
+
 def deleted_deferred_actions(wizard):
     from orgharness import mapi
 
@@ -1124,7 +1397,7 @@ def test_deferred_actions_run_every_rule_at_start(wizard):
     category2 = one_rule("AssignToCategory").replace(b"\x08category", b"\x09category2")
     try:
         store, (original,) = start_with_deferred_actions(wizard, rule_set(one_rule("AssignToCategory"), category2), [{}])
-        assert original.props[KEYWORDS] == ["category", "category2"]
+        assert original.props[keywords_tag(wizard)] == ["category", "category2"]
         assert deleted_deferred_actions(wizard) == [b"DAM-0"]
     finally:
         wizard.stores = []
@@ -1139,7 +1412,7 @@ def test_deferred_actions_retest_conditions(wizard):
     rule = subject[:at] + struct.pack("<H", struct.unpack_from("<H", subject, at)[0] + 1) + subject[at + 2:] + action
     try:
         _, (miss, hit) = start_with_deferred_actions(wizard, rule_set(rule), [{"subject": "hello"}, {"subject": "a word"}])
-        assert KEYWORDS not in miss.props and hit.props[KEYWORDS] == ["category"]
+        assert keywords_tag(wizard) not in miss.props and hit.props[keywords_tag(wizard)] == ["category"]
     finally:
         wizard.stores = []
 
@@ -1165,7 +1438,7 @@ def test_deferred_actions_repeat_server_actions(wizard):
 def test_deferred_action_providers(wizard, provider, handled):
     try:
         _, (original,) = start_with_deferred_actions(wizard, sample("AssignToCategory"), [{"provider": provider}])
-        assert (KEYWORDS in original.props) == handled
+        assert (keywords_tag(wizard) in original.props) == handled
         assert deleted_deferred_actions(wizard) == ([b"DAM-0"] if handled else [])
     finally:
         wizard.stores = []
@@ -1175,7 +1448,7 @@ def test_deferred_error_is_deleted(wizard):
     try:
         _, (original,) = start_with_deferred_actions(wizard, sample("AssignToCategory"),
                                                      [{"message_class": "IPC.Microsoft Exchange 4.0.Deferred Error"}])
-        assert KEYWORDS not in original.props and deleted_deferred_actions(wizard) == [b"DAM-0"]
+        assert keywords_tag(wizard) not in original.props and deleted_deferred_actions(wizard) == [b"DAM-0"]
     finally:
         wizard.stores = []
 
@@ -1191,7 +1464,7 @@ def test_deferred_action_arriving_later_is_deleted_unrun(wizard):
         original, row = deferred_action(wizard, store, 9)
         mapi.actions(wizard.emu).clear()
         table.notify_row_added(wizard.emu, row)
-        assert KEYWORDS not in original.props and deleted_deferred_actions(wizard) == [b"DAM-9"]
+        assert keywords_tag(wizard) not in original.props and deleted_deferred_actions(wizard) == [b"DAM-9"]
     finally:
         wizard.stores = []
 
@@ -1239,18 +1512,7 @@ def element_ids(data):
     return ids
 
 
-def make(rule, conditions=(), actions=(), exceptions=(), template=1, event=None, values=()):
-    """Work the wizard: choose a template (and event), tick the elements, then fill in values: (line, script)."""
-    rule.choose_template(template)
-    if event:
-        rule.choose_event(event)
-    for elements in (conditions, actions, exceptions):
-        rule.next()
-        for element in elements:
-            rule.tick(element)
-    rule.next()
-    for line, fill in values:
-        rule.edit(line, fill)
+from orgharness.ruleswiz import make_rule as make, next_page  # noqa: E402
 
 
 def test_new_rule_templates(wizard):
@@ -1333,8 +1595,8 @@ def test_loading_sorts_the_elements(wizard):
 
 
 def test_new_rule_default_name_is_the_first_condition_value(wizard):
-    """The name is filled in when the last page is first shown: from the first condition's value, or its
-    placeholder while the value isn't set. It isn't changed afterwards."""
+    """The name is filled in when the last page is first shown, from the first condition's value. It isn't changed
+    afterwards."""
     from orgharness.ruleswiz import set_text
 
     def script(rule):
@@ -1343,6 +1605,7 @@ def test_new_rule_default_name_is_the_first_condition_value(wizard):
         rule.tick(0xD2)
         rule.tick(0xCD)
         rule.edit(1, lambda h: set_text(wizard.emu, h, 2701, "Quarterly report"))  # the first line: 0x00CD sorts first
+        rule.edit(2)  # 0x00D2's importance, as the dialog starts
         rule.next()
         rule.tick(0x12D)
         rule.next()
@@ -1359,8 +1622,6 @@ def test_new_rule_default_name_is_the_first_condition_value(wizard):
 
 @pytest.mark.parametrize("actions, exceptions, event, name", [
     ([0x12D], [0x1F4], None, "delete it"),  # the first element's text, when it has no value
-    ([0x12C], [], None, "specified"),  # its placeholder, while its value isn't set
-    ([0x133], [], None, "(category)"),
     ([], [], "sent", "after I send the message"),  # with no element, the event's
 ])
 def test_new_rule_default_name_without_a_condition(wizard, actions, exceptions, event, name):
@@ -1393,14 +1654,30 @@ def test_categories_are_tidied(wizard):
 
 @pytest.mark.parametrize("condition, control, text", [(0xCD, 2701, ""), (0xD7, 1801, " ; ")])
 def test_empty_value_is_not_set(wizard, condition, control, text):
+    """An empty Search Text or Categories counts as not set: Next stays on the page."""
     from orgharness.ruleswiz import set_text
 
     def script(rule):
-        make(rule, [condition], [0x12D], values=[(1, lambda h: set_text(wizard.emu, h, control, text))])
-        return rule.finish()
+        return make(rule, [condition], [0x12D], values=[(1, lambda h: set_text(wizard.emu, h, control, text))])
 
-    finished, messages, data = new_rule(wizard, script)
-    assert not finished and messages == [NOT_SET] and data is None  # no rule was made, so OK saves nothing
+    moved, messages, data = new_rule(wizard, script)
+    assert not moved and messages == [NOT_SET] and data is None  # no rule was made, so OK saves nothing
+
+
+def test_next_checks_this_page_and_earlier(wizard):
+    """Next refuses while a value of this page or an earlier one isn't set, but not one of a later page: "Move new
+    messages from someone" has "from *people*" and "move it to *folder*"; with only the person set, Next leaves the
+    conditions page and is refused on the actions page."""
+    def script(rule):
+        wizard.emu.state["address_book"] = [person("Alice Example", "alice@example.com")]
+        rule.choose_template(0)
+        moved = [next_page(rule)]
+        rule.edit(rule.links()[0])  # the person
+        moved += [next_page(rule), next_page(rule)]
+        return moved
+
+    moved, messages, _ = new_rule(wizard, script)
+    assert moved == [True, True, False] and messages == [NOT_SET]
 
 
 def test_size_range_must_not_be_reversed(wizard):
@@ -1411,22 +1688,26 @@ def test_size_range_must_not_be_reversed(wizard):
             set_text(wizard.emu, h, 2502, "100")
             set_text(wizard.emu, h, 2505, "10")
 
-        make(rule, [0xE0], [0x12D], values=[(1, fill)])
-        return wizard.modal_refused[:], rule.finish()
+        moved = make(rule, [0xE0], [0x12D], values=[(1, fill)])
+        return wizard.modal_refused[:], moved
 
-    (refused, finished), messages, _ = new_rule(wizard, script)
-    assert refused == [0x90B] and not finished
+    (refused, moved), messages, _ = new_rule(wizard, script)
+    assert refused == [0x90B] and not moved
     assert messages == ["Please enter an integer between 100 and 999999.", NOT_SET]
 
 
 def test_parameter_dialogs(wizard):
     """Each value opens its own dialog (template IDs 2307-2318)."""
-    def script(rule):
-        make(rule, [0xCD, 0xD0, 0xD2, 0xD3, 0xD7, 0xE0, 0xE1], [0x130, 0x131])
-        return [rule.edit(line, button=2) for line in rule.links()]
+    def script(conditions, actions):
+        def run(rule):
+            make(rule, conditions, actions, stay=True)
+            return [rule.edit(line, button=2) for line in rule.links()]
+        return run
 
-    dialogs, _, _ = new_rule(wizard, script)
-    assert dialogs == [[0x90D], [0x903], [0x908], [0x90A], [0x904], [0x90B], [0x90E], [0x909], [0x90C]]
+    conditions, _, _ = new_rule(wizard, script([0xCD, 0xD0, 0xD2, 0xD3, 0xD7, 0xE0, 0xE1], []))
+    actions, _, _ = new_rule(wizard, script([], [0x130, 0x131]))
+    assert conditions == [[0x90D], [0x903], [0x908], [0x90A], [0x904], [0x90B], [0x90E]]
+    assert actions == [[0x909], [0x90C]]
 
 
 # ----- values chosen with Outlook's own dialogs: files, folders, people and forms -------------------------------
@@ -1435,9 +1716,8 @@ EVERY_MESSAGE = "This rule will be applied to every message you receive. Is this
 
 
 def edit_last(rule, actions=(), conditions=(), exceptions=()):
-    """Make a rule and click the last description line's value (the element under test is there)."""
-    make(rule, conditions, actions, exceptions)
-    rule.edit(rule.links()[-1])
+    """Make a rule, clicking the last description line's value (the element under test is there) on its page."""
+    return make(rule, conditions, actions, exceptions, values=[(-1, None)])
 
 
 def test_reply_template_and_its_directory(wizard):
@@ -1489,8 +1769,7 @@ def folder_rule(wizard, folder, action=0x12C):
 
     def script(rule):
         wizard.emu.state["choose_folder"] = (STORE, folder) if folder else None
-        edit_last(rule, [action], [0xC8])
-        return rule.finish()
+        return edit_last(rule, [action], [0xC8]) and rule.finish()
 
     out = []
     try:
@@ -1626,9 +1905,7 @@ def properties_rule(wizard, picks, condition=None, value=None, forms=()):
 
     def script(rule):
         emu.state["choose_forms"] = list(forms)
-        make(rule, [0xDF], [0x12D])
-        rule.edit(rule.links()[-1], fill)  # "delete it" has no value
-        return rule.finish()
+        return make(rule, [0xDF], [0x12D], values=[(-1, fill)]) and rule.finish()  # "delete it" has no value
 
     finished, _, data = new_rule(wizard, script)
     assert finished
@@ -1642,6 +1919,28 @@ def test_document_property_is_written_twice(wizard):
     assert [r["missing"] for r in records] == [1, 0]
     assert records[0] | {"missing": 0} == records[1]
     assert records[0]["tag"] & 0xFFFF == 0x001E and records[0]["string"] == (1, "Smith")
+
+
+def test_document_property_pair_needs_the_property(wizard):
+    """The pair Outlook 97 writes for a document property (MatchIfMissing 1, then the same record with 0) behaves
+    like the second record alone: a message without the property doesn't match, and one with it matches only on
+    its value."""
+    from orgharness.mapi import StoreSpec
+
+    data = properties_rule(wizard, ["Document fields/Author"], 1, "Smith")
+    assert [r["missing"] for r in doc_properties(data, ["Author"])] == [1, 0]
+    author = named(wizard, "Author", 0x001E)
+    wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True)]
+    try:
+        assert wizard.load(data).messages == []
+        deleted = {}
+        for name, props in (("missing", {}), ("Smith", {author: "Smith"}), ("Jones", {author: "Jones"})):
+            run = wizard.run_rules({CLASS: "IPM.Note", SUBJECT: "x", **props})
+            assert run.error is None, run.error
+            deleted[name] = "DeleteMessages" in [a[0] for a in run.actions]
+    finally:
+        wizard.stores = []
+    assert deleted == {"missing": False, "Smith": True, "Jones": False}
 
 
 @pytest.mark.parametrize("field, condition, value, expect", [
@@ -1688,7 +1987,7 @@ def test_form_field_types_offered(wizard):
 
     def script(rule):
         emu.state["choose_forms"] = [form]
-        make(rule, [0xDF], [0x12D])
+        make(rule, [0xDF], stay=True)
         rule.edit(rule.links()[-1], fill, button=2)
 
     new_rule(wizard, script)
@@ -1843,13 +2142,11 @@ def test_client_only_message_without_exchange(wizard, stores):
 
 def test_client_only_message_shortens_the_name(wizard):
     def script(rule):
-        wizard.emu.state["address_book"] = [person("Alice Example", "alice@example.com")]
-        make(rule, [0xCB], [0x132])
-        rule.edit(rule.links()[0])
-        return rule.finish()
+        wizard.emu.state["address_book"] = [person("Alexandra Montgomery-Smith", "alex@example.com")]
+        return make(rule, [0xCB], [0x132], values=[(-1, None)]) and rule.finish()
 
     _, messages, _ = new_rule(wizard, script)
-    assert CLIENT_ONLY.format("people or distributio...") in messages
+    assert CLIENT_ONLY.format("Alexandra Montgomery-...") in messages
 
 
 # ----- reopening the window: the server's rules, then Modify -----------------------------------------------------
@@ -1913,11 +2210,10 @@ def test_modify_opens_on_the_rule(wizard):
     emu = wizard.emu
 
     def make_it(rule):
-        make(rule, [0xD2], [0x133], template=5)  # "Delete a conversation": 0x00CD and "delete it", plus two more
-        rule.edit(1, lambda h: set_text(emu, h, 2701, "Budget"))
-        rule.edit(2, lambda h: choose(emu, h, 2201, 2))
-        rule.edit(3, lambda h: set_text(emu, h, 1801, "Work"))
-        return rule.finish()
+        # "Delete a conversation": 0x00CD and "delete it", plus two more
+        return make(rule, [0xD2], [0x133], template=5, values=[
+            (1, lambda h: set_text(emu, h, 2701, "Budget")), (2, lambda h: choose(emu, h, 2201, 2)),
+            (3, lambda h: set_text(emu, h, 1801, "Work"))]) and rule.finish()
 
     seen = {}
 
@@ -1941,10 +2237,10 @@ def test_modify_opens_on_the_rule(wizard):
         changed = wizard.close_dialog()
     finally:
         wizard.stores = []
-    assert seen["start"] == (0, 5, "received") and seen["name"] == "specific words" and seen["finished"]
+    assert seen["start"] == (0, 5, "received") and seen["name"] == "Budget" and seen["finished"]
     assert seen["ticked"] == [[0xCD, 0xD2], [0x12D, 0x133], []]
     assert b"\x08Forecast" in changed and b"\x06Budget" not in changed and b"\x04Work" in changed
-    assert b"specific words\tDelete a conversation" in changed
+    assert b"Budget\tDelete a conversation" in changed  # the name keeps the first value it was given
 
 
 # ----- the server's rules read back; the window's other buttons; Rules in Error; Create Rule ------------------------
@@ -1982,16 +2278,12 @@ def test_server_rules_are_read_back(wizard):
     emu = wizard.emu
 
     def words_delete(rule):
-        make(rule, [0xCD], [0x12D])
-        rule.edit(1, lambda h: set_text(emu, h, 2701, "Spam"))
-        return rule.finish()
+        return make(rule, [0xCD], [0x12D], values=[(1, lambda h: set_text(emu, h, 2701, "Spam"))]) and rule.finish()
 
     def from_category(rule):  # has a client-only part, so the whole rule goes in its provider data
         emu.state["address_book"] = [person("Bob Example", "bob@example.com")]
-        make(rule, [0xCB], [0x133])
-        rule.edit(1)
-        rule.edit(2, lambda h: set_text(emu, h, 1801, "Work"))
-        return rule.finish()
+        return make(rule, [0xCB], [0x133], values=[(1, None), (2, lambda h: set_text(emu, h, 1801, "Work"))]) \
+            and rule.finish()
 
     try:
         mailbox = server_has(wizard, words_delete, from_category)
@@ -2001,8 +2293,8 @@ def test_server_rules_are_read_back(wizard):
         wizard.stores = []
     ids = element_ids(data)
     assert ids.count(0x190) == 3
-    assert b"\x0fspecific words\t\x01" in data  # rebuilt from the server form: no template
-    assert b"people or distribution list\tBuild as I go" in data  # from its provider data: whole
+    assert b"\x05Spam\t\x01" in data  # rebuilt from the server form: no template
+    assert b"Bob Example\tBuild as I go" in data  # from its provider data: whole
     assert b"Deleted Items" in data and b"bob@example.com" in data  # "delete it" became a move to Deleted Items
 
 
@@ -2086,7 +2378,8 @@ def test_failed_action_goes_to_rules_in_error(wizard):
 
 def create_rule(wizard, ticks, item_props=None):
     """Install the extension in a read note (context 7), then choose Create Rule... on a message and tick
-    `ticks` on the conditions page. Returns the name and whether Finish closed the wizard, and the saved file."""
+    `ticks` on the conditions page. Returns the name and whether Finish closed the wizard (None and False when Next
+    is refused), and the saved file."""
     from orgharness import mapi
     from orgharness.mapi import StoreSpec
     from orgharness.ruleswiz import IID_IEXCHEXTCOMMANDS, NewRule
@@ -2120,7 +2413,9 @@ def create_rule(wizard, ticks, item_props=None):
             seen["page"] = sheet.current
             for element in ticks:
                 rule.tick(element)
-            rule.next()
+            seen["name"], seen["finished"] = None, False
+            if not next_page(rule):
+                return
             rule.tick(0x12D)
             rule.next()
             rule.next()
@@ -2142,7 +2437,7 @@ def create_rule(wizard, ticks, item_props=None):
     ([0xCD], "Quarterly figures", b"\x11Quarterly figures"),  # the subject
     ([0xD2], "high importance", None),
     ([0xD7], "Work and  Home", b"\x0aWork; Home"),  # the message's categories, joined with "; "
-    ([0xCE], "specific words", None),  # not filled in: Finish refuses
+    ([0xCE], None, None),  # not filled in: Next refuses
 ])
 def test_create_rule_from_a_message(wizard, ticks, name, saved):
     from orgharness.mapi import PS_PUBLIC_STRINGS
@@ -2174,7 +2469,12 @@ def with_categories(categories):
     ("A;;B", ["A", "B"], True),  # nor do empty names
 ])
 def test_category_condition_needs_every_category(wizard, categories, keywords, matched):
-    assert matches(wizard, "AssignedToCategory", {0x8000101E: keywords}, g0=with_categories(categories)) == matched
+    assert matches(wizard, "AssignedToCategory", {keywords_tag(wizard): keywords},
+                   g0=with_categories(categories)) == matched
+
+
+def keywords_tag(wizard) -> int:
+    return named(wizard, "Keywords", 0x101E)
 
 
 @pytest.mark.parametrize("restriction", [
@@ -2207,9 +2507,7 @@ def test_read_back_form_and_date(wizard):
     def rule(condition, fill):
         def script(r):
             emu.state["choose_form"] = FormSpec("Vacation Request", "IPM.Note.Vacation")
-            make(r, [condition], [0x12D])
-            r.edit(r.links()[0], fill)
-            return r.finish()
+            return make(r, [condition], [0x12D], values=[(-1, fill)]) and r.finish()
         return script
 
     try:
@@ -2396,7 +2694,7 @@ def rescan(wizard, rows, event=1):
         for mask, sink in table.sinks:
             if mask & 0x100:
                 emu.call(emu.u32(emu.u32(sink) + 12), sink, 1, notification)
-        return deleted_deferred_actions(wizard), [KEYWORDS in o.props for o in originals]
+        return deleted_deferred_actions(wizard), [keywords_tag(wizard) in o.props for o in originals]
     finally:
         wizard.stores = []
 
@@ -2566,7 +2864,7 @@ def test_new_mail_notification_runs_the_rules(wizard, name, parent, ran):
         assert hr == 0 and ("IMsgStore::Advise", None, "0x2") in emu.events
         message = inbox_message(wizard)
         mapi.notify_new_mail(emu, b"MSG-1", parent)
-        assert (KEYWORDS in message.props) == ran
+        assert (keywords_tag(wizard) in message.props) == ran
     finally:
         mapi.store_sinks(emu).clear()
         wizard.stores = []
@@ -2590,3 +2888,575 @@ def test_sent_message_rules_run_when_written(wizard, name, context, ran):
     finally:
         emu.state.pop("current_item", None)
         wizard.stores = []
+
+
+@pytest.mark.parametrize("action, elements, texts", [
+    ({"type": "OP_DEFER_ACTION", "data": b"nT=     8ding.wav;Hello\0"}, [0x130, 0x136], [b"ding.wav", b"Hello"]),
+    ({"type": "OP_DEFER_ACTION", "data": b"nT=     0;Hello\0"}, [0x130], [b"Hello"]),
+    ({"type": "OP_DEFER_ACTION", "data": b"nF=     8ding.wav;\0"}, [0x136], [b"ding.wav"]),
+    ({"type": "OP_DEFER_ACTION", "data": b"p=       3Act;xyz\0"}, [], []),
+    ({"type": "OP_MOVE", "flags": 1, "store": b"STORE-1", "folder": b"FOLDER-DELETED"}, [0x12C], []),
+    ({"type": "OP_FORWARD", "flavor": 4, "recipients": [{0x3001001E: "Someone", 0x0C150003: 1}]}, [0x12E], []),
+])
+def test_conversion_of_inbox_assistant_actions(wizard, action, elements, texts):
+    """The actions as Exchange's Inbox Assistant writes them (tests/test_emsuix.py). The alert's data is read:
+    "T" gives the New Item Alert action with the text after the ";", and a length that isn't 0 gives "play a
+    sound" with the file. A custom action's data is dropped, and "Delete" (a move to Deleted Items) stays a
+    move. None of them crashes."""
+    rows = [assistant_rule(1, "r", ("CONTENT", 0x10001, SUBJECT, "alpha"), [action])]
+    open_with_assistant_rules(wizard, rows, [(1, {})])
+    try:
+        out = wizard.export_rules()
+        assert wizard.dialog_rule_count() == 1
+        assert [e for e in (0x12C, 0x12E, 0x130, 0x136) if struct.pack("<I", e) in out] == elements
+        assert all(t in out for t in texts)
+    finally:
+        wizard.stores = []
+
+
+PARAMETER_CLASSES = {  # vtable of the object the parameter factory makes → the elements that get it
+    0x100702E0: [0x00CB, 0x00CC, 0x012E, 0x013C, 0x01F7, 0x01F8],  # addresses (kinds 1, 2, 0x10)
+    0x100711C0: [0x012C, 0x0139],  # folder
+    0x10074040: [0x012F],  # reply template
+    0x100716A8: [0x00D2, 0x0137, 0x01FE],  # importance
+    0x100737C0: [0x00D3, 0x0138, 0x01FF],  # sensitivity
+    0x100706D8: [0x00D7, 0x0133, 0x0203],  # category
+    0x100743E0: [0x00CD, 0x00CE, 0x00CF, 0x00E5, 0x00E6, 0x01F9, 0x01FA, 0x01FB, 0x0211, 0x0212],  # words
+    0x10071F28: [0x0130],  # alert message
+    0x10074008: [0x00D0, 0x0131, 0x01FC],  # flag (kinds 0x0C and 0x11)
+    0x10071028: [0x0136],  # sound
+    0x10071BC0: [0x0064], 0x10070EB8: [0x0190], 0x10070B48: [0x013E], 0x10071670: [0x00DF, 0x020B],
+    0x10073C40: [0x00E0, 0x020C], 0x10074210: [0x00E1, 0x020D], 0x100709F8: [0x013F], 0x10074368: [0x00E4, 0x0210],
+}
+
+
+def test_parameter_classes(wizard):
+    """The parameter factory (0x100492B6) makes one class for each group of elements, read by its vtable."""
+    emu = wizard.emu
+    tables = emu.call(0x1003DC79, this=wizard.app)
+    found = {}
+    for eid in [0x64, 0x190] + list(range(0xC8, 0xF0)) + list(range(0x12C, 0x141)) + list(range(0x1F4, 0x214)):
+        definition = emu.call(0x1004A866, eid, this=tables)
+        if definition and emu.u32(definition + 0xC):
+            found.setdefault(emu.u32(emu.call(0x100492B6, this=definition)), []).append(eid)
+    assert found == PARAMETER_CLASSES
+
+
+SIMPLE_ELEMENTS = [0x00C8, 0x00C9, 0x00CA, 0x00DC, 0x00DE, 0x00E2, 0x00E3, 0x012D, 0x0132, 0x013A, 0x013B, 0x0140,
+                   0x01F4, 0x01F5, 0x01F6, 0x0208, 0x020A, 0x020E, 0x020F]
+
+
+def test_an_element_without_a_parameter_gets_the_plain_string_class(wizard):
+    """The elements whose definition has kind 0 (no parameter) get the plain String class from the parameter factory
+    (vtable 0x10070710, Reserved and one CString), so that is what Outlook 97 reads when their NumberOfParameters
+    isn't zero."""
+    emu = wizard.emu
+    tables = emu.call(0x1003DC79, this=wizard.app)
+    found = {}
+    for eid in [0x64, 0x190] + list(range(0xC8, 0xF0)) + list(range(0x12C, 0x141)) + list(range(0x1F4, 0x214)):
+        definition = emu.call(0x1004A866, eid, this=tables)
+        if definition and not emu.u32(definition + 0xC):
+            found.setdefault(emu.u32(emu.call(0x100492B6, this=definition)), []).append(eid)
+    assert found == {0x10070710: SIMPLE_ELEMENTS}
+
+
+HAS_ATTACHMENT_HEAD = struct.pack("<H", 1) + b"\x18attachment\tBuild as I go" + struct.pack("<IIIH", 1, 0, 0, 0)[:-2]
+EVENT_ELEMENT = struct.pack("<IIII", 0x0190, 1, 0, 1)
+ITEM_TYPE_ELEMENT = struct.pack("<IIII", 0x0064, 1, 0, 1)
+DECLARATION = b"\xff\xff\x00\x00\x0c\x00CRuleElement"
+
+
+def has_attachment_rule(*elements):
+    """Outlook97_HasAttachment.rwz's rule with the given elements (identifier and data)."""
+    out = HAS_ATTACHMENT_HEAD + struct.pack("<H", len(elements))
+    for i, element in enumerate(elements):
+        out += (DECLARATION if i == 0 else b"\x01\x80") + element
+    return out
+
+
+@pytest.mark.parametrize("elements", [(ITEM_TYPE_ELEMENT, struct.pack("<II", 0xDE, 0)), (struct.pack("<II", 0xDE, 0),), ()],
+                         ids=["no 0x0190", "only 0x00DE", "no elements"])
+def test_a_rule_without_its_event_element_loads_and_saves_unchanged(wizard, elements):
+    """Outlook 97 doesn't need a rule's 0x0190 ("apply this rule after the message arrives"), or any element: it
+    loads such a rule without a message and saves it as it was."""
+    data = profile_stream(has_attachment_rule(*elements))
+    verdict = wizard.load(data)
+    assert verdict.error is None and verdict.messages == []
+    assert wizard.save() == data
+
+
+def test_a_parameter_on_an_element_without_one_is_reserved_and_a_string(wizard):
+    """Given a non-zero NumberOfParameters on 0x00DE ("which has an attachment"), Outlook 97 reads Reserved and one
+    CString, and saves them back with NumberOfParameters 1 and Reserved 0. A string length past the end is refused."""
+    element = struct.pack("<III", 0xDE, 0x100, 7) + b"\x01x"
+    saved_element = struct.pack("<III", 0xDE, 1, 0) + b"\x01x"
+    verdict = wizard.load(profile_stream(has_attachment_rule(EVENT_ELEMENT, ITEM_TYPE_ELEMENT, element)))
+    assert verdict.error is None and verdict.messages == []
+    assert wizard.save() == profile_stream(has_attachment_rule(EVENT_ELEMENT, ITEM_TYPE_ELEMENT, saved_element))
+    past_the_end = struct.pack("<III", 0xDE, 1, 0) + b"\xff\xff\xff\xff\xff\xff\xff"
+    verdict = wizard.load(profile_stream(has_attachment_rule(EVENT_ELEMENT, ITEM_TYPE_ELEMENT, past_the_end)))
+    assert verdict.messages == ["There was an error reading your rules:  An attempt was made to access  past its end."]
+
+
+@pytest.mark.parametrize("schema", [0, 1, 2, 7, 0x7FFE, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF])
+def test_only_schema_0_is_read(wizard, schema):
+    """MFC's CArchive::ReadClass refuses a CRuleElement class descriptor whose Schema isn't the class's own, 0
+    (0x100642D2), with badSchema (7): "contains an incorrect schema."."""
+    data = sample("HasAttachment")
+    at = data.index(DECLARATION)
+    verdict = wizard.load(profile_stream(data[:at + 2] + struct.pack("<H", schema) + data[at + 4:]))
+    assert verdict.messages == ([] if schema == 0 else
+                                ["There was an error reading your rules:   contains an incorrect schema."])
+
+
+# ----- the samples of Outlook 97's bugs in the library's repository (spec/OutlookBugs.md) ---------------------
+def bug_sample(name):
+    from orgharness import rwzparity
+
+    path = os.path.join(rwzparity.RESOURCES, "Bugs", name)
+    if not os.path.exists(path):
+        pytest.skip(f"needs the OutlookRulesReader repository's {name}")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def test_a_search_key_past_its_block_is_saved_from_whatever_follows(wizard):
+    """OutlookBugs §16: Bug_Outlook97_SearchKeyPastItsBlock.rwz is Outlook97_SentTo.rwz with PR_SEARCH_KEY's offset
+    0xF0 in place of 0xC8, in a block of 0xF9 bytes. Outlook 97 loads it with no message, and the save writes the
+    offset back as 0xC8 with the key's 0x1B bytes copied from 0xF0, past the block's end."""
+    data = profile_stream(bug_sample("Bug_Outlook97_SearchKeyPastItsBlock.rwz"))
+    original = profile_stream(sample("SentTo"))
+    verdict = wizard.load(data)
+    assert verdict.error is None and verdict.messages == []
+    saved = wizard.save()
+    key = original.index(struct.pack("<I", 0x300B0102))
+    block = key - 0x40  # the block starts with the SPropValue array; PR_SEARCH_KEY is its fifth entry
+    assert struct.unpack_from("<I", original, block - 4)[0] == 0xF9
+    changed = [i for i in range(len(saved)) if saved[i] != original[i]]
+    assert len(saved) == len(original) and changed and min(changed) >= block + 0xC8 and max(changed) < block + 0xC8 + 0x1B
+    assert saved[block + 0xC8:block + 0xF9 - 0xF0 + 0xC8] == original[block + 0xF0:block + 0xF9]
+
+
+def test_an_address_property_mapi_refuses_makes_the_save_fail(wizard):
+    """OutlookBugs §17: Bug_Outlook97_RecipientTypeUnspecified.rwz is Outlook97_SentTo.rwz with PR_RECIPIENT_TYPE's
+    type PT_UNSPECIFIED (0). Outlook 97 loads it with no message, ignoring the failure of ScRelocProps and
+    ScDupPropset. The save ignores them again and writes a block size and data it never set: here the size was
+    0x10004800, the memory file grew to it, and copying that much from the pointer, an address in the stack, ran off
+    the stack's end. Nothing caught the access violation, and the rules file was left as it was."""
+    from orgharness import mapi
+    from orgharness.emu import EmuError
+    from orgharness.ruleswiz import SAVE
+
+    data = profile_stream(bug_sample("Bug_Outlook97_RecipientTypeUnspecified.rwz"))
+    verdict = wizard.load(data)
+    assert verdict.error is None and verdict.messages == []
+    emu = wizard.emu
+    emu.files[wizard.rules_path()] = bytearray(data)
+    with pytest.raises(EmuError) as failed:
+        emu.call(SAVE, mapi.ExchExtCallback(emu, wizard.session).address, 0, emu.alloc(16), this=wizard.app)
+    assert failed.value.kind == "exception" and "0xC0000005" in str(failed.value)
+    assert ("HeapReAlloc", 0x10004800) in [(c.name, c.args[3]) for c in emu.api_log if c.name == "HeapReAlloc"]
+    assert bytes(emu.files[wizard.rules_path()]) == data
+
+
+def test_an_address_pointing_at_missing_memory_makes_the_save_fail(wizard):
+    """OutlookBugs §16 and §17: Bug_Outlook97_AddressPointsNowhere.rwz is Outlook97_From.rwz's own copy with 6 bytes
+    of its address block repeated at 199, so one of the entry's strings points at memory that isn't there. MAPI's
+    helpers refuse the entry (lstrlenA returns 0 for the string), Outlook 97 ignores that at load and at save, and
+    the save faults copying from the pointer it never set."""
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ESP
+    from orgharness.emu import EmuError
+
+    data = bug_sample("Bug_Outlook97_AddressPointsNowhere.rwz")
+    emu = wizard.emu
+    dup, results, hooks = emu.module_named("MAPI32.DLL").exports[174], [], []
+
+    def on_return(uc, address, *_):
+        results.append(uc.reg_read(UC_X86_REG_EAX))
+
+    def on_dup(uc, *_):
+        back = emu.u32(uc.reg_read(UC_X86_REG_ESP))
+        hooks.append(uc.hook_add(UC_HOOK_CODE, on_return, begin=back, end=back))
+
+    hooks.append(emu.uc.hook_add(UC_HOOK_CODE, on_dup, begin=dup, end=dup))  # ScDupPropset
+    try:
+        verdict = wizard.load(data)
+        assert verdict.error is None and verdict.messages == []
+        assert any(c.name == "lstrlenA" and c.ret == 0 and c.args[0] >= 0x80000000 for c in emu.api_log)
+        assert results and results[0] == 0x80070057  # MAPI_E_INVALID_PARAMETER
+        with pytest.raises(EmuError) as failed:
+            wizard.save()
+        assert "0x1006539C" in str(failed.value) and "0xC0000005" in str(failed.value)
+    finally:
+        for hook in hooks:
+            emu.uc.hook_del(hook)
+
+
+def test_a_stream_cut_inside_a_rule_keeps_the_rule(wizard):
+    """OutlookBugs §18: Bug_Outlook97_CutShort.rwz is Outlook97_BodyContains.rwz's own copy cut after 63 bytes,
+    inside its rule's header. Outlook 97 loads it with no message, and saves the rule with no elements and RunError,
+    ServerRule and the footer made of bytes that aren't in the file."""
+    data = bug_sample("Bug_Outlook97_CutShort.rwz")
+    assert data == profile_stream(sample("BodyContains"))[:63]
+    verdict = wizard.load(data)
+    assert verdict.error is None and verdict.messages == []
+    saved = wizard.save()
+    assert saved[:61] == data[:61] and len(saved) == 91
+    # Enabled, then RunError and ServerRule, each half from the file's last two bytes and half from past its end
+    assert struct.unpack_from("<IIIH", saved, 57) == (1, 0x000E0000, 0x000E0000, 0)
+
+
+def test_a_header_four_bytes_short_makes_tens_of_thousands_of_rules(wizard):
+    """OutlookBugs §18: Bug_Outlook97_HeaderShifted.rwz is Outlook97_NotifyDelivered.rwz's own copy with 4 bytes of
+    its header taken out, so the rule count is read from the rule's name: 0x6C65. Outlook 97 makes all 27,749 rules
+    from bytes past the end of the file with no message, and saves them."""
+    data = bug_sample("Bug_Outlook97_HeaderShifted.rwz")
+    assert data[36:38] == b"el"
+    verdict = wizard.load(data)
+    assert verdict.error is None and verdict.messages == []
+    saved = wizard.save()
+    assert struct.unpack_from("<H", saved, 36)[0] == 0x6C65 and len(saved) == 444146
+
+
+def test_a_string_count_from_past_the_end_reads_almost_a_million_strings():
+    """OutlookBugs §18: Bug_Outlook97_CutInAStringList.rwz is Outlook97_FormFieldsNotTested.rwz's own copy cut at 157
+    bytes, inside the form names of 0x00DF. The count of names is the file's last byte and three stale bytes of the
+    buffer, the start of the version stamp: 0xECD01. Outlook 97 reads 970,497 names, about 1.3 billion instructions,
+    then refuses the file with "has a bad format." and keeps no rules. Run uncounted, as the parity fuzzer runs it."""
+    from orgharness.ruleswiz import RulesWizard
+
+    data = bug_sample("Bug_Outlook97_CutInAStringList.rwz")
+    wizard = RulesWizard()
+    wizard.emu.uncounted_over = 20_000_000
+    counts = []
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_EAX
+
+    wizard.emu.uc.hook_add(UC_HOOK_CODE, lambda uc, *_: counts.append(uc.reg_read(UC_X86_REG_EAX)),
+                           begin=0x100261C8, end=0x100261C8)  # the count, before the names' array is allocated
+    verdict = wizard.load(data)
+    assert counts == [0xECD01] and data[-1] == 0x01
+    assert verdict.messages == ["There was an error reading your rules:   has a bad format."]
+    assert struct.unpack_from("<H", wizard.save(), 36)[0] == 0
+
+
+# ----- the conditions Exchange's Inbox Assistant really makes (tests/test_emsuix.py) ------------------------
+PR_SENDER_SEARCH_KEY, PR_SENDER_ENTRYID, PR_SENDER_NAME = 0x0C1D0102, 0x0C190102, 0x0C1A001E
+PR_SEARCH_KEY, PR_DISPLAY_NAME, PR_MESSAGE_RECIPIENTS = 0x300B0102, 0x3001001E, 0x0E12000D
+PR_MESSAGE_SIZE, PR_MESSAGE_DELIVERY_TIME, PR_MESSAGE_FLAGS = 0x0E080003, 0x0E060040, 0x0E070003
+PR_IMPORTANCE, PR_SENSITIVITY = 0x00170003, 0x00360003
+LOOSE = 0x50001  # FL_SUBSTRING | FL_IGNORECASE | FL_LOOSE
+
+
+def person_comment(test, name="Someone", entry_id=b"EID-SOMEONE"):
+    """The RES_COMMENT the assistants put around a test of one person."""
+    return ("COMMENT", test, [(0x60000003, 1), (0x00010102, entry_id), (0x0001001E, name), (0x39000003, 0)])
+
+
+def advanced_comment(test, show=2):
+    return ("COMMENT", test, [(0x60000003, 2), (0x68010003, show)])
+
+
+@pytest.mark.parametrize("condition, elements, texts", [
+    (person_comment(("PROPERTY", 4, PR_SENDER_SEARCH_KEY, b"SMTP:K\0")), [0xCB], [b"Someone", b"SMTP:K", b"EID-SOMEONE"]),
+    (person_comment(("OR", [("PROPERTY", 100, PR_SENDER_ENTRYID, b"EID-TEAM"),  # RELOP_MEMBER_OF_DL
+                            ("PROPERTY", 4, PR_SENDER_SEARCH_KEY, b"EX:TEAM\0")]), "Team", b"EID-TEAM"),
+     [0xCB], [b"Team", b"EX:TEAM", b"EID-TEAM"]),
+    (("OR", [person_comment(("PROPERTY", 4, PR_SENDER_SEARCH_KEY, b"K1\0")),
+             person_comment(("PROPERTY", 4, PR_SENDER_SEARCH_KEY, b"K2\0"), "Boss")]), [0xCB], [b"Someone", b"Boss"]),
+    (("SUBRESTRICTION", PR_MESSAGE_RECIPIENTS, person_comment(("PROPERTY", 4, PR_SEARCH_KEY, b"SMTP:K\0"))),
+     [0xCC], [b"Someone", b"SMTP:K", b"EID-SOMEONE"]),
+    (("SUBRESTRICTION", PR_MESSAGE_RECIPIENTS, ("CONTENT", LOOSE, PR_DISPLAY_NAME, "Someone")), [0xCC], [b"Someone"]),
+    (("PROPERTY", 5, CC_ME, 0), [0xE2], []),
+    (("OR", [("PROPERTY", 5, CC_ME, 0), ("PROPERTY", 5, TO_ME, 0)]), [0xE3], []),
+    (advanced_comment(("AND", [("PROPERTY", 3, PR_MESSAGE_SIZE, 4 * 1024 + 1), ("PROPERTY", 1, PR_MESSAGE_SIZE, 10 * 1024)])),
+     [0xE0], [struct.pack("<II", 5, 10)]),
+    (advanced_comment(("BITMASK", 1, PR_MESSAGE_FLAGS, 0x10)), [0xDE], []),
+    (advanced_comment(("PROPERTY", 4, PR_IMPORTANCE, 2)), [0xD2], []),
+    (advanced_comment(("PROPERTY", 4, PR_SENSITIVITY, 3)), [0xD3], []),
+    (advanced_comment(("AND", [("PROPERTY", 3, PR_MESSAGE_DELIVERY_TIME, 125000000000000000),
+                               ("PROPERTY", 0, PR_MESSAGE_DELIVERY_TIME, 125100000000000000)])), [0xE1], []),
+    # Several words in one box: the OR is dropped without a word, and the rule converts without it
+    (("OR", [("CONTENT", LOOSE, SUBJECT, "hello"), ("CONTENT", LOOSE, SUBJECT, " world")]), [], []),
+    (("AND", [("OR", [("CONTENT", LOOSE, BODY, "a"), ("CONTENT", LOOSE, BODY, "b")]), ("PROPERTY", 5, TO_ME, 0)]),
+     [0xC8], []),
+])
+def test_conversion_of_inbox_assistant_conditions(wizard, condition, elements, texts):
+    """Outlook 97 converting the conditions as the Inbox Assistant writes them. A person's RES_COMMENT gives the
+    address: its display name (also written as PR_ADDRTYPE), entry ID and display type, with the test's search key."""
+    rows = [assistant_rule(1, "r", condition, [MOVE_TO_X])]
+    store = open_with_assistant_rules(wizard, rows, [(1, {})])
+    try:
+        out = wizard.export_rules()
+        assert wizard.dialog_rule_count() == 1 and store.server_rules[0][STATE] == 0
+        assert [e for e in element_ids(out) if 0xC8 <= e < 0x12C] == elements
+        assert all(t in out for t in texts)
+    finally:
+        wizard.stores = []
+
+
+def test_conversion_of_inbox_assistant_forms(wizard):
+    """The Advanced dialog's forms test the message class: the rule isn't converted, and is still turned off."""
+    forms = ("COMMENT", ("OR", [("CONTENT", 0x40002, CLASS, "IPM.Note.A")]), [(0x60000003, 3), (0x0001001E, "A")])
+    store = open_with_assistant_rules(wizard, [assistant_rule(1, "r", advanced_comment(forms, 0), [MOVE_TO_X])], [(1, {})])
+    try:
+        assert wizard.dialog_rule_count() == 0 and store.server_rules[0][STATE] == 0
+    finally:
+        wizard.stores = []
+
+
+# Form properties as the Advanced dialog writes them (tags without 0x8001, which element_ids would misread)
+FP_TEXT, FP_NUMBER, FP_YES_NO, FP_DECIMAL, FP_DATE = 0x8501001E, 0x85020003, 0x8503000B, 0x85040005, 0x85050040
+
+
+def form_properties(test, more=False):
+    return advanced_comment(("COMMENT", test, [(0x60000003, 4), (0x6001000B, int(more))]))
+
+
+def has_property(tag, test):
+    return ("AND", [("EXIST", tag), test])
+
+
+TEXT_TEST = has_property(FP_TEXT, ("CONTENT", 0x50001, FP_TEXT, "Smith"))
+TWO_TEXTS = has_property(FP_TEXT, ("OR", [("CONTENT", 0x50001, FP_TEXT, "Smith"), ("CONTENT", 0x50001, FP_TEXT, " Jones")]))
+
+
+@pytest.mark.parametrize("condition, elements", [
+    # One value: refused ("its type is not supported")
+    (form_properties(TEXT_TEST), None),
+    (form_properties(has_property(FP_NUMBER, ("PROPERTY", 4, FP_NUMBER, 12))), None),
+    (form_properties(has_property(FP_NUMBER, ("PROPERTY", 0, FP_NUMBER, 12))), None),
+    (form_properties(has_property(FP_YES_NO, ("PROPERTY", 5, FP_YES_NO, 0))), None),
+    (form_properties(has_property(FP_DATE, ("PROPERTY", 3, FP_DATE, 125028576000000000))), None),
+    (form_properties(has_property(FP_DECIMAL, ("COMMENT", ("PROPERTY", 0, FP_DECIMAL, 1.5),
+                                               [(FP_DECIMAL, 1.5), (0x68030003, 0)]))), None),
+    (form_properties(("AND", [TEXT_TEST, has_property(FP_NUMBER, ("PROPERTY", 4, FP_NUMBER, 3))]), True), None),
+    (("CONTENT", 0x50001, FP_TEXT, "Smith"), None),  # without the comment or RES_EXIST, the same
+    # Several values (a RES_OR of tests of the property): the whole test is dropped, and RES_EXIST with it
+    (form_properties(TWO_TEXTS), []),
+    (form_properties(has_property(FP_NUMBER, ("OR", [("PROPERTY", 4, FP_NUMBER, 10), ("PROPERTY", 4, FP_NUMBER, 30)]))),
+     []),
+    (form_properties(has_property(FP_TEXT, ("OR", [("CONTENT", 0, FP_TEXT, "Red"), ("CONTENT", 0, FP_TEXT, " Green")]))),
+     []),
+    (("AND", [form_properties(TWO_TEXTS), ("CONTENT", 0x50001, 0x0037001E, "hi")]), [0xCD]),  # PR_SUBJECT
+    (("EXIST", FP_TEXT), []),  # RES_EXIST alone is dropped
+])
+def test_conversion_of_inbox_assistant_form_properties(wizard, condition, elements):
+    """Outlook 97 converting the Advanced dialog's form properties. A test of one value is refused; a property with
+    several values is dropped without a message, so with nothing else the rule is converted with no condition."""
+    messages = len(wizard.emu.messages)
+    store = open_with_assistant_rules(wizard, [assistant_rule(1, "r", condition, [MOVE_TO_X])], [(1, {})])
+    try:
+        assert store.server_rules[0][STATE] == 0
+        if elements is None:
+            assert wizard.dialog_rule_count() == 0
+            assert wizard.emu.messages[messages:] in (
+                [], ["Inbox Assistant rule #1 failed to import; its type is not supported."])
+        else:
+            assert wizard.dialog_rule_count() == 1 and wizard.emu.messages[messages:] == []
+            assert [e for e in element_ids(wizard.export_rules()) if 0xC8 <= e < 0x12C] == elements
+    finally:
+        wizard.stores = []
+
+
+@pytest.mark.parametrize("condition", [
+    advanced_comment(("BITMASK", 0, PR_MESSAGE_FLAGS, 0x1)),  # "Only unread items": BMR_EQZ MSGFLAG_READ
+    ("BITMASK", 1, PR_MESSAGE_FLAGS, 0x1),
+    ("NOT", ("BITMASK", 0, PR_MESSAGE_FLAGS, 0x1)),
+])
+def test_conversion_crashes_on_unread(wizard, condition):
+    """A RES_BITMASK whose mask hasn't MSGFLAG_HASATTACH becomes 0x00DD (0x0209 inside RES_NOT), which Outlook 97's
+    table doesn't have: adding it reads the definition through a null pointer, as for 0x013D."""
+    from orgharness.emu import EmuError
+
+    rows = [assistant_rule(1, "r", condition, [MOVE_TO_X])]
+    try:
+        with pytest.raises(EmuError, match="0x1003B7CB"):
+            open_with_assistant_rules(wizard, rows, [(1, {})])
+    finally:
+        wizard.stores = []
+
+
+@pytest.mark.parametrize("element", [0xCB, 0xCC])
+def test_people_picked_in_the_address_book_are_uploaded_and_read_back_whole(wizard, element):
+    """"from" or "sent to" with an address picked in the Address dialog, and "delete it": the address book opens the
+    entry, so the server form is the person's RES_COMMENT around a test of the search key, and the rule read back
+    from the server has the whole address again (display name, address and search key)."""
+    emu = wizard.emu
+
+    def script(rule):
+        emu.state["address_book"] = [person("Bob Example", "bob@example.com")]
+        return make(rule, [element], [0x12D], values=[(1, None)]) and rule.finish()
+
+    try:
+        mailbox = server_has(wizard, script)
+        condition = mailbox.server_rules[0][0x667900FD]
+        data = read_back(wizard, mailbox)
+    finally:
+        wizard.stores = []
+    comment = condition if element == 0xCB else condition[2]
+    assert comment[0] == "COMMENT" and comment[1][3] == b"SMTP:BOB@EXAMPLE.COM"
+    assert element_ids(data) == [0x190, 0x64, element, 0x12C]
+    assert b"bob@example.com" in data and b"SMTP:BOB@EXAMPLE.COM" in data
+
+
+MUIDEMSAB = bytes.fromhex("dca740c8c042101ab4b908002b2fe182")  # Exchange's directory
+
+
+def exchange_entry(name, dn, dist_list):
+    """An Exchange directory entry: entry ID flags 0, MUIDEMSAB, version 1, type (0 mail user, 1 distribution list)
+    and the X.500 name; address type EX; PR_DISPLAY_TYPE DT_DISTLIST (1) or DT_MAILUSER (0)."""
+    entry_id = b"\0\0\0\0" + MUIDEMSAB + struct.pack("<II", 1, int(dist_list)) + dn.encode() + b"\0"
+    return {0x3001001E: name, 0x3002001E: "EX", 0x3003001E: dn, 0x0FFF0102: entry_id,
+            0x300B0102: b"EX:" + dn.upper().encode() + b"\0", 0x0FFE0003: 8 if dist_list else 6,
+            0x39000003: int(dist_list)}
+
+
+@pytest.mark.parametrize("element", [0xCB, 0xCC])
+@pytest.mark.parametrize("dist_list", [False, True])
+def test_exchange_people_server_form(wizard, element, dist_list):
+    """"from" or "sent to" with an Exchange mail user or distribution list picked in the Address dialog, and
+    "delete it": the server form, and the rule read back from the server."""
+    emu = wizard.emu
+    entry = exchange_entry("Team" if dist_list else "Carol", "/O=ORG/OU=SITE/CN=RECIPIENTS/CN=TEAM", dist_list)
+
+    def script(rule):
+        emu.state["address_book"] = [dict(entry)]
+        return make(rule, [element], [0x12D], values=[(1, None)]) and rule.finish()
+
+    try:
+        mailbox = server_has(wizard, script)
+        condition = mailbox.server_rules[0][0x667900FD]
+        data = read_back(wizard, mailbox)
+    finally:
+        wizard.stores = []
+    entry_id, key = entry[0x0FFF0102], entry[0x300B0102]
+    person = ("PROPERTY", 4, 0x0C1D0102 if element == 0xCB else 0x300B0102, key)
+    if element == 0xCB and dist_list:  # mail from any member of the list matches too
+        person = ("OR", [("PROPERTY", 100, 0x0C190102, entry_id), person])  # PR_SENDER_ENTRYID RELOP_MEMBER_OF_DL
+    comment = ("COMMENT", person, [(0x60000003, 1), (0x00010102, entry_id), (0x0001001E, entry[0x3001001E]),
+                                   (0x39000003, int(dist_list))])
+    assert condition == (comment if element == 0xCB else ("SUBRESTRICTION", 0x0E12000D, comment))
+    assert element_ids(data) == [0x190, 0x64, element, 0x12C] and entry_id in data and key in data
+
+
+@pytest.mark.parametrize("element", [0xCB, 0xCC])
+def test_people_the_address_book_cannot_open_are_uploaded_by_name(wizard, element):
+    """An address the address book can't open (here, one picked in the Address dialog that is gone from the address
+    book before the rule is uploaded): the server form tests the display name, and read back, the rule has only the
+    display name."""
+    emu = wizard.emu
+    gone = person("Dora Example", "dora@example.com")
+
+    def script(rule):
+        emu.state["address_book"] = [dict(gone)]
+        made = make(rule, [element], [0x12D], values=[(1, None)])
+        emu.state["address_book"] = []
+        return made and rule.finish()
+
+    try:
+        mailbox = server_has(wizard, script)
+        condition = mailbox.server_rules[0][0x667900FD]
+        data = read_back(wizard, mailbox)
+    finally:
+        wizard.stores = []
+    name = 0x0C1A001E if element == 0xCB else 0x3001001E  # PR_SENDER_NAME, or a recipient's PR_DISPLAY_NAME
+    test = ("CONTENT", 0x50001, name, "Dora Example")
+    assert condition == (test if element == 0xCB else ("SUBRESTRICTION", 0x0E12000D, test))
+    assert element_ids(data) == [0x190, 0x64, element, 0x12C]
+    assert b"Dora Example" in data and b"dora@example.com" not in data and gone[0x0FFF0102] not in data
+
+
+@pytest.mark.parametrize("element", [0xCD, 0xCE, 0xCF])
+def test_word_conditions_read_back(wizard, element):
+    """Words in the subject, the body, or either, and "delete it", made in the window, uploaded and read back."""
+    from orgharness.ruleswiz import set_text
+
+    emu = wizard.emu
+
+    def script(rule):
+        return make(rule, [element], [0x12D], values=[(1, lambda h: set_text(emu, h, 2701, "Spam"))]) \
+            and rule.finish()
+
+    try:
+        mailbox = server_has(wizard, script)
+        condition = mailbox.server_rules[0][0x667900FD]
+        data = read_back(wizard, mailbox)
+    finally:
+        wizard.stores = []
+    subject, body = ("CONTENT", 0x10001, 0x0037001E, "Spam"), ("CONTENT", 0x10001, 0x1000001E, "Spam")
+    assert condition == {0xCD: subject, 0xCE: body, 0xCF: ("OR", [subject, body])}[element]
+    assert element_ids(data) == [0x190, 0x64, element, 0x12C] and b"\x05Spam\t\x01" in data
+
+
+@pytest.mark.parametrize("element, prompt", [
+    (0xCD, "Specify a word or phrase to search for in the subject:"),
+    (0xCE, "Specify word or phrase to search for in the body:"),
+    (0xCF, "Specify word or phrase to search for in the subject or body:"),
+    (0xE5, "Specify a word or phrase to search for in the recipient's address:"),
+    (0xE6, "Specify a word or phrase to search for in the sender's address:")])
+def test_search_text_prompts(wizard, element, prompt):
+    from orgharness.ruleswiz import set_text
+    from orgharness.user32 import windows
+
+    emu, seen = wizard.emu, {}
+
+    def fill(h):
+        ws = windows(emu)
+        seen["title"] = ws[h].text
+        seen["prompt"] = [ws[c].text for c in ws[h].children if c in ws and ws[c].cls.name == "STATIC"]
+        set_text(emu, h, 2701, "Spam")
+
+    finished, _, data = new_rule(wizard, lambda rule: make(rule, [element], [0x12D], values=[(1, fill)])
+                                 and rule.finish())
+    assert finished and seen == {"title": b"Search Text", "prompt": [prompt.encode("cp1252")]} and b"Spam" in data
+
+
+@pytest.mark.parametrize("which, text", [("status", b"\x03Any"), ("both", b"\x09Follow up"), ("text", b"\x09Follow up")])
+def test_conversion_of_a_flag_test(wizard, which, text):
+    """The Inbox Assistant writes no flag test, but a rule with one converts to 0x00D0: PR_FLAG_STATUS 2 alone gives
+    "Any"; the flag text (PidLidFlagRequest), alone or with it, gives that text. Either way, one element."""
+    status = ("PROPERTY", 4, 0x10900003, 2)
+    request = ("PROPERTY", 4, named(wizard, 0x8530, 0x001E), "Follow up")
+    condition = {"status": status, "text": request, "both": ("AND", [status, request])}[which]
+    store = open_with_assistant_rules(wizard, [assistant_rule(1, "r", condition, [MOVE_TO_X])], [(1, {})])
+    try:
+        out = wizard.export_rules()
+        assert wizard.dialog_rule_count() == 1 and store.server_rules[0][STATE] == 0
+        assert element_ids(out) == [0x190, 0x64, 0xD0, 0x12C]
+        assert struct.pack("<II", 0, 0) + text + struct.pack("<I", 1) in out  # Reserved, Days, the text, IsCondition
+    finally:
+        wizard.stores = []
+
+
+EVALUATOR_SWITCH = 0x100122CF  # where the rule evaluator switches on the element's ID (in EAX)
+
+
+@pytest.mark.parametrize("loaded, evaluated, matched", [
+    (0xCC, 0xCC, [True, True, False]), (0xCC, 0xDA, [False, True, False]), (0xCC, 0xDB, [True, True, False]),
+    (0x1F8, 0x1F8, [False, False, True]), (0x1F8, 0x206, [True, False, True]), (0x1F8, 0x207, [False, False, True])])
+def test_the_evaluator_s_address_tests_outside_the_table(wizard, loaded, evaluated, matched):
+    """0x00DA, 0x00DB and their exceptions 0x0206, 0x0207 aren't in the definition table, so no file with them
+    loads. Their tests run on "sent to" (0x00CC) or "except if sent to" (0x01F8), loaded with the sample's address
+    list, with the ID changed as the evaluator switches on it: 0x00DA matches the address only as a Cc recipient
+    (PR_RECIPIENT_TYPE 2); 0x00DB as To or Cc, as "sent to" does; never Bcc. `matched` is whether the message was
+    copied, for PR_RECIPIENT_TYPE 1, 2 and 3."""
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import UC_X86_REG_EAX
+
+    def swap(uc, address, size, user):
+        if uc.reg_read(UC_X86_REG_EAX) == loaded:
+            uc.reg_write(UC_X86_REG_EAX, evaluated)
+
+    hook = wizard.emu.uc.hook_add(UC_HOOK_CODE, swap, begin=EVALUATOR_SWITCH, end=EVALUATOR_SWITCH)
+    try:
+        g0 = read(next(s for s in SAMPLES if s.endswith("Outlook97_SentTo.rwz")))
+        start = g0.find(b"SMTP:")
+        key = g0[start:g0.index(b"\x00", start) + 1]
+        at = g0.find(struct.pack("<I", 0xCC))
+        g0 = g0[:at] + struct.pack("<I", loaded) + g0[at + 4:]
+        assert [matches(wizard, "SentTo", {}, [{0x300B0102: key, 0x3002001E: "SMTP", 0x0C150003: kind}], g0=g0)
+                for kind in (1, 2, 3)] == matched
+    finally:
+        wizard.emu.uc.hook_del(hook)

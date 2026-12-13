@@ -139,10 +139,15 @@ class UI:
     def actual_size(self) -> None:
         """View > Actual Size, for mouse work. Zoomed out to fit the window the
         painter draws some boxes as outlines only, so they can't be found.
-        restore_view() puts the view back."""
+        The program keeps the middle of the page in view, so the window is then
+        scrolled to the page's top left, where a chart starts, with the scroll
+        bars. restore_view() puts the view back."""
         if not self.zoomed:
             self.command(904)
             self.zoomed = True
+            for message in (0x0114, 0x0115):  # WM_HSCROLL, WM_VSCROLL
+                user32.send(self.emu, self.chart_window, message, 6, 0)  # SB_TOP
+                user32.send(self.emu, self.chart_window, message, 8, 0)  # SB_ENDSCROLL
 
     def restore_view(self) -> None:
         if self.zoomed:

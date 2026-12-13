@@ -1,0 +1,652 @@
+"""SHELL32: the shell namespace over the emulated disk, file information, icons, dropped files, and starting
+documents (which only records what was asked: nothing else runs).
+
+An item ID list (PIDL) is a run of SHITEMIDs (a 16-bit size, then data) ending with a zero size, allocated with
+the shell's allocator, which is CoTaskMemAlloc's. Each item here is one path component: a type byte (0x2F for a
+drive, 0x31 for a folder, 0x32 for a file, as Windows 95's own items begin [Inferred: the rest of Windows'
+item layout is private to the shell]) and the component's name. My Computer is the 0x1F item that holds its
+class ID, as in Windows. The desktop is the empty list."""
+
+from __future__ import annotations
+
+import struct
+from typing import List, Optional
+
+from . import filesystem
+from .mapi import INTERFACES, S_OK, MapiObject, _IUNKNOWN, objects
+from .winapi import HANDLERS, api, const
+
+E_FAIL, E_INVALIDARG, E_NOTIMPL, E_NOINTERFACE = 0x80004005, 0x80070057, 0x80004001, 0x80004002
+S_FALSE = 1
+CLSID_MY_COMPUTER = bytes.fromhex("e04fd020ea3a6910a2d808002b30309d")  # {20D04FE0-3AEA-1069-A2D8-08002B30309D}
+ITEM_ROOT, ITEM_DRIVE, ITEM_FOLDER, ITEM_FILE = 0x1F, 0x2F, 0x31, 0x32
+
+INTERFACES.setdefault("IShellFolder", _IUNKNOWN + [
+    ("ParseDisplayName", 7), ("EnumObjects", 4), ("BindToObject", 5), ("BindToStorage", 5), ("CompareIDs", 4),
+    ("CreateViewObject", 4), ("GetAttributesOf", 4), ("GetUIObjectOf", 7), ("GetDisplayNameOf", 4),
+    ("SetNameOf", 6),
+])
+INTERFACES.setdefault("IEnumIDList", _IUNKNOWN + [("Next", 4), ("Skip", 2), ("Reset", 1), ("Clone", 2)])
+
+from .mapi import INTERFACE_IIDS  # noqa: E402
+
+INTERFACE_IIDS.setdefault("IShellFolder", (bytes.fromhex("e614020000000000c000000000000046"), "IUnknown"))
+INTERFACE_IIDS.setdefault("IEnumIDList", (bytes.fromhex("f214020000000000c000000000000046"), "IUnknown"))
+
+
+# ----- item ID lists ---------------------------------------------------------------------------------------------
+
+
+def _alloc(emu, size: int) -> int:
+    return emu.alloc(size)
+
+
+def make_pidl(emu, items: List[bytes]) -> int:
+    data = b"".join(struct.pack("<H", len(i) + 2) + i for i in items) + b"\0\0"
+    p = _alloc(emu, len(data))
+    emu.write(p, data)
+    return p
+
+
+def read_pidl(emu, p: int) -> List[bytes]:
+    items = []
+    while p:
+        cb = struct.unpack("<H", emu.read(p, 2))[0]
+        if cb == 0:
+            break
+        items.append(bytes(emu.read(p + 2, cb - 2)))
+        p += cb
+    return items
+
+
+def pidl_for_path(emu, path: str) -> int:
+    path = filesystem.full_path(emu, path)
+    parts = [x for x in path.split("\\") if x]
+    items = [bytes([ITEM_ROOT, 0x50]) + CLSID_MY_COMPUTER]
+    for k, part in enumerate(parts):
+        if k == 0:
+            items.append(bytes([ITEM_DRIVE]) + (part + "\\").encode("cp1252") + b"\0")
+        else:
+            sub = "\\".join(parts[: k + 1])
+            kind = ITEM_FOLDER if filesystem.is_dir(emu, sub) else ITEM_FILE
+            items.append(bytes([kind]) + part.encode("cp1252") + b"\0")
+    return make_pidl(emu, items)
+
+
+def path_of(items: List[bytes]) -> Optional[str]:
+    """The file-system path an item list names, or None for the desktop, My Computer or anything else."""
+    names = []
+    for item in items:
+        if not item:
+            return None
+        if item[0] == ITEM_ROOT:
+            continue
+        if item[0] in (ITEM_DRIVE, ITEM_FOLDER, ITEM_FILE):
+            names.append(item[1:].split(b"\0", 1)[0].decode("cp1252").rstrip("\\"))
+        elif item[0] == 0xFE:  # a special folder made by SHGetSpecialFolderLocation: its path
+            return item[1:].split(b"\0", 1)[0].decode("cp1252")
+        else:
+            return None
+    if not names:
+        return None
+    return names[0] + "\\" + "\\".join(names[1:]) if len(names) > 1 else names[0] + "\\"
+
+
+def _display_name(items: List[bytes]) -> str:
+    if not items:
+        return "Desktop"
+    last = items[-1]
+    if last[:1] == bytes([ITEM_ROOT]):
+        return "My Computer"
+    path = path_of(items)
+    if path is None:
+        return ""
+    return path.rstrip("\\").rsplit("\\", 1)[-1] if len(path) > 3 else path
+
+
+CSIDL_PATHS = {
+    0x02: "C:\\WINDOWS\\Start Menu\\Programs", 0x05: "C:\\My Documents", 0x06: "C:\\WINDOWS\\Favorites",
+    0x07: "C:\\WINDOWS\\Start Menu\\Programs\\StartUp", 0x08: "C:\\WINDOWS\\Recent", 0x09: "C:\\WINDOWS\\SendTo",
+    0x0B: "C:\\WINDOWS\\Start Menu", 0x10: "C:\\WINDOWS\\Desktop", 0x13: "C:\\WINDOWS\\NetHood",
+    0x14: "C:\\WINDOWS\\Fonts", 0x15: "C:\\WINDOWS\\ShellNew", 0x1A: "C:\\WINDOWS\\Application Data",
+    0x1B: "C:\\WINDOWS\\PrintHood", 0x20: "C:\\WINDOWS\\Temporary Internet Files",
+    0x21: "C:\\WINDOWS\\Cookies", 0x22: "C:\\WINDOWS\\History",
+}
+CSIDL_DESKTOP, CSIDL_DRIVES = 0x00, 0x11
+
+
+@api("SHGetSpecialFolderLocation", 3)
+def SHGetSpecialFolderLocation(emu, hwnd, csidl, p_out):
+    csidl &= 0xFF
+    if csidl == CSIDL_DESKTOP:
+        emu.put_u32(p_out, make_pidl(emu, []))
+        return S_OK
+    if csidl == CSIDL_DRIVES:
+        emu.put_u32(p_out, make_pidl(emu, [bytes([ITEM_ROOT, 0x50]) + CLSID_MY_COMPUTER]))
+        return S_OK
+    path = CSIDL_PATHS.get(csidl)
+    if path is None:
+        emu.put_u32(p_out, 0)
+        return E_INVALIDARG
+    emu.put_u32(p_out, pidl_for_path(emu, path))
+    return S_OK
+
+
+def _path_from_pidl(wide: bool):
+    def fn(emu, pidl, buf):
+        path = path_of(read_pidl(emu, pidl)) if pidl else None
+        if path is None:
+            emu.write(buf, b"\0\0" if wide else b"\0")
+            return 0
+        emu.write(buf, path.encode("utf-16-le") + b"\0\0" if wide else path.encode("cp1252") + b"\0")
+        return 1
+    return fn
+
+
+HANDLERS["SHGetPathFromIDList"] = HANDLERS["SHGetPathFromIDListA"] = (_path_from_pidl(False), 2)
+HANDLERS["SHGetPathFromIDListW"] = (_path_from_pidl(True), 2)
+
+
+@api("SHGetMalloc", 1)
+def SHGetMalloc(emu, p_out):
+    emu.put_u32(p_out, emu.com_objects["IMalloc"])
+    return S_OK
+
+
+@api("SHFree", 1)
+def SHFree(emu, p):
+    return 0
+
+
+# ----- the desktop folder --------------------------------------------------------------------------------------
+
+SFGAO_FOLDER, SFGAO_FILESYSTEM, SFGAO_HASSUBFOLDER, SFGAO_FILESYSANCESTOR = 0x20000000, 0x40000000, 0x80000000, 0x10000000
+SFGAO_CANCOPY, SFGAO_CANMOVE, SFGAO_CANRENAME, SFGAO_CANDELETE = 0x1, 0x2, 0x10, 0x20
+SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCONTF_INCLUDEHIDDEN = 0x20, 0x40, 0x80
+SHGDN_INFOLDER, SHGDN_FORPARSING = 0x1, 0x8000
+
+
+def _attributes_of(emu, items: List[bytes]) -> int:
+    path = path_of(items)
+    if path is None:
+        return SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_FILESYSANCESTOR
+    if filesystem.is_dir(emu, path):
+        return SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_HASSUBFOLDER | SFGAO_FILESYSANCESTOR | \
+            SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_CANDELETE
+    return SFGAO_FILESYSTEM | SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_CANDELETE
+
+
+class ShellFolder(MapiObject):
+    """IShellFolder for the desktop (items = []) or for a folder below it."""
+
+    interface = "IShellFolder"
+
+    def __init__(self, emu, items: List[bytes]):
+        super().__init__(emu)
+        self.items = items
+
+    def _full(self, emu, pidl) -> List[bytes]:
+        return self.items + read_pidl(emu, pidl)
+
+    def ParseDisplayName(self, emu, hwnd, pbc, p_name, p_eaten, p_out, p_attributes):
+        from .ole32 import _wide
+
+        name = _wide(emu, p_name)
+        base = path_of(self.items)
+        path = name if (len(name) > 1 and name[1] == ":") or name.startswith("\\\\") or base is None \
+            else base.rstrip("\\") + "\\" + name
+        full = filesystem.full_path(emu, path)
+        if full not in emu.files and not filesystem.is_dir(emu, full):
+            emu.put_u32(p_out, 0)
+            return 0x80070002  # HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+        whole = read_pidl(emu, pidl_for_path(emu, full))
+        relative = whole[len(self.items):] if whole[:len(self.items)] == self.items else whole
+        emu.put_u32(p_out, make_pidl(emu, relative))
+        if p_eaten:
+            emu.put_u32(p_eaten, len(name))
+        if p_attributes:
+            emu.put_u32(p_attributes, emu.u32(p_attributes) & _attributes_of(emu, whole))
+        return S_OK
+
+    def EnumObjects(self, emu, hwnd, flags, p_out):
+        path = path_of(self.items)
+        found: List[List[bytes]] = []
+        if path is None and not self.items:  # the desktop: My Computer
+            found.append([bytes([ITEM_ROOT, 0x50]) + CLSID_MY_COMPUTER])
+        elif path is None:  # My Computer: the drives
+            for d in filesystem.drives(emu):
+                found.append([bytes([ITEM_DRIVE]) + f"{d}:\\".encode() + b"\0"])
+        else:
+            for name, _full, is_dir in filesystem.entries(emu, filesystem.full_path(emu, path)):
+                if (is_dir and flags & SHCONTF_FOLDERS) or (not is_dir and flags & SHCONTF_NONFOLDERS):
+                    found.append([bytes([ITEM_FOLDER if is_dir else ITEM_FILE]) + name.encode("cp1252") + b"\0"])
+        emu.put_u32(p_out, IdListEnum(emu, found).address)
+        return S_OK
+
+    def BindToObject(self, emu, pidl, pbc, p_iid, p_out):
+        folder = ShellFolder(emu, self._full(emu, pidl))
+        return folder.QueryInterface(emu, p_iid, p_out) if p_iid else S_OK
+
+    def BindToStorage(self, emu, pidl, pbc, p_iid, p_out):
+        emu.put_u32(p_out, 0)
+        return E_NOTIMPL
+
+    def CompareIDs(self, emu, column, pidl1, pidl2):
+        a = _display_name(self._full(emu, pidl1)).upper()
+        b = _display_name(self._full(emu, pidl2)).upper()
+        return (0 if a == b else (1 if a > b else 0xFFFF)) & 0xFFFF
+
+    def CreateViewObject(self, emu, hwnd, p_iid, p_out):
+        emu.put_u32(p_out, 0)
+        return E_NOINTERFACE
+
+    def GetAttributesOf(self, emu, count, p_pidls, p_inout):
+        value = emu.u32(p_inout)
+        for i in range(count):
+            value &= _attributes_of(emu, self._full(emu, emu.u32(p_pidls + 4 * i)))
+        emu.put_u32(p_inout, value)
+        return S_OK
+
+    def GetUIObjectOf(self, emu, hwnd, count, p_pidls, p_iid, p_reserved, p_out):
+        emu.put_u32(p_out, 0)
+        return E_NOINTERFACE
+
+    def GetDisplayNameOf(self, emu, pidl, flags, p_strret):
+        items = self._full(emu, pidl)
+        if flags & SHGDN_FORPARSING and not flags & SHGDN_INFOLDER:
+            name = path_of(items) or ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" if items else "")
+        else:
+            name = _display_name(items)
+        raw = name.encode("cp1252", "replace")[:259] + b"\0"
+        emu.write(p_strret, struct.pack("<I", 2) + raw)  # STRRET_CSTR
+        return S_OK
+
+    def SetNameOf(self, emu, hwnd, pidl, p_name, flags, p_out):
+        return E_FAIL
+
+
+class IdListEnum(MapiObject):
+    interface = "IEnumIDList"
+
+    def __init__(self, emu, found: List[List[bytes]]):
+        super().__init__(emu)
+        self.found, self.pos = found, 0
+
+    def Next(self, emu, count, p_out, p_fetched):
+        got = 0
+        while got < count and self.pos < len(self.found):
+            emu.put_u32(p_out + 4 * got, make_pidl(emu, self.found[self.pos]))
+            got += 1
+            self.pos += 1
+        if p_fetched:
+            emu.put_u32(p_fetched, got)
+        return S_OK if got == count else S_FALSE
+
+    def Skip(self, emu, count):
+        self.pos += count
+        return S_OK if self.pos <= len(self.found) else S_FALSE
+
+    def Reset(self, emu):
+        self.pos = 0
+        return S_OK
+
+    def Clone(self, emu, p_out):
+        other = IdListEnum(emu, self.found)
+        other.pos = self.pos
+        emu.put_u32(p_out, other.address)
+        return S_OK
+
+
+@api("SHGetDesktopFolder", 1)
+def SHGetDesktopFolder(emu, p_out):
+    emu.put_u32(p_out, ShellFolder(emu, []).address)
+    return S_OK
+
+
+# ----- file information and icons ---------------------------------------------------------------------------------
+
+SHGFI_ICON, SHGFI_DISPLAYNAME, SHGFI_TYPENAME, SHGFI_ATTRIBUTES = 0x100, 0x200, 0x400, 0x800
+SHGFI_ICONLOCATION, SHGFI_EXETYPE, SHGFI_SYSICONINDEX = 0x1000, 0x2000, 0x4000
+SHGFI_SMALLICON, SHGFI_PIDL, SHGFI_USEFILEATTRIBUTES = 0x1, 0x8, 0x10
+
+
+def _type_name(emu, path: str, is_dir: bool) -> str:
+    if is_dir:
+        return "Folder" if len(path) > 3 else "Local Disk"
+    ext = path.rsplit(".", 1)[-1].upper() if "." in path.rsplit("\\", 1)[-1] else ""
+    known = {"EXE": "Application", "DLL": "Application Extension", "TXT": "Text Document",
+             "INI": "Configuration Settings", "PST": "Personal Folders File", "MSG": "Outlook Item",
+             "DOC": "Microsoft Word Document", "XLS": "Microsoft Excel Worksheet"}
+    return known.get(ext, f"{ext} File" if ext else "File")
+
+
+def system_image_list(emu, small: bool) -> int:
+    from . import comctl32
+
+    key = "shell_image_list_small" if small else "shell_image_list"
+    handle = emu.state.get(key)
+    if not handle:
+        size = 16 if small else 32
+        handle = emu.state[key] = comctl32.create_list(emu, size, size, 0x21)
+        for _ in range(4):  # a document, a folder, an open folder, a drive
+            comctl32.ImageList_ReplaceIcon(emu, handle, 0xFFFFFFFF, 0x7F00)
+    return handle
+
+
+def _file_info(wide: bool):
+    def fn(emu, p_path, attributes, p_info, size, flags):
+        if flags & SHGFI_PIDL:
+            items = read_pidl(emu, p_path)
+            path = path_of(items)
+            exists = True
+        else:
+            path = (filesystem._text(emu, p_path, wide) if p_path else "")
+            items = None
+            full = filesystem.full_path(emu, path) if path else ""
+            exists = bool(path) and (full in emu.files or filesystem.is_dir(emu, full))
+            if not exists and not flags & SHGFI_USEFILEATTRIBUTES:
+                return 0
+            path = full or path
+        is_dir = bool(path) and filesystem.is_dir(emu, path) if exists else bool(attributes & 0x10)
+        name = _display_name(items) if items is not None else (path.rstrip("\\").rsplit("\\", 1)[-1] if path else "")
+        icon_index = 1 if is_dir else 0
+        chars = 2 if wide else 1
+        if p_info:
+            info = bytearray(12 + chars * (260 + 80))
+            if flags & SHGFI_ICON:
+                struct.pack_into("<I", info, 0, 0x7F00)
+            struct.pack_into("<i", info, 4, icon_index)
+            if flags & SHGFI_ATTRIBUTES:
+                struct.pack_into("<I", info, 8, _attributes_of(emu, items if items is not None else
+                                                              read_pidl(emu, pidl_for_path(emu, path))))
+            if flags & (SHGFI_DISPLAYNAME | SHGFI_ICONLOCATION):
+                text = name if flags & SHGFI_DISPLAYNAME else "C:\\WINDOWS\\SYSTEM\\SHELL32.DLL"
+                raw = text.encode("utf-16-le" if wide else "cp1252", "replace")[: chars * 259]
+                info[12:12 + len(raw)] = raw
+            if flags & SHGFI_TYPENAME:
+                raw = _type_name(emu, path or "", is_dir).encode("utf-16-le" if wide else "cp1252")[: chars * 79]
+                info[12 + chars * 260:12 + chars * 260 + len(raw)] = raw
+            emu.write(p_info, bytes(info[:size or len(info)]))
+        if flags & SHGFI_SYSICONINDEX:
+            return system_image_list(emu, bool(flags & SHGFI_SMALLICON))
+        if flags & SHGFI_EXETYPE:
+            return 0x4550 | (0x0400 << 16) if path and path.upper().endswith(".EXE") else 0  # "PE", 4.0
+        return 1
+    return fn
+
+
+HANDLERS["SHGetFileInfoA"] = HANDLERS["SHGetFileInfo"] = (_file_info(False), 5)
+HANDLERS["SHGetFileInfoW"] = (_file_info(True), 5)
+
+
+def _icon_count(emu, path: str) -> int:
+    """The icon groups in a program file's resources."""
+    import pefile
+
+    data = emu.files.get(filesystem.full_path(emu, path))
+    if not data:
+        return 0
+    try:
+        pe = pefile.PE(data=bytes(data), fast_load=True)
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        for entry in getattr(pe, "DIRECTORY_ENTRY_RESOURCE", type("", (), {"entries": []})).entries:
+            if entry.id == 14:  # RT_GROUP_ICON
+                return len(entry.directory.entries)
+    except Exception:
+        return 1 if bytes(data[:4]) == b"\0\0\1\0" else 0  # an .ICO file
+    return 0
+
+
+@api("ExtractIconA", 3)
+def ExtractIconA(emu, inst, p_file, index):
+    path = emu.cstr(p_file).decode("cp1252") if p_file else ""
+    count = _icon_count(emu, path)
+    if index == 0xFFFFFFFF:
+        return count
+    return 0x7F00 + (index & 0xFF) if index < count else 0
+
+
+@api("ExtractIconExA", 5)
+def ExtractIconExA(emu, p_file, index, p_large, p_small, count):
+    total = _icon_count(emu, emu.cstr(p_file).decode("cp1252") if p_file else "")
+    if _signed32(index) == -1:
+        return total
+    n = max(0, min(count, total - index))
+    for i in range(n):
+        if p_large:
+            emu.put_u32(p_large + 4 * i, 0x7F00)
+        if p_small:
+            emu.put_u32(p_small + 4 * i, 0x7F00)
+    return n
+
+
+def _signed32(v: int) -> int:
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+# ----- dropped files ----------------------------------------------------------------------------------------------
+# HDROP is a global block holding DROPFILES (offset of the names, point, non-client flag, wide flag) and then the
+# names, each NUL-terminated, ending with an empty one.
+
+
+@api("DragAcceptFiles", 2)
+def DragAcceptFiles(emu, hwnd, accept):
+    from . import user32
+
+    win = user32.windows(emu).get(hwnd)
+    if win is not None:
+        win.exstyle = (win.exstyle | 0x10) if accept else (win.exstyle & ~0x10)  # WS_EX_ACCEPTFILES
+    return 0
+
+
+def _drop_names(emu, hdrop) -> List[str]:
+    p = HANDLERS["GlobalLock"][0](emu, hdrop)
+    offset, x, y, nc, wide = struct.unpack("<IiiII", emu.read(p, 20))
+    names, q = [], p + offset
+    while True:
+        if wide:
+            raw = bytearray()
+            while True:
+                ch = emu.read(q + len(raw), 2)
+                if ch == b"\0\0":
+                    break
+                raw += ch
+            name, step = raw.decode("utf-16-le"), len(raw) + 2
+        else:
+            raw = emu.cstr(q)
+            name, step = raw.decode("cp1252"), len(raw) + 1
+        if not name:
+            return names
+        names.append(name)
+        q += step
+
+
+@api("DragQueryFileA", 4)
+def DragQueryFileA(emu, hdrop, index, buf, size):
+    names = _drop_names(emu, hdrop)
+    if index == 0xFFFFFFFF:
+        return len(names)
+    if index >= len(names):
+        return 0
+    data = names[index].encode("cp1252", "replace")
+    if not buf:
+        return len(data)
+    data = data[: max(size, 1) - 1]
+    emu.write(buf, data + b"\0")
+    return len(data)
+
+
+@api("DragQueryPoint", 2)
+def DragQueryPoint(emu, hdrop, p_point):
+    p = HANDLERS["GlobalLock"][0](emu, hdrop)
+    offset, x, y, nc = struct.unpack("<IiiI", emu.read(p, 16))
+    emu.write(p_point, struct.pack("<ii", x, y))
+    return 0 if nc else 1
+
+
+@api("DragFinish", 1)
+def DragFinish(emu, hdrop):
+    HANDLERS["GlobalFree"][0](emu, hdrop)
+    return 0
+
+
+def make_hdrop(emu, names: List[str], x: int = 0, y: int = 0) -> int:
+    """For a driver: the HDROP Windows makes when files are dropped on a window (WM_DROPFILES's wParam)."""
+    data = struct.pack("<IiiII", 20, x, y, 0, 0) + b"".join(n.encode("cp1252") + b"\0" for n in names) + b"\0"
+    handle = HANDLERS["GlobalAlloc"][0](emu, 0x42, len(data))
+    emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
+    return handle
+
+
+# ----- other programs and documents ---------------------------------------------------------------------------
+# Nothing else runs: what the program asked for is recorded in emu.events, and the call succeeds when the file is
+# there (or is a URL), as ShellExecute would once it had started the program [Inferred: what a caller needs].
+
+SE_ERR_FNF, SE_ERR_NOASSOC = 2, 31
+
+
+def _association(emu, path: str) -> Optional[str]:
+    """The command HKEY_CLASSES_ROOT gives for opening a file of this type."""
+    ext = "." + path.rsplit(".", 1)[-1] if "." in path.rsplit("\\", 1)[-1] else ""
+    if not ext:
+        return None
+    progid = _class_string(emu, ext)
+    return _class_string(emu, f"{progid}\\shell\\open\\command") if progid else None
+
+
+def _class_string(emu, key: str) -> Optional[str]:
+    from . import registry
+
+    name, value = registry._value(registry._values(emu, (0x80000000, key)), "")
+    if value is None:
+        return None
+    return value[1].split(b"\0", 1)[0].decode("cp1252", "replace") or None
+
+
+def shell_execute(emu, verb: str, file: str, params: str, folder: str, show: int) -> int:
+    emu.events.append(("ShellExecute", verb, file, params, folder, show))
+    if "://" in file or file.lower().startswith("mailto:"):
+        return 33
+    full = filesystem.full_path(emu, file if not folder or ":" in file else folder.rstrip("\\") + "\\" + file)
+    if full not in emu.files and not filesystem.is_dir(emu, full):
+        found = filesystem.search_path(emu, "", file, ".exe")
+        if not found:
+            return SE_ERR_FNF
+        full = found
+    if full.endswith((".EXE", ".COM", ".BAT")) or filesystem.is_dir(emu, full):
+        return 33
+    return 33 if _association(emu, full) else SE_ERR_NOASSOC
+
+
+def _shell_execute(wide: bool):
+    def fn(emu, hwnd, p_verb, p_file, p_params, p_dir, show):
+        text = (lambda p: filesystem._text(emu, p, wide) if p else "")
+        return shell_execute(emu, text(p_verb) or "open", text(p_file), text(p_params), text(p_dir), show)
+    return fn
+
+
+HANDLERS["ShellExecuteA"] = (_shell_execute(False), 6)
+HANDLERS["ShellExecuteW"] = (_shell_execute(True), 6)
+
+
+@api("ShellExecuteExA", 1)
+def ShellExecuteExA(emu, p):
+    size, mask, hwnd, verb, file, params, folder, show = struct.unpack("<8I", emu.read(p, 32))
+    text = (lambda q: emu.cstr(q).decode("cp1252") if q else "")
+    result = shell_execute(emu, text(verb) or "open", text(file), text(params), text(folder), show)
+    emu.put_u32(p + 32, result)  # hInstApp
+    if result <= 32:
+        emu.last_error = 2
+        return 0
+    return 1
+
+
+def _find_executable(wide: bool):
+    def fn(emu, p_file, p_dir, buf):
+        file = filesystem._text(emu, p_file, wide)
+        folder = filesystem._text(emu, p_dir, wide) if p_dir else ""
+        full = filesystem.full_path(emu, file if not folder else folder.rstrip("\\") + "\\" + file)
+        if full not in emu.files:
+            emu.write(buf, b"\0\0" if wide else b"\0")
+            return SE_ERR_FNF
+        if full.endswith(".EXE"):
+            exe = full
+        else:
+            command = _association(emu, full)
+            if not command:
+                emu.write(buf, b"\0\0" if wide else b"\0")
+                return SE_ERR_NOASSOC
+            exe = command.strip().strip('"').split('"', 1)[0].split(" ", 1)[0] if command.startswith('"') \
+                else command.split(" ", 1)[0]
+        emu.write(buf, exe.encode("utf-16-le") + b"\0\0" if wide else exe.encode("cp1252") + b"\0")
+        return 33
+    return fn
+
+
+HANDLERS["FindExecutableA"] = (_find_executable(False), 3)
+HANDLERS["FindExecutableW"] = (_find_executable(True), 3)
+
+ABM_GETSTATE, ABM_GETTASKBARPOS = 4, 5
+
+
+@api("SHAppBarMessage", 2)
+def SHAppBarMessage(emu, message, p_data):
+    """The taskbar is along the bottom of the 1024 by 768 screen, 28 pixels high, always on top."""
+    if message == ABM_GETTASKBARPOS and p_data:
+        emu.write(p_data + 12, struct.pack("<I4i", 3, 0, 740, 1024, 768))  # uEdge ABE_BOTTOM, rc
+        return 1
+    if message == ABM_GETSTATE:
+        return 2  # ABS_ALWAYSONTOP
+    return 0
+
+
+@api("Shell_NotifyIconA", 2)
+def Shell_NotifyIconA(emu, message, p_data):
+    size, hwnd, ident, flags, callback, icon = struct.unpack("<6I", emu.read(p_data, 24))
+    tip = emu.cstr(p_data + 24).decode("cp1252") if flags & 4 else None
+    icons = emu.state.setdefault("tray_icons", {})
+    if message == 2:  # NIM_DELETE
+        icons.pop((hwnd, ident), None)
+    else:
+        icons[(hwnd, ident)] = {"flags": flags, "callback": callback, "icon": icon, "tip": tip}
+    emu.events.append(("Shell_NotifyIcon", message, hwnd, ident, tip))
+    return 1
+
+
+const("SHChangeNotify", 4, 0)
+const("SHELL32#65", 1, 0)  # InvalidateDriveType: forget a drive's cached type
+HANDLERS["InvalidateDriveType"] = HANDLERS["SHELL32#65"]
+
+
+@api("DllGetClassObject", 3)
+def DllGetClassObject(emu, p_clsid, p_iid, p_out):
+    """No shell class is made here: CLASS_E_CLASSNOTAVAILABLE, as for a class the DLL does not have."""
+    if p_out:
+        emu.put_u32(p_out, 0)
+    return 0x80040111
+
+
+SHGDFIL_FINDDATA = 1
+
+
+def _data_from_pidl(wide: bool):
+    def fn(emu, p_folder, pidl, fmt, p_out, size):
+        folder = objects(emu).get(p_folder)
+        items = (folder.items if isinstance(folder, ShellFolder) else []) + read_pidl(emu, pidl)
+        path = path_of(items)
+        if fmt != SHGDFIL_FINDDATA:
+            return E_INVALIDARG
+        if path is None:
+            return E_INVALIDARG
+        full = filesystem.full_path(emu, path)
+        directory = filesystem.is_dir(emu, full)
+        if not directory and full not in emu.files:
+            return 0x80070002
+        name = full.rstrip("\\").rsplit("\\", 1)[-1]
+        filesystem._find_data(emu, p_out, name.upper(), full, directory, wide)
+        return S_OK
+    return fn
+
+
+HANDLERS["SHGetDataFromIDListA"] = HANDLERS["SHGetDataFromIDList"] = (_data_from_pidl(False), 5)
+HANDLERS["SHGetDataFromIDListW"] = (_data_from_pidl(True), 5)

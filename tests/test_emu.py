@@ -83,6 +83,40 @@ def test_runaway_loop_hits_budget(emu):
     assert info.value.kind == "budget"
 
 
+def test_an_uncounted_runaway_is_stopped_by_the_watchdog(emu, monkeypatch):
+    from orgharness import emu as emu_module
+
+    monkeypatch.setattr(emu_module, "WATCHDOG_SECONDS", 2.0)
+    emu.uncounted_over = 1_000_000
+    with pytest.raises(EmuError, match="without calling Windows") as info:
+        emu.call(emu.alloc_bytes(b"\xeb\xfe"), budget=100_000_000)
+    assert info.value.kind == "budget"
+    assert emu.call(emu.alloc_bytes(b"\xb8\x07\x00\x00\x00\xc3"), budget=100_000_000) == 7  # the next run is fine
+
+
+def test_an_uncounted_runaway_calling_windows_uses_up_its_stub_calls(emu):
+    emu.uncounted_over = 1_000_000
+    slot = emu.add_stub("TEST", "Nothing", lambda emu: 0, 0)
+    loop = emu.alloc_bytes(b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0\xeb\xf7")  # mov eax, slot; call eax; jmp
+    before = emu.stub_calls
+    with pytest.raises(EmuError, match="calls to Windows") as info:
+        emu.call(loop, budget=4_000_000)
+    assert info.value.kind == "budget"
+    assert emu.stub_calls - before == 4_000_000 // emu_module_constant("INSTRUCTIONS_PER_STUB_CALL") + 1
+
+
+def test_a_small_budget_is_still_counted_when_large_ones_are_not(emu):
+    emu.uncounted_over = 1_000_000
+    with pytest.raises(EmuError, match="stopped after 10000 instructions"):
+        emu.call(emu.alloc_bytes(b"\xeb\xfe"), budget=10_000)
+
+
+def emu_module_constant(name):
+    from orgharness import emu as emu_module
+
+    return getattr(emu_module, name)
+
+
 def test_null_read_is_reported(emu):
     with pytest.raises(EmuError) as info:
         emu.call(emu.alloc_bytes(b"\xa1\x00\x00\x00\x00\xc3"))
@@ -119,6 +153,17 @@ def test_realloc_shrinks_in_place(emu, flags):
     assert call_import(emu, "GlobalReAlloc", handle, 16, 2) == handle
     assert call_import(emu, "GlobalLock", handle) == ptr and emu.read(ptr, 4) == b"abcd"
     assert call_import(emu, "GlobalSize", handle) == 16
+
+
+def test_crt_realloc_shrinks_in_place_and_frees_at_zero(emu):
+    from orgharness import msvcrt
+
+    block = emu.alloc(64)
+    emu.write(block, b"abcd")
+    assert msvcrt.realloc(emu, block, 16) == block and msvcrt._msize(emu, block) == 16
+    grown = msvcrt.realloc(emu, block, 256)
+    assert grown != block and emu.read(grown, 4) == b"abcd"
+    assert msvcrt.realloc(emu, grown, 0) == 0
 
 
 def test_discarded_block_reports_it(emu):
@@ -169,3 +214,44 @@ def test_write_watch_sees_the_program_and_its_stubs(emu):
     stop()
     emu.call(store)
     assert seen == [(0, b"", "SetRect"), (4, struct.pack("<I", 7), None)]
+
+
+
+def test_the_heap_grows_past_its_first_64_mb_and_snapshots_keep_it():
+    """As a Windows heap grows while the process has address space, the emulated heap maps more after its first
+    64 MB; a request past HEAP_LIMIT fails with nothing taken. A snapshot taken after growing restores the blocks."""
+    from orgharness import emu as emu_module
+    from orgharness.emu import Emulator
+
+    emu = Emulator()  # its own: the shared one should keep only its first 64 MB mapped
+    first_end = emu_module.HEAP_BASE + emu_module.HEAP_SIZE
+    emu.alloc(first_end - emu.heap_top - 0x100)
+    block = emu.alloc(0x1000)  # doesn't fit in the first 64 MB
+    assert block >= first_end - 0x100 and emu.heap_end == first_end + emu_module.HEAP_SIZE
+    emu.write(block + 0x800, b"kept")
+    snap = emu.snapshot()
+    assert all(len(data) <= emu_module.HEAP_SIZE for _, data in snap.regions)
+    emu.write(block + 0x800, b"gone")
+    emu.restore(snap)
+    assert emu.read(block + 0x800, 4) == b"kept"
+    top = emu.heap_top
+    with pytest.raises(MemoryError):
+        emu.alloc(emu_module.HEAP_LIMIT)
+    assert emu.heap_top == top
+
+
+def test_lstrlen_is_0_for_a_string_that_runs_into_missing_memory(emu):
+    """lstrlenA and lstrlenW catch the access violation and return 0 (ReactOS's kernel32); a string whose NUL comes
+    just before missing memory still has its length."""
+    from orgharness import winapi
+    from orgharness.emu import HEAP_BASE
+
+    end = emu.heap_end
+    assert all(not (b <= end <= e) for b, e, _ in emu.uc.mem_regions())  # nothing mapped after the heap
+    emu.write(end - 8, b"abcdefgh")
+    assert winapi.lstrlenA(emu, end - 8) == 0 and winapi.lstrlenW(emu, end - 8) == 0
+    emu.write(end - 4, b"xyz\0")
+    assert winapi.lstrlenA(emu, end - 4) == 3
+    emu.write(end - 4, "z\0".encode("utf-16-le"))
+    assert winapi.lstrlenW(emu, end - 4) == 1
+    assert winapi.lstrlenA(emu, 0) == 0 and HEAP_BASE < end

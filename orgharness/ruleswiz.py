@@ -38,6 +38,7 @@ WINDOWS_DIR = "C:\\WINDOWS"
 PROFILE_NAME = "Harness"
 
 PR_RULES_STREAM = 0x60030102  # the profile property Outlook 97 keeps its rules in
+RULES_SECTION = bytes.fromhex("f86ed2903a4a11cfb57e524153480001")  # the profile section it keeps them in (0x10084E38)
 
 # Addresses in RULESWIZ.DLL 97.04.30
 GET_APP = 0x100011E4  # AfxGetApp(): the application object
@@ -53,6 +54,7 @@ RUN_RULES = 0x10011FF6  # RunRules(IMAPISession*, mode, IMsgStore*, IMessage*): 
 IMPORT = 0x1003A339  # dialog->Import(parent CWnd*): Import Rules
 EXPORT = 0x10039B9A  # dialog->Export(parent CWnd*): Export Rules
 DIALOG_LIST_BOX = 0x124  # the list box's window handle
+WINDOW_DESCRIPTION = 1001  # the Rules Wizard window's rule description, an owner-drawn list box
 SAVE = 0x1003E031  # app->Save(IExchExtCallback*, use_timestamp, COleDateTime*): write the rules to the file
 UPDATE_SERVER = 0x1003A9AF  # dialog->UpdateServer(dialog): write the dialog's rules to the Exchange server
 # The extension's interfaces (exchext.h): IExchExt is {00020D11-...}, IExchExtCommands {00020D12-...}.
@@ -85,6 +87,13 @@ CHOICE_DEFINITION = 0xC  # a check list entry: the element's definition
 DEFINITION_ID = 0x4  # a definition: the element's ID
 LINE_LINK = 0x2C  # a description line: the rectangle of its underlined value, set when the line is drawn
 
+
+# RULESWIZ.DLL's imports from MAPI32.DLL (by ordinal) that run Windows Messaging's own code: the property helpers
+# PropCopyMore (76), FPropContainsProp (78), LPropCompareProp (80), FtSubFt (123), FtMulDw (124), PpropFindProp (138),
+# ScCountProps (170), ScCopyProps (171), ScRelocProps (172) and ScDupPropset (174), which use no MAPI state and
+# allocate only through the allocator they are given. Its other imports (MAPIAllocateBuffer, HrGetOneProp,
+# FreePadrlist, ...) share buffers with the session's stand-in objects, so they stay stand-ins.
+REAL_MAPI32 = (76, 78, 80, 123, 124, 138, 170, 171, 172, 174)
 
 NEW_PROFILE_HEADER = (0, 0, 0, 0, 0, 2, 1, 1)  # the eight header fields as a new Outlook 97 profile has them
 
@@ -147,6 +156,13 @@ class RulesWizard:
         emu.module_path = DLL_PATH
         emu.module_names = ("RULESWIZ",)
         mapi.install(emu)
+        # MAPI's own property helpers, from Windows Messaging's MAPI32.DLL: what they do with an odd property type or
+        # a bad offset in a rules stream is MAPI's, not a stand-in's. The session, its objects and MAPI's allocator stay
+        # the stand-ins of mapi.py, which nothing of the real DLL's state is shared with.
+        emu.link_only["MAPI32.DLL"] = set(REAL_MAPI32)
+        from . import realmapi
+
+        realmapi.load(emu)
         emu.windows_fpu()
         emu.hardware_exceptions = True  # a bad pointer goes to the DLL's own exception handlers, as on Windows
         emu.dll_main()
@@ -173,16 +189,21 @@ class RulesWizard:
     def rules_path(self, profile: str = PROFILE_NAME) -> str:
         return f"{WINDOWS_DIR}\\{profile}.RWZ".upper()
 
-    def load(self, data: bytes, where: str = "file", profile: str = PROFILE_NAME) -> Verdict:
-        """Run Outlook 97's loader on a rules stream, from `where`: "file" or "profile"."""
+    def load(self, data: bytes, where: str = "file", profile: str = PROFILE_NAME, saved_before: bool = True) -> Verdict:
+        """Run Outlook 97's loader on a rules stream, from `where`: "file" or "profile". With `saved_before`, the
+        profile is one Outlook has saved rules in before (it has the rules' profile section)."""
         emu = self.emu
         emu.restore(self.boot)
         mapi.objects(emu).clear()
         session = mapi.Session(emu, profile, self.stores)
+        # Outlook 97 reads its rules only from a profile that has its rules section, which it makes when it first
+        # saves rules; a profile it has never saved rules in has none, and its rules file is ignored.
+        if saved_before:
+            session.section(RULES_SECTION)
         if where == "file":
             emu.files[self.rules_path(profile)] = bytearray(data)
         elif where == "profile":
-            session.profile.props[PR_RULES_STREAM] = bytes(data)
+            session.section(RULES_SECTION).props[PR_RULES_STREAM] = bytes(data)
         else:
             raise ValueError(f"where must be 'file' or 'profile', not {where!r}")
         self.session = session
@@ -261,6 +282,28 @@ class RulesWizard:
                         "server_rule": emu.u32(rule + RULE_SERVER_RULE)})
             node = emu.u32(node)
         return out
+
+    def window_description(self, index: int, width: int = 360) -> List[str]:
+        """Select a rule in the open Rules Wizard window and draw its description (list box 1001) as Windows
+        would (WM_DRAWITEM to the window). Returns each piece of text drawn, in order."""
+        from . import user32
+        from .winapi import HANDLERS
+
+        emu = self.emu
+        window, rules = emu.u32(self.dialog + 0x1C), emu.u32(self.dialog + DIALOG_LIST_BOX)
+        user32.send(emu, rules, 0x0186, index)  # LB_SETCURSEL
+        user32.send(emu, window, 0x0111, (1 << 16) | 1000, rules)  # LBN_SELCHANGE
+        box = user32.GetDlgItem(emu, window, WINDOW_DESCRIPTION)
+        hdc = HANDLERS["GetDC"][0](emu, box)
+        start = len(emu.gdi_log)
+        for i in range(user32.send(emu, box, 0x018B)):  # LB_GETCOUNT
+            data = user32.send(emu, box, 0x0199, i)  # LB_GETITEMDATA
+            draw = emu.alloc(48)
+            emu.write(draw, struct.pack("<7I4iI", 2, WINDOW_DESCRIPTION, i, 1, 0, box, hdc,
+                                        0, i * 16, width, (i + 1) * 16, data))  # ODT_LISTBOX, ODA_DRAWENTIRE
+            user32.send(emu, window, 0x002B, WINDOW_DESCRIPTION, draw)  # WM_DRAWITEM
+        return [call[2][1].decode("cp1252") for call in emu.gdi_log[start:]
+                if call[0] == "Text" and call[2][1].strip()]
 
     def update_server(self) -> "ServerUpdate":
         """Write the open dialog's rules to the Exchange server, as saving the Rules Wizard does when "Update
@@ -532,11 +575,13 @@ class NewRule:
         emu.write(measure, struct.pack("<6I", 2, ident, 0, 0, 0, 0))  # ODT_LISTBOX
         user32.send(emu, self.page, 0x002C, ident, measure)  # WM_MEASUREITEM
         height = emu.u32(measure + 16) or self._send(ident, 0x01A1)
+        top = self._send(ident, 0x018E)  # LB_GETTOPINDEX: the list scrolls once its lines don't all fit
         hdc = HANDLERS["GetDC"][0](emu, self._item(ident))
         for i, data in enumerate(self._data(ident)):
             draw = emu.alloc(48)
+            y = (i - top) * height
             emu.write(draw, struct.pack("<7I4iI", 2, ident, i, 1, 0, self._item(ident), hdc,
-                                        0, i * height, width, (i + 1) * height, data))  # ODA_DRAWENTIRE
+                                        0, y, width, y + height, data))  # ODA_DRAWENTIRE
             user32.send(emu, self.page, 0x002B, ident, draw)  # WM_DRAWITEM
 
     def _link(self, line: int) -> tuple:
@@ -552,6 +597,10 @@ class NewRule:
         dialog's window) fills it in, then `button` is clicked. Returns the template IDs of the dialogs opened."""
         from . import user32
 
+        # A line scrolled off the top is scrolled back into view first, as a user would, so that the click lands
+        # on it.
+        if line < self._send(DESCRIPTION, 0x018E):  # LB_GETTOPINDEX
+            self._send(DESCRIPTION, 0x0197, line)  # LB_SETTOPINDEX
         self.draw()
         left, top, right, bottom = self._link(line)
         point = (((top + bottom) // 2) << 16) | ((left + right) // 2)
@@ -588,6 +637,52 @@ class NewRule:
         self.sheet.press("cancel")
 
 
+def make_rule(rule, conditions=(), actions=(), exceptions=(), template=1, event=None, values=(), stay=False):
+    """Work the wizard as a user would: choose a template (and event), then on each page tick the elements and fill
+    in their values, (line, script) pairs, before pressing Next, since Outlook 97 refuses Next while a value on that
+    page or an earlier one isn't set. A value is filled in on the first page where its line is an underlined value;
+    line -1 is the last underlined value on the first page whose elements add one. With `stay`, the wizard is left
+    on the last page with elements instead of going on to the name page. Returns False, leaving the wizard where it
+    is, when Outlook refuses Next; True otherwise."""
+    rule.choose_template(template)
+    if event:
+        rule.choose_event(event)
+    pages = (conditions, actions, exceptions)
+    last = max((i for i, elements in enumerate(pages) if elements), default=-1)
+    pending = list(values)
+    before = []
+    for i, elements in enumerate(pages):
+        if not next_page(rule):
+            return False
+        for element in elements:
+            rule.tick(element)
+        links = rule.links()
+        added = len(links) > len(before)
+        for value in list(pending):
+            line, fill = value
+            if line == -1 and added:
+                line = links[-1]
+            if line in links:
+                rule.edit(line, fill)
+                pending.remove(value)
+                links = rule.links()
+        before = links
+        if stay and i >= last:
+            return True
+    if not next_page(rule):
+        return False
+    for line, fill in pending:
+        rule.edit(rule.links()[-1] if line == -1 else line, fill)
+    return True
+
+
+def next_page(rule) -> bool:
+    """Press Next; False if the page refused it."""
+    page = rule.sheet.current
+    rule.next()
+    return rule.sheet.current != page
+
+
 def _text(emu, hwnd: int, index: int, get: int, length: int) -> str:
     from . import user32
 
@@ -607,9 +702,8 @@ def set_text(emu, dialog: int, ident: int, text: str) -> None:
 
 
 def choose(emu, dialog: int, ident: int, index: int) -> None:
-    """Choose a dialog's combo box entry (CB_SETCURSEL, then CBN_SELCHANGE to the dialog)."""
+    """Choose a dialog's combo box entry as a user does: the box opened, the entry reached with the keys and picked
+    with Enter (user32.pick_from_combo), so the dialog hears what Windows' combo box tells it."""
     from . import user32
 
-    control = user32.GetDlgItem(emu, dialog, ident)
-    user32.send(emu, control, 0x014E, index)
-    user32.send(emu, dialog, 0x0111, (1 << 16) | ident, control)
+    user32.pick_from_combo(emu, user32.GetDlgItem(emu, dialog, ident), index, now=True)

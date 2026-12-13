@@ -44,6 +44,9 @@ class Recipe:
     tree: Optional[list] = None  # instead of a base: a tree built by orgharness.trees, with these texts
     texts: Optional[Dict[int, Sequence[str]]] = None
     org: Optional[dict] = None  # instead of a base: a .ORG chart to import, as orgfile.build's arguments
+    # instead of a base: a text file to import, {"data", "ext" ("TXT" or "TAB"), "employee", "manager"}, the columns
+    # dragged to the names in the matching dialog (both None to answer that the records don't name their managers)
+    text: Optional[dict] = None
 
 
 def _numbered(count, extra=None):
@@ -81,17 +84,30 @@ def _menu_recipes() -> List[Recipe]:
     return out
 
 
-# The colour dialog's swatch grid (COLORMENU_CONTROL, 115 x 45): two rows of eight
-# 12-pixel swatches (the 16 colours of the standard palette), and "default" at the
-# end of the bottom row. Found by clicking every position.
-SWATCH_X = [6 + 12 * i for i in range(8)]
-SWATCH_Y = [6, 18]
-DEFAULT_SWATCH = (102, 18)
+# The colour dialog's swatches (COLORMENU_CONTROL): two rows of nine. Swatch n of a recipe is row n // 8, column
+# n % 8: the first eight columns hold the 16 colours of the standard palette, the top row's ninth is white (no recipe
+# picks it) and the bottom row's ninth is "default", which isn't painted as a swatch. The control fits the grid to
+# its size, so the cells are found where it paints them.
+DEFAULT_SWATCH = (1, 8)
 
 
-def _pick(x: int, y: int):
+def swatch_grid(dialog):
+    """The colour dialog's swatch grid as the control paints it, from the rectangles it fills after its background:
+    the left of each column, the top of each row, and a swatch's size."""
+    from . import user32
+
+    emu = dialog.emu
+    control = user32.GetDlgItem(emu, dialog.hwnd, 1023)
+    start = len(emu.gdi_log)
+    user32.send(emu, control, 0x000F, 0, 0)  # WM_PAINT
+    fills = [args[0] for name, _, args, _ in emu.gdi_log[start:] if name == "FillRect"][1:]
+    return sorted({r[0] for r in fills}), sorted({r[1] for r in fills}), fills[0][2] - fills[0][0]
+
+
+def _pick(row: int, column: int):
     def script(dialog):
-        dialog.click_at(1023, x, y)
+        lefts, tops, size = swatch_grid(dialog)
+        dialog.click_at(1023, lefts[column] + size // 2, tops[row] + size // 2)
         dialog.ok()
     return script
 
@@ -109,9 +125,10 @@ def _colour_recipes() -> List[Recipe]:
     out = []
     for name, command, select, base in targets:
         commands = ([select] if select else []) + [command]
-        for row, y in enumerate(SWATCH_Y):
-            for column, x in enumerate(SWATCH_X):
-                out.append(Recipe(f"Colour/{name}{row * 8 + column:02}", base, commands, {"ColorDlgName": _pick(x, y)},
+        for row in range(2):
+            for column in range(8):
+                out.append(Recipe(f"Colour/{name}{row * 8 + column:02}", base, commands,
+                                  {"ColorDlgName": _pick(row, column)},
                                   note=f"{name} colour, swatch {row * 8 + column} (row {row}, column {column})"))
         out.append(Recipe(f"Colour/{name}Default", base, commands, {"ColorDlgName": _pick(*DEFAULT_SWATCH)},
                           note=f"{name} colour, the default swatch"))
@@ -228,11 +245,12 @@ def _structure_recipes() -> List[Recipe]:
                note="a subordinate of a subordinate"),
         Recipe("Structure/CoManagers", one, [_on_top(3004), _on_lowest(3005), _select_lowest(), 1106, 334],
                note="two co-workers, the group selected (Select > Group) and made co-managers (Styles > 40)"),
-        Recipe("Draw/LineStraight", one, [_drag(3009, (100, 300), (400, 300))], note="the straight line tool"),
-        Recipe("Draw/LineDiagonal", one, [_drag(3010, (100, 300), (400, 450))], note="the diagonal line tool"),
-        Recipe("Draw/LineShallow", one, [_drag(3010, (100, 300), (400, 302))],
+        # Drawn at actual size with the window scrolled to the page's top left (ui.actual_size), in window pixels.
+        Recipe("Draw/LineStraight", one, [_drag(3009, (190, 300), (490, 300))], note="the straight line tool"),
+        Recipe("Draw/LineDiagonal", one, [_drag(3010, (190, 300), (490, 450))], note="the diagonal line tool"),
+        Recipe("Draw/LineShallow", one, [_drag(3010, (190, 300), (490, 302))],
                note="the diagonal line tool dragged 2 down: the line is made 10 tall"),
-        Recipe("Draw/Rectangle", one, [_drag(3012, (100, 300), (400, 450))], note="the rectangle tool"),
+        Recipe("Draw/Rectangle", one, [_drag(3012, (190, 300), (490, 450))], note="the rectangle tool"),
         Recipe("Connector/BottomToBottom", lots, [_connect("bottom", "bottom")], note="a connector, bottom edge to bottom edge"),
         Recipe("Connector/TopToTop", lots, [_connect("top", "top")], note="a connector, top edge to top edge"),
         Recipe("Connector/TopToBottom", lots, [_connect("top", "bottom")], note="a connector, top edge to bottom edge"),
@@ -1267,7 +1285,7 @@ def _edited_recipes() -> List[Recipe]:
                           note=f"a {kind} box, then Boxes > Border Line Style > Dotted"))
     # A palette whose first entry is 12 34 56, then the box filled with the dialog's first swatch
     palette = "4400" + "1000" + "12345600" + "80000000" * 15
-    out.append(Recipe("Palette/FirstSwatch", one, [SELECT_ALL, 511], {"ColorDlgName": _pick(SWATCH_X[0], SWATCH_Y[0])},
+    out.append(Recipe("Palette/FirstSwatch", one, [SELECT_ALL, 511], {"ColorDlgName": _pick(0, 0)},
                       edits=[f"insert=0x0020:0x0090:{palette}"],
                       note="a 16-colour palette whose first entry is 12 34 56; the box filled with the first swatch"))
     return out
@@ -1454,11 +1472,53 @@ def _org_recipes() -> List[Recipe]:
     return out
 
 
+def _text(data: bytes, employee=None, manager=None, ext="TXT") -> dict:
+    return {"data": data, "ext": ext, "employee": employee, "manager": manager}
+
+
+def _text_recipes() -> List[Recipe]:
+    """Text files imported (docs/format/text.md), each kept beside the chart the program saved, with a .json saying how
+    its columns were matched."""
+    return [
+        Recipe("TextImport/Quotes", "", [], note="a quote quotes in a comma file and is dropped; \"\" inside quotes "
+               "gives nothing", text=_text(b'"Smith, John","B""C"\r\nab"c,d"e,f\r\n')),
+        Recipe("TextImport/Tab", "", [], note="a .TAB file: fields end at tabs, and quotes and commas are text",
+               text=_text(b'"a,b"\t"c"\r\nd\te\r\n', ext="TAB")),
+        Recipe("TextImport/LineEnds", "", [], note="a record ends at a carriage return; line feeds are dropped; the "
+               "last line, without one, is no record", text=_text(b"a\nb,c\rd,e\r\nlast,line")),
+        Recipe("TextImport/FieldCount", "", [], note="the first record has two fields, so the import ends before the "
+               "second, which has three", text=_text(b"Ann,x\r\nBob,y,z\r\nCy\r\n")),
+        Recipe("TextImport/RecordSize", "", [], note="the second record's third field doesn't fit in its 3000 bytes",
+               text=_text(b"Boss,,z\r\nAnn," + b"x" * 2994 + b",t\r\n", [0], [1])),
+        Recipe("TextImport/Managers", "", [], note="column 2 names each box's manager; Nobody names no box, so C goes "
+               "below the first box with no subordinates", text=_text(b"R,\r\nA,R\r\nB,R\r\nC,Nobody\r\n", [0], [1])),
+        Recipe("TextImport/NameColumns", "", [], note="the employee's name is columns 1 and 0, the manager's column 2; "
+               "names match in any case, but not with a trailing space",
+               text=_text(b"Smith,John,,Boss\r\nRoe,Ann,JOHN SMITH,VP\r\nDay,Cy,john smith,VP\r\nLee,Bo,Cy Day ,Clerk\r\n",
+                          [1, 0], [2])),
+        Recipe("TextImport/LongNames", "", [], note="names are compared to 30 characters",
+               text=_text(b"Alexander Maximilian Worthington III,\r\nBob,Alexander Maximilian WorthingtQQ\r\n"
+                          b"Cat,Alexander Maximilian Worthing\r\n", [0], [1])),
+        Recipe("TextImport/TopGroup", "", [], note="the top group is the first not placed below a box: the third made",
+               text=_text(b"t,Ann,Z\r\nu,Bob,Ann\r\nv,Cy,Ann\r\nw,Z,\r\n", [1], [2])),
+        Recipe("TextImport/Unnamed", "", [], note="no names: a box at the top, then groups of ten below the first box "
+               "with no subordinates", text=_text(b"".join(b"B%d,%d\r\n" % (i, i) for i in range(25)))),
+        Recipe("TextImport/EmployeeOnly", "", [], note="only the employee's columns matched, 0 and 2: their field is "
+               "both, and the tree is as with no names", text=_text(b"A,x,a\r\nB,y,b\r\n", [0, 2], [])),
+        Recipe("TextImport/KeptFields", "", [], note="the manager's column 1 makes no field, so the conversion adds a "
+               "new field 1, Comment 2", text=_text(b"Ann,,Boss,x\r\nBob,Ann,Clerk,y\r\n", [0], [1])),
+        Recipe("TextImport/Loop", "", [], note="A and B are each other's managers: the program refuses the file",
+               text=_text(b"R,\r\nA,B\r\nB,A\r\n", [0], [1])),
+    ]
+
+
 RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
-                         + _picture_recipes() + _edited_recipes() + _org_recipes())
+                         + _picture_recipes() + _edited_recipes() + _org_recipes() + _text_recipes())
 
 
 def _base(recipe: Recipe) -> bytes:
+    if recipe.text is not None:
+        return recipe.text["data"]
     if recipe.org is not None:
         return orgfile.build(**recipe.org)
     if recipe.tree is not None:
@@ -1476,6 +1536,14 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
         # chart is taken once the open ran without error.
         verdict = chart.open(data, name="C:\\CHART.ORG")
         accepted = verdict.error is None
+    elif recipe.text is not None:
+        from .textcorpus import match
+
+        matched = recipe.text["employee"] is not None
+        verdict = chart.open(data, name=f"C:\\CHART.{recipe.text['ext']}",
+                             answers={"name of its manager": 6 if matched else 7, "same number of fields": 6},
+                             dialogs={"PASTEDLG": match(recipe.text["employee"], recipe.text["manager"])} if matched else {})
+        accepted = verdict.error is None
     else:
         verdict = chart.open(data)
         accepted = verdict.accepted
@@ -1492,6 +1560,10 @@ def make(chart: OrgChart, recipe: Recipe) -> dict:
                          # each record's non-empty fields, by number
                          "records": [{str(i): f for i, f in enumerate(r, 1) if f} for r in recipe.org["records"]]}
         result["source"] = recipe.name + ".org"
+        result["data"] = data
+    if recipe.text is not None:
+        result["text"] = {k: recipe.text[k] for k in ("ext", "employee", "manager")}
+        result["source"] = recipe.name + "." + recipe.text["ext"].lower()
         result["data"] = data
     if not accepted:
         result["error"] = f"base not accepted: {verdict}"
@@ -1544,6 +1616,9 @@ def main(argv: Sequence[str] = None) -> int:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
                 f.write(source)
+            if "text" in result:  # how the columns were matched, for the C# tests
+                with open(os.path.join(args.outdir, recipe.name + ".json"), "w") as f:
+                    json.dump({"employee": result["text"]["employee"], "manager": result["text"]["manager"]}, f)
         if saved:
             path = os.path.join(args.outdir, recipe.name + ".opx")
             os.makedirs(os.path.dirname(path), exist_ok=True)

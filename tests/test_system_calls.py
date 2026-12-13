@@ -1,0 +1,187 @@
+"""Windows calls as Windows NT 4.0 answers them: the security calls (security.py), OpenFile's search, the loader's
+handling of a DLL's dependencies and of a DLL with no entry point, and the version and GUID calls."""
+
+import struct
+
+import pytest
+
+from orgharness import filesystem, other, ole32, security
+from orgharness.emu import Emulator
+
+
+@pytest.fixture
+def emu():
+    return Emulator()
+
+
+# ----- security -------------------------------------------------------------------------------------------------
+
+
+def test_a_thread_has_no_token_of_its_own(emu):
+    out = emu.alloc(4)
+    assert security.OpenThreadToken(emu, 0xFFFFFFFE, 8, 0, out) == 0
+    assert emu.last_error == security.ERROR_NO_TOKEN and emu.u32(out) == 0
+
+
+def test_the_process_token_gives_the_user_and_says_how_much_room_it_needs(emu):
+    out = emu.alloc(4)
+    assert security.OpenProcessToken(emu, 0xFFFFFFFF, 8, out) == 1
+    token, needed = emu.u32(out), emu.alloc(4)
+    assert security.GetTokenInformation(emu, token, security.TOKEN_USER, 0, 0, needed) == 0
+    assert emu.last_error == security.ERROR_INSUFFICIENT_BUFFER
+    size = emu.u32(needed)
+    buf = emu.alloc(size)
+    assert security.GetTokenInformation(emu, token, security.TOKEN_USER, buf, size, needed) == 1
+    sid = emu.u32(buf)  # TOKEN_USER.User.Sid points inside the buffer
+    assert buf < sid < buf + size and security.read_sid(emu, sid) == security.USER_SID
+    assert security.IsValidSid(emu, sid) and security.GetLengthSid(emu, sid) == 8 + 4 * 5
+
+
+def test_token_groups_point_inside_the_buffer(emu):
+    out, needed = emu.alloc(4), emu.alloc(4)
+    security.OpenProcessToken(emu, 0xFFFFFFFF, 8, out)
+    security.GetTokenInformation(emu, emu.u32(out), security.TOKEN_GROUPS, 0, 0, needed)
+    buf = emu.alloc(emu.u32(needed))
+    assert security.GetTokenInformation(emu, emu.u32(out), security.TOKEN_GROUPS, buf, emu.u32(needed), needed)
+    count = emu.u32(buf)
+    sids = [security.read_sid(emu, emu.u32(buf + 4 + 8 * i)) for i in range(count)]
+    assert sids[:2] == [(1, (0,)), (5, (32, 544))]
+    assert (5, (4,)) in sids  # INTERACTIVE: a desktop logon, not a service
+
+
+def test_sids_are_made_compared_copied_and_named(emu):
+    world = emu.alloc_bytes(b"\0\0\0\0\0\1")  # SECURITY_WORLD_SID_AUTHORITY
+    out = emu.alloc(4)
+    assert security.AllocateAndInitializeSid(emu, world, 1, 0, 0, 0, 0, 0, 0, 0, 0, out) == 1
+    everyone = emu.u32(out)
+    copy = emu.alloc(12)
+    assert security.CopySid(emu, 4, copy, everyone) == 0 and emu.last_error == security.ERROR_INSUFFICIENT_BUFFER
+    assert security.CopySid(emu, 12, copy, everyone) == 1 and security.EqualSid(emu, copy, everyone) == 1
+    name, domain, n, d, use = emu.alloc(32), emu.alloc(32), emu.alloc(4), emu.alloc(4), emu.alloc(4)
+    emu.put_u32(n, 1)
+    emu.put_u32(d, 32)
+    assert security.LookupAccountSidA(emu, 0, everyone, name, n, domain, d, use) == 0 and emu.u32(n) == 9
+    emu.put_u32(n, 32)
+    emu.put_u32(d, 32)  # each call sets both sizes
+    assert security.LookupAccountSidA(emu, 0, everyone, name, n, domain, d, use) == 1
+    assert (emu.cstr(name), emu.u32(n), emu.u32(use)) == (b"Everyone", 8, 5)  # SidTypeWellKnownGroup
+
+
+def test_get_user_name_counts_the_nul(emu):
+    buf, size = emu.alloc(32), emu.alloc(4)
+    emu.put_u32(size, 2)
+    assert security.GetUserNameA(emu, buf, size) == 0 and emu.u32(size) == len(security.USER_NAME) + 1
+    assert security.GetUserNameA(emu, buf, size) == 1 and emu.cstr(buf) == security.USER_NAME.encode()
+
+
+def test_a_security_descriptor_with_an_acl_that_lets_everyone_in(emu):
+    sd, acl = emu.alloc(20), emu.alloc(64)
+    assert security.InitializeSecurityDescriptor(emu, sd, 1) == 1
+    assert security.InitializeAcl(emu, acl, 64, security.ACL_REVISION) == 1
+    everyone = emu.alloc_bytes(security.sid_bytes(1, (0,)))
+    assert security.AddAccessAllowedAce(emu, acl, 2, 0x1F0FFF, everyone) == 1
+    assert struct.unpack("<BBHHH", emu.read(acl, 8)) == (2, 0, 64, 1, 0)
+    assert struct.unpack("<BBHI", emu.read(acl + 8, 8)) == (0, 0, 8 + 12, 0x1F0FFF)
+    assert security.AddAccessAllowedAce(emu, acl, 2, 1, everyone) == 1
+    assert security.AddAccessAllowedAce(emu, acl, 2, 1, everyone) == 0  # 8 + 3 * 20 > 64
+    assert security.SetSecurityDescriptorDacl(emu, sd, 1, acl, 0) == 1
+    assert struct.unpack("<BBHIIII", emu.read(sd, 20)) == (1, 0, security.SE_DACL_PRESENT, 0, 0, 0, acl)
+
+
+# ----- files ----------------------------------------------------------------------------------------------------
+
+
+def test_open_file_looks_for_a_bare_name_as_search_path_does(emu):
+    system = filesystem.system_directory(emu).upper()
+    emu.files[system + "\\FOUND.DLL"] = bytearray(b"MZ")
+    of = emu.alloc(136)
+    assert filesystem.OpenFile(emu, emu.alloc_bytes(b"found.dll\0"), of, 0x4000) == 1  # OF_EXIST
+    assert emu.cstr(of + 8).upper() == (system + "\\FOUND.DLL").encode()
+    assert filesystem.OpenFile(emu, emu.alloc_bytes(b"missing.dll\0"), of, 0x4000) == 0xFFFFFFFF
+
+
+# ----- versions and GUIDs ---------------------------------------------------------------------------------------
+
+
+def test_ole_build_version_is_ole_2(emu):
+    assert ole32.CoBuildVersion(emu) >> 16 == 23
+
+
+def test_uuid_create_gives_the_same_series_as_co_create_guid(emu):
+    a, b = emu.alloc(16), emu.alloc(16)
+    assert other.UuidCreate(emu, a) == 0 and other.CoCreateGuid(emu, b) == 0
+    assert struct.unpack_from("<I", emu.read(a, 4))[0] + 1 == struct.unpack_from("<I", emu.read(b, 4))[0]
+    assert emu.read(a, 16)[4:] == emu.read(b, 16)[4:]
+
+
+def test_set_end_of_file_cuts_or_grows_the_file(emu):
+    from orgharness import winapi
+
+    emu.files["C:\\F.DAT"] = bytearray(b"abcdef")
+    handle = winapi._open(emu, "C:\\F.DAT")
+    winapi._seek(emu, handle, 3, 0)
+    assert winapi.SetEndOfFile(emu, handle) == 1 and bytes(emu.files["C:\\F.DAT"]) == b"abc"
+    winapi._seek(emu, handle, 8, 0)
+    assert winapi.SetEndOfFile(emu, handle) == 1 and bytes(emu.files["C:\\F.DAT"]) == b"abc" + bytes(5)
+
+
+def test_setlocale_starts_at_c_and_gives_the_user_s_locale_for_empty(emu):
+    from orgharness import msvcrt
+
+    assert emu.cstr(msvcrt.setlocale(emu, 0, 0)) == b"C"
+    assert emu.cstr(msvcrt.setlocale(emu, 0, emu.alloc_bytes(b"\0"))) == b"English_United States.1252"
+    assert emu.cstr(msvcrt.setlocale(emu, 2, emu.alloc_bytes(b"C\0"))) == b"C"  # LC_CTYPE alone
+    assert emu.cstr(msvcrt.setlocale(emu, 0, 0)).startswith(b"LC_COLLATE=English_United States.1252;LC_CTYPE=C")
+
+
+def test_c_runtime_copies_fills_and_joins(emu):
+    from orgharness import msvcrt
+
+    a = emu.alloc_bytes(b"abc\0" + bytes(12))
+    b = emu.alloc(16)
+    assert msvcrt.memset(emu, b, 0x41, 3) == b and emu.read(b, 3) == b"AAA"
+    assert msvcrt.memmove(emu, b, a, 4) == b and emu.cstr(b) == b"abc"
+    assert msvcrt.strcat(emu, a, emu.alloc_bytes(b"de\0")) == a and emu.cstr(a) == b"abcde"
+    assert msvcrt.strcpy(emu, b, a) == b and emu.cstr(b) == b"abcde"
+
+
+def test_pointer_checks_look_at_memory(emu):
+    from orgharness import winapi
+
+    bad_read, bad_string = winapi.HANDLERS["IsBadReadPtr"][0], winapi.HANDLERS["IsBadStringPtrA"][0]
+    good = emu.alloc_bytes(b"text\0")
+    assert bad_read(emu, good, 5) == 0 and bad_read(emu, 0, 4) == 1 and bad_read(emu, 0x60, 4) == 1
+    assert bad_read(emu, 0, 0) == 0  # an empty block is good, wherever it is
+    assert bad_string(emu, good, 100) == 0 and bad_string(emu, 0x60, 100) == 1
+
+
+def test_files_tokens_and_events_never_share_a_handle_number(emu):
+    """Windows has one handle table per process for every kind of kernel object, so however many tokens and files a
+    program opens and closes, none gets an open event's number, and closing them leaves the event alone."""
+    from orgharness import system, winapi
+
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    close, out = winapi.HANDLERS["CloseHandle"][0], emu.alloc(4)
+    emu.files["C:\\F.DAT"] = bytearray(b"x")
+    for _ in range(0x1400):  # MAPI opens the process token each time it looks up its instance
+        security.OpenProcessToken(emu, 0xFFFFFFFF, 8, out)
+        file = winapi._open(emu, "C:\\F.DAT")
+        assert event not in (emu.u32(out), file)
+        assert close(emu, emu.u32(out)) == 1 and close(emu, file) == 1
+    assert winapi.HANDLERS["SetEvent"][0](emu, event) == 1
+
+
+def test_code_page_conversions_use_the_code_page_asked_for(emu):
+    """MultiByteToWideChar and WideCharToMultiByte convert with the code page they are given: CP_ACP is 1252,
+    CP_OEMCP 437, CP_MACCP 10000 (Mac Roman), and another single-byte code page is itself."""
+    from orgharness import winapi
+
+    src, wide, out = emu.alloc(8), emu.alloc(16), emu.alloc(8)
+    for cp, encoded in ((0, b"\xe9"), (1252, b"\xe9"), (1, b"\x82"), (437, b"\x82"), (2, b"\x8e"), (10000, b"\x8e"),
+                        (1251, b"?")):
+        emu.write(wide, "é".encode("utf-16-le"))
+        assert winapi.WideCharToMultiByte(emu, cp, 0, wide, 1, out, 8, 0, 0) == 1 and emu.read(out, 1) == encoded
+        if encoded != b"?":
+            emu.write(src, encoded)
+            assert winapi.MultiByteToWideChar(emu, cp, 0, src, 1, wide, 8) == 1
+            assert emu.read(wide, 2) == "é".encode("utf-16-le")

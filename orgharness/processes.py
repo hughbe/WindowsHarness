@@ -1,0 +1,335 @@
+"""Other processes on the emulated machine. A program that starts another program (CreateProcess, WinExec) gets it
+run when the run allows that program: emu.programs holds the file names (upper case) a run may start, each one
+approved to run in the emulator. Any other program is only recorded, and ends at once (kernel.py).
+
+Each process has its own emulator: its own address space, modules, heap, file handles, window classes and
+threads. They share the machine:
+- the file system (with its open files' sharing and byte-range locks) and the registry;
+- named kernel objects, and kernel handles: the machine has one table, so a handle means the same object in every
+  process [Inferred: Windows gives each process its own table, and DuplicateHandle gives a handle in the other];
+- shared memory: every view of a file mapping maps the same memory;
+- windows, their message queues, atoms and registered window messages;
+- the network (network.py);
+- the clock.
+
+The threads of every process run one at a time on the one CPU. When a thread waits, the other threads of its
+process get a turn, then those of the other processes. A process's first thread runs as any other thread does, so
+it can wait for another process.
+
+A process ends when:
+- it calls ExitProcess;
+- its last thread ends;
+- one of its threads fails. An unhandled exception ends only that process, as on Windows.
+Its process handle is then signalled and its windows go.
+
+A message sent to another process's window runs that window's procedure in its own process, as the thread that made
+the window, at once [Inferred: Windows runs it when that thread next waits for messages]."""
+
+from __future__ import annotations
+
+import struct
+from typing import Callable, Dict, Optional, Tuple
+
+from . import clock, network, system, threads, winapi
+from .emu import EmuError
+from .winapi import api
+
+STILL_ACTIVE = 259
+FIRST_PROCESS_ID = 1
+THREAD_ID_RANGE = 0x1000  # each process's thread ids start this far after the last one's
+HWND_RANGE = 0x100000  # and its window handles
+
+# emu.state entries every process shares, with what each starts as
+SHARED_STATE: Dict[str, Callable[[], object]] = {
+    "registry": dict,
+    "kernel_objects": dict,
+    "kernel_state": dict,
+    "kernel_counter": lambda: [0x5000],
+    "directories": set,
+    "file_attributes": dict,
+    "file_spelling": dict,
+    "file_times": dict,
+    "atoms": dict,
+    "window_messages": dict,
+    "network": dict,
+    "file_locks": dict,
+    "file_opens": dict,
+    "com_classes": dict,
+}
+# Emulator attributes every process shares: the DLLs a run lets programs load, and the programs it lets them start
+SHARED_ATTRIBUTES = ("libraries", "data_libraries", "type_libraries", "programs")
+
+
+def machine(emu) -> dict:
+    """The machine a process runs on: {"processes": {process id: emulator}, "handles": {process id: handle}}."""
+    m = emu.__dict__.get("machine")
+    if m is None:
+        m = emu.machine = {"processes": {FIRST_PROCESS_ID: emu}, "handles": {}, "next_id": FIRST_PROCESS_ID + 1}
+    return m
+
+
+def process_id(emu) -> int:
+    return emu.__dict__.get("process_id", FIRST_PROCESS_ID)
+
+
+def processes(emu) -> Dict[int, object]:
+    return machine(emu)["processes"]
+
+
+def may_run(emu, path: str) -> bool:
+    return path.replace("/", "\\").rsplit("\\", 1)[-1].upper() in getattr(emu, "programs", ())
+
+
+def _process_handle(emu, pid: int) -> int:
+    handles = machine(emu)["handles"]
+    if pid not in handles:
+        handles[pid] = system._create(emu, "process", 0, signalled=False, exit_code=STILL_ACTIVE, pid=pid)
+    return handles[pid]
+
+
+def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
+    """Start the program at `path` (in the machine's file system) as a new process, with `command` as its command
+    line. Its first thread starts at the program's entry point when the threads next take turns. Returns
+    (process handle, thread handle, process id, thread id), as CreateProcess gives them."""
+    from . import user32
+    from .emu import Emulator
+
+    m = machine(emu)
+    pid = m["next_id"]
+    m["next_id"] += 1
+    child = Emulator(data=bytes(emu.files[path]))
+    child.machine = m
+    child.process_id = pid
+    child.clock_root = emu.__dict__.get("clock_root") or emu
+    child.thread_id_base = threads.MAIN_THREAD_ID + THREAD_ID_RANGE * (pid - FIRST_PROCESS_ID)
+    child.files = emu.files
+    child.messages = emu.messages
+    for name in SHARED_ATTRIBUTES:
+        if hasattr(emu, name):
+            setattr(child, name, getattr(emu, name))
+    for key, make in SHARED_STATE.items():
+        child.state[key] = emu.state.setdefault(key, make())
+    mine, theirs = user32._state(emu), user32._state(child)
+    theirs["windows"], theirs["queue"] = mine["windows"], mine["queue"]
+    theirs["next_hwnd"] = mine["next_hwnd"] + HWND_RANGE * (pid - FIRST_PROCESS_ID)
+    child.command_line = command.encode("cp1252")
+    child.module_path = path.encode("cp1252")
+    child.module_names = (path.rsplit("\\", 1)[-1].rsplit(".", 1)[0].upper(),)
+    child.hardware_exceptions = emu.hardware_exceptions
+    child.run_modal_dialogs = getattr(emu, "run_modal_dialogs", False)
+    child.uncounted_over = emu.uncounted_over
+    child.windows_fpu()
+    m["processes"][pid] = child
+    handle = _process_handle(emu, pid)
+    first = threads.create(child, child.base + child.pe.OPTIONAL_HEADER.AddressOfEntryPoint, 0, 0)
+    # Windows' loader maps the DLLs the program imports, and runs their DllMains, before its entry point runs; if
+    # one fails, the process ends with STATUS_DLL_INIT_FAILED.
+    for dll in getattr(child.pe, "DIRECTORY_ENTRY_IMPORT", []):
+        name = dll.dll.decode().upper()
+        on_host = getattr(child, "libraries", {}).get(name)
+        if on_host and not child.module_named(name) and not winapi.load_library_now(child, name, on_host):
+            emu.events.append(("CreateProcess", path, command, pid, first.id))
+            end(emu, child, 0xC0000142)
+            return handle, first.handle, pid, first.id
+    emu.events.append(("CreateProcess", path, command, pid, first.id))
+    return handle, first.handle, pid, first.id
+
+
+def _threads_of(other):
+    return [t for t in threads.all_threads(other) if t.id != threads.MAIN_THREAD_ID]
+
+
+def end(emu, other, code: int, failure: Optional[EmuError] = None) -> None:
+    """Process `other` has ended with `code`: its handle is signalled, its windows and queued messages go."""
+    from . import user32
+
+    pid = process_id(other)
+    if processes(emu).pop(pid, None) is None:
+        return
+    obj = system.objects(emu).get(_process_handle(emu, pid))
+    if obj is not None:
+        obj["signalled"], obj["exit_code"] = True, code
+    ids = {t.id for t in threads.all_threads(other)}
+    ws = user32.windows(emu)
+    for hwnd in [h for h, w in ws.items() if w.process == pid]:
+        del ws[hwnd]
+    queue = user32._state(emu)["queue"]
+    queue[:] = [e for e in queue if user32._queue_thread(emu, e) not in ids]
+    winapi.release_locks(emu, pid)
+    for sock in other.state.get("sockets", {}).values():
+        network.unbind(emu, sock)
+    emu.events.append(("ProcessExit", pid, code, str(failure) if failure is not None else None))
+
+
+def run_others(emu, ready: Optional[Callable[[], bool]] = None) -> bool:
+    """Give the threads of the machine's other processes a turn, until `ready()` holds. True if any ran."""
+    m = emu.__dict__.get("machine")
+    if not m or len(m["processes"]) < 2:
+        return False
+    ran = False
+    for pid, other in list(m["processes"].items()):
+        if other is emu:
+            continue
+        me = threads.current(other)
+        for t in _threads_of(other):
+            if ready is not None and ready():
+                return ran
+            if pid not in m["processes"] or not threads._runnable(t, me):
+                continue
+            ran = True
+            try:
+                threads.run_thread(other, t)
+            except EmuError as exc:
+                if exc.kind == "exit":
+                    end(emu, other, getattr(other, "exit_code", 0))
+                else:
+                    end(emu, other, 0xC0000005, exc)
+                break
+        # The first process's main thread is the driver's, which is never "done": it ends only by ExitProcess.
+        if pid in m["processes"] and pid != FIRST_PROCESS_ID and all(t.state == "done" for t in _threads_of(other)):
+            end(emu, other, _threads_of(other)[-1].exit_code if _threads_of(other) else 0)
+    return ran
+
+
+def _others_due(emu) -> Optional[int]:
+    """When something is next due in another process: its timers, sleeps and timed waits."""
+    m = emu.__dict__.get("machine")
+    if not m or len(m["processes"]) < 2:
+        return None
+    due = [d for other in m["processes"].values() if other is not emu
+           for source in clock.DUE_SOURCES if source is not _others_due
+           for d in (source(other),) if d is not None]
+    return min(due) if due else None
+
+
+clock.DUE_SOURCES.append(_others_due)
+
+
+def send(emu, win, msg: int, wparam: int, lparam: int) -> int:
+    """SendMessage to a window of another process: its procedure runs there, as the thread that made it."""
+    from . import user32
+
+    other = processes(emu).get(win.process)
+    if other is None:
+        return 0
+    lparam, copy_back = _marshal_message(emu, other, msg, wparam, lparam)
+    st = threads._state(other)
+    owner, running = st["threads"].get(win.thread), threads.current(other)
+    if owner is None or owner is running:
+        result = user32.send(other, win.hwnd, msg, wparam, lparam)
+    else:
+        threads._save(other, running)
+        threads._load(other, owner)
+        try:
+            result = user32.send(other, win.hwnd, msg, wparam, lparam)
+        finally:
+            threads._save(other, owner)
+            threads._load(other, running)
+    if copy_back is not None:
+        copy_back(result)
+    return result
+
+
+WM_SETTEXT, WM_GETTEXT, WM_COPYDATA = 0x000C, 0x000D, 0x004A
+
+
+def _marshal_message(emu, other, msg: int, wparam: int, lparam: int):
+    """The lParam a message sent to another process's window carries there, as Windows copies it for the messages
+    whose lParam points to data (WM_COPYDATA, WM_SETTEXT, WM_GETTEXT), and what to copy back afterwards. Other
+    messages' lParams go as they are."""
+    if msg == WM_COPYDATA and lparam:
+        data, size, p = struct.unpack("<III", emu.read(lparam, 12))
+        block = other.alloc_bytes(emu.read(p, size) if size else b"\0") if size else 0
+        return other.alloc_bytes(struct.pack("<III", data, size, block)), None
+    if msg == WM_SETTEXT and lparam:
+        return other.alloc_bytes(emu.cstr(lparam) + b"\0"), None
+    if msg == WM_GETTEXT and lparam and wparam:
+        block = other.alloc(wparam)
+
+        def back(result):
+            emu.write(lparam, other.read(block, min(wparam, result + 1)))
+
+        return block, back
+    return lparam, None
+
+
+# ----- the calls -------------------------------------------------------------------------------------------------
+
+
+@api("GetCurrentProcessId", 0)
+def GetCurrentProcessId(emu):
+    return process_id(emu)
+
+
+@api("OpenProcess", 3)
+def OpenProcess(emu, access, inherit, pid):
+    if pid not in processes(emu):
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER: no such process
+        return 0
+    handle = _process_handle(emu, pid)
+    system.objects(emu)[handle]["refs"] += 1
+    return handle
+
+
+def process_of_handle(emu, handle: int):
+    """The emulator of the process a process handle names (the pseudo-handle -1: this one), or None."""
+    if handle == 0xFFFFFFFF:
+        return emu
+    obj = system.objects(emu).get(handle)
+    if obj is None or obj["kind"] != "process":
+        return None
+    return processes(emu).get(obj.get("pid"))
+
+
+DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS = 1, 2
+
+
+@api("DuplicateHandle", 7)
+def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inherit, options):
+    """A new handle in the target process for the object a handle of the source process names. A file's new handle
+    is to the same open file, so the two share its position. A kernel object's handle is the same number, the
+    machine having one table [Inferred: Windows gives a new number], with one more reference."""
+    source, target = process_of_handle(emu, src_process), process_of_handle(emu, dst_process)
+    if source is None or target is None:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    if handle in source.handles:
+        new = winapi._open(target, source.handles[handle][0])
+        target.handles[new] = source.handles[handle]  # the same open file, so the same position
+        opens = winapi.file_opens(emu).get(source.handles[handle][0].upper(), [])
+        mine = next((o for o in opens if o[0] == process_id(source) and o[1] == handle), None)
+        if mine is not None:
+            opens.append((process_id(target), new, mine[2], mine[3]))
+        if options & DUPLICATE_CLOSE_SOURCE:
+            winapi._close_file(source, handle)
+    elif handle == 0xFFFFFFFE:  # the current thread: its real handle
+        new = threads.current(source).handle
+        system.objects(emu)[new]["refs"] += 1
+    elif handle in system.objects(emu) or handle == 0xFFFFFFFF:
+        new = handle
+        if handle in system.objects(emu) and not options & DUPLICATE_CLOSE_SOURCE:
+            system.objects(emu)[handle]["refs"] += 1
+    else:
+        emu.last_error = 6
+        return 0
+    if p_handle:
+        emu.put_u32(p_handle, new)
+    return 1
+
+
+@api("TerminateProcess", 2)
+def TerminateProcess(emu, handle, code):
+    """Ends the process at once. A program that terminates itself ends the run, as ExitProcess does."""
+    if handle == 0xFFFFFFFF or handle == machine(emu)["handles"].get(process_id(emu)):
+        emu.exit_code = code
+        raise EmuError("exit", f"TerminateProcess({code})", 0)
+    obj = system.objects(emu).get(handle)
+    if obj is None or obj["kind"] != "process":
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    other = processes(emu).get(obj.get("pid"))
+    if other is not None:
+        for t in _threads_of(other):
+            t.state, t.exit_code = "done", code
+        end(emu, other, code)
+    return 1

@@ -10,8 +10,14 @@ block's address and GlobalLock returns it unchanged.
 
 from __future__ import annotations
 
+import functools
+
+from collections.abc import MutableMapping
+
 import struct
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Optional, Tuple
+
+from unicorn import UcError
 
 HANDLERS: Dict[str, Tuple[Callable, int]] = {}
 
@@ -26,6 +32,21 @@ IDOK = 1
 def api(name: str, nargs: int):
     def register(fn: Callable) -> Callable:
         HANDLERS[name] = (fn, nargs)
+        return fn
+
+    return register
+
+
+# Variables a DLL exports (the C runtime's `_adjust_fdiv`, `__mb_cur_max`…): each name's function gives the
+# variable's first bytes, and the loader puts the address of one copy per emulator in the import slot, as Windows'
+# loader does for a data export.
+DATA: Dict[str, Callable] = {}
+
+
+def data(*names: str):
+    def register(fn: Callable) -> Callable:
+        for name in names:
+            DATA[name] = fn
         return fn
 
     return register
@@ -57,9 +78,24 @@ def _moveable(emu, handle):
     return _ghandles(emu).get(handle)
 
 
+ERROR_NOT_ENOUGH_MEMORY = 8
+
+
+def heap_block(emu, size: int) -> int:
+    """A new block, or 0 with ERROR_NOT_ENOUGH_MEMORY when the emulated heap can't hold it: Windows' allocators
+    return NULL for a request they can't meet, and the program decides what that means."""
+    try:
+        return emu.alloc(size)
+    except MemoryError:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+        return 0
+
+
 @api("GlobalAlloc", 2)
 def GlobalAlloc(emu, flags, size):
-    ptr = emu.alloc(size, zero=True)  # always zeroed, so runs are reproducible
+    ptr = heap_block(emu, size)  # always zeroed, so runs are reproducible
+    if not ptr:
+        return 0
     if not flags & GMEM_MOVEABLE:
         return ptr
     table = _ghandles(emu)
@@ -84,7 +120,9 @@ def GlobalReAlloc(emu, handle, size, flags):
             # pointer to the group across a shrink and moves the group's line segments through it.
             block["size"] = size
             return handle
-        new = emu.alloc(size)
+        new = heap_block(emu, size)
+        if not new:
+            return 0
         if block["ptr"]:
             emu.copy(block["ptr"], new, min(block["size"], size))
         block["ptr"], block["size"] = new, size
@@ -93,8 +131,8 @@ def GlobalReAlloc(emu, handle, size, flags):
     if handle and old and 0 < size <= old:
         emu.heap_sizes[handle] = size  # shrunk where it is, as above
         return handle
-    new = emu.alloc(size)
-    if handle and old:
+    new = heap_block(emu, size)
+    if new and handle and old:
         emu.copy(handle, new, min(old, size))
     return new
 
@@ -159,7 +197,15 @@ def GlobalFlags(emu, handle):
 
 @api("lstrlenA", 1)
 def lstrlenA(emu, s):
-    return len(emu.cstr(s)) if s else 0
+    """The string's length, or 0 for NULL or a string that runs into memory that isn't there: lstrlenA catches the
+    access violation and returns 0 without setting an error (ReactOS's kernel32, lstring.c; Microsoft documents the
+    same guard for lstrcpyA)."""
+    if not s:
+        return 0
+    try:
+        return len(emu.cstr(s, limit=1 << 31))
+    except UcError:
+        return 0
 
 
 @api("lstrcpyA", 2)
@@ -174,27 +220,56 @@ def lstrcatA(emu, dst, src):
     return dst
 
 
-def _cmp(a: bytes, b: bytes) -> int:
-    return (a > b) - (a < b)
-
-
 @api("lstrcmpA", 2)
 def lstrcmpA(emu, a, b):
-    return _cmp(emu.cstr(a), emu.cstr(b)) & 0xFFFFFFFF
+    """CompareStringA with no flags, less 2: Windows' word sort (collation.py), not the bytes' order."""
+    from . import collation
+
+    return (collation.compare(emu.cstr(a), emu.cstr(b)) - 2) & 0xFFFFFFFF
 
 
 @api("lstrcmpiA", 2)
 def lstrcmpiA(emu, a, b):
-    return _cmp(emu.cstr(a).lower(), emu.cstr(b).lower()) & 0xFFFFFFFF
+    """CompareStringA with NORM_IGNORECASE, less 2 (collation.py)."""
+    from . import collation
+
+    return (collation.compare(emu.cstr(a), emu.cstr(b), collation.NORM_IGNORECASE) - 2) & 0xFFFFFFFF
+
+
+@api("lstrcmpW", 2)
+def lstrcmpW(emu, a, b):
+    x, y = emu.read(a, 2 * lstrlenW(emu, a)).decode("utf-16-le"), emu.read(b, 2 * lstrlenW(emu, b)).decode("utf-16-le")
+    return ((x > y) - (x < y)) & 0xFFFFFFFF
+
+
+@api("lstrcmpiW", 2)
+def lstrcmpiW(emu, a, b):
+    x, y = (emu.read(p, 2 * lstrlenW(emu, p)).decode("utf-16-le").lower() for p in (a, b))
+    return ((x > y) - (x < y)) & 0xFFFFFFFF
 
 
 @api("LoadStringA", 4)
 def LoadStringA(emu, hinst, uid, buf, size):
-    text = emu.strings.get(uid, "").encode("cp1252", "replace")
+    module = emu.module(hinst)
+    text = (module.strings if module else emu.strings).get(uid, "").encode("cp1252", "replace")
     if size == 0:
         return 0
     text = text[: size - 1]
     emu.write(buf, text + b"\0")
+    return len(text)
+
+
+@api("LoadStringW", 4)
+def LoadStringW(emu, hinst, uid, buf, size):
+    """As LoadStringA, in UTF-16. With a size of 0, Windows NT gives a read-only pointer to the string, which isn't
+    NUL-terminated, and its length; here a copy stands in for the resource's own text."""
+    module = emu.module(hinst)
+    text = (module.strings if module else emu.strings).get(uid, "")
+    if size == 0:
+        emu.put_u32(buf, emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0") if text else 0)
+        return len(text)
+    text = text[: size - 1]
+    emu.write(buf, text.encode("utf-16-le") + b"\0\0")
     return len(text)
 
 
@@ -204,12 +279,15 @@ def LoadStringA(emu, hinst, uid, buf, size):
 @api("MessageBoxA", 4)
 def MessageBoxA(emu, hwnd, text, caption, flags):
     """Record the message. The reply is IDOK unless emu.message_answers maps a piece of the message's
-    text to another reply (IDYES = 6, IDNO = 7, IDCANCEL = 2), as a driver's script would. It is kept
+    text to another reply (IDYES = 6, IDNO = 7, IDCANCEL = 2), as a driver's script would. A list of replies
+    is given in turn, one each time the message is shown, the last of them from then on. It is kept
     outside emu.state, so it survives the restore at the start of each open."""
     message = emu.cstr(text).decode("cp1252", "replace") if text else ""
     emu.messages.append(message)
     for fragment, answer in getattr(emu, "message_answers", {}).items():
         if fragment in message:
+            if isinstance(answer, list):
+                return answer.pop(0) if len(answer) > 1 else answer[0]
             return answer
     return IDOK
 
@@ -224,15 +302,49 @@ def GetLastError(emu):
 
 @api("GetTickCount", 0)
 def GetTickCount(emu):
-    return 0x10000  # fixed, so runs are reproducible
+    """The emulated machine's clock (clock.py), which starts at 0x10000 so runs repeat."""
+    from . import clock
+
+    value = clock.ticks(emu)
+    clock.advance(emu, clock.READ_COST)
+    return value
+
+
+HANDLERS["timeGetTime"] = HANDLERS["GetTickCount"]
+
+
+@api("QueryPerformanceFrequency", 1)
+def QueryPerformanceFrequency(emu, p):
+    from . import clock
+
+    emu.write(p, struct.pack("<Q", clock.PERFORMANCE_FREQUENCY))
+    return 1
+
+
+@api("QueryPerformanceCounter", 1)
+def QueryPerformanceCounter(emu, p):
+    from . import clock
+
+    emu.write(p, struct.pack("<Q", clock.now(emu) * clock.PERFORMANCE_FREQUENCY // 1_000_000))
+    clock.advance(emu, clock.READ_COST)
+    return 1
 
 
 # ----- files ----------------------------------------------------------------
 
 
+def new_handle(emu) -> int:
+    """A number for a new kernel handle: a file, token, event, mutex, thread or any other kernel object. Windows
+    gives each process one handle table for all of them, so two open objects never share a number. Here the numbers
+    come from one counter for the whole machine, which keeps that true in every process."""
+    counter = emu.state.setdefault("kernel_counter", [0x5000])
+    handle = counter[0]
+    counter[0] += 4
+    return handle
+
+
 def _open(emu, path: str) -> int:
-    handle = emu.next_handle
-    emu.next_handle += 4
+    handle = new_handle(emu)
     emu.handles[handle] = [path, 0]
     return handle
 
@@ -306,8 +418,13 @@ def SetFilePointer(emu, handle, offset, p_high, origin):
 
 @api("SetEndOfFile", 1)
 def SetEndOfFile(emu, handle):
+    """The file ends at the file pointer: cut there, or grown to it, which on Windows NT reads back as zeros."""
     path, pos = emu.handles[handle]
-    del emu.files[path][pos:]
+    file = emu.files[path]
+    if pos > len(file):
+        file.extend(bytes(pos - len(file)))
+    else:
+        del file[pos:]
     return 1
 
 
@@ -318,7 +435,11 @@ def FlushFileBuffers(emu, handle):
 
 @api("CloseHandle", 1)
 def CloseHandle(emu, handle):
-    return 1 if emu.handles.pop(handle, None) is not None else 0
+    from . import system
+
+    if system.close(emu, handle):
+        return 1
+    return 1 if _close_file(emu, handle) else 0
 
 
 @api("_lread", 3)
@@ -338,7 +459,7 @@ def _llseek(emu, handle, offset, origin):
 
 @api("_lclose", 1)
 def _lclose(emu, handle):
-    return 0 if emu.handles.pop(handle, None) is not None else HFILE_ERROR
+    return 0 if _close_file(emu, handle) else HFILE_ERROR
 
 
 @api("DeleteFileA", 1)
@@ -372,7 +493,17 @@ def _copy_out(emu, buf, size, text: bytes) -> int:
 EXE_PATH = b"C:\\ORGCHART\\ORGCHART.EXE"
 
 const("GetVersion", 0, 0x05650004)  # Windows NT 4.0, build 1381
-const("SetErrorMode", 1, 0)
+
+
+@api("SetErrorMode", 1)
+def SetErrorMode(emu, mode):
+    """The process's error mode (SEM_FAILCRITICALERRORS 0x1, SEM_NOGPFAULTERRORBOX 0x2, SEM_NOALIGNMENTFAULTEXCEPT
+    0x4, SEM_NOOPENFILEERRORBOX 0x8000), which starts at 0. Returns the one before. Recorded as ("SetErrorMode",
+    mode)."""
+    previous = emu.state.get("error_mode", 0)
+    emu.state["error_mode"] = mode & 0x8007
+    emu.events.append(("SetErrorMode", mode))
+    return previous
 const("SetHandleCount", 1, 255)
 const("GetFileType", 1, 2)  # FILE_TYPE_CHAR
 const("SetStdHandle", 2, 1)
@@ -394,12 +525,37 @@ def GetProcAddress(emu, module, name):
             if (module_name, key) not in stubs:
                 stubs[(module_name, key)] = emu.add_stub(module_name, key, entry[0], entry[1])
             return stubs[(module_name, key)]
+    system = system_module_name(module)
+    if system:
+        from .emu import ordinal_name
+
+        key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
+        handler = emu.handlers.get(key if isinstance(key, str) else ordinal_name(system, key))
+        stubs = emu.__dict__.setdefault("_system_stubs", {})
+        if handler is None and key in real_exports(system):
+            # The real DLL has it, so Windows gives its address; it is only an error if it is called.
+            if (system, key) not in stubs:
+                stubs[(system, key)] = emu.import_slot(system, key)
+            return stubs[(system, key)]
+        if handler is None:
+            emu.events.append(("GetProcAddress", system, key, 0))
+            return 0
+        if (system, key) not in stubs:
+            stubs[(system, key)] = emu.add_stub(system, key if isinstance(key, str) else ordinal_name(system, key),
+                                                handler[0], handler[1])
+        return stubs[(system, key)]
+    loaded = emu.module(module)
+    if loaded:
+        key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
+        address = loaded.exports.get(key, 0)
+        emu.events.append(("GetProcAddress", loaded.names[0], key, address))
+        return address
     if module not in (0, emu.base):
         return 0
     exports = emu.__dict__.setdefault("_exports", None)
     if exports is None:
         exports = emu._exports = {}
-        for sym in emu.pe.DIRECTORY_ENTRY_EXPORT.symbols:
+        for sym in getattr(getattr(emu.pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):  # a program has none
             address = emu.base + sym.address
             exports[sym.ordinal] = address
             if sym.name:
@@ -420,6 +576,12 @@ def GetCommandLineA(emu):
     return _scratch_string(emu, "cmdline", emu.command_line)
 
 
+@api("GetCommandLineW", 0)
+def GetCommandLineW(emu):
+    """The same command line as GetCommandLineA, in UTF-16."""
+    return _scratch_string(emu, "cmdlinew", emu.command_line.decode("cp1252").encode("utf-16-le") + b"\0")
+
+
 @api("GetEnvironmentStrings", 0)
 def GetEnvironmentStrings(emu):
     return _scratch_string(emu, "env", b"PATH=C:\\WINDOWS\0")  # double NUL ends the block
@@ -435,13 +597,46 @@ def GetModuleHandleA(emu, name):
     if name == 0:
         return emu.base
     text = emu.cstr(name).decode("cp1252").upper()
-    return emu.base if text.startswith(emu.module_names) else 0
+    module = emu.module_named(text)
+    if module:
+        return module.base
+    if text.startswith(emu.module_names):
+        return emu.base
+    key = _module_key(text)
+    if key in emu.state.get("fake_modules_loaded", ()):  # a fake module has a handle once it is loaded, as on Windows
+        return _fake_module_handle(key)
+    return system_module_handle(text)
 
 
 @api("GetModuleFileNameA", 3)
 def GetModuleFileNameA(emu, module, buf, size):
-    text = emu.module_path[: max(size, 1) - 1]
+    return _put_ansi_name(emu, module_file_name(emu, module), buf, size)
+
+
+def module_file_name(emu, module) -> bytes:
+    """The full path of the program (module 0 or its base) or of a loaded DLL, which sits in the program's folder."""
+    loaded = emu.module(module) if module else None
+    if loaded is None or not getattr(loaded, "file_name", ""):
+        return emu.module_path
+    folder = emu.module_path.replace(b"/", b"\\").rsplit(b"\\", 1)[0]
+    return folder + b"\\" + loaded.file_name.encode("cp1252")
+
+
+def _put_ansi_name(emu, text: bytes, buf, size) -> int:
+    """GetModuleFileName's copy: at most size-1 characters and a NUL (Windows 95 and NT 4.0 both end it)."""
+    if not size:
+        return 0
+    text = text[: size - 1]
     emu.write(buf, text + b"\0")
+    return len(text)
+
+
+@api("GetModuleFileNameW", 3)
+def GetModuleFileNameW(emu, module, buf, size):
+    if not size:
+        return 0
+    text = module_file_name(emu, module).decode("cp1252")[: size - 1]
+    emu.write(buf, (text + "\0").encode("utf-16-le"))
     return len(text)
 
 
@@ -451,15 +646,279 @@ def GetCPInfo(emu, codepage, p):
     return 1
 
 
+MEM_COMMIT, MEM_RESERVE, MEM_DECOMMIT, MEM_RELEASE, MEM_FREE = 0x1000, 0x2000, 0x4000, 0x8000, 0x10000
+MEM_PRIVATE, MEM_MAPPED, MEM_IMAGE = 0x20000, 0x40000, 0x1000000
+PAGE_NOACCESS, PAGE_READWRITE = 0x01, 0x04
+
+
+def regions(emu) -> list:
+    """Virtual memory the program reserved: [base, size, {page: protection of a committed page}, type, allocation
+    protection], as VirtualQuery reports it."""
+    return emu.state.setdefault("virtual_regions", [])
+
+
+def _region(emu, addr):
+    return next((r for r in regions(emu) if r[0] <= addr < r[0] + r[1]), None)
+
+
 @api("VirtualAlloc", 4)
 def VirtualAlloc(emu, addr, size, kind, protect):
+    """Reserves on 64 KB boundaries and commits whole pages, as Windows does. Committed pages read as zeros the
+    first time."""
     if addr:
-        return addr  # committing part of a block reserved earlier
+        region = _region(emu, addr)
+        if region is None:
+            emu.last_error = 487  # ERROR_INVALID_ADDRESS
+            return 0
+        start, end = addr & ~0xFFF, (addr + size + 0xFFF) & ~0xFFF
+        if kind & MEM_COMMIT:
+            for page in range(start, end, 0x1000):
+                if page not in region[2] and region[3] == MEM_PRIVATE:
+                    emu.write(page, bytes(0x1000))
+                region[2][page] = protect
+        return start
+    size = (size + 0xFFF) & ~0xFFF
     block = emu.alloc(size + 0xFFFF, zero=False)
-    return (block + 0xFFFF) & ~0xFFFF
+    base = (block + 0xFFFF) & ~0xFFFF
+    committed = {}
+    if kind & MEM_COMMIT:
+        emu.write(base, bytes(size))
+        committed = {page: protect for page in range(base, base + size, 0x1000)}
+    regions(emu).append([base, size, committed, MEM_PRIVATE, protect])
+    return base
 
 
-const("VirtualFree", 3, 1)
+@api("VirtualFree", 3)
+def VirtualFree(emu, addr, size, kind):
+    region = _region(emu, addr)
+    if region is None:
+        emu.last_error = 487
+        return 0
+    if kind & MEM_RELEASE:
+        if addr != region[0] or size:
+            emu.last_error = 87  # ERROR_INVALID_PARAMETER
+            return 0
+        regions(emu).remove(region)
+        return 1
+    start, end = addr & ~0xFFF, (addr + size + 0xFFF) & ~0xFFF
+    if not size:
+        start, end = region[0], region[0] + region[1]
+    for page in range(start, end, 0x1000):
+        region[2].pop(page, None)
+    return 1
+
+
+@api("VirtualQuery", 3)
+def VirtualQuery(emu, addr, p, size):
+    """MEMORY_BASIC_INFORMATION for the run of pages at addr with the same state. Memory the harness maps itself
+    (the program's image, the stack, the heap) shows as committed read-write memory."""
+    region = _region(emu, addr)
+    page = addr & ~0xFFF
+    if region is None:
+        images = [emu.base] + list(emu.modules)
+        for begin, end, _ in emu.uc.mem_regions():
+            if begin <= addr <= end:
+                kind, prot = (MEM_IMAGE, 0x40) if begin in images else (MEM_PRIVATE, PAGE_READWRITE)
+                emu.write(p, struct.pack("<7I", page, begin, prot, end + 1 - page, MEM_COMMIT, prot, kind))
+                return 28
+        emu.write(p, struct.pack("<7I", page, 0, 0, 0x10000 - (addr & 0xFFFF), MEM_FREE, PAGE_NOACCESS, 0))
+        return 28
+    committed = page in region[2]
+    protect = region[2].get(page, 0)
+    end = page
+    while end < region[0] + region[1] and (end in region[2]) == committed and region[2].get(end, 0) == protect:
+        end += 0x1000
+    emu.write(p, struct.pack("<7I", page, region[0], region[4], end - page, MEM_COMMIT if committed else MEM_RESERVE,
+                             protect, region[3]))
+    return 28
+
+
+const("VirtualLock", 2, 1)
+const("VirtualUnlock", 2, 1)
+
+
+@api("VirtualProtect", 4)
+def VirtualProtect(emu, addr, size, protect, p_old):
+    region = _region(emu, addr)
+    old = region[2].get(addr & ~0xFFF, 0) if region else 0x40
+    if region:
+        for page in range(addr & ~0xFFF, (addr + size + 0xFFF) & ~0xFFF, 0x1000):
+            if page in region[2]:
+                region[2][page] = protect
+    if p_old:
+        emu.put_u32(p_old, old)
+    return 1
+
+
+# ----- file mappings ------------------------------------------------------------------------------------------------
+# A section is a kernel object (system.objects) holding its memory in a host buffer. Each view maps that buffer into
+# the emulated address space (Unicorn's mem_map_ptr), at the address asked for or a free one, so every view shows the
+# same bytes, as on Windows. A file's section starts as the file's bytes and writes them back when a view is flushed
+# or unmapped. With SEC_RESERVE the view's pages start reserved, and VirtualAlloc commits them.
+FILE_MAP_WRITE = 0x2
+SEC_RESERVE, SEC_COMMIT = 0x4000000, 0x8000000
+VIEW_AREA = 0x40000000  # where views go when the program doesn't ask for an address
+
+
+def _section_buffer(emu, section):
+    import ctypes
+
+    if section.get("buffer") is None:
+        size = (section["size"] + 0xFFFF) & ~0xFFFF or 0x10000
+        buffer = (ctypes.c_char * size)()
+        if section.get("path") is not None:
+            data = bytes(emu.files.get(section["path"], b""))[:section["size"]]
+            ctypes.memmove(buffer, data, len(data))
+        section["buffer"] = buffer
+        emu.__dict__.setdefault("_section_buffers", []).append(buffer)  # kept alive while Unicorn maps it
+    return section["buffer"]
+
+
+def _create_mapping(emu, file, protect, size_high, size_low, name, wide):
+    from . import system
+
+    size = (size_high << 32) | size_low
+    path = None
+    if file != INVALID_HANDLE_VALUE:
+        if file not in emu.handles:
+            emu.last_error = 6
+            return 0
+        path = emu.handles[file][0]
+        size = size or len(emu.files.get(path, b""))
+        if size > len(emu.files[path]):
+            emu.files[path].extend(bytes(size - len(emu.files[path])))  # a writable section grows the file
+    elif not size:
+        emu.last_error = 87
+        return 0
+    return system._create(emu, "section", name, wide, size=size, path=path, protect=protect, buffer=None)
+
+
+@api("CreateFileMappingA", 6)
+def CreateFileMappingA(emu, file, security, protect, size_high, size_low, name):
+    return _create_mapping(emu, file, protect, size_high, size_low, name, False)
+
+
+@api("CreateFileMappingW", 6)
+def CreateFileMappingW(emu, file, security, protect, size_high, size_low, name):
+    return _create_mapping(emu, file, protect, size_high, size_low, name, True)
+
+
+def _open_mapping(wide):
+    def fn(emu, access, inherit, name):
+        from . import system
+
+        return system._open_named("section", wide)(emu, access, inherit, name)
+    return fn
+
+
+HANDLERS["OpenFileMappingA"] = (_open_mapping(False), 3)
+HANDLERS["OpenFileMappingW"] = (_open_mapping(True), 3)
+
+
+def _views(emu) -> dict:
+    """Mapped views by address: (section handle, offset, size, access)."""
+    return emu.state.setdefault("mapped_views", {})
+
+
+class SectionPages(MutableMapping):
+    """The committed pages of a view of a SEC_RESERVE section, by address: the section's own, kept by offset in
+    the section, so a page committed through one view (in any process) is committed in every view, as Windows keeps
+    a section's pages."""
+
+    def __init__(self, by_offset: dict, origin: int):
+        self.by_offset, self.origin = by_offset, origin  # origin: the address of the section's offset 0
+
+    def __getitem__(self, page):
+        return self.by_offset[page - self.origin]
+
+    def __setitem__(self, page, protect):
+        self.by_offset[page - self.origin] = protect
+
+    def __delitem__(self, page):
+        del self.by_offset[page - self.origin]
+
+    def __iter__(self):
+        return (offset + self.origin for offset in list(self.by_offset))
+
+    def __len__(self):
+        return len(self.by_offset)
+
+
+@api("MapViewOfFileEx", 6)
+def MapViewOfFileEx(emu, section_handle, access, offset_high, offset_low, size, base):
+    import ctypes
+    from unicorn import UC_PROT_ALL
+    from . import system
+
+    section = system.objects(emu).get(section_handle)
+    if section is None or section["kind"] != "section":
+        emu.last_error = 6
+        return 0
+    offset = (offset_high << 32) | offset_low
+    if offset & 0xFFFF or offset >= section["size"] or base & 0xFFFF:
+        emu.last_error = 87
+        return 0
+    buffer = _section_buffer(emu, section)
+    length = ((size or section["size"] - offset) + 0xFFF) & ~0xFFF
+    if offset + length > len(buffer):
+        emu.last_error = 87
+        return 0
+    if base:
+        if emu._free_base(base, length) != base:
+            emu.last_error = 487  # ERROR_INVALID_ADDRESS: something is already there
+            return 0
+    else:
+        base = emu._free_base(VIEW_AREA, length)
+    emu.uc.mem_map_ptr(base, length, UC_PROT_ALL, ctypes.addressof(buffer) + offset)
+    _views(emu)[base] = (section_handle, offset, length, access)
+    if section["protect"] & SEC_RESERVE:
+        committed = SectionPages(section.setdefault("committed", {}), base - offset)
+    else:
+        committed = {page: PAGE_READWRITE for page in range(base, base + length, 0x1000)}
+    regions(emu).append([base, length, committed, MEM_MAPPED, section["protect"] & 0xFF])
+    section["refs"] += 1  # a view keeps its section alive after CloseHandle
+    return base
+
+
+@api("MapViewOfFile", 5)
+def MapViewOfFile(emu, section_handle, access, offset_high, offset_low, size):
+    return MapViewOfFileEx(emu, section_handle, access, offset_high, offset_low, size, 0)
+
+
+def _flush(emu, view) -> None:
+    from . import system
+
+    handle, offset, size, access = _views(emu)[view]
+    section = system.objects(emu).get(handle)
+    if section and section.get("path") is not None and access & FILE_MAP_WRITE:
+        file = emu.files[section["path"]]
+        size = min(size, section["size"] - offset)
+        file[offset:offset + size] = emu.read(view, size)
+
+
+@api("FlushViewOfFile", 2)
+def FlushViewOfFile(emu, base, size):
+    view = next((v for v, (h, o, n, a) in _views(emu).items() if v <= base < v + n), None)
+    if view is not None:
+        _flush(emu, view)
+    return 1
+
+
+@api("UnmapViewOfFile", 1)
+def UnmapViewOfFile(emu, base):
+    from . import system
+
+    if base not in _views(emu):
+        emu.last_error = 487
+        return 0
+    _flush(emu, base)
+    handle, offset, length, access = _views(emu).pop(base)
+    emu.uc.mem_unmap(base, length)
+    region = _region(emu, base)
+    if region is not None:
+        regions(emu).remove(region)
+    system.close(emu, handle)
+    return 1
 
 
 @api("GetVersionExA", 1)
@@ -471,19 +930,101 @@ def GetVersionExA(emu, p):
 
 @api("GetLocalTime", 1)
 def GetLocalTime(emu, p):
-    emu.write(p, struct.pack("<8H", 1996, 1, 1, 1, 0, 0, 0, 0))  # fixed, for reproducible runs
+    emu.write(p, _systemtime_of(now_filetime(emu) - time_zone_bias(emu) * MINUTE))
+
+
+# ----- the time zone ----------------------------------------------------------------------------------------------
+# The machine's TIME_ZONE_INFORMATION (172 bytes: Bias at 0, StandardName, StandardDate at 68, StandardBias at 84,
+# DaylightName, DaylightDate at 152, DaylightBias at 168), as SetTimeZoneInformation or set_time_zone leaves it.
+# Daylight saving isn't modelled: local time is always UTC minus Bias plus StandardBias.
+#
+# With none set the machine is in Windows' "UTC" zone: "(UTC) Coordinated Universal Time", with no daylight saving,
+# as Microsoft's table of default time zones lists it. **[Inferred]** Its standard and daylight names are the
+# table's description, "Coordinated Universal Time".
+#
+# Windows keeps its time zones in the registry (the TIME_ZONE_INFORMATION documentation): under HKEY_LOCAL_MACHINE\
+# SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones, a key for each zone with Display (the display name),
+# Std and Dlt (the standard and daylight names) and TZI, a REG_TZI_FORMAT (Bias, StandardBias, DaylightBias,
+# StandardDate, DaylightDate). Here the key holds the UTC zone and the zone set_time_zone puts the machine in.
+# Outlook 97 reads them to offer time zones and finds the machine's zone among them by Std.
+
+MINUTE = 60 * 10_000_000  # in FILETIME's 100 ns units
+TIME_ZONES = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones"
+UTC_ZONE = ("UTC", "(UTC) Coordinated Universal Time", "Coordinated Universal Time")
+
+
+def _time_zone_information(bias: int, name: str) -> bytes:
+    label = name.encode("utf-16-le")[:62].ljust(64, b"\0")
+    return struct.pack("<i", bias) + label + bytes(16) + struct.pack("<i", 0) + label + bytes(20)
+
+
+def register_time_zone(emu, key: str, display: str, info: bytes) -> None:
+    """The zone `key` in Windows' Time Zones key, from its TIME_ZONE_INFORMATION."""
+    from . import registry
+
+    bias, standard_bias, daylight_bias = (struct.unpack_from("<i", info, at)[0] for at in (0, 84, 168))
+    names = [info[at:at + 64].decode("utf-16-le").split("\0")[0] for at in (4, 88)]
+    tzi = struct.pack("<iii", bias, standard_bias, daylight_bias) + info[68:84] + info[152:168]
+    registry.table(emu)[(0x80000002, TIME_ZONES + "\\" + key)] = {
+        "Display": (registry.REG_SZ, (display + "\0").encode("cp1252", "replace")),
+        "Std": (registry.REG_SZ, (names[0] + "\0").encode("cp1252", "replace")),
+        "Dlt": (registry.REG_SZ, (names[1] + "\0").encode("cp1252", "replace")),
+        "TZI": (registry.REG_BINARY, tzi)}
+
+
+def install_time_zones(emu) -> None:
+    """The UTC zone, in the registry; the machine is in it until set_time_zone or SetTimeZoneInformation."""
+    key, display, name = UTC_ZONE
+    register_time_zone(emu, key, display, _time_zone_information(0, name))
+
+
+def set_time_zone(emu, bias: int, name: str = "", display: str = "") -> None:
+    """Put the machine in a time zone with no daylight saving: UTC = local time + `bias` minutes, as in
+    TIME_ZONE_INFORMATION (so UTC-5 is 300), named `name`. The zone is added to Windows' Time Zones key under its
+    name, displayed as `display` or, in the form of Microsoft's table, as "(UTC-05:00) " and the name."""
+    info = _time_zone_information(bias, name)
+    emu.state["time_zone"] = info
+    offset = -bias
+    utc = "(UTC%s%02d:%02d)" % ("+" if offset >= 0 else "-", abs(offset) // 60, abs(offset) % 60) if offset else "(UTC)"
+    key = name or ("UTC%+d" % (offset // 60) if offset else UTC_ZONE[0])
+    register_time_zone(emu, key, display or (utc + " " + (name or UTC_ZONE[2])).strip(), info)
+
+
+def time_zone_bias(emu) -> int:
+    """Minutes to add to local time to get UTC."""
+    info = emu.state.get("time_zone")
+    return struct.unpack_from("<i", info, 0)[0] + struct.unpack_from("<i", info, 84)[0] if info else 0
 
 
 @api("GetTimeZoneInformation", 1)
 def GetTimeZoneInformation(emu, p):
-    emu.write(p, bytes(172))
-    return 0
+    info = emu.state.get("time_zone") or _time_zone_information(0, UTC_ZONE[2])
+    emu.write(p, info)
+    return 1 if struct.unpack_from("<H", info, 70)[0] else 0  # TIME_ZONE_ID_STANDARD with a StandardDate, else _UNKNOWN
+
+
+def _codec(cp: int) -> str:
+    """The Python codec for a code page argument: CP_ACP (0) and CP_THREAD_ACP (3) are the system's ANSI code page,
+    1252; CP_OEMCP (1) its OEM code page, 437; CP_MACCP (2) its Macintosh code page, 10000 (Mac Roman); CP_UTF7 and
+    CP_UTF8 (65000, 65001); any other single-byte code page Python knows is itself. Others (the double-byte East
+    Asian code pages, which a US system doesn't have) are taken as 1252, as before."""
+    import codecs
+
+    cp = {0: 1252, 3: 1252, 1: 437, 2: 10000}.get(cp, cp)
+    name = {10000: "mac_roman", 65000: "utf-7", 65001: "utf-8"}.get(cp, f"cp{cp}")
+    try:
+        codecs.lookup(name)
+    except LookupError:
+        return "cp1252"
+    if cp in (932, 936, 949, 950, 1361):
+        return "cp1252"
+    return name
 
 
 @api("MultiByteToWideChar", 6)
 def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
     raw = emu.cstr(src) + b"\0" if _signed(n) == -1 else emu.read(src, n)
-    text = raw.decode("cp1252", "replace").encode("utf-16-le")
+    text = raw.decode(_codec(cp), "replace").encode("utf-16-le")
     count = len(text) // 2
     if size == 0:
         return count
@@ -503,7 +1044,7 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
                 break
     else:
         raw = emu.read(src, 2 * n)
-    text = bytes(raw).decode("utf-16-le", "replace").encode("cp1252", "replace")
+    text = bytes(raw).decode("utf-16-le", "replace").encode(_codec(cp), "replace")
     if size == 0:
         return len(text)
     text = text[:size]
@@ -542,44 +1083,55 @@ def GetTempFileNameA(emu, path, prefix, unique, buf):
 const("GetDriveTypeA", 1, 3)  # DRIVE_FIXED
 
 
-def _profile_default(emu, default, buf, size) -> int:
-    text = emu.cstr(default) if default else b""
-    text = text[: max(size, 1) - 1]
-    if size:
-        emu.write(buf, text + b"\0")
-    return len(text)
-
-
-@api("GetProfileIntA", 3)
-def GetProfileIntA(emu, app, key, default):
-    return default
-
-
-@api("GetPrivateProfileIntA", 4)
-def GetPrivateProfileIntA(emu, app, key, default, file):
-    return default
-
-
-@api("GetProfileStringA", 5)
-def GetProfileStringA(emu, app, key, default, buf, size):
-    return _profile_default(emu, default, buf, size)
-
-
-@api("GetPrivateProfileStringA", 6)
-def GetPrivateProfileStringA(emu, app, key, default, buf, size, file):
-    return _profile_default(emu, default, buf, size)
-
-
-const("WritePrivateProfileStringA", 4, 1)
 # DLLs a program loads at run time: none can be, except the fake ones in FAKE_MODULES, whose functions are stubs.
 # Each is {function name: (handler, stdcall argument count)}; GetProcAddress gives a stub for each.
 FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
 FAKE_MODULE_BASE = 0x00E00000
+FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it does, run once
 
 
 def _fake_module_handle(name: str) -> int:
     names = list(FAKE_MODULES)  # in the order they were added, so adding one never moves another
     return FAKE_MODULE_BASE + 0x10000 * names.index(name) if name in names else 0
+
+
+# Windows' own DLLs, which every program has loaded. Each has a handle of its own, and GetProcAddress on it gives a
+# stub for any function the emulator stands in for, as the import table does.
+SYSTEM_MODULES = ("KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "ADVAPI32.DLL", "OLE32.DLL", "OLEAUT32.DLL",
+                  "COMCTL32.DLL", "COMDLG32.DLL", "SHELL32.DLL", "VERSION.DLL", "WINSPOOL.DRV", "MAPI32.DLL",
+                  "MSVCRT.DLL", "MSVCRT40.DLL", "NTDLL.DLL")
+SYSTEM_MODULE_BASE = 0x00F00000
+
+
+def _module_key(text: str) -> str:
+    key = text.replace("/", "\\").rsplit("\\", 1)[-1].upper()
+    return key if "." in key else key + ".DLL"
+
+
+@functools.lru_cache(maxsize=None)
+def real_exports(name: str) -> frozenset:
+    """The names a system DLL exports, from the copy on the Outlook 97 CD where there is one (OLE32.DLL,
+    OLEAUT32.DLL, MSVCRT.DLL and so on): what GetProcAddress finds on Windows. Empty for the others."""
+    from . import binary
+
+    if name.upper() not in binary.OUTLOOK97_FILES:
+        return frozenset()
+    import pefile
+
+    pe = pefile.PE(binary.path(name.upper()), fast_load=True)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
+    symbols = getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", [])
+    return frozenset(s.name.decode() for s in symbols if s.name)
+
+
+def system_module_handle(name: str) -> int:
+    key = _module_key(name)
+    return SYSTEM_MODULE_BASE + 0x10000 * SYSTEM_MODULES.index(key) if key in SYSTEM_MODULES else 0
+
+
+def system_module_name(handle: int) -> Optional[str]:
+    index, rest = divmod(handle - SYSTEM_MODULE_BASE, 0x10000)
+    return SYSTEM_MODULES[index] if not rest and 0 <= index < len(SYSTEM_MODULES) else None
 
 
 @api("LoadLibraryA", 1)
@@ -589,10 +1141,71 @@ def LoadLibraryA(emu, name):
     if not base.endswith(".DLL"):
         base += ".DLL"
     emu.events.append(("LoadLibraryA", text))
-    return _fake_module_handle(base)
+    module = emu.module_named(base)
+    if module:
+        return module.base
+    path = getattr(emu, "libraries", {}).get(base)
+    if path is not None:
+        return load_library_now(emu, base, path)
+    handle = _fake_module_handle(base)
+    if handle:
+        loaded = emu.state.setdefault("fake_modules_loaded", set())
+        if base not in loaded and base in FAKE_MODULE_LOADERS:
+            FAKE_MODULE_LOADERS[base](emu)  # what its DllMain does: register window classes, say
+        loaded.add(base)
+        return handle
+    handle = system_module_handle(base)
+    if not handle:
+        emu.last_error = 126  # ERROR_MOD_NOT_FOUND
+    return handle
 
 
-const("LoadLibraryExA", 3, 0)
+LOAD_LIBRARY_AS_DATAFILE = 0x2
+ERROR_MOD_NOT_FOUND = 126
+
+
+def load_library_now(emu, name: str, path: str) -> int:
+    """Map one of emu.libraries ({module name: path on this computer}: the DLLs a run lets the program load
+    and run) and run its DllMain, as LoadLibrary does the first time. 0 when DllMain fails. As Windows' loader
+    does, the DLLs it imports from that are among emu.libraries are loaded first, so its imports link to them
+    and their DllMain runs before its own."""
+    import pefile
+
+    pe = pefile.PE(path, fast_load=True)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    libraries = getattr(emu, "libraries", {})
+    for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+        dependency = dll.dll.decode().upper()
+        if dependency in libraries and not emu.module_named(dependency):
+            if not load_library_now(emu, dependency, libraries[dependency]):
+                return 0
+    base = emu.load_module(path, (name, name.rsplit(".", 1)[0]))
+    emu.events.append(("LoadLibrary", name, f"0x{base:X}"))
+    if not emu.dll_main(1, base):
+        emu.last_error = 1114  # ERROR_DLL_INIT_FAILED
+        return 0
+    return base
+
+
+@api("LoadLibraryExA", 3)
+def LoadLibraryExA(emu, name, file, flags):
+    """LoadLibraryA, or with LOAD_LIBRARY_AS_DATAFILE a DLL mapped only for its resources: one of
+    emu.data_libraries ({module name: path on this computer}), which a run lists. No code in it runs."""
+    if not flags & LOAD_LIBRARY_AS_DATAFILE:
+        return LoadLibraryA(emu, name)
+    text = emu.cstr(name).decode("cp1252")
+    base = text.replace("/", "\\").rsplit("\\", 1)[-1].upper()
+    if "." not in base:
+        base += ".DLL"
+    emu.events.append(("LoadLibraryExA", text, flags))
+    module = emu.module_named(base)
+    if module:
+        return module.base
+    path = getattr(emu, "data_libraries", {}).get(base)
+    if path is None:
+        emu.last_error = ERROR_MOD_NOT_FOUND
+        return 0
+    return emu.load_module(path, (base, base.rsplit(".", 1)[0]), data_only=True)
 
 
 # ----- atoms ----------------------------------------------------------------
@@ -642,9 +1255,20 @@ const("HeapDestroy", 1, 1)
 const("GetProcessHeap", 0, 0x00B00000)
 
 
+# The highest address a Windows NT 4.0 process can use (its 2 GB of user address space end at 0x7FFEFFFF): no
+# block this large can be allocated.
+USER_SPACE_END = 0x7FFF0000
+
+
 @api("HeapAlloc", 3)
 def HeapAlloc(emu, heap, flags, size):
-    return emu.alloc(size)  # always zeroed, so HEAP_ZERO_MEMORY needs nothing
+    """A block from the heap, always zeroed, so HEAP_ZERO_MEMORY needs nothing. A block larger than a process's
+    address space fails: NULL, or the exception STATUS_NO_MEMORY with HEAP_GENERATE_EXCEPTIONS (0x4)."""
+    if size >= USER_SPACE_END:
+        if flags & 0x4:
+            raise NotImplementedError("HeapAlloc: HEAP_GENERATE_EXCEPTIONS for a block that can't be allocated")
+        return 0
+    return heap_block(emu, size)
 
 
 const("HeapFree", 3, 1)
@@ -665,8 +1289,9 @@ def HeapReAlloc(emu, heap, flags, block, size):
         return block
     if flags & HEAP_REALLOC_IN_PLACE_ONLY:
         return 0
-    new = emu.alloc(size)
-    emu.copy(block, new, old)
+    new = heap_block(emu, size)
+    if new:
+        emu.copy(block, new, old)
     return new
 
 
@@ -742,19 +1367,60 @@ const("GetCurrentProcessId", 0, 1)
 const("GetCurrentThread", 0, 0xFFFFFFFE)
 const("GetCurrentProcess", 0, 0xFFFFFFFF)
 const("GetProcessVersion", 1, 0x00040000)
-const("SetUnhandledExceptionFilter", 1, 0)
 const("GetThreadLocale", 0, 0x409)
 const("GetUserDefaultLCID", 0, 0x409)
 const("GetSystemDefaultLCID", 0, 0x409)
 const("IsValidCodePage", 1, 1)
+
+
+@api("IsValidLocale", 2)
+def IsValidLocale(emu, lcid, flags):
+    """Only US English is installed (GetUserDefaultLCID): TRUE for it, LOCALE_SYSTEM_DEFAULT (0x800) and
+    LOCALE_USER_DEFAULT (0x400), FALSE for any other locale, whether LCID_INSTALLED or LCID_SUPPORTED is asked."""
+    return int(lcid in (0x409, 0x400, 0x800))
 const("IsDBCSLeadByte", 1, 0)
 const("IsDBCSLeadByteEx", 2, 0)
 const("FreeEnvironmentStringsA", 1, 1)
 const("FreeEnvironmentStringsW", 1, 1)
 const("TerminateProcess", 2, 0)
-for _name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadStringPtrA", "IsBadStringPtrW"):
-    const(_name, 2, 0)  # every pointer is good
-const("IsBadCodePtr", 1, 0)
+def _readable(emu, p: int, size: int) -> bool:
+    """Whether every byte from p for size bytes is mapped (the pointer checks' test)."""
+    try:
+        for page in range(p & ~0xFFF, p + size, 0x1000):
+            emu.uc.mem_read(max(page, p), 1)
+    except Exception:
+        return False
+    return True
+
+
+def _bad_block(emu, p, size):
+    """IsBadReadPtr and kin: TRUE when any byte of the block isn't there. An empty block is good."""
+    return 0 if not size else int(not p or not _readable(emu, p, size))
+
+
+for _name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
+    HANDLERS[_name] = (_bad_block, 2)
+
+
+def _bad_string(width: int):
+    def fn(emu, p, most):
+        """TRUE when the string's characters, up to its NUL or `most` of them, aren't all there."""
+        if not most:
+            return 0
+        if not p:
+            return 1
+        for k in range(min(most, 0x10000)):
+            if not _readable(emu, p + width * k, width):
+                return 1
+            if emu.read(p + width * k, width) == bytes(width):
+                return 0
+        return 0
+    return fn
+
+
+HANDLERS["IsBadStringPtrA"] = (_bad_string(1), 2)
+HANDLERS["IsBadStringPtrW"] = (_bad_string(2), 2)
+HANDLERS["IsBadCodePtr"] = (lambda emu, p: int(not p or not _readable(emu, p, 1)), 1)
 
 
 @api("GetEnvironmentStringsW", 0)
@@ -783,11 +1449,15 @@ def lstrcpynA(emu, dst, src, n):
 
 @api("lstrlenW", 1)
 def lstrlenW(emu, s):
+    """As lstrlenA: 0 for NULL or a string that runs into memory that isn't there."""
     if not s:
         return 0
     n = 0
-    while emu.read(s + 2 * n, 2) != b"\0\0":
-        n += 1
+    try:
+        while emu.read(s + 2 * n, 2) != b"\0\0":
+            n += 1
+    except UcError:
+        return 0
     return n
 
 
@@ -833,19 +1503,29 @@ def _string_type(emu, info_type, text: str, out) -> int:
     return 1
 
 
+def _terminated(text: str, n: int) -> str:
+    """A length of -1 means the string runs to its NUL, which is classified too (C1_CNTRL, for CT_CTYPE1)."""
+    return text + "\0" if _signed(n) == -1 else text
+
+
 @api("GetStringTypeW", 4)
 def GetStringTypeW(emu, info_type, src, n, out):
-    return _string_type(emu, info_type, _wide(emu, src, n), out)
+    return _string_type(emu, info_type, _terminated(_wide(emu, src, n), n), out)
 
 
 @api("GetStringTypeA", 5)
 def GetStringTypeA(emu, lcid, info_type, src, n, out):
-    return _string_type(emu, info_type, _narrow(emu, src, n), out)
+    return _string_type(emu, info_type, _terminated(_narrow(emu, src, n), n), out)
+
+
+@api("GetStringTypeExW", 5)
+def GetStringTypeExW(emu, lcid, info_type, src, n, out):
+    return _string_type(emu, info_type, _terminated(_wide(emu, src, n), n), out)
 
 
 @api("GetStringTypeExA", 5)
 def GetStringTypeExA(emu, lcid, info_type, src, n, out):
-    return _string_type(emu, info_type, _narrow(emu, src, n), out)
+    return _string_type(emu, info_type, _terminated(_narrow(emu, src, n), n), out)
 
 
 LCMAP_LOWERCASE, LCMAP_UPPERCASE = 0x100, 0x200
@@ -890,7 +1570,11 @@ def _compare(flags, a: str, b: str) -> int:
 
 @api("CompareStringA", 6)
 def CompareStringA(emu, lcid, flags, a, na, b, nb):
-    return _compare(flags, _narrow(emu, a, na), _narrow(emu, b, nb))
+    """Windows' comparison for code page 1252 (collation.py), whatever the locale."""
+    from . import collation
+
+    text = [emu.cstr(p) if _signed(n) == -1 else bytes(emu.read(p, n)) for p, n in ((a, na), (b, nb))]
+    return collation.compare(*text, flags)
 
 
 @api("CompareStringW", 6)
@@ -907,9 +1591,12 @@ def _resource_id(emu, value):
     return value if value < 0x10000 else emu.cstr(value).decode("cp1252").upper().lstrip("#")
 
 
-def find_resource(emu, kind, name):
-    """(address, size) of a resource of the program's own, or None. kind and name are ids or strings."""
-    if not hasattr(emu.pe, "DIRECTORY_ENTRY_RESOURCE"):
+def find_resource(emu, kind, name, module=0):
+    """(address, size) of a resource of the program's own, or of the loaded DLL whose handle `module` is, or
+    None. kind and name are ids or strings."""
+    loaded = emu.module(module)
+    pe, base = (loaded.pe, loaded.base) if loaded else (emu.pe, emu.base)
+    if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
         return None
 
     def match(entry, key):
@@ -919,20 +1606,20 @@ def find_resource(emu, kind, name):
             return entry.id == key
         return entry.name is not None and str(entry.name).upper() == key
 
-    for k in emu.pe.DIRECTORY_ENTRY_RESOURCE.entries:
+    for k in pe.DIRECTORY_ENTRY_RESOURCE.entries:
         if not match(k, kind):
             continue
         for n in k.directory.entries:
             if not match(n, name):
                 continue
             lang = n.directory.entries[0]
-            return emu.base + lang.data.struct.OffsetToData, lang.data.struct.Size
+            return base + lang.data.struct.OffsetToData, lang.data.struct.Size
     return None
 
 
 @api("FindResourceA", 3)
 def FindResourceA(emu, module, name, kind):
-    found = find_resource(emu, _resource_id(emu, kind), _resource_id(emu, name))
+    found = find_resource(emu, _resource_id(emu, kind), _resource_id(emu, name), module)
     if found is None:
         return 0
     emu.state.setdefault("resource_sizes", {})[found[0]] = found[1]
@@ -958,8 +1645,8 @@ const("FreeResource", 1, 0)
 
 
 # ----- time -----------------------------------------------------------------
-# The clock is fixed, as GetLocalTime's is: 1 January 1996, 00:00, in UTC,
-# which is also the local time zone.
+# The wall clock starts at 1 January 1996, 00:00, in UTC, which is also the local time zone, and moves with the
+# machine's clock (clock.py).
 
 FIXED_SYSTEMTIME = struct.pack("<8H", 1996, 1, 1, 1, 0, 0, 0, 0)
 _EPOCH_1601 = 11644473600  # seconds from 1601-01-01 to 1970-01-01
@@ -981,14 +1668,26 @@ def _systemtime_of(ft: int) -> bytes:
                        t.microsecond // 1000)
 
 
+def now_filetime(emu) -> int:
+    """The wall clock: FIXED_SYSTEMTIME when the machine's clock started, and moving with it (clock.py), in
+    steps of the 10 ms timer tick Windows NT keeps it in."""
+    from . import clock
+
+    return _filetime_of(FIXED_SYSTEMTIME) + clock.elapsed(emu) // 10_000 * 100_000
+
+
+def now_systemtime(emu) -> bytes:
+    return _systemtime_of(now_filetime(emu))
+
+
 @api("GetSystemTime", 1)
 def GetSystemTime(emu, p):
-    emu.write(p, FIXED_SYSTEMTIME)
+    emu.write(p, now_systemtime(emu))
 
 
 @api("GetSystemTimeAsFileTime", 1)
 def GetSystemTimeAsFileTime(emu, p):
-    emu.write(p, struct.pack("<Q", _filetime_of(FIXED_SYSTEMTIME)))
+    emu.write(p, struct.pack("<Q", now_filetime(emu)))
 
 
 @api("SystemTimeToFileTime", 2)
@@ -1016,13 +1715,15 @@ def FileTimeToSystemTime(emu, ft, st):
 
 @api("FileTimeToLocalFileTime", 2)
 def FileTimeToLocalFileTime(emu, src, dst):
-    emu.copy(src, dst, 8)
+    value = struct.unpack("<Q", emu.read(src, 8))[0] - time_zone_bias(emu) * MINUTE
+    emu.write(dst, struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF))
     return 1
 
 
 @api("LocalFileTimeToFileTime", 2)
 def LocalFileTimeToFileTime(emu, src, dst):
-    emu.copy(src, dst, 8)
+    value = struct.unpack("<Q", emu.read(src, 8))[0] + time_zone_bias(emu) * MINUTE
+    emu.write(dst, struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF))
     return 1
 
 
@@ -1090,19 +1791,107 @@ def FindFirstFileA(emu, pattern, data):
 
 const("FindNextFileA", 2, 0)
 const("FindClose", 1, 1)
-const("LockFile", 5, 1)
-const("UnlockFile", 5, 1)
+# ----- byte-range locks ----------------------------------------------------------------------------------------
+# The machine's (processes.py shares them), by file: (process id, handle, first byte, byte after). A lock is the
+# handle's: no other lock may overlap it, even through the same handle, and it goes when the handle is closed or its
+# process ends. [Inferred: reads and writes through other handles of a locked range aren't refused here, as Windows
+# refuses them.]
+ERROR_LOCK_VIOLATION, ERROR_NOT_LOCKED = 33, 158
 
 
-@api("DuplicateHandle", 7)
-def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inherit, options):
-    if handle in emu.handles:
-        new = _open(emu, emu.handles[handle][0])
-        emu.handles[new][1] = emu.handles[handle][1]
-    else:
-        new = handle
-    emu.put_u32(p_handle, new)
+def file_locks(emu) -> dict:
+    return emu.state.setdefault("file_locks", {})
+
+
+def _lock_range(emu, handle, low, high, count_low, count_high):
+    from .processes import process_id
+
+    start = (high << 32) | low
+    return emu.handles[handle][0].upper(), (process_id(emu), handle, start, start + ((count_high << 32) | count_low))
+
+
+@api("LockFile", 5)
+def LockFile(emu, handle, low, high, count_low, count_high):
+    if handle not in emu.handles:
+        emu.last_error = 6
+        return 0
+    path, lock = _lock_range(emu, handle, low, high, count_low, count_high)
+    held = file_locks(emu).setdefault(path, [])
+    if any(lock[2] < end and start < lock[3] for _, _, start, end in held):
+        emu.last_error = ERROR_LOCK_VIOLATION
+        return 0
+    held.append(lock)
     return 1
+
+
+@api("UnlockFile", 5)
+def UnlockFile(emu, handle, low, high, count_low, count_high):
+    if handle not in emu.handles:
+        emu.last_error = 6
+        return 0
+    path, lock = _lock_range(emu, handle, low, high, count_low, count_high)
+    held = file_locks(emu).get(path, [])
+    if lock not in held:
+        emu.last_error = ERROR_NOT_LOCKED
+        return 0
+    held.remove(lock)
+    return 1
+
+
+# ----- sharing ----------------------------------------------------------------------------------------------------
+# The machine's open files (processes.py shares them), by file: (process id, handle, access, share), access and
+# share as bits of FILE_SHARE_READ (1), FILE_SHARE_WRITE (2) and FILE_SHARE_DELETE (4). An open is refused with
+# ERROR_SHARING_VIOLATION when it asks for access another open doesn't share, or doesn't share access another open
+# has, as Windows refuses it. An open asking for no access to the data takes no part.
+ERROR_SHARING_VIOLATION = 32
+SHARE_READ, SHARE_WRITE, SHARE_DELETE = 1, 2, 4
+
+
+def file_opens(emu) -> dict:
+    return emu.state.setdefault("file_opens", {})
+
+
+def access_bits(access: int) -> int:
+    """GENERIC_*, FILE_*_DATA and DELETE access as SHARE_* bits."""
+    bits = 0
+    if access & (0x80000000 | 0x10000000 | 0x1 | 0x20):  # GENERIC_READ, GENERIC_ALL, FILE_READ_DATA, FILE_EXECUTE
+        bits |= SHARE_READ
+    if access & (0x40000000 | 0x10000000 | 0x2 | 0x4):  # GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, APPEND
+        bits |= SHARE_WRITE
+    if access & (0x10000 | 0x10000000):  # DELETE, GENERIC_ALL
+        bits |= SHARE_DELETE
+    return bits
+
+
+def sharing_conflict(emu, path: str, access: int, share: int) -> bool:
+    if not access:
+        return False
+    return any(access & ~theirs_share or theirs_access & ~share
+               for _, _, theirs_access, theirs_share in file_opens(emu).get(path.upper(), []) if theirs_access)
+
+
+def record_open(emu, path: str, handle: int, access: int, share: int) -> None:
+    from .processes import process_id
+
+    file_opens(emu).setdefault(path.upper(), []).append((process_id(emu), handle, access, share))
+
+
+def release_locks(emu, pid: int, handle: Optional[int] = None) -> None:
+    """The locks and opens of a handle (or, with no handle, of every handle of the process) go."""
+    for table in (file_locks(emu), file_opens(emu)):
+        for held in table.values():
+            held[:] = [entry for entry in held if entry[0] != pid or (handle is not None and entry[1] != handle)]
+
+
+def _close_file(emu, handle) -> bool:
+    from .processes import process_id
+
+    if emu.handles.pop(handle, None) is None:
+        return False
+    release_locks(emu, process_id(emu), handle)
+    return True
+
+
 
 
 @api("GetVolumeInformationA", 8)
@@ -1172,7 +1961,16 @@ def GetDateFormatA(emu, lcid, flags, p_date, fmt, buf, size):
     import datetime
 
     year, month, _, day = struct.unpack("<4H", emu.read(p_date, 8)) if p_date else (1996, 1, 0, 1)
-    d = datetime.date(year, month, day)
+    try:
+        d = datetime.date(year, month, day)
+    except ValueError:
+        d = None
+    if d is None or year < 1601:
+        # Not a date: a SYSTEMTIME's year is 1601-30827 (SYSTEMTIME's documentation); GetDateFormat fails with
+        # ERROR_INVALID_PARAMETER when a parameter is invalid (its documentation). [Inferred: the years after 9999,
+        # which Python's dates don't reach, are taken as invalid too]
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
     if fmt:
         text = _date_picture(emu.cstr(fmt).decode("cp1252"), d)
     elif flags & 2:
@@ -1234,7 +2032,8 @@ def _play_sound(emu, sound, module, flags):
 
 
 FAKE_MODULES["WINMM.DLL"] = {"sndPlaySoundA": (_snd_play_sound, 2), "PlaySoundA": (_play_sound, 3),
-                             "sndPlaySound": (_snd_play_sound, 2), "PlaySound": (_play_sound, 3)}
+                             "sndPlaySound": (_snd_play_sound, 2), "PlaySound": (_play_sound, 3),
+                             "mmsystemGetVersion": (lambda emu: emu.state.get("winmm_version", 0x030A), 0), "waveOutGetNumDevs": (lambda emu: 1, 0)}
 
 
 # ----- WMSUI32, the Exchange client's mail UI, loaded at run time to open a message -----------------------------

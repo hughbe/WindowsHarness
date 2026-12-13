@@ -1,0 +1,537 @@
+"""Outlook 97 as its setup leaves it, and run as Windows runs it: OUTLOOK.EXE's own start-up, which calls
+OUTLLIB.DLL (Outlook) and MSO97.DLL (Office's shared code). Every file comes from the Outlook 97 CD (binary.py),
+checked against its SHA-256.
+
+`emulator()` makes an emulator with Outlook installed in C:\\OFFICE: the files Outlook reads, the registry files
+setup merges, MAPISVC.INF (from setup's own table), a profile named "Outlook" with a Personal Folders file, and the
+type libraries. `install_rules_wizard()` adds the Rules Wizard as its installer does: RULESWIZ.DLL and the two ECF
+files Outlook finds in its Addins folder. `start()` runs Outlook until it waits for the user.
+
+Only Outlook's and Office's own code runs, with RULESWIZ.DLL when it is installed; the other DLLs Outlook loads
+are stood in for (VBScript, Rich Edit 2.0, MAPI and so on)."""
+
+from __future__ import annotations
+
+import struct
+from typing import Dict, List, Optional, Tuple
+
+from . import binary, clock, mapi, mapisys  # noqa: I001  (mapisys before mapisvc, as the emulator imports them)
+from . import mapisvc, registry
+from .emu import EmuError, Emulator
+
+OFFICE = "C:\\OFFICE"
+ADDINS = OFFICE + "\\ADDINS"
+ACTORS = OFFICE + "\\Actors"
+PST = "C:\\WINDOWS\\outlook.pst"
+SYSTEM = "C:\\WINDOWS\\SYSTEM"
+SRG_FILES = ("OUTLOOK.SRG", "FATNS.SRG", "MISC.SRG", "MISC2.SRG", "MSOFFICE.SRG", "HLINK.SRG")
+# The extension files setup copies into the Addins folder whatever is installed (Outlook.inf's [rcore_addins]),
+# with their names as on the CD. Outlook reads each; it loads an extension's DLL only when that DLL is there.
+ADDIN_FILES = ("dlgsetp.ecf", "cserve.ecf", "msn.ecf", "EMSUIX.ECF", "ETEXCH.ECF", "MAIL3.ECF", "MSFSMENU.ECF",
+               "MSFSPROP.ECF", "ccmxp.ecf", "minet.ecf", "msspc.ecf", "awfext.ecf")
+
+
+# Values setup writes itself (OUTLOOK.STF's AddRegData lines, by line number), rather than through the .SRG files
+# Outlook registers when it first runs.
+SETUP_REGISTRY = r"""REGEDIT4
+
+; 24 and 43: where Outlook and Office are
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Outlook\Application]
+"DefaultLocalPath"="C:\\OFFICE"
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Office\8.0]
+"BinDirPath"="C:\\OFFICE"
+; 1201: Outlook's own entry in the Exchange client's extension list. 5534-5536, in Core Files: Exchange's extensions
+; (EMSUIX32.DLL, which gives the Inbox Assistant; ETEXCH32.DLL, which isn't installed here, so Outlook can't load it;
+; EMSUI32.DLL's remote mail extension, there with install_exchange_client)
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Exchange\Client\Extensions]
+"Outlook Setup Extension"="4.0;Outxxx.dll;7;000000000000000;0000000;OutXXX"
+"Exchange Extensions"="4.0;emsuix32.dll;7;011111111111110;1111011100,"
+"etexch"="4.0;etexch32.dll;1;0000011000110;;MSEMS"
+"Remote Exchange Extensions"="4.0;emsui32.dll;6;111;111;MSEMS"
+; 3111 and 3113
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Exchange\Forms Registry]
+"Provider"="emsuix32.dll"
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Exchange\Exchange Provider]
+"Rpc_Binding_Order"="ncalrpc,ncacn_ip_tcp,ncacn_spx,ncacn_np,netbios,ncacn_vns_spp"
+; 6631: the Office Assistant's characters, and 6624-6625 their file types
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Office\8.0\Common\Assistant]
+"AsstPath"="C:\\OFFICE\\Actors"
+[HKEY_CLASSES_ROOT\.act]
+@="Office.Actor"
+[HKEY_CLASSES_ROOT\.acp]
+@="Office.ActorPreview"
+"""
+
+
+def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False) -> Emulator:
+    """An emulator holding OUTLOOK.EXE, with MSO97.DLL and OUTLLIB.DLL mapped and their DllMains run, and the
+    Exchange extension installed, as setup always installs it (install_exchange_extension). With `real_mapi`, Windows
+    Messaging's own MAPI is installed and run (install_mapi, realmapi.py) in place of the Python stand-ins, and the
+    profile is made with it, as the profile wizard would make it before Outlook starts."""
+    emu = Emulator(binary.path("OUTLOOK.EXE"))
+    # Outlook's runs, with budgets of hundreds of millions, run uncounted (emu.INSTRUCTIONS_PER_STUB_CALL): counting
+    # costs a third of the time. A small budget a test gives is still counted exactly.
+    emu.uncounted_over = 20_000_000
+    emu.module_path = (OFFICE + "\\OUTLOOK.EXE").encode()
+    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read("OUTLOOK.EXE"))
+    emu.__dict__.setdefault("programs", set()).add("OUTLOOK.EXE")  # COM may start it again as a server (-Embedding)
+    registry.install_windows_keys(emu)
+    install_cd_libraries(emu)
+    mapi.install(emu)
+    emu.data_libraries = {"MSO7ENU.DLL": binary.path("MSO7ENU.DLL")}
+    from .filesystem import system_directory
+
+    emu.type_libraries = {system_directory(emu) + "\\STDOLE2.TLB": binary.path("STDOLE2.TLB"),
+                          OFFICE + "\\MSOUTL8.OLB": binary.path("MSOUTL8.OLB")}
+    for path, host in emu.type_libraries.items():  # on the disk, where setup copies them and OLEAUT32 opens them
+        emu.files[path.upper()] = bytearray(open(host, "rb").read())
+    if "OLEAUT32.DLL" in CD_LIBRARIES:
+        register_automation(emu)
+    for name in SRG_FILES + ("OUTLSPEC.INI",):
+        emu.files[OFFICE + "\\" + name] = bytearray(_read(name))
+    for name in ADDIN_FILES:  # kept by the upper-case path, as every file is, with the CD's spelling shown
+        path = (ADDINS + "\\" + name).upper()
+        emu.files[path] = bytearray(_read(name.upper()))
+        emu.state.setdefault("file_spelling", {})[path] = ADDINS + "\\" + name
+    for name in ("clippit.act", "logo.act"):
+        emu.files[ACTORS + "\\" + name] = bytearray(_read(name.upper()))
+    registry.import_registration(emu, SETUP_REGISTRY)
+    install_exchange_extension(emu)
+    install_gapi(emu)
+    mapisvc.install_inf(emu, mapisvc.build_inf(_read("OUTLOOK.STF").decode("cp1252")))
+    emu.windows_fpu()
+    emu.hardware_exceptions = True
+    if real_mapi:
+        from . import realmapi
+
+        install_mapi(emu)
+        realmapi.initialize(emu)
+        register_forms(emu)
+        if profile:
+            realmapi.create_profile(emu, profile, PST)
+        realmapi.uninitialize(emu)
+    elif profile:
+        mapisys.setup_profile(emu, profile, PST)
+    emu.run_modal_dialogs = True  # a modal dialog runs and waits for the user, as on Windows
+    from .winapi import load_library_now
+
+    for name in ("MSO97.DLL", "OUTLLIB.DLL", "DLGSETP.DLL"):  # DLGSETP.DLL: Core Files' line 5530
+        emu.files[OFFICE + "\\" + name] = bytearray(_read(name))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)  # for a second Outlook (OLE's -Embedding)
+    for name in ("MSO97.DLL", "OUTLLIB.DLL"):  # as Windows' loader does: what each imports from first
+        if not emu.module_named(name) and not load_library_now(emu, name, binary.path(name)):
+            raise EmuError("dllmain", f"{name}'s DllMain failed", 0)
+    return emu
+
+
+def machine(emu) -> dict:
+    """What the machine keeps once Outlook has ended: its files (the rules file, a Personal Folders file...) and its
+    registry, where MAPI keeps its profiles. A copy, for starting Outlook again on the machine as a run left it
+    (start_on)."""
+    import copy
+
+    return {"files": {path: bytearray(data) for path, data in emu.files.items()},
+            "registry": copy.deepcopy(registry.table(emu)),
+            "file_spelling": dict(emu.state.get("file_spelling", {}))}
+
+
+def start_on(emu, kept: dict) -> None:
+    """A new emulator, made as the first was, given the files and registry machine() kept, before Outlook starts.
+    Nothing of the first run's memory comes with them, as when Outlook is started again."""
+    import copy
+
+    emu.files.clear()
+    emu.files.update({path: bytearray(data) for path, data in kept["files"].items()})
+    emu.state["registry"] = copy.deepcopy(kept["registry"])
+    emu.state["file_spelling"] = dict(kept["file_spelling"])
+
+
+def install_exchange_client(emu) -> None:
+    """The Microsoft Exchange Server service's providers, which setup copies to the system folder: EMSUI32.DLL (its
+    configuration and the transport), EMSABP32.DLL (the address book) and EMSMDB32.DLL (the information store). They
+    reach a server over RPC (rpcrt4.py); exchange.py has one."""
+    from .filesystem import system_directory
+
+    folder = system_directory(emu).upper()
+    for name in ("EMSMDB32.DLL", "EMSABP32.DLL", "EMSUI32.DLL"):
+        emu.files[folder + "\\" + name] = bytearray(_read(name))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
+
+
+# The run-time and system libraries setup copies from the CD (OUTLOOK.STF's system files), which are run in place of
+# the Python stand-ins: {name: folder, None for the system folder}. Windows' own DLLs (KERNEL32, USER32, GDI32, ADVAPI32, COMCTL32, COMDLG32,
+# SHELL32, RPCRT4 and so on) aren't on the CD and stay Python models.
+CD_LIBRARIES = {"MSVCRT40.DLL": None, "MSVCRT.DLL": None, "RICHED20.DLL": None, "RICHED32.DLL": None,
+                "VBSCRIPT.DLL": None, "ASYCFILT.DLL": None, "OLEPRO32.DLL": None, "OLEAUT32.DLL": None,
+                "OUTLRPC.DLL": OFFICE}  # None: the system folder
+# The CD's OLE32.DLL (Office/WMS/Common) isn't among them: setup installs it, with OLETHK32 and COMPOBJ, only on
+# Windows 95 (OUTLOOK.STF line 740, "Depend 9", line 9 being OSEqual Win95). On the Windows NT 4.0 the harness reports,
+# NT's own OLE32 runs, so ole32.py stands in for it. MSVCRT20.DLL is copied on every system (line 3802), but only that
+# OLE32 links to it, so nothing loads it here.
+
+
+def install_cd_libraries(emu: Emulator, names=None) -> None:
+    """Copy the CD's run-time libraries (CD_LIBRARIES, or those named) where setup puts them, and let the program
+    load and run them: a module that imports from one loads it first, as Windows' loader does."""
+    from .filesystem import system_directory
+
+    for name in names or CD_LIBRARIES:
+        emu.files[(CD_LIBRARIES.get(name) or system_directory(emu)).upper() + "\\" + name] = bytearray(_read(name))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
+
+
+def register_automation(emu: Emulator) -> None:
+    """What setup does once it has copied OLEAUT32.DLL and STDOLE2.TLB (OUTLOOK.STF lines 4305 and 4310): OLEAUT32
+    registers itself (DllRegisterServer), then the OLE Automation type library is registered (LoadTypeLib, then
+    RegisterTypeLib), so LoadRegTypeLib finds it under HKEY_CLASSES_ROOT\\TypeLib. Both run in the emulator on the
+    CD's OLEAUT32. [Inferred: line 4305's custom action, off97_bb.dll's Reg32AutOle, isn't run; DllRegisterServer is
+    what it is taken to call.]"""
+    from .filesystem import system_directory
+    from .winapi import load_library_now
+
+    if not emu.module_named("OLEAUT32.DLL") and not load_library_now(emu, "OLEAUT32.DLL", binary.path("OLEAUT32.DLL")):
+        raise EmuError("dllmain", "OLEAUT32.DLL's DllMain failed", 0)
+    exports = emu.module_named("OLEAUT32.DLL").exports
+    if emu.call(exports["DllRegisterServer"]) != 0:
+        raise EmuError("setup", "OLEAUT32.DLL's DllRegisterServer failed", 0)
+    path = emu.alloc_bytes((system_directory(emu) + "\\STDOLE2.TLB").encode("utf-16-le") + b"\0\0")
+    out = emu.alloc(4)
+    if emu.call(exports["LoadTypeLib"], path, out) != 0:
+        raise EmuError("setup", "LoadTypeLib couldn't open STDOLE2.TLB", 0)
+    library = emu.u32(out)
+    if emu.call(exports["RegisterTypeLib"], library, path, 0) != 0:
+        raise EmuError("setup", "RegisterTypeLib failed for STDOLE2.TLB", 0)
+    emu.call(emu.u32(emu.u32(library) + 8), library)  # IUnknown::Release
+    # Windows registers OLE Automation 1.0 itself, as STDOLE32.TLB, which MSOUTL8.OLB refers to. That file isn't on
+    # the CD, so here version 1.0's key names STDOLE2.TLB: a stand-in for Windows' own file.
+    registry.import_registration(emu, "REGEDIT4\n[HKEY_CLASSES_ROOT\\TypeLib\\{00020430-0000-0000-C000-000000000046}"
+                                      "\\1.0]\n@=\"OLE Automation\"\n[HKEY_CLASSES_ROOT\\TypeLib\\"
+                                      "{00020430-0000-0000-C000-000000000046}\\1.0\\0\\win32]\n@=\""
+                                      + (system_directory(emu) + "\\STDOLE2.TLB").replace("\\", "\\\\") + "\"\n")
+
+
+def install_exchange_extension(emu: Emulator) -> None:
+    """Exchange's client extension (EMSUIX32.DLL, with the Exchange client's shared user interface WMSUI32.DLL) in
+    the system folder. Setup installs them whatever is chosen (OUTLOOK.STF's group 3104, under "System files
+    required by Outlook"), the NT copies on NT, which the harness reports. Setup registers the extension for
+    Outlook (SETUP_REGISTRY's "Exchange Extensions"), so Outlook loads it in every profile; it gives Outlook's Tools
+    menu the Inbox Assistant and Out of Office Assistant. It is also MAPI's forms registry
+    provider (line 3111), so MAPI's form chooser is its dialog. ETEXCH32.DLL, which line 3112 also installs, is
+    not here."""
+    for name, cached in (("EMSUIX32.DLL", "EMSUIX32NT.DLL"), ("WMSUI32.DLL", "WMSUI32NT.DLL")):
+        emu.files[SYSTEM + "\\" + name] = bytearray(_read(cached))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(cached)
+
+
+def install_gapi(emu: Emulator) -> None:
+    """GAPI32.DLL, Windows Messaging's helper library, in the system folder, as setup installs it with MAPI. It
+    imports only from Windows, so it runs even with the Python stand-ins for MAPI; Exchange's extension
+    (EMSUIX32.DLL), which Outlook loads in every profile, calls it."""
+    from .filesystem import system_directory
+
+    emu.files[system_directory(emu).upper() + "\\GAPI32.DLL"] = bytearray(_read("GAPI32.DLL"))
+    emu.__dict__.setdefault("libraries", {})["GAPI32.DLL"] = binary.path("GAPI32.DLL")
+
+
+def install_mapi(emu: Emulator) -> None:
+    """Windows Messaging's own MAPI in the system folder, as setup installs it, run in place of the Python
+    stand-ins (mapi.py, mapistore.py): MAPI32.DLL with its helper GAPI32.DLL, the Personal Folders store
+    MSPST32.DLL, the Outlook Address Book CONTAB32.DLL, the Internet Mail service MINET32.DLL (which
+    MAPISVC.INF names MINET.DLL: MAPI adds the 32). MAPI's own dialogs are in the shared user interface
+    WMSUI32.DLL, which install_exchange_extension installs. Once MAPI32.DLL is loaded, every module's imports from it link
+    to the real exports. MAPI's spooler, MAPISP32.EXE, is installed with them, and MAPI may start it:
+    it runs as a second process (processes.py)."""
+    from .filesystem import system_directory
+
+    folder = system_directory(emu).upper()
+    for name in ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"):
+        emu.files[folder + "\\" + name] = bytearray(_read(name))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
+    emu.files[folder + "\\MAPISP32.EXE"] = bytearray(_read("MAPISP32.EXE"))
+    emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
+
+
+FORMS = OFFICE + "\\Forms"
+# The forms setup's RegisterForm custom action registers (OUTLOOK.STF lines 3014, 3015, 3016 and, unless
+# Schedule+ is Outlook's calendar, 3019), in that order.
+REGISTERED_FORMS = (
+    "activity.cfg", "appt.cfg", "contact.cfg", "doc.cfg", "exitem.cfg", "ipm.cfg", "note.cfg", "ooftmpl.cfg",
+    "post.cfg", "postit.cfg", "remote.cfg",
+    "repltmpl.cfg", "report.cfg", "resend.cfg", "task.cfg", "taskreq.cfg",
+    "secure.cfg", "sign.cfg", "taskdec.cfg", "taskupd.cfg", "taskacc.cfg", "cnfnot.cfg", "cnfres.cfg", "recall.cfg",
+    "rclrpt.cfg",
+    "schdcncl.cfg", "schdreq.cfg", "schdresn.cfg", "schdresp.cfg", "schdrest.cfg")
+# The sections setup removes again once the forms are registered, unless "Visuals for Forms Design" is chosen
+# (lines 3020-3024).
+REMOVED_FORM_SECTIONS = ("rcfg", "rcfg icos1", "rcfg icos2")
+MAPIFORM_INSTALL_OVERWRITEONCONFLICT = 0x10
+FORMCONTAINER_INSTALL_FORM = 4
+
+
+def register_forms(emu) -> List[Tuple[str, int]]:
+    """Setup's Typical install of Outlook's forms (OUTLOOK.STF group 3002): their .cfg and icon files are copied to
+    Outlook's Forms folder, and each form in REGISTERED_FORMS is installed in the local forms registry, as setup's
+    RegisterForm custom action (in off97_bb.dll, which is stood in for here) does it: MAPIOpenLocalFormContainer,
+    then IMAPIFormContainer::InstallForm(0, MAPIFORM_INSTALL_OVERWRITEONCONFLICT, path) for each. The registry is
+    MAPI's forms registry provider's (EMSUIX32.DLL), so its own code writes the registry. MAPI must be
+    initialised. Returns each form's name with InstallForm's result."""
+    from . import realmapi
+
+    for name in binary.OUTLOOK97_FORMS:
+        emu.files[(FORMS + "\\" + name).upper()] = bytearray(_read(name))
+    results = install_forms(emu, [FORMS + "\\" + name for name in REGISTERED_FORMS])
+    for name, (section, _) in binary.OUTLOOK97_FORMS.items():
+        if section in REMOVED_FORM_SECTIONS:
+            del emu.files[(FORMS + "\\" + name).upper()]
+    emu.events.append(("register_forms", results))
+    return results
+
+
+def install_forms(emu, paths: List[str]) -> List[Tuple[str, int]]:
+    """Install forms in the local forms registry from their .cfg files, as a form's setup does:
+    MAPIOpenLocalFormContainer, then IMAPIFormContainer::InstallForm(0, MAPIFORM_INSTALL_OVERWRITEONCONFLICT, path)
+    for each. MAPI must be initialised. Returns each file's name with InstallForm's result."""
+    from . import realmapi
+
+    out = emu.alloc(4)
+    realmapi.check("MAPIOpenLocalFormContainer", realmapi.call(emu, "MAPIOpenLocalFormContainer", out))
+    container = emu.u32(out)
+    results = []
+    for path in paths:
+        results.append((path.rsplit("\\", 1)[-1], realmapi.vcall(
+            emu, container, FORMCONTAINER_INSTALL_FORM, 0, MAPIFORM_INSTALL_OVERWRITEONCONFLICT,
+            realmapi._text(emu, path))))
+    realmapi.vcall(emu, container, realmapi.UNKNOWN_RELEASE)
+    return results
+
+
+def _read(name: str) -> bytes:
+    with open(binary.path(name), "rb") as f:
+        return f.read()
+
+
+# ----- the Rules Wizard ----------------------------------------------------------------------------------------
+# The installer's setup program (RWCOPY.EXE) writes RULESWIZ.ECF from its FORMAT resource 101 and RULESWZ2.ECF from
+# resource 104, filling in the folder holding RULESWIZ.DLL and the names from its string table. Its resource 102,
+# the same as 101 with a session extension and Run Rules Now, it does not write.
+
+RULESWIZ_ECF, RULESWZ2_ECF = 101, 104
+
+
+def _rwcopy_resources() -> Dict[str, Dict[int, bytes]]:
+    import pefile
+
+    pe = pefile.PE(binary.path("RWCOPY.EXE"))
+    found: Dict[str, Dict[int, bytes]] = {"FORMAT": {}, "STRING": {}}
+    for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+        name = str(kind.name) if kind.name else kind.id
+        for entry in kind.directory.entries:
+            leaf = entry.directory.entries[0].data.struct
+            data = pe.get_data(leaf.OffsetToData, leaf.Size)
+            if name == "FORMAT":
+                found["FORMAT"][entry.id] = data
+            elif name == 6:  # RT_STRING: 16 strings to a block
+                pos = 0
+                for k in range(16):
+                    (n,) = struct.unpack_from("<H", data, pos)
+                    pos += 2
+                    if n:
+                        found["STRING"][(entry.id - 1) * 16 + k] = data[pos:pos + 2 * n]
+                    pos += 2 * n
+    return found
+
+
+def rules_wizard_ecf(which: int, folder: str = ADDINS) -> bytes:
+    """An ECF file as the installer writes it. The order of its fields [Inferred: the installer's format strings
+    take the folder, then the names in the order of its string table]."""
+    res = _rwcopy_resources()
+    text = res["FORMAT"][which].split(b"\0", 1)[0].decode("cp1252")
+    strings = {k: v.decode("utf-16-le") for k, v in res["STRING"].items()}
+    if which == RULESWZ2_ECF:
+        values = [folder, strings[8], strings[7]]  # Rules Wizard Delivery, and with its build
+    else:
+        values = [folder, strings[2], strings[1], strings[3], strings[4], strings[5]]
+        values = values[:text.count("%s")]
+    return (text % tuple(values)).encode("cp1252")
+
+
+def install_rules_wizard(emu: Emulator, folder: str = ADDINS) -> None:
+    """RULESWIZ.DLL in `folder`, which Outlook may load and run, and the ECF files that tell Outlook about it."""
+    emu.files[folder + "\\RULESWIZ.DLL"] = bytearray(_read("RULESWIZ.DLL"))
+    emu.files[ADDINS + "\\RULESWIZ.ECF"] = bytearray(rules_wizard_ecf(RULESWIZ_ECF, folder))
+    emu.files[ADDINS + "\\RULESWZ2.ECF"] = bytearray(rules_wizard_ecf(RULESWZ2_ECF, folder))
+    emu.__dict__.setdefault("libraries", {})["RULESWIZ.DLL"] = binary.path("RULESWIZ.DLL")
+
+
+def install_custom_action(emu: Emulator, dll: str, registration: str, setup_folder: str) -> str:
+    """A custom rule action, as its setup instructions say: the DLL copied to the system directory, and its .reg file
+    (which names the DLL in `setup_folder`, the machine it was written on) merged into the registry with the path
+    changed to where the DLL now is. Outlook's Select Custom Action dialog lists the actions under
+    HKLM\\SOFTWARE\\Microsoft\\Exchange\\Client\\Custom Actions. Returns the DLL's path."""
+    from . import filesystem, registry
+
+    system = filesystem.system_directory(emu)
+    path = system + "\\" + dll
+    emu.files[path.upper()] = bytearray(_read(dll))
+    emu.__dict__.setdefault("libraries", {})[dll.upper()] = binary.path(dll)
+    with open(binary.path(registration)) as f:
+        text = f.read()
+    registry.import_registration(emu, text.replace(setup_folder.replace("\\", "\\\\"), system.replace("\\", "\\\\")))
+    return path
+
+
+# ----- running -------------------------------------------------------------------------------------------------
+
+
+PAUSE = 1.0  # seconds a user takes between one action and the next
+
+
+def drive(emu: Emulator, steps, pause: float = PAUSE) -> list:
+    """Act as the user: each time Outlook waits for input, take the next step. A step is a key (a virtual-key
+    code), keys pressed together (a tuple, as (Alt, T)), or a function called with the emulator. After each step
+    the machine runs on for `pause` seconds before the next, as a user pauses between actions, so timers due in
+    that time fire first (Outlook selects a folder made in its folder chooser on a 250 ms timer). Returns the list
+    of steps still to come, which empties as they are taken."""
+    from . import user32
+
+    steps = list(steps)
+
+    def on_idle(emu):
+        if not steps:
+            return False
+        step = steps.pop(0)
+        if callable(step):
+            step(emu)
+        else:
+            user32.press(emu, *(step if isinstance(step, tuple) else (step,)))
+        clock.allow_idle(emu, pause)
+        return True
+
+    on_idle.steps = steps
+    emu.on_idle = on_idle
+    return steps
+
+
+def start(emu: Emulator, idle_seconds: float = 30, budget: int = 400_000_000) -> EmuError:
+    """Run OUTLOOK.EXE from its entry point until it waits for input with nothing due within `idle_seconds` of
+    the machine's time (its timers and threads have run). Returns the EmuError that stopped it: kind "idle" when
+    Outlook is up and waiting.
+
+    An emulator from checkpoint.reuse() that nothing has changed since but the steps drive() queued starts from a
+    checkpoint of its first idle (made the first time), and takes the steps from there: the same as running it
+    from the start with them, in a fraction of the time."""
+    from . import checkpoint
+
+    reused = checkpoint.made(emu)
+    if reused is None:
+        return _start(emu, idle_seconds, budget)
+    roots, later = reused
+    handler = emu.__dict__.get("on_idle")
+    steps = getattr(handler, "steps", [])
+    for (seconds, keys), saved in later.items():
+        if seconds == idle_seconds and tuple(steps[:len(keys)]) == keys:
+            saved.restore()
+            del steps[:len(keys)]
+            emu.on_idle = handler
+            return resume(emu, budget=budget)
+    # The first idle in Outlook's main message loop, after the keys the steps start with (Esc, say), is where the
+    # checkpoint goes: a stop in a dialog's loop, inside a window procedure, can't be resumed.
+    taken, gave_up = [], []
+
+    def until_main_loop(emu):
+        if emu.resumable_stop:
+            return False
+        if steps and _is_key(steps[0]):
+            taken.append(steps[0])
+            return handler(emu)
+        gave_up.append(True)  # a step that isn't a key comes first: run as asked
+        emu.on_idle = handler
+        return handler is not None and handler(emu)
+
+    emu.on_idle = until_main_loop
+    stopped = _start(emu, idle_seconds, budget)
+    if gave_up or stopped.kind != "idle":
+        emu.on_idle = handler
+        return stopped
+    emu.on_idle = None
+    later[(idle_seconds, tuple(taken))] = checkpoint.Checkpoint(*roots)
+    emu.on_idle = handler
+    return resume(emu, budget=budget)
+
+
+def _is_key(step) -> bool:
+    return isinstance(step, int) or (isinstance(step, tuple) and all(isinstance(k, int) for k in step))
+
+
+def _start(emu: Emulator, idle_seconds: float, budget: int) -> EmuError:
+    clock.allow_idle(emu, idle_seconds)
+    try:
+        emu.call(emu.base + emu.pe.OPTIONAL_HEADER.AddressOfEntryPoint, budget=budget)
+    except EmuError as stopped:
+        return stopped
+    return EmuError("exit", "Outlook ended", 0)
+
+
+def resume(emu: Emulator, idle_seconds: Optional[float] = None, budget: int = 400_000_000) -> EmuError:
+    """As start(), for an Outlook that start() (or resume()) left idle: it carries on from where it waits for input,
+    taking the steps drive() has queued since, until it waits again. Returns the EmuError that stopped it. The idle
+    time allowed stays what it was when it stopped (the last step's pause), so the first new step is taken just as
+    it would have been in one run with all the steps; `idle_seconds` sets another."""
+    if idle_seconds is not None:
+        clock.allow_idle(emu, idle_seconds)
+    try:
+        emu.resume(budget=budget)
+    except EmuError as stopped:
+        return stopped
+    return EmuError("exit", "Outlook ended", 0)
+
+
+# ----- the Rules Wizard's new-rule pages, as a user works them -------------------------------------------------------
+# Each page has a check list of elements (control 1000) and the rule's description (1001), an owner-drawn list box
+# whose lines keep the rectangle of their underlined value (at +0x2C of each line's item data) once drawn.
+CHECK_LIST, DESCRIPTION = 1000, 1001
+
+
+def _page_control(emu, ident: int) -> int:
+    from . import user32
+
+    from . import propsheet
+
+    ws = user32.windows(emu)
+    # The current page of the open wizard (the property sheet's own record of it, as PSM_GETCURRENTPAGEHWND gives),
+    # not the focus: after a modal dialog closes the focus can be on another page or none.
+    open_sheets = [s for s in propsheet.sheets(emu) if s.result is None and s.page_window() in ws]
+    page = open_sheets[-1].page_window() if open_sheets else ws[user32.GetFocus(emu)].parent
+    return next(h for h in ws[page].children if ws[h].menu == ident)
+
+
+def offered(emu) -> list:
+    """The element IDs in the current page's check list, in order."""
+    from . import user32
+
+    items = user32.windows(emu)[_page_control(emu, CHECK_LIST)].control["items"]
+    return [emu.u32(emu.u32(emu.u32(data + 8) + 12) + 4) for _, data in items]  # entry → definition → ID
+
+
+def tick(element: int):
+    """A step: on the current page, Home, Down to the element, Space, as a user ticks it from the keyboard."""
+    from . import user32
+
+    def step(emu):
+        user32.press(emu, 0x24)  # Home
+        for _ in range(offered(emu).index(element)):
+            user32.press(emu, 0x28)  # Down
+        user32.press(emu, 0x20)  # Space
+    return step
+
+
+def click_value(line: int):
+    """A step: click the middle of the underlined value on line `line` of the current page's rule description."""
+    from . import user32
+
+    def step(emu):
+        description = _page_control(emu, DESCRIPTION)
+        data = user32.send(emu, description, 0x0199, line)  # LB_GETITEMDATA
+        left, top, right, bottom = struct.unpack("<4i", emu.read(data + 0x2C, 16))
+        user32.click(emu, description, (left + right) // 2, (top + bottom) // 2)
+    return step

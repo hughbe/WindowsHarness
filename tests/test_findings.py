@@ -194,19 +194,45 @@ def _fill_after_top_left_swatch(chart, data):
     assert chart.open(data).accepted
     ui = UI(chart)
     ui.command(1101)  # select all
-    ui.answer("ColorDlgName", generate._pick(generate.SWATCH_X[0], generate.SWATCH_Y[0]))
+    ui.answer("ColorDlgName", generate._pick(0, 0))
     ui.command(511)  # Boxes > Color...
     ui.restore_view()
     saved = opx.parse(chart.save())
     return bytes(saved.find(0x0051)[0].payload[28:31]), saved.find(0x0090)
 
 
-def test_palette_replaces_the_colour_dialogs_swatches(chart):
+def test_palette_gives_the_colour_dialogs_first_swatch(chart):
     entries = [bytes([0x12, 0x34, 0x56, 0])] + [bytes([0x80, 0, 0, 0])] * 15
     data = _with_canvas_record(0x0090, struct.pack("<HH", 4 + 4 * 16, 16) + b"".join(entries))
     fill, palette = _fill_after_top_left_swatch(chart, data)
     assert fill == bytes([0x12, 0x34, 0x56])
     assert len(palette) == 1 and bytes(palette[0].payload[4:8]) == entries[0]
+
+
+def test_palette_comes_first_in_the_colour_dialog(chart):
+    # The swatch control fits its grid to its size: nine to a row, the palette's entries first, then the standard
+    # colours (whose first is dark red, 0x000080 as GDI gives it).
+    from orgharness import user32
+
+    entries = [bytes([0x80, 0, 0, 0])] * 16
+    entries[8], entries[15] = bytes([0x12, 0x34, 0x56, 0]), bytes([0x65, 0x43, 0x21, 0])
+    assert chart.open(_with_canvas_record(0x0090, struct.pack("<HH", 4 + 4 * 16, 16) + b"".join(entries))).accepted
+    seen = []
+
+    def script(d):
+        emu = d.emu
+        start = len(emu.gdi_log)
+        user32.send(emu, user32.GetDlgItem(emu, d.hwnd, 1023), 0x000F, 0, 0)
+        seen.extend((a[0], a[1]["colour"] & 0xFFFFFF) for name, _, a, _ in emu.gdi_log[start:] if name == "FillRect")
+        d.cancel()
+
+    ui = UI(chart)
+    ui.command(1101)
+    ui.answer("ColorDlgName", script)
+    ui.command(511)
+    swatches = seen[1:]
+    assert swatches[8] == ((155, 3, 169, 14), 0x345612) and swatches[15] == ((117, 19, 131, 30), 0x432165)  # RBG4
+    assert swatches[16] == ((3, 40, 17, 51), 0x000080) and len(swatches) == 33
 
 
 def test_palette_is_not_written_for_a_chart_without_one(chart):
@@ -6218,6 +6244,332 @@ def test_org_hidden_boxes_go_after_the_boxes_below_them(chart):
     _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, records)
     groups = [(name, _u16(g, 2)) for (name, _), g in zip(_org_groups(saved), saved.find(0x0041))]
     assert groups == [("A", 1), ("B", 4), ("S", 3), ("C", 2)]
+
+
+# Importing text (docs/format/text.md)
+
+
+from orgharness import textcorpus  # noqa: E402
+
+TEXT_REFUSED = "\nPress F1 for Help."
+
+
+def _text_import(chart, data, ext="TXT", employee=None, manager=None, raw=False, same_fields=6):
+    """Imports a text file, matching its columns in the dialog when employee or manager columns are given (else
+    answering that the records don't name their managers), with the size limit lifted. Returns the verdict and the
+    parsed chart the program saved, or None."""
+    matched = employee is not None or manager is not None
+    verdict = chart.open(data, name=f"C:\\CHART.{ext}",
+                         answers={"name of its manager": 6 if matched else 7, "same number of fields": same_fields},
+                         dialogs={"PASTEDLG": textcorpus.match(employee or [], manager or [])} if matched else {},
+                         probes=[textcorpus.NoSizeLimit()] + ([_SkipConversion()] if raw else []))
+    assert verdict.error is None
+    saved = chart.save()
+    return verdict, opx.parse(saved) if saved else None
+
+
+def _text_groups(saved):
+    """Each group as 'id<parent.box s<style>:' and its boxes' non-empty texts, in file order."""
+    groups = []
+    for item, depth in saved.root.walk():
+        if item.id == 0x0041:
+            parent = struct.unpack_from("<h", item.payload, 6)[0]
+            groups.append([f"{_u16(item, 2)}<{parent}.{_u16(item, 8)}", None, []])
+        elif item.id == 0x0042 and groups:
+            groups[-1][1] = _u16(item, 12)
+        elif item.id == 0x0051 and groups:
+            groups[-1][2].append([])
+        elif item.id == 0x0060 and groups and groups[-1][2]:
+            groups[-1][2][-1].append(bytes(item.payload[:-1]).decode("cp1252"))
+    return [f"{g} s{style}: " + " / ".join(",".join(t for t in texts if t) for texts in boxes)
+            for g, style, boxes in groups]
+
+
+def _text_boxes(saved):
+    """Each box's non-empty texts, in file order."""
+    return [box for group in _text_groups(saved) for box in group.split(": ", 1)[1].split(" / ")]
+
+
+@pytest.mark.parametrize("data, ext, boxes", [
+    # A quote quotes in a comma file and is dropped; "" inside quotes gives nothing.
+    (b'"Smith, John","B""C"\r\nab"c,d"e,f\r\n', "TXT", ["Smith, John,BC", "abc,de,f"]),
+    # A record ends at a carriage return; a line feed is dropped; the last line, without one, is no record.
+    (b"a\nb,c\rd,e\r\nlast,line", "TXT", ["ab,c", "d,e"]),
+    # A NUL ends the field's text; spaces are kept.
+    (b"a\x00b,c\r\n a , b \r\n", "TXT", ["a,c", " a , b "]),
+    # A tab is text in a comma file; in a tab file quotes and commas are.
+    (b"a\tb,c\r\n", "TXT", ["a\tb,c"]),
+    (b'"a,b"\t"c"\r\n', "TAB", ['"a,b","c"']),
+    # A quote left open takes in the separators after it; quoting ends with the record.
+    (b'a,"b,c\r\nd,e\r\n', "TXT", ["a,b,c", "d,e"]),
+])
+def test_text_records_and_fields(chart, data, ext, boxes):
+    _, saved = _text_import(chart, data, ext)
+    assert _text_boxes(saved) == boxes
+
+
+@pytest.mark.parametrize("data", [b"", b"a,b", b"a,b\nc,d\n"])
+def test_text_needs_a_carriage_return(chart, data):
+    verdict = chart.open(data, name="C:\\CHART.TXT")
+    assert verdict.shown == ["Unable to open file. It has no data records.\nPress F1 for Help."]
+    assert chart.save() is None
+
+
+def test_text_first_record_sets_the_field_count(chart):
+    # The records from the first with another number of fields on are not imported. The program asks first only when a
+    # later record has the first's number again; told no, it imports nothing.
+    question = ("Each record must contain the same number of fields before you can import into MS Organization Chart. "
+                "Record 2 of this file has a different number of fields.\nDo you want to import all records before this one?")
+    verdict, saved = _text_import(chart, b"Ann,x\r\nBob\r\nCy,y\r\n")
+    assert verdict.shown[0] == question
+    assert _text_boxes(saved) == ["Ann,x"]
+    verdict, saved = _text_import(chart, b"Ann,x\r\nBob\r\nCy,y\r\n", same_fields=7)
+    assert verdict.shown == [question] and saved is None
+    verdict, saved = _text_import(chart, b"Ann,x\r\nBob,y,z\r\nCy\r\n")
+    assert question not in verdict.shown
+    assert _text_boxes(saved) == ["Ann,x"]
+
+
+@pytest.mark.parametrize("length, kept", [(2993, True), (2994, False)])
+def test_text_record_keeps_its_fields_within_3000_bytes(chart, length, kept):
+    # A field is kept while the bytes of the record's fields up to it, one more at each field's end, are at most 3000.
+    # The long field here is the manager's, which shows in no box: "Ann" 4 + the field and 1 + "t" 2.
+    data = b"Boss,,z\r\nAnn," + b"x" * length + b",t\r\n"
+    _, saved = _text_import(chart, data, employee=[0], manager=[1])
+    assert _text_boxes(saved) == ["Boss,z", "Ann,t" if kept else "Ann"]
+
+
+def test_text_reads_30_columns(chart):
+    # The importer reads the first 30 fields of a record. A 32nd overruns its table of field offsets and replaces the
+    # record's pointer with its offset, so the next read is at a low address, which Windows never maps. No handler
+    # catches it: the C runtime's leaves an access violation (0xC0000005, its entry at 0x5350C0) to the system.
+    row = lambda n: ",".join(f"a{i}" for i in range(n)).encode() + b"\r\n"
+    _, saved = _text_import(chart, row(31), raw=True)
+    assert len([r for r in saved.find(0x0012)]) == 30
+    verdict = chart.open(row(32), name="C:\\CHART.TXT", answers={"name of its manager": 7})
+    assert verdict.error is not None and verdict.error.eip == 0x4836C7 and "to 0x00000072 " in str(verdict.error)
+    assert struct.unpack("<III", bytes(chart.emu.read(0x5350C0, 12))) == (0xC0000005, 11, 0)  # SIGSEGV, SIG_DFL
+
+
+def test_text_31_columns_with_only_a_manager_crash(chart):
+    # IALayout (0x484904) walks one row of the field table for each of the file's columns, though the table has 30:
+    # with 31 columns the 31st row is the next table's first, the manager's columns. A named import skips the
+    # manager's columns and a file with no manager has nothing there, so either gives 30 fields. A manager without an
+    # employee makes it a 31st field, and its entry in IALayout's 30-entry array (ebp-0x2D4, 24 bytes each) lands on
+    # the saved ebp (30) and the return address (1): the routine returns to address 1.
+    row = ",".join(f"a{i}" for i in range(31)).encode() + b"\r\n"
+    data = row + row.replace(b"a", b"b")
+    _, saved = _text_import(chart, data, employee=[4])
+    assert len(saved.find(0x0012)) == 4  # after the conversion's four fields
+    _, saved = _text_import(chart, data, employee=[4], manager=[7])
+    assert saved is not None
+    verdict = chart.open(data, name="C:\\CHART.TXT", answers={"name of its manager": 6},
+                         dialogs={"PASTEDLG": textcorpus.match([], [7])}, probes=[textcorpus.NoSizeLimit()])
+    assert verdict.error is not None and "access type 21 to 0x00000001 " in str(verdict.error)  # a fetch from 1
+    data = b"".join(b",".join(b"c%d" % i for i in range(30)) + b"\r\n" for _ in range(2))
+    _, saved = _text_import(chart, data, manager=[7])  # 30 columns: the 31st row isn't read
+    assert saved is not None
+
+
+def test_text_matches_names(chart):
+    # The employee's name is the employee's columns in the order they were dropped, joined by spaces, and so is the
+    # manager's; they match in any case, but a trailing space counts.
+    data = (b"Smith,John,,Boss\r\n"
+            b"Roe,Ann,JOHN SMITH,VP\r\n"
+            b"Day,Cy,john smith,VP\r\n"
+            b"Lee,Bo,Cy Day ,Clerk\r\n")
+    _, saved = _text_import(chart, data, employee=[1, 0], manager=[2])
+    assert _text_groups(saved) == ["1<-1.0 s0: John Smith,Boss", "2<1.1 s0: Ann Roe,VP / Cy Day,VP",
+                                   "3<2.2 s3: Bo Lee,Clerk"]
+
+
+def test_text_compares_30_characters_of_a_name(chart):
+    data = (b"Alexander Maximilian Worthington III,\r\n"
+            b"Bob,Alexander Maximilian WorthingtQQ\r\n"
+            b"Cat,Alexander Maximilian Worthing\r\n")
+    _, saved = _text_import(chart, data, employee=[0], manager=[1])
+    assert _text_groups(saved) == ["1<-1.0 s0: Alexander Maximilian Worthington III", "2<1.1 s0: Bob",
+                                   "3<2.2 s3: Cat"]
+
+
+def test_text_names_compare_as_windows_compares_them(chart):
+    # lstrcmpiA compares by Windows' sort keys (orgharness/collation.py): case is ignored in every letter of code page
+    # 1252, ß is ss and Þ is TH, but accents, hyphens, apostrophes and a superscript's case bits count (² is not 2,
+    # [MS-UCODEREF] CASE_UPPER_MASK). A manager's
+    # name that matches no one makes a group that goes below the first box with no subordinates.
+    data = ("Stra\u00dfe,\r\nAnn,STRASSE\r\n\u00c9mile,ann\r\nBob,\u00e9MILE\r\nCy,Emile\r\n"
+            "\u00deor,Anne-Marie\r\nDi,THOR\r\nEd,Jo\u00b2\r\nJo2,Ann\r\n").encode("cp1252")
+    _, saved = _text_import(chart, data, employee=[0], manager=[1])
+    assert _text_groups(saved) == ["1<-1.0 s0: Stra\u00dfe", "2<1.1 s0: Ann", "3<2.2 s3: \u00c9mile / Jo2",
+                                   "4<3.3 s2: Bob", "6<4.5 s2: \u00deor", "7<6.6 s2: Di", "5<3.4 s2: Cy",
+                                   "8<5.8 s2: Ed"]
+
+
+@pytest.mark.parametrize("a, b, flags, result", [
+    # CompareStringA's results on Windows, from Wine's tests (dlls/kernel32/tests/locale.c): under word sort a hyphen
+    # or apostrophe counts only after the letters; SORT_STRINGSORT (0x1000) sorts them as symbols.
+    (b"-o", b"/m", 0, 3), (b"/m", b"-o", 0, 1), (b"-o", b"/m", 0x1000, 1), (b"'o", b"/m", 0, 3), (b"'o", b"-o", 0, 1),
+    (b"a-", b"a", 0, 3), (b"`o", b"-m", 0, 1), (b"`o", b"-m", 0x1000, 3), (b"#", b".", 1, 1), (b"_", b".", 1, 3),
+    (b"\xc6", b"AE", 0, 2), (b"ABC\xee", b"ABC\xff", 0, 1),
+])
+def test_compare_string_matches_windows(a, b, flags, result):
+    from orgharness import collation
+
+    assert collation.compare(a, b, flags) == result
+
+
+def test_char_upper_maps_a_character_to_one():
+    # CharUpperA and CharLowerA change no string's length: ß has no one-letter capital and stays, and the bytes code
+    # page 1252 leaves undefined stay.
+    from orgharness.user32 import _case_bytes
+
+    assert _case_bytes(b"Stra\xdfe \xff\x9a\xe9\x81", True) == b"STRA\xdfE \x9f\x8a\xc9\x81"
+    assert _case_bytes(b"\x9f\x8a\xc9ABC\x81", False) == b"\xff\x9a\xe9abc\x81"
+
+
+@pytest.mark.parametrize("data, employee, manager, groups", [
+    # The top group is the first not placed below a box: here the one the record whose manager is empty makes.
+    (b"t,Ann,Z\r\nu,Bob,Ann\r\nv,Cy,Ann\r\nw,Z,\r\n", [1], [2],
+     ["3<-1.0 s0: w,Z", "1<3.1 s0: t,Ann", "2<1.2 s3: u,Bob / v,Cy"]),
+    # A group whose manager no record names goes below the first box with no subordinates, in the groups in the order
+    # they were made.
+    (b"R,\r\nA,R\r\nB,R\r\nC,Nobody\r\n", [0], [1], ["1<-1.0 s0: R", "2<1.1 s0: A / B", "3<2.2 s3: C"]),
+    # Duplicate names: the first box of the name takes its subordinates.
+    (b"R,\r\nA,R\r\nA,R\r\nC,A\r\n", [0], [1], ["1<-1.0 s0: R", "2<1.1 s0: A / A", "3<2.2 s3: C"]),
+    # With no names, the first group has one box and the others ten, each below the first box with no subordinates.
+    (b"".join(b"B%d\r\n" % i for i in range(25)), None, None,
+     ["1<-1.0 s0: B0", "2<1.1 s0: " + " / ".join(f"B{i}" for i in range(1, 11)),
+      "3<2.2 s3: " + " / ".join(f"B{i}" for i in range(11, 21)), "4<2.3 s3: " + " / ".join(f"B{i}" for i in range(21, 25))]),
+    # Matching only the employee's columns, or only the manager's, is the same as no names.
+    (b"A,x\r\nB,y\r\n", [0], [], ["1<-1.0 s0: A,x", "2<1.1 s0: B,y"]),
+    # A chain: a group's style goes by its depth: rows at the top two levels, then pairs, then columns.
+    (b"A,\r\nB,A\r\nC,B\r\nD,C\r\nE,D\r\n", [0], [1],
+     ["1<-1.0 s0: A", "2<1.1 s0: B", "3<2.2 s3: C", "4<3.3 s2: D", "5<4.4 s2: E"]),
+])
+def test_text_tree(chart, data, employee, manager, groups):
+    _, saved = _text_import(chart, data, employee=employee, manager=manager)
+    assert _text_groups(saved) == groups
+
+
+def test_text_groups_take_100_boxes(chart):
+    # A group takes 100 boxes; the 101st subordinate of a manager makes a new group, which no box takes and so goes
+    # below the first box with no subordinates.
+    data = b"Boss,\r\n" + b"".join(b"S%d,Boss\r\n" % i for i in range(150))
+    _, saved = _text_import(chart, data, employee=[0], manager=[1])
+    groups = [(g.split(": ")[0], len(g.split(": ")[1].split(" / "))) for g in _text_groups(saved)]
+    assert groups == [("1<-1.0 s0", 1), ("2<1.1 s0", 100), ("3<2.2 s3", 50)]
+
+
+def test_text_dialog_drag_goes_to_the_window_with_the_capture(chart):
+    # The column list captures the mouse when its button goes down (SetCapture, 0x4D7716) and lets it go when the
+    # button comes up (ReleaseCapture, 0x4D86ED), so the moves and the release go to it wherever the mouse is
+    # (user32.drag). Released above the list, over the dialog's label, the release still goes to the list, which drops
+    # the column into its top slot, the manager's; released to the dialog, it would have dropped nothing. Taken out of
+    # the list to the right and back, a column drops where the button comes up.
+    seen = {}
+
+    def script(d):
+        from orgharness import user32
+
+        emu = d.emu
+        listbox, label = (user32.GetDlgItem(emu, d.hwnd, i) for i in (textcorpus.LIST, 203))
+        lx, ly = user32._screen_origin(emu, label)
+        under = user32.window_at(emu, lx + 2, ly + 2)  # a static control is transparent: the dialog
+        before = textcorpus._slots(d)
+        x = textcorpus._i32(emu, textcorpus._i32(emu, textcorpus.STATE) + 0x24) + 20  # within the items
+        d.drag(textcorpus.LIST, (x, before[2][1] + 8), (2, 2), to=203)
+        seen["over the label"] = (under == d.hwnd, user32.GetCapture(emu), [count for count, _ in textcorpus._slots(d)])
+        before = textcorpus._slots(d)
+        ox, oy = user32._screen_origin(emu, listbox)
+        width, _ = user32.windows(emu)[listbox].client_size
+        start, end = (ox + x, oy + before[2][1] + 8), (ox + x, oy + before[1][1] + 8)
+        user32.mouse_input(emu, [(*start, 0x0200, 0), (*start, 0x0201, 1), (ox + width + 20, start[1], 0x0200, 1),
+                                 (*end, 0x0200, 1), (*end, 0x0202, 0)])
+        seen["out and back"] = [count for count, _ in textcorpus._slots(d)]
+        d.ok()
+
+    chart.open(b"t,Ann,Z\r\nu,Bob,Ann\r\n", name="C:\\CHART.TXT", answers={"name of its manager": 6},
+               dialogs={"PASTEDLG": script})
+    assert seen["over the label"] == (True, 0, [1, 0, 1, 1, 0])  # column 0 is the manager's; its slot has gone
+    assert seen["out and back"] == [1, 1, 1, 0]  # and column 1 the employee's
+
+
+def test_text_dialog_list_scrolls_to_the_columns_below(chart):
+    # PASTEDLG is 200 x 135 dialog units in 8-point Helv, whose base units are 6 x 13: 300 x 219 pixels inside, with
+    # OK and Cancel at its foot. Its column list (10, 20, 180, 86) is 270 x 140 pixels with a border and both scroll
+    # bars (style 0x50B10000), so 252 x 122 inside: the two name slots and five columns. The list scrolls through its
+    # DC's viewport origin and its scroll bar, whose range it sets to its height (SetScrollInfo); a click on the
+    # arrow moves it 16 pixels. A column further down is matched by scrolling to it, and dragged above the list,
+    # which scrolls back, to its slot (textcorpus.drag_column).
+    from orgharness import user32
+
+    seen = {}
+    rows = []
+    for k, (name, boss) in enumerate([("Ann", ""), ("Bob", "Ann"), ("Cy", "Bob"), ("Di", "Ann")]):
+        cells = [f"x{k}{i}" for i in range(30)]
+        cells[22], cells[27], cells[3] = name, boss, "Q" if boss else ""
+        rows.append(",".join(cells) + "\r\n")
+    match = textcorpus.match([22], [27, 3])
+
+    def script(d):
+        emu = d.emu
+        listbox = user32.GetDlgItem(emu, d.hwnd, textcorpus.LIST)
+        seen["sizes"] = (user32.windows(emu)[d.hwnd].client_size, user32.windows(emu)[listbox].client_size,
+                         user32.windows(emu)[user32.GetDlgItem(emu, d.hwnd, 1)].rect)
+        seen["range"] = user32._scroll_bar(emu, listbox, 1)[:3]
+        user32.send(emu, listbox, textcorpus.WM_VSCROLL, textcorpus.SB_LINEDOWN, 0)
+        seen["line"] = textcorpus._top(d)
+        user32.send(emu, listbox, textcorpus.WM_VSCROLL, textcorpus.SB_LINEUP, 0)
+        ok = d.ok
+        d.ok = lambda: (seen.setdefault("slots", [n for n, _ in textcorpus._slots(d)[:2]]), ok())
+        match(d)
+
+    verdict = chart.open("".join(rows).encode(), name="C:\\CHART.TXT", answers={"name of its manager": 6},
+                         dialogs={"PASTEDLG": script}, probes=[textcorpus.NoSizeLimit()])  # wide boxes
+    assert verdict.error is None
+    assert seen["sizes"] == ((300, 219), (252, 122), [225, 184, 60, 23])
+    assert seen["range"] == [0, 532, 124] and seen["line"] == 16  # its items reach 533; a page is 124
+    assert seen["slots"] == [2, 1]
+    assert _text_groups(opx.parse(chart.save())) == ["1<-1.0 s0: x00,x01,x02,x04", "2<1.1 s0: x10,x11,x12,x14 / x30,x31,x32,x34",
+                                                     "3<2.2 s3: x20,x21,x22,x24"]
+
+
+@pytest.mark.parametrize("data", [
+    b"A,A\r\n",  # its own manager
+    b"R,\r\nA,B\r\nB,A\r\n",  # a loop beside the top
+    b"R,\r\nB,Z\r\nA,R\r\n",  # B's group goes below the first box with no subordinates: B itself
+])
+def test_text_refuses_loops(chart, data):
+    verdict, saved = _text_import(chart, data, employee=[0], manager=[1])
+    assert verdict.shown[-1] == TEXT_REFUSED and saved is None
+
+
+@pytest.mark.parametrize("data, employee, manager, names, boxes", [
+    # The manager's column makes no field; the conversion keeps the first four fields defined, numbered by column, and
+    # adds new ones with the lowest numbers not taken: here 1.
+    (b"Ann,,Boss,x\r\nBob,Ann,Clerk,y\r\n", [0], [1], ["Name", "Comment 2", "Title", "Comment 1"],
+     [["Ann", "", "Boss", "x"], ["Bob", "", "Clerk", "y"]]),
+    # The employee's columns make one field, the first's; the others make none.
+    (b"John,Q,Smith,,T1\r\nAnn,B,Roe,John Q Smith,T2\r\n", [0, 1, 2], [3], ["Name", "Comment 1", "Comment 2", "Title"],
+     [["John Q Smith", "", "", "T1"], ["Ann B Roe", "", "", "T2"]]),
+    # A field no box fills is still kept.
+    (b"Ann,,Boss,p,q,r\r\nBob,,Clerk,s,t,u\r\n", None, None, ["Name", "Title", "Comment 1", "Comment 2"],
+     [["Ann", "", "Boss", "p"], ["Bob", "", "Clerk", "s"]]),
+    # With no employee's columns the records don't name their managers: the manager's column makes a field, with no text.
+    (b"A,x,p\r\nB,y,q\r\n", [], [1], ["Name", "Title", "Comment 1", "Comment 2"],
+     [["A", "", "p", ""], ["B", "", "q", ""]]),
+])
+def test_text_conversion_keeps_four_fields(chart, data, employee, manager, names, boxes):
+    _, saved = _text_import(chart, data, employee=employee, manager=manager)
+    parts = next(s for s, path in _sections(saved) if path[-1] == 0x4008 and 0x4005 in path)
+    assert [bytes(r.payload[:-1]).decode() for r in parts.children if r.id == 0x0060] == names
+    texts = []
+    for item, depth in saved.root.walk():
+        if item.id == 0x0051:
+            texts.append([])
+        elif item.id == 0x0060 and texts:
+            texts[-1].append(bytes(item.payload[:-1]).decode())
+    assert texts == boxes
 
 
 # docs/format/versions.md: Org Plus for Windows 3.0, read from its disc

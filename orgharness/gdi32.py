@@ -50,6 +50,13 @@ class DC:
     info_only: bool = False  # made by CreateICA
     metafile: bool = False
     clip: Optional[List[int]] = None  # the clip rectangle in device units, as GDI keeps it, or None
+    clip_rects: Optional[list] = None  # the clip region's rectangles in device units, when one was selected
+    brush_org: List[int] = field(default_factory=lambda: [0, 0])
+    arc_direction: int = 1  # AD_COUNTERCLOCKWISE
+    justification: List[int] = field(default_factory=lambda: [0, 0])
+    icm_mode: int = 1  # ICM_OFF
+    path: Optional[list] = None  # the figures of a path being built (BeginPath) or closed, else None
+    in_path: bool = False
 
 
 def _state(emu):
@@ -203,6 +210,11 @@ def CreateCompatibleDC(emu, hdc):
 
 @api("CreateICA", 4)
 def CreateICA(emu, driver, device, port, devmode):
+    return _new_dc(emu, info_only=True)
+
+
+@api("CreateICW", 4)
+def CreateICW(emu, driver, device, port, devmode):
     return _new_dc(emu, info_only=True)
 
 
@@ -463,6 +475,13 @@ def CreateCompatibleBitmap(emu, hdc, w, h):
     return _new(emu, GdiObject(OBJ_BITMAP, {"width": _signed(w), "height": _signed(h)}))
 
 
+@api("CreateDIBitmap", 6)
+def CreateDIBitmap(emu, hdc, p_header, init, bits, info, usage):
+    """A device-dependent bitmap the size BITMAPINFOHEADER gives (a negative height is top-down)."""
+    width, height = struct.unpack("<ii", emu.read(p_header + 4, 8))
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": width, "height": abs(height)}))
+
+
 @api("GetDIBits", 7)
 def GetDIBits(emu, hdc, bitmap, start, lines, bits, info, usage):
     return lines
@@ -526,6 +545,49 @@ def GetTextMetricsA(emu, hdc, p):
     return 1
 
 
+@api("GetOutlineTextMetricsA", 3)
+def GetOutlineTextMetricsA(emu, hdc, size, p):
+    """OUTLINETEXTMETRICA for the selected font: its TEXTMETRIC (GetTextMetricsA), then the face's outline values
+    (fonts.outline) scaled to the em size, then the family, face, style and full names, which the structure points
+    to by offsets from its start. With no buffer, the size needed; otherwise as much as fits, and non-zero."""
+    from . import fonts
+
+    font = _font(emu, hdc)
+    f, m = _face_metrics(font)
+    o = fonts.outline(font.get("face", b"").decode("cp1252", "replace"), font.get("weight", 400) >= 600,
+                      bool(font.get("italic")))
+    scale = m.em / f.units_per_em
+
+    def sc(v):
+        return round(v * scale)
+
+    tm = emu.alloc(56)
+    GetTextMetricsA(emu, hdc, tm)
+    fixed_size = 212
+    strings, offsets = b"", []
+    for text in o["names"]:
+        offsets.append(fixed_size + len(strings))
+        strings += text.encode("cp1252", "replace") + b"\0"
+    data = struct.pack("<I", fixed_size + len(strings)) + emu.read(tm, 56) + bytes(1) + bytes(10) + bytes(1)
+    left, top, right, bottom = o["box"]
+    data += struct.pack("<IIiiiIiiIII4iiiII8iIiii4I",
+                        o["selection"], o["type"], o["slope_rise"], o["slope_run"], o["italic_angle"], f.units_per_em,
+                        sc(o["ascent"]), sc(o["descent"]), sc(o["line_gap"]), sc(o["cap_height"]), sc(o["x_height"]),
+                        sc(left), sc(top), sc(right), sc(bottom),
+                        sc(o["mac_ascent"]), sc(o["mac_descent"]), sc(o["mac_line_gap"]), o["min_ppem"],
+                        sc(o["subscript"][0]), sc(o["subscript"][1]), sc(o["subscript"][2]), sc(o["subscript"][3]),
+                        sc(o["superscript"][0]), sc(o["superscript"][1]), sc(o["superscript"][2]),
+                        sc(o["superscript"][3]),
+                        sc(o["strikeout"][0]), sc(o["strikeout"][1]), sc(o["underscore"][0]), sc(o["underscore"][1]),
+                        *offsets)
+    assert len(data) == fixed_size
+    data += strings
+    if not p:
+        return len(data)
+    emu.write(p, data[:size])
+    return 1
+
+
 @api("GetTextExtentPointA", 4)
 def GetTextExtentPointA(emu, hdc, text, n, p):
     from . import fonts
@@ -537,6 +599,25 @@ def GetTextExtentPointA(emu, hdc, text, n, p):
     return 1
 
 
+@api("GetTextExtentExPointA", 7)
+def GetTextExtentExPointA(emu, hdc, text, n, max_extent, p_fit, p_dx, p_size):
+    """The text's size, as GetTextExtentPointA, and how many characters fit in max_extent (p_fit) and the width
+    of each leading run of characters (p_dx), when asked for."""
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
+    d = dc(emu, hdc)
+    data = emu.read(text, n) if n else b""
+    widths = [fonts.text_width(f, m, data[:i + 1], d.char_extra if d else 0) for i in range(len(data))]
+    if p_fit:
+        emu.put_u32(p_fit, sum(1 for w in widths if w <= max_extent))
+    if p_dx:
+        for i, w in enumerate(widths):
+            emu.put_u32(p_dx + 4 * i, w)
+    emu.write(p_size, struct.pack("<2i", widths[-1] if widths else 0, m.height))
+    return 1
+
+
 @api("GetCharWidthA", 4)
 def GetCharWidthA(emu, hdc, first, last, p):
     from . import fonts
@@ -545,6 +626,27 @@ def GetCharWidthA(emu, hdc, first, last, p):
     count = last - first + 1
     emu.write(p, struct.pack(f"<{count}i", *(fonts.char_width(f, m, c) for c in range(first, last + 1))))
     return 1
+
+
+@api("GetCharWidthW", 4)
+def GetCharWidthW(emu, hdc, first, last, p):
+    """GetCharWidthA for Unicode characters: each is measured as its Windows-1252 byte, and one that has none as
+    the font's default character."""
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
+
+    def byte(c):
+        try:
+            return chr(c).encode("cp1252")[0]
+        except (UnicodeEncodeError, ValueError):
+            return 0x1F
+    count = last - first + 1
+    emu.write(p, struct.pack(f"<{count}i", *(fonts.char_width(f, m, byte(c)) for c in range(first, last + 1))))
+    return 1
+
+
+HANDLERS["GetCharWidth32W"] = HANDLERS["GetCharWidthW"]
 
 
 def _enum_structs(emu, name: str):
@@ -572,6 +674,38 @@ def _enumerate(emu, proc, lparam, wanted: Optional[str]) -> int:
         if wanted and name.upper() != wanted.upper():
             continue
         elf, ntm = _enum_structs(emu, name)
+        result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
+        if result == 0:
+            break
+    return result
+
+
+def _enum_structs_w(emu, name: str):
+    """ENUMLOGFONTW and NEWTEXTMETRICW for a family: _enum_structs' values with the names in UTF-16 and the
+    TEXTMETRIC's four characters (first, last, default, break) as WCHARs."""
+    elf_a, ntm_a = _enum_structs(emu, name)
+    a = emu.read(elf_a, 28 + 32 + 64 + 32)
+    wide = lambda raw, n: raw.split(b"\0")[0].decode("cp1252").encode("utf-16-le")[:2 * (n - 1)].ljust(2 * n, b"\0")
+    elf = emu.alloc_bytes(a[:28] + wide(a[28:60], 32) + wide(a[60:124], 64) + wide(a[124:156], 32))
+    t = emu.read(ntm_a, 56 + 16)
+    first, last, default, brk = t[44:48]
+    ntm = emu.alloc_bytes(t[:44] + struct.pack("<4H", first, 0xFFFF if last == 0xFF else last, default, brk) +
+                          t[48:53] + bytes(3) + t[56:72])
+    return elf, ntm
+
+
+@api("EnumFontFamiliesW", 4)
+def EnumFontFamiliesW(emu, hdc, face, proc, lparam):
+    """EnumFontFamiliesA with wide structures and face name."""
+    from . import fonts
+    from .winapi import lstrlenW
+
+    wanted = emu.read(face, 2 * lstrlenW(emu, face)).decode("utf-16-le") if face else ""
+    result = 1
+    for name in fonts.families():
+        if wanted and name.upper() != wanted.upper():
+            continue
+        elf, ntm = _enum_structs_w(emu, name)
         result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
         if result == 0:
             break
@@ -623,39 +757,184 @@ const("RealizePalette", 1, 0)
 
 
 # ----- regions and clipping ------------------------------------------------
+# A region's pixels are kept as rectangles (orgharness.regions); data["rect"] is their bounding box.
+
+
+def _region(emu, rects) -> int:
+    from . import regions
+
+    rects = regions.normalise(rects)
+    return _new(emu, GdiObject(OBJ_REGION, {"rects": rects, "rect": list(regions.box(rects))}))
+
+
+def region_rects(emu, rgn) -> Optional[list]:
+    o = obj(emu, rgn)
+    if o is None or o.kind != OBJ_REGION:
+        return None
+    if "rects" not in o.data:
+        l, t, r, b = o.data["rect"]
+        o.data["rects"] = [(l, t, r, b)] if l < r and t < b else []
+    return o.data["rects"]
+
+
+def _set_region(emu, rgn, rects) -> int:
+    from . import regions
+
+    o = obj(emu, rgn)
+    rects = regions.normalise(rects)
+    o.data["rects"], o.data["rect"] = rects, list(regions.box(rects))
+    return regions.complexity(rects)
 
 
 @api("CreateRectRgn", 4)
 def CreateRectRgn(emu, l, t, r, b):
-    return _new(emu, GdiObject(OBJ_REGION, {"rect": [_signed(v) for v in (l, t, r, b)]}))
+    l, t, r, b = (_signed(v) for v in (l, t, r, b))
+    return _region(emu, [(min(l, r), min(t, b), max(l, r), max(t, b))])
+
+
+@api("CreateRectRgnIndirect", 1)
+def CreateRectRgnIndirect(emu, p):
+    return CreateRectRgn(emu, *struct.unpack("<4I", emu.read(p, 16)))
 
 
 @api("CreateRoundRectRgn", 6)
 def CreateRoundRectRgn(emu, l, t, r, b, w, h):
-    return _new(emu, GdiObject(OBJ_REGION, {"rect": [_signed(v) for v in (l, t, r, b)]}))
+    from . import regions
+
+    return _region(emu, regions.round_rect(*(_signed(v) for v in (l, t, r, b, w, h))))
+
+
+@api("CreateEllipticRgn", 4)
+def CreateEllipticRgn(emu, l, t, r, b):
+    from . import regions
+
+    return _region(emu, regions.ellipse(*(_signed(v) for v in (l, t, r, b))))
+
+
+@api("CreateEllipticRgnIndirect", 1)
+def CreateEllipticRgnIndirect(emu, p):
+    return CreateEllipticRgn(emu, *struct.unpack("<4I", emu.read(p, 16)))
 
 
 @api("CreatePolygonRgn", 3)
 def CreatePolygonRgn(emu, p, n, mode):
-    pts = struct.unpack(f"<{2 * n}i", emu.read(p, 8 * n))
-    xs, ys = pts[0::2], pts[1::2]
-    return _new(emu, GdiObject(OBJ_REGION, {"rect": [min(xs), min(ys), max(xs), max(ys)], "points": pts}))
+    from . import regions
+
+    pts = list(_points(emu, p, n))
+    handle = _region(emu, regions.polygon(pts, mode))
+    obj(emu, handle).data["points"] = tuple(v for pt in pts for v in pt)
+    return handle
+
+
+@api("CreatePolyPolygonRgn", 4)
+def CreatePolyPolygonRgn(emu, p, p_counts, n, mode):
+    from . import regions
+
+    rects, at = [], p
+    for k in range(n):
+        count = emu.u32(p_counts + 4 * k)
+        piece = regions.polygon(list(_points(emu, at, count)), mode)
+        rects = regions.combine(rects, piece, regions.RGN_XOR if mode == regions.ALTERNATE else regions.RGN_OR)
+        at += 8 * count
+    return _region(emu, rects)
+
+
+@api("SetRectRgn", 5)
+def SetRectRgn(emu, rgn, l, t, r, b):
+    if region_rects(emu, rgn) is None:
+        return 0
+    l, t, r, b = (_signed(v) for v in (l, t, r, b))
+    _set_region(emu, rgn, [(min(l, r), min(t, b), max(l, r), max(t, b))])
+    return 1
+
+
+@api("CombineRgn", 4)
+def CombineRgn(emu, dst, a, b, mode):
+    from . import regions
+
+    ra, rb = region_rects(emu, a), region_rects(emu, b) if mode != regions.RGN_COPY else []
+    if region_rects(emu, dst) is None or ra is None or rb is None:
+        return 0  # ERROR
+    return _set_region(emu, dst, regions.combine(ra, rb, mode))
+
+
+@api("EqualRgn", 2)
+def EqualRgn(emu, a, b):
+    ra, rb = region_rects(emu, a), region_rects(emu, b)
+    if ra is None or rb is None:
+        return 0xFFFFFFFF
+    return 1 if ra == rb else 0
+
+
+@api("GetRgnBox", 2)
+def GetRgnBox(emu, rgn, p):
+    from . import regions
+
+    rects = region_rects(emu, rgn)
+    if rects is None:
+        return 0
+    emu.write(p, struct.pack("<4i", *regions.box(rects)))
+    return regions.complexity(rects)
+
+
+@api("PtInRegion", 3)
+def PtInRegion(emu, rgn, x, y):
+    from . import regions
+
+    rects = region_rects(emu, rgn) or []
+    return 1 if regions.contains(rects, _signed(x), _signed(y)) else 0
+
+
+@api("RectInRegion", 2)
+def RectInRegion(emu, rgn, p):
+    from . import regions
+
+    rects = region_rects(emu, rgn) or []
+    l, t, r, b = struct.unpack("<4i", emu.read(p, 16))
+    return 1 if regions.overlaps(rects, (min(l, r), min(t, b), max(l, r), max(t, b))) else 0
 
 
 @api("OffsetRgn", 3)
 def OffsetRgn(emu, rgn, dx, dy):
-    o = obj(emu, rgn)
-    if o:
-        l, t, r, b = o.data["rect"]
-        dx, dy = _signed(dx), _signed(dy)
-        o.data["rect"] = [l + dx, t + dy, r + dx, b + dy]
-    return 2
+    from . import regions
+
+    rects = region_rects(emu, rgn)
+    if rects is None:
+        return 0
+    return _set_region(emu, rgn, regions.offset(rects, _signed(dx), _signed(dy)))
+
+
+@api("GetRegionData", 3)
+def GetRegionData(emu, rgn, size, p):
+    """RGNDATA: a 32-byte header (dwSize, iType RDH_RECTANGLES, nCount, nRgnSize, rcBound) and the rectangles."""
+    from . import regions
+
+    rects = region_rects(emu, rgn)
+    if rects is None:
+        return 0
+    data = struct.pack("<4I4i", 32, 1, len(rects), 16 * len(rects), *regions.box(rects))
+    data += b"".join(struct.pack("<4i", *r) for r in rects)
+    if p and size >= len(data):
+        emu.write(p, data)
+    return len(data)
 
 
 @api("PaintRgn", 2)
 def PaintRgn(emu, hdc, rgn):
     o = obj(emu, rgn)
     return _log(emu, "PaintRgn", hdc, *(o.data["rect"] if o else ()))
+
+
+@api("FillRgn", 3)
+def FillRgn(emu, hdc, rgn, brush):
+    b = obj(emu, brush)
+    return _log(emu, "FillRgn", hdc, tuple(region_rects(emu, rgn) or ()), b.data if b else None)
+
+
+@api("FrameRgn", 5)
+def FrameRgn(emu, hdc, rgn, brush, w, h):
+    b = obj(emu, brush)
+    return _log(emu, "FrameRgn", hdc, tuple(region_rects(emu, rgn) or ()), b.data if b else None, (w, h))
 
 
 @api("InvertRgn", 2)
@@ -666,12 +945,59 @@ def InvertRgn(emu, hdc, rgn):
 
 @api("SelectClipRgn", 2)
 def SelectClipRgn(emu, hdc, rgn):
+    return ExtSelectClipRgn(emu, hdc, rgn, 5)
+
+
+@api("ExtSelectClipRgn", 3)
+def ExtSelectClipRgn(emu, hdc, rgn, mode):
+    """The clip region is kept in device units; its bounding box is the DC's clip rectangle."""
+    from . import regions
+
     d = dc(emu, hdc)
     if d is None:
         return 0
-    o = obj(emu, rgn) if rgn else None
-    d.clip = list(o.data["rect"]) if o else None
-    return 2 if o else 1
+    rects = region_rects(emu, rgn) if rgn else None
+    if rects is None and mode != regions.RGN_COPY:
+        return 0
+    current = getattr(d, "clip_rects", None)
+    if mode == regions.RGN_COPY:
+        new = list(rects) if rects is not None else None
+    else:
+        base = current if current is not None else [(-0x8000000, -0x8000000, 0x8000000, 0x8000000)]
+        new = regions.combine(base, rects, mode)
+    d.clip_rects = new
+    d.clip = list(regions.box(new)) if new is not None else None
+    return regions.complexity(new) if new is not None else regions.SIMPLEREGION
+
+
+@api("GetClipRgn", 2)
+def GetClipRgn(emu, hdc, rgn):
+    d = dc(emu, hdc)
+    if d is None or region_rects(emu, rgn) is None:
+        return 0xFFFFFFFF
+    rects = getattr(d, "clip_rects", None)
+    if rects is None and d.clip is None:
+        return 0
+    _set_region(emu, rgn, rects if rects is not None else [tuple(d.clip)])
+    return 1
+
+
+@api("OffsetClipRgn", 3)
+def OffsetClipRgn(emu, hdc, dx, dy):
+    from . import regions
+
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    if d.clip is None:
+        return regions.SIMPLEREGION
+    rects = getattr(d, "clip_rects", None) or [tuple(d.clip)]
+    d.clip_rects = regions.offset(rects, _signed(dx), _signed(dy))
+    d.clip = list(regions.box(d.clip_rects))
+    return regions.complexity(d.clip_rects)
+
+
+const("SetMetaRgn", 1, 2)
 
 
 @api("IntersectClipRect", 5)
@@ -688,10 +1014,30 @@ def IntersectClipRect(emu, hdc, l, t, r, b):
         cl, ct, cr, cb = d.clip
         rect = [max(rect[0], cl), max(rect[1], ct), min(rect[2], cr), min(rect[3], cb)]
     d.clip = rect
+    if getattr(d, "clip_rects", None) is not None:
+        from . import regions
+
+        d.clip_rects = regions.combine(d.clip_rects, [tuple(rect)], regions.RGN_AND)
     return 1 if rect[0] >= rect[2] or rect[1] >= rect[3] else 2
 
 
-const("ExcludeClipRect", 5, 2)
+@api("ExcludeClipRect", 5)
+def ExcludeClipRect(emu, hdc, l, t, r, b):
+    """Take the rectangle (logical units) out of the clip region."""
+    from . import regions
+
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    space = _clip_space(d)
+    (dl, dt), (dr, db) = to_device(space, _signed(l), _signed(t)), to_device(space, _signed(r), _signed(b))
+    rect = (min(dl, dr), min(dt, db), max(dl, dr), max(dt, db))
+    base = getattr(d, "clip_rects", None)
+    if base is None:
+        base = [tuple(d.clip)] if d.clip is not None else [(-0x8000000, -0x8000000, 0x8000000, 0x8000000)]
+    d.clip_rects = regions.combine(base, [rect], regions.RGN_DIFF)
+    d.clip = list(regions.box(d.clip_rects))
+    return regions.complexity(d.clip_rects)
 
 
 # ----- metafiles -----------------------------------------------------------
@@ -699,27 +1045,69 @@ const("ExcludeClipRect", 5, 2)
 
 @api("CreateMetaFileA", 1)
 def CreateMetaFileA(emu, name):
-    return _new_dc(emu, metafile=True)
+    handle = _new_dc(emu, metafile=True)
+    dc(emu, handle).wmf_start = len(emu.gdi_log)
+    return handle
 
 
 @api("CloseMetaFile", 1)
 def CloseMetaFile(emu, hdc):
-    _state(emu)["dcs"].pop(hdc, None)
-    return _new(emu, GdiObject(OBJ_METAFILE, {}))
+    d = _state(emu)["dcs"].pop(hdc, None)
+    start = getattr(d, "wmf_start", len(emu.gdi_log))
+    records = [e for e in emu.gdi_log[start:] if e[1] == hdc]
+    return _new(emu, GdiObject(OBJ_METAFILE, {"records": records}))
 
 
 @api("CopyMetaFileA", 2)
 def CopyMetaFileA(emu, mf, name):
-    return _new(emu, GdiObject(OBJ_METAFILE, {}))
+    o = obj(emu, mf)
+    return _new(emu, GdiObject(OBJ_METAFILE, dict(o.data) if o else {}))
 
 
 const("DeleteMetaFile", 1, 1)
-const("GetMetaFileBitsEx", 3, 0)
+
+META_EOF, META_TEXTOUT = 0x0000, 0x0521
+MEMORYMETAFILE, METAVERSION300 = 0x0001, 0x0300
+
+
+def wmf_bytes(emu, records) -> bytes:
+    """A standard WMF metafile (MS-WMF 2.3.2.2 META_HEADER, the records, 2.3.2.1 META_EOF) for the drawing
+    calls a metafile DC recorded. Text becomes META_TEXTOUT (2.3.3.20); a call with no record written here is
+    left out and logged as an event."""
+    body = []
+    for name, _, args, _ in records:
+        if name == "Text":
+            (x, y), text = args[0], args[1]
+            padded = text + b"\0" * (len(text) & 1)
+            body.append(struct.pack("<IHh", 6 + len(padded) // 2, META_TEXTOUT, len(text)) + padded +
+                        struct.pack("<hh", y, x))
+        else:
+            emu.events.append(("metafile record not written", name))
+    body.append(struct.pack("<IH", 3, META_EOF))
+    words = 9 + sum(len(r) for r in body) // 2
+    largest = max(len(r) // 2 for r in body)
+    header = struct.pack("<HHHHHHIH", MEMORYMETAFILE, 9, METAVERSION300, words & 0xFFFF, words >> 16, 0, largest, 0)
+    return header + b"".join(body)
+
+
+@api("GetMetaFileBitsEx", 3)
+def GetMetaFileBitsEx(emu, mf, size, buf):
+    """The metafile's bytes: the size needed when buf is NULL, else the bytes copied (0 if size is short)."""
+    o = obj(emu, mf)
+    if o is None:
+        return 0
+    bits = o.data.get("bits") or wmf_bytes(emu, o.data.get("records", []))
+    if not buf:
+        return len(bits)
+    if size < len(bits):
+        return 0
+    emu.write(buf, bits)
+    return len(bits)
 
 
 @api("SetMetaFileBitsEx", 2)
 def SetMetaFileBitsEx(emu, size, data):
-    return _new(emu, GdiObject(OBJ_METAFILE, {}))
+    return _new(emu, GdiObject(OBJ_METAFILE, {"bits": bytes(emu.read(data, size)), "records": []}))
 
 
 @api("PlayMetaFile", 2)
@@ -877,3 +1265,793 @@ const("RectVisible", 2, 1)
 @api("CreateBitmap", 5)
 def CreateBitmap(emu, w, h, planes, bits, data):
     return _new(emu, GdiObject(OBJ_BITMAP, {"width": w, "height": h}))
+
+
+# ----- object queries ------------------------------------------------------------------------------------------------
+
+
+@api("GetObjectType", 1)
+def GetObjectType(emu, handle):
+    o = obj(emu, handle)
+    if o is not None:
+        return o.kind
+    d = dc(emu, handle)
+    if d is not None:
+        return 12 if d.metafile else 10 if d.objects.get(OBJ_BITMAP) is not None and getattr(d, "memory", False) else OBJ_DC
+    return 0
+
+
+@api("GetCurrentObject", 2)
+def GetCurrentObject(emu, hdc, kind):
+    d = dc(emu, hdc)
+    return d.objects.get(kind, 0) if d else 0
+
+
+@api("GetObjectW", 3)
+def GetObjectW(emu, handle, size, p):
+    """GetObjectA, with a font's face name in UTF-16 (LOGFONTW)."""
+    o = obj(emu, handle)
+    if o is None or o.kind != OBJ_FONT:
+        return GetObjectA(emu, handle, size, p)
+    raw = o.data.get("logfont") or _logfont(o.data)
+    face = raw[28:].split(b"\0")[0].decode("cp1252", "replace")
+    data = raw[:28] + (face.encode("utf-16-le") + b"\0\0").ljust(64, b"\0")[:64]
+    if not p:
+        return len(data)
+    emu.write(p, data[:size])
+    return min(size, len(data))
+
+
+# ----- DC state ------------------------------------------------------------------------------------------------------
+
+
+def _get_attr(name, default=0):
+    def fn(emu, hdc):
+        d = dc(emu, hdc)
+        return getattr(d, name) if d else default
+    return fn
+
+
+HANDLERS["GetTextAlign"] = (_get_attr("text_align", 0xFFFFFFFF), 1)
+HANDLERS["GetPolyFillMode"] = (_get_attr("poly_fill"), 1)
+HANDLERS["GetStretchBltMode"] = (_get_attr("stretch_mode"), 1)
+HANDLERS["GetTextCharacterExtra"] = (_get_attr("char_extra", 0x80000000), 1)
+HANDLERS["GetArcDirection"] = (_get_attr("arc_direction"), 1)
+
+
+@api("SetArcDirection", 2)
+def SetArcDirection(emu, hdc, direction):
+    d = dc(emu, hdc)
+    if d is None or direction not in (1, 2):
+        return 0
+    old, d.arc_direction = d.arc_direction, direction
+    return old
+
+
+@api("SetICMMode", 2)
+def SetICMMode(emu, hdc, mode):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    if mode in (1, 2):
+        d.icm_mode = mode
+    return d.icm_mode
+
+
+@api("SetTextJustification", 3)
+def SetTextJustification(emu, hdc, extra, breaks):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    d.justification = [_signed(extra), breaks]
+    return 1
+
+
+@api("GetBrushOrgEx", 2)
+def GetBrushOrgEx(emu, hdc, p):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    emu.write(p, struct.pack("<2i", *d.brush_org))
+    return 1
+
+
+@api("SetBrushOrgEx", 4)
+def SetBrushOrgEx(emu, hdc, x, y, p_old):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    if p_old:
+        emu.write(p_old, struct.pack("<2i", *d.brush_org))
+    d.brush_org = [_signed(x), _signed(y)]
+    return 1
+
+
+@api("GetCurrentPositionEx", 2)
+def GetCurrentPositionEx(emu, hdc, p):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    emu.write(p, struct.pack("<2i", *d.position))
+    return 1
+
+
+HANDLERS["GetViewportExtEx"] = (_get_pair("viewport_ext"), 2)
+HANDLERS["GetWindowExtEx"] = (_get_pair("window_ext"), 2)
+
+
+@api("OffsetViewportOrgEx", 4)
+def OffsetViewportOrgEx(emu, hdc, dx, dy, p_old):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    if p_old:
+        emu.write(p_old, struct.pack("<2i", *d.viewport_org))
+    d.viewport_org = [d.viewport_org[0] + _signed(dx), d.viewport_org[1] + _signed(dy)]
+    return 1
+
+
+@api("OffsetWindowOrgEx", 4)
+def OffsetWindowOrgEx(emu, hdc, dx, dy, p_old):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    if p_old:
+        emu.write(p_old, struct.pack("<2i", *d.window_org))
+    d.window_org = [d.window_org[0] + _signed(dx), d.window_org[1] + _signed(dy)]
+    return 1
+
+
+def _scale_ext(attr):
+    def fn(emu, hdc, xnum, xden, ynum, yden, p_old):
+        d = dc(emu, hdc)
+        if d is None or not _signed(xden) or not _signed(yden):
+            return 0
+        old = getattr(d, attr)
+        if p_old:
+            emu.write(p_old, struct.pack("<2i", *old))
+        if d.map_mode in (7, 8):  # MM_ISOTROPIC, MM_ANISOTROPIC: other modes have fixed extents
+            setattr(d, attr, [old[0] * _signed(xnum) // _signed(xden), old[1] * _signed(ynum) // _signed(yden)])
+        return 1
+    return fn
+
+
+HANDLERS["ScaleViewportExtEx"] = (_scale_ext("viewport_ext"), 6)
+HANDLERS["ScaleWindowExtEx"] = (_scale_ext("window_ext"), 6)
+const("GdiFlush", 0, 1)
+const("GdiComment", 3, 1)
+
+
+@api("GetColorAdjustment", 2)
+def GetColorAdjustment(emu, hdc, p):
+    emu.write(p, struct.pack("<6H4h", 24, 0, 0, 10000, 10000, 10000, 0, 0, 0, 0) + struct.pack("<h", 0) + bytes(2))
+    return 1
+
+
+const("SetColorAdjustment", 2, 1)
+const("CreateColorSpaceA", 1, 0x0C5A0000)
+const("SetColorSpace", 2, 0x0C5A0000)
+const("GetColorSpace", 1, 0x0C5A0000)
+const("DeleteColorSpace", 1, 1)
+
+
+# ----- text, wide ----------------------------------------------------------------------------------------------------
+
+
+def _wide_text(emu, p, n) -> bytes:
+    return emu.read(p, 2 * n).decode("utf-16-le", "replace").encode("cp1252", "replace") if n else b""
+
+
+@api("TextOutW", 5)
+def TextOutW(emu, hdc, x, y, text, n):
+    return TextOutA(emu, hdc, x, y, emu.alloc_bytes(_wide_text(emu, text, n) or b"\0"), n)
+
+
+@api("ExtTextOutW", 8)
+def ExtTextOutW(emu, hdc, x, y, options, p_rect, text, n, p_dx):
+    return ExtTextOutA(emu, hdc, x, y, options, p_rect, emu.alloc_bytes(_wide_text(emu, text, n) or b"\0"), n, p_dx)
+
+
+@api("GetTextExtentPointW", 4)
+def GetTextExtentPointW(emu, hdc, text, n, p):
+    return GetTextExtentPointA(emu, hdc, emu.alloc_bytes(_wide_text(emu, text, n) or b"\0"), n, p)
+
+
+HANDLERS["GetTextExtentPoint32W"] = HANDLERS["GetTextExtentPointW"]
+
+
+@api("GetTextExtentExPointW", 7)
+def GetTextExtentExPointW(emu, hdc, text, n, max_extent, p_fit, p_dx, p_size):
+    return GetTextExtentExPointA(emu, hdc, emu.alloc_bytes(_wide_text(emu, text, n) or b"\0"), n, max_extent, p_fit,
+                                 p_dx, p_size)
+
+
+@api("GetTextMetricsW", 2)
+def GetTextMetricsW(emu, hdc, p):
+    """TEXTMETRICW: the A structure with its four characters (first, last, default, break) widened."""
+    tmp = emu.alloc(56)
+    GetTextMetricsA(emu, hdc, tmp)
+    a = emu.read(tmp, 56)
+    first, last, default, brk = a[44], a[45], a[46], a[47]
+    emu.write(p, a[:44] + struct.pack("<4H", first, 0xFFFD if last == 0xFF else last, default, brk) + a[48:53] + bytes(3))
+    return 1
+
+
+@api("CreateFontIndirectW", 1)
+def CreateFontIndirectW(emu, p):
+    raw = emu.read(p, 92)
+    face = raw[28:92].decode("utf-16-le", "replace").split("\0")[0].encode("cp1252", "replace")
+    a = raw[:28] + face[:31].ljust(32, b"\0")
+    return CreateFontIndirectA(emu, emu.alloc_bytes(a))
+
+
+@api("GetTextFaceW", 3)
+def GetTextFaceW(emu, hdc, size, p):
+    """GetTextFaceA in UTF-16: the count is in characters."""
+    face = (_font(emu, hdc).get("face", b"System") or b"System").decode("cp1252")
+    if not p:
+        return len(face) + 1
+    text = face[:max(size, 1) - 1]
+    emu.write(p, text.encode("utf-16-le") + b"\0\0")
+    return len(text)
+
+
+@api("GetTextFaceA", 3)
+def GetTextFaceA(emu, hdc, size, p):
+    face = _font(emu, hdc).get("face", b"System") or b"System"
+    if not p:
+        return len(face) + 1
+    text = face[:max(size, 1) - 1]
+    emu.write(p, text + b"\0")
+    return len(text)
+
+
+ANSI_CHARSET, SYMBOL_CHARSET = 0, 2
+
+
+@api("GetTextCharsetInfo", 3)
+def GetTextCharsetInfo(emu, hdc, p_sig, flags):
+    f, _ = _face_metrics(_font(emu, hdc))
+    charset = SYMBOL_CHARSET if f.family == "Wingdings" else ANSI_CHARSET
+    if p_sig:
+        emu.write(p_sig, struct.pack("<6I", 0x80000003, 0, 0, 0, 1, 0))  # FONTSIGNATURE: Latin 1
+    return charset
+
+
+@api("TranslateCharsetInfo", 3)
+def TranslateCharsetInfo(emu, src, p_info, flags):
+    """CHARSETINFO for a charset (TCI_SRCCHARSET), code page (TCI_SRCCODEPAGE) or font signature (TCI_SRCFONTSIG):
+    only Western (1252) and symbol are known."""
+    table = [(ANSI_CHARSET, 1252, 1), (SYMBOL_CHARSET, 42, 0x80000000)]
+    key = emu.u32(src) if flags == 3 else src  # TCI_SRCFONTSIG passes a pointer to the bits
+    for charset, codepage, bit in table:
+        if (flags == 1 and key == charset) or (flags == 2 and key == codepage) or (flags == 3 and key & bit):
+            emu.write(p_info, struct.pack("<2I6I", charset, codepage, bit, 0, 0, 0, 1 if charset == 0 else 0x80000000, 0))
+            return 1
+    return 0
+
+
+@api("GetCharABCWidthsA", 4)
+def GetCharABCWidthsA(emu, hdc, first, last, p):
+    """TrueType fonts only: here each character's advance is all B, with no overhang."""
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
+    out = b"".join(struct.pack("<iIi", 0, fonts.char_width(f, m, c), 0) for c in range(first, last + 1))
+    emu.write(p, out)
+    return 1
+
+
+@api("GetKerningPairsA", 3)
+def GetKerningPairsA(emu, hdc, n, p):
+    return 0  # the faces are measured without kerning
+
+
+@api("GetGlyphOutlineA", 7)
+def GetGlyphOutlineA(emu, hdc, ch, fmt, p_metrics, size, p_buf, p_mat):
+    from . import fonts
+
+    f, m = _face_metrics(_font(emu, hdc))
+    width = fonts.char_width(f, m, ch & 0xFF)
+    if p_metrics:
+        emu.write(p_metrics, struct.pack("<II2ihh", max(width, 1), m.height, 0, m.ascent, width, 0))
+    return 0 if fmt == 0 else 0xFFFFFFFF  # GGO_METRICS works; outlines and bitmaps aren't drawn
+
+
+HANDLERS["GetGlyphOutlineW"] = HANDLERS["GetGlyphOutlineA"]
+
+
+@api("EnumFontFamiliesA", 4)
+def EnumFontFamiliesA(emu, hdc, face, proc, lparam):
+    wanted = emu.cstr(face).decode("cp1252") if face else ""
+    return _enumerate(emu, proc, lparam, wanted or None)
+
+
+# ----- drawing, more -------------------------------------------------------------------------------------------------
+
+
+def _path_add(d, figure) -> bool:
+    if d is not None and d.in_path:
+        d.path.append(figure)
+        return True
+    return False
+
+
+@api("Ellipse", 5)
+def Ellipse(emu, hdc, l, t, r, b):
+    pen, brush = _pen_brush(emu, hdc)
+    rect = tuple(_signed(v) for v in (l, t, r, b))
+    if _path_add(dc(emu, hdc), ("ellipse", rect)):
+        return 1
+    return _log(emu, "Ellipse", hdc, rect, pen, brush)
+
+
+def _arc_like(name):
+    def fn(emu, hdc, *coords):
+        pen, brush = _pen_brush(emu, hdc)
+        return _log(emu, name, hdc, tuple(_signed(v) for v in coords), pen, brush)
+    return fn
+
+
+HANDLERS["Pie"] = (_arc_like("Pie"), 9)
+HANDLERS["Chord"] = (_arc_like("Chord"), 9)
+
+
+@api("PolyPolygon", 4)
+def PolyPolygon(emu, hdc, p, p_counts, n):
+    pen, brush = _pen_brush(emu, hdc)
+    figures, at = [], p
+    for k in range(n):
+        count = emu.u32(p_counts + 4 * k)
+        figures.append(_points(emu, at, count))
+        at += 8 * count
+    return _log(emu, "PolyPolygon", hdc, tuple(figures), pen, brush)
+
+
+@api("PolylineTo", 3)
+def PolylineTo(emu, hdc, p, n):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    pts = (tuple(d.position),) + _points(emu, p, n)
+    d.position = list(pts[-1])
+    if _path_add(d, ("lines", pts)):
+        return 1
+    pen, _ = _pen_brush(emu, hdc)
+    return _log(emu, "Polyline", hdc, pts, pen)
+
+
+@api("PolyBezier", 3)
+def PolyBezier(emu, hdc, p, n):
+    pen, _ = _pen_brush(emu, hdc)
+    pts = _points(emu, p, n)
+    if _path_add(dc(emu, hdc), ("bezier", pts)):
+        return 1
+    return _log(emu, "PolyBezier", hdc, pts, pen)
+
+
+@api("PolyBezierTo", 3)
+def PolyBezierTo(emu, hdc, p, n):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    pts = (tuple(d.position),) + _points(emu, p, n)
+    d.position = list(pts[-1])
+    if _path_add(d, ("bezier", pts)):
+        return 1
+    pen, _ = _pen_brush(emu, hdc)
+    return _log(emu, "PolyBezier", hdc, pts, pen)
+
+
+def _pixels(emu, hdc) -> dict:
+    return _state(emu).setdefault("pixels", {}).setdefault(hdc, {})
+
+
+@api("SetPixel", 4)
+def SetPixel(emu, hdc, x, y, colour):
+    _pixels(emu, hdc)[(_signed(x), _signed(y))] = colour & 0xFFFFFF
+    _log(emu, "SetPixel", hdc, (_signed(x), _signed(y)), colour)
+    return colour & 0xFFFFFF
+
+
+HANDLERS["SetPixelV"] = ((lambda emu, hdc, x, y, c: 1 if SetPixel(emu, hdc, x, y, c) is not None else 0), 4)
+
+
+@api("GetPixel", 3)
+def GetPixel(emu, hdc, x, y):
+    """What SetPixel put there, or the background colour: nothing else is rasterised."""
+    d = dc(emu, hdc)
+    if d is None:
+        return 0xFFFFFFFF  # CLR_INVALID
+    return _pixels(emu, hdc).get((_signed(x), _signed(y)), d.bk_colour)
+
+
+@api("StretchBlt", 11)
+def StretchBlt(emu, hdc, x, y, w, h, src, sx, sy, sw, sh, rop):
+    return _log(emu, "StretchBlt", hdc, tuple(_signed(v) for v in (x, y, w, h)), src,
+                tuple(_signed(v) for v in (sx, sy, sw, sh)), rop)
+
+
+@api("SetDIBitsToDevice", 12)
+def SetDIBitsToDevice(emu, hdc, x, y, w, h, sx, sy, start, lines, bits, info, usage):
+    _log(emu, "SetDIBitsToDevice", hdc, tuple(_signed(v) for v in (x, y, w, h)), _bmp(emu, info, bits))
+    return lines
+
+
+@api("LineDDA", 6)
+def LineDDA(emu, x1, y1, x2, y2, proc, lparam):
+    """Calls proc(x, y, lparam) for each point of the line, as Windows' DDA steps it (the end point excluded)."""
+    x1, y1, x2, y2 = (_signed(v) for v in (x1, y1, x2, y2))
+    dx, dy = x2 - x1, y2 - y1
+    steps = max(abs(dx), abs(dy))
+    for k in range(steps):
+        emu.call(proc, x1 + (dx * k + (steps // 2 if dx >= 0 else -(steps // 2))) // steps if steps else x1,
+                 y1 + (dy * k + (steps // 2 if dy >= 0 else -(steps // 2))) // steps if steps else y1, lparam)
+    return 1
+
+
+# ----- paths ---------------------------------------------------------------------------------------------------------
+
+
+@api("BeginPath", 1)
+def BeginPath(emu, hdc):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    d.path, d.in_path = [], True
+    return 1
+
+
+@api("EndPath", 1)
+def EndPath(emu, hdc):
+    d = dc(emu, hdc)
+    if d is None or not d.in_path:
+        return 0
+    d.in_path = False
+    return 1
+
+
+@api("CloseFigure", 1)
+def CloseFigure(emu, hdc):
+    d = dc(emu, hdc)
+    if d is None or not d.in_path:
+        return 0
+    d.path.append(("close",))
+    return 1
+
+
+@api("AbortPath", 1)
+def AbortPath(emu, hdc):
+    d = dc(emu, hdc)
+    if d is None:
+        return 0
+    d.path, d.in_path = None, False
+    return 1
+
+
+def _use_path(name):
+    def fn(emu, hdc):
+        d = dc(emu, hdc)
+        if d is None or d.path is None or d.in_path:
+            return 0
+        pen, brush = _pen_brush(emu, hdc)
+        _log(emu, name, hdc, tuple(d.path), pen, brush)
+        d.path = None
+        return 1
+    return fn
+
+
+HANDLERS["FillPath"] = (_use_path("FillPath"), 1)
+HANDLERS["StrokePath"] = (_use_path("StrokePath"), 1)
+HANDLERS["StrokeAndFillPath"] = (_use_path("StrokeAndFillPath"), 1)
+
+
+@api("SelectClipPath", 2)
+def SelectClipPath(emu, hdc, mode):
+    """The path's bounding figures become the clip region (polygons by their points, ellipses as ellipses)."""
+    from . import regions
+
+    d = dc(emu, hdc)
+    if d is None or d.path is None or d.in_path:
+        return 0
+    rects = []
+    for figure in d.path:
+        if figure[0] == "ellipse":
+            rects = regions.combine(rects, regions.ellipse(*figure[1]), regions.RGN_OR)
+        elif figure[0] in ("lines", "bezier"):
+            rects = regions.combine(rects, regions.polygon(list(figure[1]), d.poly_fill), regions.RGN_OR)
+    d.path = None
+    rgn = _region(emu, rects)
+    return 1 if ExtSelectClipRgn(emu, hdc, rgn, mode) else 0
+
+
+# ----- brushes and bitmaps, more --------------------------------------------------------------------------------------
+
+
+@api("CreateBrushIndirect", 1)
+def CreateBrushIndirect(emu, p):
+    style, colour, hatch = struct.unpack("<3I", emu.read(p, 12))
+    return _new(emu, GdiObject(OBJ_BRUSH, {"style": style, "colour": colour, "hatch": hatch}))
+
+
+@api("CreateHatchBrush", 2)
+def CreateHatchBrush(emu, hatch, colour):
+    return _new(emu, GdiObject(OBJ_BRUSH, {"style": 2, "colour": colour, "hatch": hatch}))
+
+
+@api("CreateDIBPatternBrushPt", 2)
+def CreateDIBPatternBrushPt(emu, p_dib, usage):
+    return _new(emu, GdiObject(OBJ_BRUSH, {"style": 6, "colour": 0, "dib": p_dib}))
+
+
+@api("CreateDIBSection", 6)
+def CreateDIBSection(emu, hdc, p_info, usage, p_bits, section, offset):
+    """A bitmap whose pixels are memory the program can write: BITMAPINFOHEADER's size, rounded to whole rows."""
+    size, width, height, planes, bpp = struct.unpack("<IiiHH", emu.read(p_info, 16))
+    stride = ((abs(width) * bpp + 31) // 32) * 4
+    bits = emu.alloc(stride * abs(height))
+    if p_bits:
+        emu.put_u32(p_bits, bits)
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": width, "height": abs(height), "bpp": bpp, "bits": bits}))
+
+
+@api("GetBitmapBits", 3)
+def GetBitmapBits(emu, bitmap, size, p):
+    o = obj(emu, bitmap)
+    if o is None or o.kind != OBJ_BITMAP:
+        return 0
+    data = o.data.get("pixels", b"")
+    total = ((o.data["width"] * o.data.get("bpp", 24) + 15) // 16) * 2 * o.data["height"]
+    data = (data + bytes(total))[:min(size, total)]
+    emu.write(p, data)
+    return len(data)
+
+
+@api("SetBitmapBits", 3)
+def SetBitmapBits(emu, bitmap, size, p):
+    o = obj(emu, bitmap)
+    if o is None:
+        return 0
+    o.data["pixels"] = emu.read(p, size)
+    return size
+
+
+@api("GetBitmapDimensionEx", 2)
+def GetBitmapDimensionEx(emu, bitmap, p):
+    o = obj(emu, bitmap)
+    if o is None:
+        return 0
+    emu.write(p, struct.pack("<2i", *o.data.get("dimension", (0, 0))))
+    return 1
+
+
+@api("SetBitmapDimensionEx", 4)
+def SetBitmapDimensionEx(emu, bitmap, w, h, p_old):
+    o = obj(emu, bitmap)
+    if o is None:
+        return 0
+    if p_old:
+        emu.write(p_old, struct.pack("<2i", *o.data.get("dimension", (0, 0))))
+    o.data["dimension"] = (_signed(w), _signed(h))
+    return 1
+
+
+# ----- palettes, more ------------------------------------------------------------------------------------------------
+
+
+@api("CreateHalftonePalette", 1)
+def CreateHalftonePalette(emu, hdc):
+    """Windows' 256-colour halftone palette: the 20 system colours around a 6×6×6 colour cube."""
+    entries = []
+    for r in range(6):
+        for g in range(6):
+            for b in range(6):
+                entries.append((r * 51, g * 51, b * 51, 0))
+    entries = entries[:236]
+    system = [(0, 0, 0, 0), (128, 0, 0, 0), (0, 128, 0, 0), (128, 128, 0, 0), (0, 0, 128, 0), (128, 0, 128, 0),
+              (0, 128, 128, 0), (192, 192, 192, 0), (192, 220, 192, 0), (166, 202, 240, 0)]
+    top = [(255, 251, 240, 0), (160, 160, 164, 0), (128, 128, 128, 0), (255, 0, 0, 0), (0, 255, 0, 0),
+           (255, 255, 0, 0), (0, 0, 255, 0), (255, 0, 255, 0), (0, 255, 255, 0), (255, 255, 255, 0)]
+    return _new(emu, GdiObject(OBJ_PAL, {"entries": system + entries + top}))
+
+
+@api("SetPaletteEntries", 4)
+def SetPaletteEntries(emu, pal, start, count, p):
+    o = obj(emu, pal)
+    if o is None:
+        return 0
+    entries = o.data["entries"]
+    n = max(0, min(count, len(entries) - start))
+    for k in range(n):
+        entries[start + k] = tuple(emu.read(p + 4 * k, 4))
+    return n
+
+
+@api("GetNearestPaletteIndex", 2)
+def GetNearestPaletteIndex(emu, pal, colour):
+    o = obj(emu, pal)
+    if o is None or not o.data["entries"]:
+        return 0xFFFFFFFF
+    r, g, b = colour & 0xFF, (colour >> 8) & 0xFF, (colour >> 16) & 0xFF
+    return min(range(len(o.data["entries"])),
+               key=lambda k: sum((x - y) ** 2 for x, y in zip(o.data["entries"][k][:3], (r, g, b))))
+
+
+@api("GetSystemPaletteEntries", 4)
+def GetSystemPaletteEntries(emu, hdc, start, count, p):
+    return 0  # the screen has 24-bit colour, so there is no system palette
+
+
+const("GetSystemPaletteUse", 1, 1)  # SYSPAL_STATIC
+const("SetSystemPaletteUse", 2, 1)
+
+
+# ----- enhanced metafiles --------------------------------------------------------------------------------------------
+# An enhanced metafile DC records drawing like any other DC; the metafile object it closes into keeps the calls made
+# on it, and playing it repeats them on the target DC.
+
+
+@api("CreateEnhMetaFileA", 4)
+def CreateEnhMetaFileA(emu, hdc_ref, p_name, p_rect, p_desc):
+    handle = _new_dc(emu, metafile=True)
+    dc(emu, handle).enh = {"name": emu.cstr(p_name).decode("cp1252") if p_name else None,
+                           "rect": struct.unpack("<4i", emu.read(p_rect, 16)) if p_rect else None,
+                           "start": len(emu.gdi_log),
+                           "desc": emu.read(p_desc, 256).split(b"\0\0")[0] if p_desc else b""}
+    return handle
+
+
+@api("CloseEnhMetaFile", 1)
+def CloseEnhMetaFile(emu, hdc):
+    d = dc(emu, hdc)
+    if d is None or not hasattr(d, "enh"):
+        return 0
+    records = [e for e in emu.gdi_log[d.enh["start"]:] if e[1] == hdc]
+    _state(emu)["dcs"].pop(hdc, None)
+    return _new(emu, GdiObject(12, {"records": records, "rect": d.enh["rect"], "desc": d.enh["desc"]}))
+
+
+@api("CopyEnhMetaFileA", 2)
+def CopyEnhMetaFileA(emu, emf, p_name):
+    o = obj(emu, emf)
+    return _new(emu, GdiObject(12, dict(o.data))) if o else 0
+
+
+@api("DeleteEnhMetaFile", 1)
+def DeleteEnhMetaFile(emu, emf):
+    return 1 if _state(emu)["objects"].pop(emf, None) else 0
+
+
+@api("PlayEnhMetaFile", 3)
+def PlayEnhMetaFile(emu, hdc, emf, p_rect):
+    o = obj(emu, emf)
+    if o is None:
+        return 0
+    for name, _, args, transform in o.data.get("records", []):
+        emu.gdi_log.append((name, hdc, args, transform))
+    return 1
+
+
+@api("GetEnhMetaFileHeader", 3)
+def GetEnhMetaFileHeader(emu, emf, size, p):
+    o = obj(emu, emf)
+    if o is None:
+        return 0
+    l, t, r, b = o.data.get("rect") or (0, 0, 0, 0)
+    header = struct.pack("<II4i4iIIIIHHIIII2i2i", 1, 108, 0, 0, max(0, (r - l) // 26), max(0, (b - t) // 26),
+                         l, t, r, b, 0x464D4520, 0x10000, 0, len(o.data.get("records", [])), 0, 0, 0, 0, 0, 0,
+                         1024, 768, 320, 240)
+    if not p:
+        return len(header)
+    emu.write(p, header[:size])
+    return min(size, len(header))
+
+
+@api("GetEnhMetaFileDescriptionA", 3)
+def GetEnhMetaFileDescriptionA(emu, emf, size, p):
+    o = obj(emu, emf)
+    if o is None:
+        return 0xFFFFFFFF
+    desc = o.data.get("desc", b"")
+    if not p:
+        return len(desc)
+    emu.write(p, desc[:size])
+    return min(size, len(desc))
+
+
+@api("GetEnhMetaFileDescriptionW", 3)
+def GetEnhMetaFileDescriptionW(emu, emf, size, p):
+    o = obj(emu, emf)
+    if o is None:
+        return 0xFFFFFFFF
+    desc = o.data.get("desc", b"").decode("utf-16-le", "replace")
+    if not p:
+        return len(desc)
+    emu.write(p, desc[:size].encode("utf-16-le"))
+    return min(size, len(desc))
+
+
+@api("GetEnhMetaFilePaletteEntries", 3)
+def GetEnhMetaFilePaletteEntries(emu, emf, n, p):
+    return 0
+
+
+@api("EnumEnhMetaFile", 5)
+def EnumEnhMetaFile(emu, hdc, emf, proc, data, p_rect):
+    return 1 if obj(emu, emf) else 0
+
+
+const("PlayEnhMetaFileRecord", 4, 1)
+const("PlayMetaFileRecord", 4, 1)
+
+
+@api("EnumMetaFile", 4)
+def EnumMetaFile(emu, hdc, mf, proc, lparam):
+    return 1
+
+
+@api("GetEnhMetaFileA", 1)
+def GetEnhMetaFileA(emu, p_name):
+    path = emu.cstr(p_name).decode("cp1252").upper()
+    if path not in emu.files:
+        return 0
+    return _new(emu, GdiObject(12, {"records": [], "rect": None, "desc": b"", "file": bytes(emu.files[path])}))
+
+
+@api("GetMetaFileA", 1)
+def GetMetaFileA(emu, p_name):
+    path = emu.cstr(p_name).decode("cp1252").upper()
+    if path not in emu.files:
+        return 0
+    return _new(emu, GdiObject(OBJ_METAFILE, {"bits": bytes(emu.files[path])}))
+
+
+@api("GetEnhMetaFileBits", 3)
+def GetEnhMetaFileBits(emu, emf, size, p):
+    o = obj(emu, emf)
+    data = o.data.get("file", b"") if o else b""
+    if p:
+        emu.write(p, data[:size])
+    return len(data)
+
+
+@api("GetWinMetaFileBits", 5)
+def GetWinMetaFileBits(emu, emf, size, p, mode, hdc_ref):
+    return 0
+
+
+@api("SetWinMetaFileBits", 4)
+def SetWinMetaFileBits(emu, size, p, hdc_ref, p_pict):
+    return _new(emu, GdiObject(12, {"records": [], "rect": None, "desc": b"", "file": emu.read(p, size)}))
+
+
+# ----- printing --------------------------------------------------------------------------------------------------------
+# No printer is attached: CreateDC for one gives a DC whose pages are recorded like any other drawing.
+
+
+@api("CreateDCA", 4)
+def CreateDCA(emu, driver, device, port, devmode):
+    name = emu.cstr(driver).decode("cp1252").upper() if driver else ""
+    if name == "DISPLAY":
+        return _new_dc(emu)
+    return _new_dc(emu, info_only=False)
+
+
+@api("StartDocA", 2)
+def StartDocA(emu, hdc, p_info):
+    name = emu.cstr(emu.u32(p_info + 4)).decode("cp1252") if p_info and emu.u32(p_info + 4) else ""
+    _log(emu, "StartDoc", hdc, name)
+    emu.state["print_jobs"] = emu.state.get("print_jobs", 0) + 1
+    return emu.state["print_jobs"]
+
+
+HANDLERS["StartPage"] = ((lambda emu, hdc: _log(emu, "StartPage", hdc)), 1)
+HANDLERS["EndPage"] = ((lambda emu, hdc: _log(emu, "EndPage", hdc)), 1)
+HANDLERS["EndDoc"] = ((lambda emu, hdc: _log(emu, "EndDoc", hdc)), 1)
+HANDLERS["AbortDoc"] = ((lambda emu, hdc: _log(emu, "AbortDoc", hdc)), 1)
+const("SetAbortProc", 2, 1)
+
+
+@api("ExtEscape", 6)
+def ExtEscape(emu, hdc, escape, n_in, p_in, n_out, p_out):
+    return 0  # no escape is supported by the display driver
