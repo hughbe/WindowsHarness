@@ -5774,10 +5774,126 @@ def test_org_hidden_box_subordinates(chart, items, spec, expected):
     ("A:2,B:3:2,C:4:3:2,D:5:3:1,E:7:5,F:8:5:2,G:9:3", [("A", {}), ("B", {1: 0}), ("C F", {1: 0}), ("G E", {1: 0})]),
     # Ordinary subordinates go in before the assistants of another hidden box move: G is past F's group's count.
     ("A:2,B:3:2:1,C:4:3:2,D:10:2,E:13:2:1,F:14:13,G:18:13", [("A", {}), ("C", {1: 0}), ("D F G", {1: 0, 2: 0})]),
+    # A hidden box has assistants when its subordinates are assistants once the branches below it are done: E's only
+    # subordinate F is hidden and has the assistant G, so E goes with the hidden boxes that have assistants, after B.
+    ("A:2,B:3:2:1,C:4:3:2,D:10:2,E:13:2:1,F:14:13:1,G:15:14:2", [("A", {}), ("C G", {1: 0}), ("D", {1: 0})]),
 ])
 def test_org_hidden_box_lines(chart, spec, expected):
     _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
     assert _org_groups(saved) == expected
+
+
+@pytest.mark.parametrize("spec, expected", [
+    # In a group whose boxes are all hidden and whose target (B's subordinates) isn't an assistant group, the program
+    # loses the whole branch when the first later hidden box with assistants (D) has other subordinates too (and A,
+    # which isn't hidden, then stops the pass) ...
+    ("A:2,B:3:2:1,C:4:3,D:12:2:1,E:13:12:2,F:15:12", [("A", {})]),
+    # ... but once it has lost an assistant alone (H's O), it loses only D's assistant and F joins the target.
+    ("A:2,B:3:2:1,C:4:3,H:8:2:1,O:10:8:2,D:12:2:1,E:13:12:2,F:15:12", [("A", {}), ("C F", {1: 0})]),
+    # Below an assistant group's silent position, the target (D's subordinates, the assistant E) gathers the later
+    # hidden boxes' boxes, G's H at the end of those below its silent position ...
+    ("A:2,B:3:2,C:4:3:2,D:5:3:1,E:6:5:2,F:7:5,G:8:3:1,H:9:8",
+     [("A", {}), ("B", {1: 0}), ("C E", {1: 0}), ("F H", {1: 0})]),
+    # ... and their assistants, before it joins the assistants above with the lines of its own group after those
+    # inserts: O keeps its line and so does E, inside the count; E2 is past it.
+    ("A:2,B:4:2:1,O:6:4:2,X:10:2:2,D:16:2:1,E:18:16:2,E2:19:16:2", [("A", {}), ("X O E E2", {1: 0, 2: 0, 3: 0})]),
+])
+def test_org_hidden_boxes_all_hidden(chart, spec, expected):
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
+    assert _org_groups(saved) == expected
+
+
+@pytest.mark.parametrize("spec, expected", [
+    # In a group not all hidden, the first hidden box with assistants (B, whose assistant is S) makes its subordinates
+    # the target: H's assistant T joins S, and H's U goes at the end of the boxes below S's silent position, after C.
+    # Then the target takes the group's place and K goes in ahead of C, taking a line as the group's boxes do ...
+    ("A:2,B:3:2:1,C:4:3,S:8:3:2,K:14:2,H:15:2:1,T:16:15:2,U:17:15",
+     [("A", {}), ("S T", {1: 0}), ("K C U", {1: 0, 2: 0})]),
+    # ... and C keeps its own group's line (a dashed group, style 2 in field 13 of B's record).
+    ("A:2,B:3:2:1:1,C:4:3:0:2,S:8:3:2:1,K:14:2:0:1,H:15:2:1:1,T:16:15:2:1,U:17:15:0:1",
+     [("A", {}), ("S T", {}), ("K C U", {2: 3})]),
+])
+def test_org_hidden_box_assistants_are_the_target(chart, spec, expected):
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
+    assert _org_groups(saved) == expected
+
+
+_LOST = "H:4:3:1,C:5:4,D:6:3:1,E:7:6:2,F:8:6"   # P's group, all hidden: D has an assistant and F, so the branch is lost
+
+
+@pytest.mark.parametrize("spec, expected", [
+    # When a box that isn't hidden loses its subordinates' group with the branch, the pass stops: the hidden Q stays
+    # with its subordinate Z, ...
+    (f"A:2,P:3:2,{_LOST},Q:9:2:1,Z:10:9", [("A", {}), ("P Q", {1: 0, 2: 0}), ("Z", {1: 0})]),
+    # ... at any depth, ...
+    (f"A:2,R:11:2,P:3:11,{_LOST},Q:9:11:1", [("A", {}), ("R", {1: 0}), ("P Q", {1: 0, 2: 0})]),
+    # ... and below a silent position, which is never hidden: H1 and its assistant S stay.
+    ("A:2,H1:18:2:1,H2:19:18:1,X:20:19,S:21:18:2,H3:25:18:1,T:26:25:2,U:27:25",
+     [("A", {}), ("H1", {1: 0}), ("S", {1: 0})]),
+    # A hidden box in a finished branch before P's has gone, and so has one earlier in P's own group, K, with the branch.
+    (f"A:2,R:11:2,Q:9:11:1,Z:10:9,P:3:2,{_LOST}", [("A", {}), ("R P", {1: 0, 2: 0}), ("Z", {1: 0})]),
+    (f"A:2,P:3:2,K:13:3:1,M:14:13,{_LOST}", [("A", {}), ("P", {1: 0})]),
+    # When P is hidden, it has no subordinates left and the pass goes on: Q's Z takes the place of A's group, ...
+    (f"A:2,P:3:2:1,{_LOST},Q:9:2:1,Z:10:9", [("A", {}), ("Z", {1: 0})]),
+    (f"A:2,Q:9:2:1,Z:10:9,P:3:2:1,{_LOST},W:30:2:1,V:31:30", [("A", {}), ("Z V", {1: 0})]),
+    # ... or R loses its only subordinate and goes in after Z.
+    (f"A:2,Q:9:2:1,Z:10:9,R:11:2,P:3:11:1,{_LOST}", [("A", {}), ("Z R", {2: 0})]),
+    # When a group the pass stops in had come to a hidden box, with subordinates or none, the program refuses the
+    # chart: Q before P, ...
+    (f"A:2,Q:9:2:1,Z:10:9,P:3:2,{_LOST}", None),
+    (f"A:2,Q:9:2:1,P:3:2,{_LOST}", None),
+    # ... or before P's manager R, ...
+    (f"A:2,Q:9:2:1,Z:10:9,R:11:2,P:3:11,{_LOST}", None),
+    # ... even when R is hidden too.
+    (f"A:2,Q:9:2:1,Z:10:9,R:11:2:1,P:3:11,{_LOST}", None),
+])
+def test_org_lost_branch_stops_the_hidden_pass(chart, spec, expected):
+    if expected is None:
+        verdict = chart.open(orgfile.build({**ORG_SHOWN, **_ORG_NAMES_EVERYWHERE}, _org_spec(spec)), name=ORG_NAME)
+        assert verdict.error is None
+        assert verdict.shown[-1].startswith("To open the chart you have selected")
+        assert chart.save() is None
+        return
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
+    assert _org_groups(saved) == expected
+
+
+@pytest.mark.parametrize("spec, expected, parents", [
+    # Orphans make a group for each missing manager id, and the groups go in one at a time, each under the first box
+    # without subordinates then: C under the assistant orphan B (box 2), ...
+    ("A:2::0:0,B:6:5:2:0,C:18:16:2:0", [("A", {}), ("B", {1: 0}), ("C", {1: 0})], [0, 1, 2]),
+    # ... B under X and C under Y, ...
+    ("A:2::0:0,X:3:2:0:0,Y:4:2:0:0,B:6:5:0:0,C:18:16:0:0",
+     [("A", {}), ("X Y", {1: 0, 2: 0}), ("B", {1: 0}), ("C", {1: 0})], [0, 1, 2, 3]),
+    # ... orphans with one missing manager id in one group, ...
+    ("A:2::0:0,B:6:5:2:0,C:18:16:0:0,D:20:16:0:0", [("A", {}), ("B", {1: 0}), ("C D", {1: 0, 2: 0})], [0, 1, 2]),
+    # ... an assistant orphan keeping its own subordinate, ...
+    ("A:2::0:0,B:21:18:2:0,C:30:21:0:0", [("A", {}), ("B", {1: 0}), ("C", {1: 0})], [0, 1, 2]),
+    # ... and B under C, the subordinate of the orphan D not yet placed (boxes are numbered as the file has them).
+    ("A:2::0:0,C:30:21:0:0,X:3:2:0:0,B:6:5:2:0,D:21:18:2:0",
+     [("A", {}), ("X", {1: 0}), ("D", {1: 0}), ("C", {1: 0}), ("B", {1: 0})], [0, 1, 2, 3, 5]),
+])
+def test_org_orphan_groups_go_in_one_at_a_time(chart, spec, expected, parents):
+    _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, _org_spec(spec))
+    assert _org_groups(saved) == expected
+    assert [_u16(g, 8) for g in saved.find(0x0041)] == parents
+
+
+@pytest.mark.parametrize("spec, message", [
+    # An orphan group with a box that isn't an assistant ends up with subordinates: the later orphan C under B ...
+    ("A:2::0:0,B:6:5:0:0,C:18:16:0:0", "Unable to complete operation."),
+    # ... or under the assistant B, whose group has the ordinary E.
+    ("A:2::0:0,B:6:5:2:0,E:7:5:0:0,C:18:16:0:0", "Unable to complete operation."),
+    # The first box without subordinates is the orphan itself, its group coming before X's ...
+    ("A:2::0:0,B:6:5:2:0,X:3:2:0:0", "\nPress F1 for Help."),
+    # ... or C, the first of the orphan groups to go in.
+    ("A:2::0:0,X:3:2:0:0,C:18:16:2:0,Y:4:3:0:0,B:6:5:2:0", "\nPress F1 for Help."),
+])
+def test_org_orphan_groups_refused(chart, spec, message):
+    verdict = chart.open(orgfile.build(ORG_SHOWN, _org_spec(spec)), name=ORG_NAME)
+    assert verdict.error is None
+    assert verdict.shown[-1].startswith(message)
+    assert chart.save() is None
 
 
 @pytest.mark.parametrize("spec, expected, parent", [

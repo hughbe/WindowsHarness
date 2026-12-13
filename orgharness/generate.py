@@ -1426,6 +1426,24 @@ def _org_recipes() -> List[Recipe]:
                                                        rec({1: 4, 2: 3, 5: 2}, ["Asst C"]), rec({1: 9, 2: 3, 5: 2}, ["Asst G"]),
                                                        rec({1: 5, 2: 3, 5: 1}, ["Hidden"]), rec({1: 6, 2: 5, 5: 2, 6: 2}, ["E"]),
                                                        rec({1: 7, 2: 5, 5: 2, 6: 2}, ["F"]), rec({1: 8, 2: 5, 5: 2, 6: 2}, ["H"])])),
+        Recipe("Org/OrphanGroups", "", [], note="orphans make a group for each missing manager id, and the groups go in "
+               "one at a time under the first box without subordinates then: the assistant B under Top, then C and D "
+               "under B; an orphan group of assistants alone may have subordinates",
+               org=_org({**only, 0x15: "1", 0x1B: "1"}, [rec({1: 2}, ["Top"]), rec({1: 6, 2: 5, 5: 2}, ["B"]),
+                                                       rec({1: 18, 2: 16, 5: 2}, ["C"]), rec({1: 20, 2: 16}, ["D"])])),
+        Recipe("Org/HiddenTarget", "", [], note="in a group whose boxes are all hidden, H1's subordinate C is the target; "
+               "the program loses H2's assistant O, and after that only H3's assistant E, so F joins C",
+               org=_org({**only, 0x15: "1", 0x1B: "1"}, [rec({1: 2}, ["Top"]), rec({1: 3, 2: 2, 5: 1}, ["H1"]),
+                                                       rec({1: 4, 2: 3}, ["C"]), rec({1: 8, 2: 2, 5: 1}, ["H2"]),
+                                                       rec({1: 10, 2: 8, 5: 2}, ["O"]), rec({1: 12, 2: 2, 5: 1}, ["H3"]),
+                                                       rec({1: 13, 2: 12, 5: 2}, ["E"]), rec({1: 15, 2: 12}, ["F"])])),
+        Recipe("Org/LostBranch", "", [], note="P's boxes are all hidden and H2 has the assistant E and F, so the "
+               "branch is lost; P isn't hidden, so the hidden-box pass then stops: the hidden Q stays with Z below it",
+               org=_org({**only, 0x15: "1", 0x1B: "1"}, [rec({1: 2}, ["Top"]), rec({1: 3, 2: 2}, ["P"]),
+                                                       rec({1: 4, 2: 3, 5: 1}, ["H1"]), rec({1: 5, 2: 4}, ["C"]),
+                                                       rec({1: 6, 2: 3, 5: 1}, ["H2"]), rec({1: 7, 2: 6, 5: 2}, ["E"]),
+                                                       rec({1: 8, 2: 6}, ["F"]), rec({1: 9, 2: 2, 5: 1}, ["Q"]),
+                                                       rec({1: 10, 2: 9}, ["Z"])])),
         Recipe("Org/EmptyAssistant", "", [], note="item 0xF = 2: an assistant in a text list that shows none of the kept "
                "fields, beside another assistant that shows text, right-aligns the empty text of the field its template "
                "shows (item 0x1C: field 1)",
