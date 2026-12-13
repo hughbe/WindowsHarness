@@ -1454,8 +1454,45 @@ def _org_recipes() -> List[Recipe]:
     return out
 
 
+def _edition_recipes() -> List[Recipe]:
+    """Charts marked as another edition's (writer id 2), which the program converts as it opens them
+    (docs/format/versions.md#opening-a-chart-from-another-edition). Each is a sample the program wrote, with the writer
+    id and the feature set by edits, so that a conversion of the same bytes can be compared with what it saves."""
+    other = "set=0x0002:2:u16=2"
+    generated = "Samples/Generated/"
+
+    def hide(*boxes):
+        return [f"set=0x0051#{b}:6:u16=1" for b in boxes]
+
+    return [
+        # The base of Edition/HiddenAssistantsAbove: groups 0 to 5, an assistant of the top box, and below its silent
+        # position B, over C and D, C over assistant A2 and E.
+        Recipe("Structure/AssistantsBelowAssistants", "", [], tree=["A", [["A", []], []]],
+               texts={1: ["R"], 2: ["A"], 4: ["B"], 5: ["C"], 6: ["D"], 7: ["A2"], 9: ["E"]},
+               note="an assistant of the top box, and below its silent position a branch with assistants two levels down"),
+        Recipe("Edition/HiddenAssistantsAbove", generated + "Structure/AssistantsBelowAssistants.opx", [],
+               edits=[other, *hide(1, 3, 4)],
+               note="A, B and C hidden: A's group loses its only assistant before A2 comes up, so A2's group takes its place"),
+        Recipe("Edition/HiddenAssistant", generated + "Structure/AssistantAndSubordinate.opx", [], edits=[other, *hide(1)],
+               note="the only assistant hidden: its group goes, and the subordinate below its silent position hangs from the top box"),
+        Recipe("Edition/HiddenCoManager", generated + "Structure/CoManagers.opx", [], edits=[other, *hide(1)],
+               note="the first of two co-managers hidden"),
+        Recipe("Edition/HiddenTopBoxLines", generated + "Lines/StyleDotted.opx", [], edits=[other, *hide(1)],
+               note="the middle top box hidden: its two subordinates take its place among the top boxes, and the dotted segments move"),
+        Recipe("Edition/HiddenTopBox", generated + "Connector/BottomToBottom.opx", [], edits=[other, *hide(1)],
+               note="a top box hidden: its subordinates take its place, and the connector between them is renumbered"),
+        Recipe("Edition/HiddenConnectedBox", generated + "Connector/BottomToBottom.opx", [], edits=[other, *hide(3)],
+               note="a box a connector starts from hidden: the connector goes"),
+        Recipe("Edition/HiddenBranchConnected", generated + "Connector/BottomToBottom.opx", [],
+               edits=[other, "set=0x0051#1:8:u16=1"],
+               note="a hidden branch below a top box, with a connector between its boxes: the branch and the connector go"),
+        Recipe("Edition/Spacing", generated + "Style/Style5.opx", [], edits=[other, "set=0x0054#0:10:u16=40"],
+               note="the canvas's spacing changed: every group is reset, and each text list's boxes keep a 0x0054 with a stacking gap of 0"),
+    ]
+
+
 RECIPES: List[Recipe] = (_menu_recipes() + _colour_recipes() + _font_recipes() + _structure_recipes()
-                         + _picture_recipes() + _edited_recipes() + _org_recipes())
+                         + _picture_recipes() + _edited_recipes() + _org_recipes() + _edition_recipes())
 
 
 def _base(recipe: Recipe) -> bytes:
