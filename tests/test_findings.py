@@ -5818,6 +5818,49 @@ def test_org_hidden_box_assistants_are_the_target(chart, spec, expected):
     assert _org_groups(saved) == expected
 
 
+# Corpus chart 001-0029 reduced: B's "@Flo" line takes a field out of its template, whose copy has no rows.
+_EMPTY_TEMPLATE_ITEMS = {8: "0", 9: "0", 12: "1", 14: "0", 15: "1", 18: "0", 21: "1", 22: "1", 25: "1", 26: "0", 29: "0",
+                         31: "0", 32: "0", 34: "6", 40: "2", 42: "0", 43: "0", 44: "1", 46: "1", 71: "0", 73: "0",
+                         75: "1", 76: "3", 107: "1", 108: "2", 112: "123", 118: "0", 122: "0"}
+_EMPTY_TEMPLATE_RECORDS = [
+    orgfile.record({1: 1, 6: 1}, ["Flo"] + [""] * 11, ["56466", "670.218", "", "-12.5", "", "-12.5"]),
+    orgfile.record({1: 5, 2: 1, 5: 0, 6: 1, 7: 3, 8: 1}, ["Manager"] + [""] * 6 + ["Clerk"],
+                   ["", "-12.5", "-12.5", "80719", "3534.907", "4466.875"]),
+    orgfile.record({1: 3, 2: 1, 5: 0, 6: 2}, ["Di", "", "", "Gus", "", "Planning and budgets", "", "", "@Flo", "Gus"],
+                   ["-12.5", "8980", "-12.5", "790.354", "1492.512", "-12.5"]),
+]
+_EMPTY_TEMPLATE_ASSISTANT = orgfile.record({1: 4, 2: 3, 5: 2, 6: 1}, ["Flo", "Ivy", "", "", "", "Ann", "", "", "", "",
+                                                                      "Gus"],
+                                           ["-12.5", "61550", "486.054", "42627", "-12.5", "2941.230"])
+
+
+@pytest.mark.parametrize("spec, refused", [
+    # A row of 31 subordinates is 2861 units wide; with 32, the row's width so far reaches 2883 and the layout stops.
+    ("A:1," + ",".join(f"B{i}:{i}:1" for i in range(2, 33)), False),
+    ("A:1," + ",".join(f"B{i}:{i}:1" for i in range(2, 34)), True),
+    # A chain of 22 boxes is 2134 units high; 23 are 2231.
+    ("A:1," + ",".join(f"B{i}:{i}:{i - 1}" for i in range(2, 23)), False),
+    ("A:1," + ",".join(f"B{i}:{i}:{i - 1}" for i in range(2, 24)), True),
+])
+def test_org_too_large_is_refused(chart, spec, refused):
+    verdict = chart.open(orgfile.build(ORG_SHOWN, _org_spec(spec)), name=ORG_NAME)
+    assert verdict.error is None
+    message = "Your chart cannot exceed the MS Organization Chart size limit (22 x 17 inches)."
+    assert any(m.startswith(message) for m in verdict.shown) == refused
+    assert (chart.save() is None) == refused
+
+
+def test_org_marker_line_on_an_empty_template_reads_the_item_store(chart):
+    # The box's own copy of its template has no rows, so 0x42AA07 reads the copy's header as the row table: its +4 is
+    # partly the store position of the next item. With the assistant the position's low word is 0x8000 or more, the
+    # first row is negative, and the program reads far outside the template at 0x42AB41; without it, it imports.
+    crashed = chart.open(orgfile.build(_EMPTY_TEMPLATE_ITEMS, _EMPTY_TEMPLATE_RECORDS + [_EMPTY_TEMPLATE_ASSISTANT]),
+                         name=ORG_NAME)
+    assert crashed.error is not None and "0x0042AB41" in str(crashed.error)
+    imported = chart.open(orgfile.build(_EMPTY_TEMPLATE_ITEMS, _EMPTY_TEMPLATE_RECORDS), name=ORG_NAME)
+    assert imported.error is None and chart.save() is not None
+
+
 _LOST = "H:4:3:1,C:5:4,D:6:3:1,E:7:6:2,F:8:6"   # P's group, all hidden: D has an assistant and F, so the branch is lost
 
 
@@ -5888,6 +5931,11 @@ def test_org_orphan_groups_go_in_one_at_a_time(chart, spec, expected, parents):
     ("A:2::0:0,B:6:5:2:0,X:3:2:0:0", "\nPress F1 for Help."),
     # ... or C, the first of the orphan groups to go in.
     ("A:2::0:0,X:3:2:0:0,C:18:16:2:0,Y:4:3:0:0,B:6:5:2:0", "\nPress F1 for Help."),
+    # An orphan B sharing N's id 21: C's manager is N, the first in group order, but B's group comes before C's, so B
+    # is the first box without subordinates; ...
+    ("A:1::0:0,N:21:1:0:0,B:21:18:0:0,C:30:21:0:0", "\nPress F1 for Help."),
+    # ... with B's record first, C's manager is B, and B's group isn't all assistants.
+    ("A:1::0:0,B:21:18:0:0,N:21:1:0:0,C:30:21:0:0", "Unable to complete operation."),
 ])
 def test_org_orphan_groups_refused(chart, spec, message):
     verdict = chart.open(orgfile.build(ORG_SHOWN, _org_spec(spec)), name=ORG_NAME)
