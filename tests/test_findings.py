@@ -10,7 +10,7 @@ import struct
 
 import pytest
 
-from orgharness import generate, goldens, mutate, opx, trees
+from orgharness import generate, goldens, mutate, opx, orgplus3, trees
 from orgharness.app import OrgChart
 from orgharness.scene import Scene
 from orgharness.ui import UI
@@ -6218,3 +6218,27 @@ def test_org_hidden_boxes_go_after_the_boxes_below_them(chart):
     _, saved = _org_import(chart, _ORG_NAMES_EVERYWHERE, records)
     groups = [(name, _u16(g, 2)) for (name, _), g in zip(_org_groups(saved), saved.find(0x0041))]
     assert groups == [("A", 1), ("B", 4), ("S", 3), ("C", 2)]
+
+
+# docs/format/versions.md: Org Plus for Windows 3.0, read from its disc
+
+@pytest.mark.skipif(not orgplus3.available(), reason="the Org Plus 3.0 disc isn't here: set ORGPLUS3_ISO")
+def test_org_plus_3_samples_are_the_discs():
+    files = orgplus3.files()
+    for name in ["SAMPLE2.OPX", "SAMPLE3.OPX", "TUTOR1.OPX", "TUTOR2.OPX"]:
+        assert read(os.path.join(REPO, "Samples", "OrgPlus3", name)) == files[name]
+    for name in ["3DGOLD.OPS", "3DGRAY.OPS"]:
+        assert read(os.path.join(REPO, "Samples", "OPS", name)) == files[name]
+
+
+@pytest.mark.skipif(not orgplus3.available(), reason="the Org Plus 3.0 disc isn't here: set ORGPLUS3_ISO")
+def test_org_plus_3_exclude_amounts_dialog_has_two_lists():
+    # docs/format/records/0x0099-field-flags.md: the template the 1995 build lost
+    dialog = orgplus3.dialog(orgplus3.files()["OPW.EXE"], "IDD_EXCLAMOUNTS")
+    assert dialog.caption == "Exclude Amounts"
+    texts = {c.id: (c.kind, c.text) for c in dialog.controls if c.id != 0xFFFF}
+    labels = [c.text for c in dialog.controls if c.kind == "static" and c.text]
+    assert labels == ["I&nclude in Computations:", "E&xclude from Computations:"]
+    assert texts[1002] == ("listbox", "") and texts[1007] == ("listbox", "")
+    assert [texts[i][1] for i in (1003, 1004, 1005, 1006)] == ["Exclude A&ll", "&Exclude", "&Include", "Include &All"]
+    assert texts[1001] == ("button", "Exclude from &counts")
