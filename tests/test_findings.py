@@ -6242,3 +6242,284 @@ def test_org_plus_3_exclude_amounts_dialog_has_two_lists():
     assert texts[1002] == ("listbox", "") and texts[1007] == ("listbox", "")
     assert [texts[i][1] for i in (1003, 1004, 1005, 1006)] == ["Exclude A&ll", "&Exclude", "&Include", "Include &All"]
     assert texts[1001] == ("button", "Exclude from &counts")
+
+
+# Org Plus for Windows 3.0's OPW.EXE, run by orgharness.win16 (docs/reverse-engineering/program.md#org-plus-for-windows-30)
+
+_NO_OPW = pytest.mark.skipif(not orgplus3.available(), reason="the Org Plus 3.0 disc isn't here: set ORGPLUS3_ISO")
+_OPW = []
+
+
+def _opw():
+    from orgharness.opw import OrgPlus
+
+    if not _OPW:
+        _OPW.append(OrgPlus())
+    return _OPW[0]
+
+
+@_NO_OPW
+def test_org_plus_3_import_calls_match_their_handlers():
+    from orgharness import win16check
+
+    assert win16check.main([]) == 0
+
+
+@_NO_OPW
+def test_org_plus_3_opens_and_saves_its_samples_as_its_style_files_are():
+    # OPW.EXE's save adds what its own style files hold and the disc's OPX samples lack: the chart frame (0x0095,
+    # 0x0096), 0x009B, 0x0098 = 0 (automatic recalculation) and a 0x1000 calculation order with no order
+    files = orgplus3.files()
+    style = opx.parse(files["3DGOLD.OPS"])
+    for name in ["SAMPLE2.OPX", "SAMPLE3.OPX", "TUTOR1.OPX", "TUTOR2.OPX"]:
+        verdict = _opw().open(files[name], save=True)
+        assert verdict.accepted and not verdict.shown, name
+        before, after = opx.parse(files[name]), opx.parse(verdict.saved)
+        for record_id in (0x0095, 0x0096, 0x0098, 0x009B, 0x1000):
+            assert not before.find(record_id) and len(after.find(record_id)) == 1 == len(style.find(record_id))
+        assert bytes(after.find(0x0098)[0].payload) == bytes(style.find(0x0098)[0].payload) == b"\x04\x00\x00\x00"
+        order = bytes(after.find(0x1000)[0].payload)
+        assert len(order) == 1864 and order[2:1862] == b"\xff" * 1860 and order[1862:] == b"\x01\x00"
+
+
+@_NO_OPW
+def test_org_plus_3_checks_the_footer():
+    # docs/format/container.md: a byte changed under the footer's checksums
+    data = bytearray(orgplus3.files()["SAMPLE3.OPX"])
+    data[len(data) // 2] ^= 0xFF
+    verdict = _opw().open(bytes(data))
+    assert verdict.code == 0x5EF and verdict.shown == ["File appears to be damaged (Bad CRC).\nPress F1 for Help."]
+    verdict = _opw().open(b"UOCF and nothing else")
+    assert verdict.code == 0x5DD and verdict.message.startswith("This file does not appear to be a properly formatted")
+
+
+_SALARY, _TEAM = 2, 3  # the fields Define Labels adds to SAMPLE3.OPX's Name and Title
+
+
+def _opw_formula_chart():
+    """SAMPLE3.OPX with two amount fields made through Edit > Define Labels...: Salary, and Team computed by the
+    Options... dialog as Total of Salary over Dir Subordinates. Returns the saved file and the lists the dialog
+    offered."""
+    from orgharness.opw import DEFINE_LABELS
+
+    offered = {}
+
+    def options(d):
+        d.click(1021)  # Computed number
+        offered.update({k: d.controls()[k]["items"] for k in (1023, 1024, 1025)})
+        d.select_text(1023, "Total")
+        d.select_text(1024, "Salary")
+        d.select_text(1025, "Dir Subordinates")
+        d.ok()
+
+    def define(d):
+        for name in ("Salary", "Team"):
+            d.set_text(107, name)
+            d.click(204)  # Amounts
+            d.click(100)  # Define
+        d.select(105, d.controls()[105]["items"].index("Team"))
+        d.click(210)  # Options...
+        d.ok()  # defines the label the selection put back in the edit box
+        d.ok()
+
+    opw = _opw()
+    assert opw.open(orgplus3.files()["SAMPLE3.OPX"]).accepted
+    opw.command(DEFINE_LABELS, {"DEFINEFIELDS": define, "AMOUNTSOPTIONS": options})
+    assert opw.w.messages == ["Add your new label(s) to all the boxes in your chart?\n\n(To add new labels to some "
+                              "but not all boxes, click No below, select the boxes, then choose Label Setup from "
+                              "the Edit menu.)"]
+    return opw.save(), offered
+
+
+@_NO_OPW
+def test_org_plus_3_formula_dialog_writes_the_formula_and_its_order():
+    # docs/format/records/0x0013-formula.md, 0x1000-preserved.md
+    saved, offered = _opw_formula_chart()
+    strings = orgplus3.strings(orgplus3.files()["OPW.EXE"])
+    assert offered[1023] == [strings[9000 + n] for n in range(1, 11)]
+    assert offered[1024] == ["Salary"]
+    assert offered[1025] == [strings[9016 + n] for n in range(11)]
+    chart = opx.parse(saved)
+    assert [bytes(r.payload) for r in chart.find(0x0013)] == [b"\x05\x00\x00\x00\xff@sum(sub,\x01\x02)\x00"]
+    order = bytes(chart.find(0x1000)[0].payload)
+    slots = struct.unpack_from("<30H", order, 2)
+    rows = [struct.unpack_from("<30H", order, 62 + 60 * f) for f in range(30)]
+    # field numbers count from 1 here, though the formula's reference counts from 0
+    assert slots[:2] == (_TEAM + 1, 0xFFFF) and order[1862:] == b"\x00\x00"
+    assert {f: row[0] for f, row in enumerate(rows) if row[0] != 0xFFFF} == {_SALARY + 1: _TEAM + 1}
+
+
+def _opw_boxes(chart):
+    """(group id, box number, parent (group, box), the box's 0x4008) for every box."""
+    out = []
+    for section, _ in chart.root.walk():
+        if section.id != 0x4006:
+            continue
+        for item in section.children:
+            if item.id == 0x0041:
+                group, _, parent_group, parent_box = struct.unpack_from("<HHhH", item.payload, 2)
+            elif item.id == 0x4007:
+                for child in item.children:
+                    if child.id == 0x0050:
+                        number = _u16(child, 0)
+                    elif child.id == 0x4008:
+                        out.append((group, number, (parent_group, parent_box), child))
+    return out
+
+
+def _opw_field(text, index):
+    records, current = [], None
+    for item in text.children:
+        if item.id == 0x0011:
+            current = _u16(item, 0)
+        elif current == index:
+            records.append(item)
+    return records
+
+
+@pytest.mark.parametrize("scope", ["sub", "sui", "ami", "all"])
+@_NO_OPW
+def test_org_plus_3_works_out_formulas_by_scope(scope):
+    # docs/format/records/0x0013-formula.md: each box's Salary is a different power of ten, so Team's value says
+    # which boxes each scope added
+    saved, _ = _opw_formula_chart()
+    chart = opx.parse(saved)
+    chart.find(0x0013)[0].payload[:] = chart.find(0x0013)[0].payload.replace(b"sub", scope.encode())
+    boxes = _opw_boxes(chart)
+    salary = {}
+    for k, (group, number, _, text) in enumerate(boxes):
+        salary[group, number] = 10 ** k
+        records = _opw_field(text, _SALARY)
+        next(r for r in records if r.id == 0x0099).payload[2] &= ~1  # a valid number
+        value = next(r for r in records if r.id == 0x0060)
+        value.payload[:] = str(10 ** k).encode() + b"\0"
+        text.children.insert(text.children.index(value), opx.Item(0x0070, 0, bytearray(struct.pack("<d", 10 ** k))))
+    parent = {(g, n): p for g, n, p, _ in boxes}
+    subordinates = {key: [k for k, p in parent.items() if p == key] for key in parent}
+
+    def managers(key):
+        while parent[key] in parent:
+            key = parent[key]
+            yield key
+
+    expected = {
+        "sub": lambda key: sum(salary[k] for k in subordinates[key]),
+        "sui": lambda key: salary[key] + sum(salary[k] for k in subordinates[key]),
+        "ami": lambda key: salary[key] + sum(salary[k] for k in managers(key)),
+        "all": lambda key: sum(salary.values()),
+    }[scope]
+    verdict = _opw().open(opx.fix_footer(opx.serialize(chart)), save=True)  # recalculated on opening
+    assert verdict.accepted
+    got = {}
+    for group, number, _, text in _opw_boxes(opx.parse(verdict.saved)):
+        records = _opw_field(text, _TEAM)
+        value = struct.unpack("<d", next(r for r in records if r.id == 0x0070).payload)[0]
+        shown = bytes(next(r for r in records if r.id == 0x0060).payload).rstrip(b"\0").decode()
+        assert shown == (f"{value:,.2f}" if value else ".00")  # Windows 3.1's US [intl]: no leading zero
+        got[group, number] = value
+    assert got == {key: expected(key) for key in parent} and len(got) == 9
+
+
+def _bmp(width, height, bits_per_pixel):
+    """A Windows bitmap file with a full colour table and a pattern in its rows, its biSizeImage filled in."""
+    colours = 1 << bits_per_pixel if bits_per_pixel <= 8 else 0
+    table = b"".join(struct.pack("<4B", i * 37 & 255, i * 91 & 255, i * 13 & 255, 0) for i in range(colours))
+    stride = (width * bits_per_pixel + 31) // 32 * 4
+    rows = bytes((x * 7 + y * 3) & 255 for y in range(height) for x in range(stride))
+    info = struct.pack("<IiiHHIIiiII", 40, width, height, 1, bits_per_pixel, 0, len(rows), 2835, 2835, 0, 0)
+    start = 14 + len(info) + len(table)
+    return struct.pack("<2sIHHI", b"BM", start + len(rows), 0, 0, start) + info + table + rows
+
+
+def _opw_import(data):
+    """SAMPLE3.OPX with `data` added by File > Import Picture..., saved."""
+    opw = _opw()
+    assert opw.open(orgplus3.files()["SAMPLE3.OPX"]).accepted
+    opw.import_picture(data)
+    assert not opw.w.messages
+    return opx.parse(opw.save())
+
+
+@_NO_OPW
+def test_org_plus_3_runs_the_dlls_on_its_disc():
+    # docs/reverse-engineering/program.md#org-plus-for-windows-30: CTL3DV2 and IMAGEMAN start with the program.
+    # IMAGEMAN's start-up loads each IMG*.DIL in the current directory, its own and the PATH (here only IMGBMP.DIL)
+    # to ask its extension, and frees it again; CTL3D finds SetWindowsHookEx in USER. CTL3D's CBT hook then
+    # subclasses every dialog and its controls as they are made
+    from orgharness import user16
+    from orgharness.opw import DEFINE_LABELS
+
+    opw = _opw()
+    w = opw.w
+    loads = [(w.far_cstr(e[1][0]), e[3].split("!")[0]) for e in opw.boot_log if e[0] == "KERNEL.LoadLibrary"]
+    assert loads == [(b"IMGBMP.DIL", "IMAGEMAN"), (b"user.exe", "CTL3DV2")]
+    assert [e for e in opw.boot_events if e[0] in ("LibMain", "FreeModule")] == [
+        ("LibMain", "IMGBMP", 1), ("FreeModule", "IMGBMP"), ("LibMain", "IMAGEMAN", 1), ("LibMain", "CTL3DV2", 1)]
+    assert list(w.modules) == ["ORGPLUS", "IMAGEMAN", "CTL3DV2"]  # OPW.EXE names itself ORGPLUS
+    owners = {}
+
+    def define(d):
+        for hwnd in [d.hwnd] + user16.window(opw.w, d.hwnd).children:
+            proc = user16.window(opw.w, hwnd).wndproc
+            owners[user16.window(opw.w, hwnd).cls.name] = opw.w.segment_owner.get(proc >> 16, ("", 0))[0]
+        d.cancel()
+
+    assert opw.open(orgplus3.files()["SAMPLE3.OPX"]).accepted
+    opw.command(DEFINE_LABELS, {"DEFINEFIELDS": define})
+    assert owners == {"#32770": "CTL3DV2", "BUTTON": "CTL3DV2", "EDIT": "CTL3DV2", "LISTBOX": "CTL3DV2",
+                      "STATIC": "CTL3DV2"}
+
+
+@_NO_OPW
+@pytest.mark.parametrize("bits_per_pixel", [1, 4, 8, 24])
+def test_org_plus_3_imports_a_bitmap_as_a_packed_dib(bits_per_pixel):
+    # docs/format/pictures.md#versions: IMAGEMAN reads the .BMP with its driver IMGBMP.DIL; OPW stores a picture
+    # shape whose 0x0085 holds the file less its 14-byte header, with biSizeImage 0, at one view unit a pixel
+    data = _bmp(40, 20, bits_per_pixel)
+    chart = _opw_import(data)
+    events = [e[:2] for e in _opw().w.events if e[0] in ("LoadLibrary", "LibMain", "FreeModule")]
+    assert events == [("LibMain", "IMGBMP"), ("LoadLibrary", "IMGBMP.DIL"), ("FreeModule", "IMGBMP")]  # for the file
+    assert [item.id for item in chart.find(0x400E)[0].children] == [0x0083, 0x0053, 0x0092, 0x0085, 0x0080, 0x0088]
+    shape = struct.unpack_from("<HH4I", chart.find(0x0083)[0].payload)
+    assert shape[1] == 8 and (shape[4] - shape[3], shape[2] - shape[5]) == (48, -28)  # the picture plus 8
+    (chunk,) = chart.find(0x0085)
+    dib = bytearray(data[14:])
+    struct.pack_into("<I", dib, 20, 0)
+    assert struct.unpack_from("<4H4h", chunk.payload) == (1, len(dib), 1, 0, 0, 0, 0, 0)
+    assert bytes(chunk.payload[16:]) == bytes(dib)
+    size = struct.unpack_from("<H6I", chart.find(0x0080)[0].payload)
+    assert size[1:] == (60, 40, 60, 40, 0, 0)  # the picture plus 20
+
+
+@_NO_OPW
+def test_org_plus_3_fits_an_imported_picture_in_five_inches_square():
+    # docs/format/pictures.md#versions: scaled to 720 x 720 view units at most, keeping its proportions; the DIB is
+    # kept whole, in chunks of 65,000 bytes
+    for (width, height, bits_per_pixel), shown in [((800, 100, 1), (720, 90)), ((300, 1000, 8), (216, 720))]:
+        data = _bmp(width, height, bits_per_pixel)
+        chart = _opw_import(data)
+        size = struct.unpack_from("<H2I", chart.find(0x0080)[0].payload)
+        assert (size[1] - 20, size[2] - 20) == shown
+        chunks = [bytes(item.payload) for item in chart.find(0x0085)]
+        assert [struct.unpack_from("<H", c, 2)[0] for c in chunks[:-1]] == [65000] * (len(chunks) - 1)
+        assert struct.unpack_from("<H", chunks[0], 4)[0] == len(chunks)
+        dib = bytearray(data[14:])
+        struct.pack_into("<I", dib, 20, 0)
+        assert b"".join(c[16:] for c in chunks) == bytes(dib)
+
+
+@_NO_OPW
+def test_org_plus_3_installer_display_check_runs_from_bbdisp():
+    # docs/reverse-engineering/program.md#org-plus-for-windows-30: no program imports BBDISP.DLL; its installer's
+    # script calls BBISVGA to pick the screen fonts. It answers 0 when the screen has 120 pixels an inch both ways
+    # (the 8514 fonts), else 1 (VGA), and also writes the answer to the dword at +2 of its last argument
+    opw = _opw()
+    w = opw.w
+    w.restore(opw.booted)
+    module = w.load_library(b"BBDISP.DLL")
+    assert module.path == b"C:\\OPW\\BBDISP.DLL" and ("LibMain", "BBDISP", 1) in w.events
+    out = w.far_bytes(bytes(8))
+    assert w.call(w.export("BBISVGA", "BBDISP"), "wpp", (0, 0, out)) & 0xFFFF == 1  # the harness's screen: 96
+    assert w.read(w.lin(out), 8) == bytes([0, 0, 1, 0, 0, 0, 0, 0])
+    w.free_module(module)
+    assert "BBDISP" not in w.modules and ("FreeModule", "BBDISP") in w.events
