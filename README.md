@@ -388,6 +388,37 @@ What the stubs do:
 - **MFC's windows.** `WH_CBT` hooks are called as each window and dialog is created, which is how MFC attaches its objects to them. A window of a Python class reports a stub as its window procedure, so the program can subclass it (`SetWindowLongA(GWL_WNDPROC)`, `CallWindowProcA`). `CreateDialogIndirectParamA` builds a modeless dialog from a template in memory, with the template's font for `WM_GETFONT`. An owner-drawn list box without `LBS_HASSTRINGS` keeps item data, not strings.
 - **File dialogs** answer with the paths in `emu.state["file_dialog_paths"]`, in order, and are cancelled when there are none.
 
+## Org Plus for Windows 3.0
+
+`orgharness.win16` runs a 16-bit Windows program, an NE executable, as `emu` runs a 32-bit one. The program it runs is Banner Blue's `OPW.EXE` from the Org Plus for Windows 3.0 disc (`orgharness.orgplus3`, set `ORGPLUS3_ISO`). `orgharness.opw` boots it once and opens and saves charts in it:
+
+```python
+from orgharness.opw import OrgPlus, DEFINE_LABELS
+
+opw = OrgPlus()                            # boots OPW.EXE and its DLLs to its message loop, about 0.5 s
+verdict = opw.open(data, save=True)        # OPW's own reader and writer; about 1 s for a disc sample
+verdict.accepted, verdict.code, verdict.shown, verdict.saved
+opw.command(DEFINE_LABELS, {"DEFINEFIELDS": define, "AMOUNTSOPTIONS": options})   # a menu command, its dialogs scripted
+opw.import_picture(bmp)                    # File > Import Picture..., through IMAGEMAN and IMGBMP.DIL
+```
+
+How it works:
+
+1. **The machine.** Unicorn runs the program's code in 16-bit protected mode at ring 3, with an LDT as Windows 3.1 enhanced mode sets one up. Each of the program's segments is a global memory block with its own selector, and its relocations are applied. Each `GlobalAlloc` gets a selector too: a moveable block's handle is its selector less one, `GlobalLock` returns selector:0, and a block over 64 KB gets a run of selectors 8 apart (`__AHINCR`). DGROUP holds the static data, the stack and the local heap, with the instance header InitTask fills. Floating point is the program's own x87 code.
+2. **Modules.** The program and every DLL on the disk are NE modules, loaded as Windows loads them (`load_module`): each segment a block with its own selector, a DGROUP of its own for a library, relocations applied, and the exported routines' `mov ax, ds; nop` prologues patched to `mov ax, DGROUP`. A module the program imports is loaded first when its file is there, and libraries start (their entry point, with DS, DI and CX set as Windows sets them) on the task's stack before the program does. `LoadLibrary`, `GetProcAddress` and `FreeLibrary` work on them, and the last `FreeLibrary` unloads a library through its WEP, so the next load starts it afresh. `OrgPlus` installs the disc's DLLs where its installer puts them: `CTL3DV2.DLL` in `C:\WINDOWS\SYSTEM`, `IMAGEMAN.DLL` and its BMP driver `IMGBMP.DIL` beside `OPW.EXE`. They run as they are: CTL3D's CBT hook subclasses every dialog and its controls, and IMAGEMAN finds its drivers with `int 21h` find-first and reads pictures with them. `BBDISP.DLL`, which only the installer uses, loads with `w.load_library(b"BBDISP.DLL")`.
+3. **Windows's own modules.** Each import of KERNEL, USER, GDI and the rest is a thunk, `int 0xF0; retf N`. The interrupt hook only notes the interrupt and stops Unicorn. The run loop then calls the import's Python handler (registered with `api16`), which reads the Pascal arguments off the stack and returns AX or DX:AX, and the program goes on with the `retf`. `int 21h` takes the same path to the DOS calls. A handler that calls back into the program (a window procedure, a dialog procedure, an enumeration callback) does so outside Unicorn, so Unicorn is never re-entered: re-entering it from its interrupt hook crashes it. An import without a handler stops the run with its name.
+4. **The message loop.** When `GetMessage` finds the queue empty, the loop is parked and the run returns. A later `call` runs below the parked frame, and `resume` lets the loop take the next message.
+5. **Snapshots.** `snapshot()` and `restore()` save and restore memory, registers and the handlers' state, so every `open` starts from the booted program.
+
+What the handlers do, by module:
+
+- **`kernel16`**: memory (global blocks as selectors, a local heap in each module's DGROUP), files on the virtual disk (`w.files`, `OpenFile`, `_lread`…, and the DOS calls through `int 21h` and `DOS3Call`, find-first and the current directory among them), atoms, modules and their resources, and profiles. Profiles are INI text in `w.files`. The default `C:\WINDOWS\WIN.INI` has the `[intl]` section Windows 3.1 Setup writes for the United States, which OPW's amount fields format with.
+- **`user16`**: window classes and windows, window properties, hooks (the CBT hook's window creation is called), messages, MDI, the standard controls (subclassable through their class procedures, as CTL3D does), menus from the program's resources, message boxes (answered with their default button unless `w.state["message_box_answer"]` says otherwise) and modal dialogs, built from their templates and driven by scripts in `w.state["dialog_scripts"]` with the same calls as `dialogs.Dialog` (`select_text`, `check`, `click`, `ok`…). An unscripted dialog is cancelled.
+- **`gdi16`**: GDI with `gdi32`'s model of DCs, objects and mapping, Win16's calling conventions and structures, text measured with the same TrueType fonts. Drawing calls go to `w.gdi_log`.
+- **`opw16`**: the program's other DLLs. `WIN87EM` (its floating-point calls are logged; the x87 code itself runs), `KEYBOARD`, `SHELL` (a registry in Python), `OLESVR` (registration only: OPW is never an OLE server here), `COMMDLG` (file dialogs answered from `w.state["file_dialog"]`; ChooseFont and PrintDlg cancelled), and the two DLLs OPW expects that aren't on its disc: `OPWFEN`, Banner Blue's object-store file table, implemented from how OPW uses it, and `IMGX`.
+
+`python -m orgharness.win16check` checks every handler's declared arguments against the bytes pushed at each call site, in OPW and in the four DLLs. A wrong size leaves the stack unbalanced after the `retf`, so the check runs in the tests.
+
 ## Next steps
 
 1. Control flow into callees, and floating point, in the trace.
