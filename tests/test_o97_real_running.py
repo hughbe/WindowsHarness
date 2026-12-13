@@ -22,7 +22,7 @@ DEFERRED_ERROR = "IPC.Microsoft Exchange 4.0.Deferred Error"
 def _category_rule():
     """The server rule Outlook 97 uploads for Outlook97_AssignToCategory.rwz: RES_EXIST on PR_MESSAGE_CLASS, and
     OP_DEFER_ACTION "1" (client-only), provider RuleOrganizer."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     uploaded, _ = _uploaded_forward_and_category()
     rule = {k: v for k, v in uploaded[1].items() if k != exstore.PR_RULE_ID}
@@ -31,7 +31,7 @@ def _category_rule():
 
 
 def _rules(*bodies):
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import rule_set
 
     return profile_stream(rule_set(*bodies))
@@ -58,7 +58,7 @@ def _store(server):
 
 
 def _folder(server, name):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return _store(server).special[exstore.SPECIAL.index(name)]
 
@@ -68,7 +68,7 @@ def _categories(message):
 
 
 def _start(emu, *steps):
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     left = outlook97.drive(emu, [ESC, *steps])
     assert outlook97.start(emu).kind == "idle" and not left
@@ -77,7 +77,7 @@ def _start(emu, *steps):
 def _set_profile_guid(emu, guid):
     """The rules' profile section with "show rules for all profiles" (0x6001000B) 1 and the profile GUID
     (0x60020048) `guid`, as Outlook 97 writes them the first time it needs them (it makes the GUID itself)."""
-    from orgharness import registry
+    from windowsharness import registry
 
     table = registry.table(emu)
     key = next((k for k in table if isinstance(k, tuple) and k[-1].lower().endswith(RULES_SECTION_KEY)),
@@ -141,7 +141,7 @@ def test_which_deferred_action_messages_outlook_97_handles(provider, handled):
     rules' profile section has the GUID 0123456789ABCDEF0011223344556677. When Outlook starts, it runs its rules on
     the message and deletes the deferred action message only for RuleOrganizer and RuleOrganizer followed by the
     GUID's 16 bytes in upper-case hex; others stay, and the message gets no category."""
-    from orgharness import exstore
+    from windowsharness import exstore
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(rules=_rules(one_rule("AssignToCategory")))
@@ -163,7 +163,7 @@ def test_a_profile_that_downloads_handles_a_deferred_action_message_only_once_ba
     doesn't handle it: it never sets the category on the server's copy of the message. The transport then downloads
     the message to Personal Folders and back-patches the deferred action message; Outlook runs the rule on the copy
     in Personal Folders, as new mail, and deletes the deferred action message."""
-    from orgharness import clock, exstore, realmapi as rm
+    from windowsharness import clock, exstore, realmapi as rm
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(pst=True, rules=_rules(one_rule("AssignToCategory")))
@@ -200,7 +200,7 @@ def _dam(server, provider, age_days, message_class=DEFERRED_ACTION, subject="hel
     """A deferred action (or error) message put straight into the Deferred Action Folder, with no notification,
     as the server model makes one, for a new original message in the Inbox (also put there without one). Its
     PR_CREATION_TIME is `age_days` days before the emulator's clock."""
-    from orgharness import exstore, winapi
+    from windowsharness import exstore, winapi
 
     store = _store(server)
     inbox = _folder(server, "Inbox")
@@ -222,7 +222,7 @@ def _rescan(rows, event):
     (provider, age in days, class) put in the folder unannounced, and each contents table open on the folder
     sent `event`: "changed" is MS-OXCNOTIF's basic TableChanged; "modified" a TableRowModified for each new row.
     Returns the rows' originals, the messages and what stays in the folder."""
-    from orgharness import clock
+    from windowsharness import clock
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(rules=_rules(one_rule("AssignToCategory")))
@@ -276,7 +276,7 @@ def test_a_changed_row_does_nothing_in_a_profile_that_doesn_t_download():
 def _move_rule(folder):
     """A server rule of another provider that moves every message to `folder` (MS-OXORULE 2.2.5.1.2.1: a
     ServerEid for a folder in this store)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     data = struct.pack("<BH", 1, 0) + struct.pack("<H", 21) + b"\x01" + struct.pack("<QQI", folder.fid, 0, 0)
     raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_MOVE, 0, 0) + data
@@ -294,7 +294,7 @@ def test_new_mail_runs_the_rules_wherever_it_is(name, moved, ran):
     """Mail delivered while Outlook runs, moved by a server rule to "Elsewhere" (a folder under the Inbox) or left
     in the Inbox. EMSMDB32 reports the new mail in that folder, and Outlook runs its rules on it: the category is
     set. With only a rule for sent messages, Outlook doesn't open the message at all."""
-    from orgharness import clock
+    from windowsharness import clock
     from test_exchange import _rop_buffers
     from test_ruleswiz import one_rule
 
@@ -325,7 +325,7 @@ def test_new_mail_runs_the_rules_wherever_it_is(name, moved, ran):
 def test_a_rule_for_received_mail_leaves_a_sent_message_alone():
     """The category rule (for received messages) and a message written in Outlook's form and sent: the copy in
     Sent Items and what goes to the server have no category."""
-    from orgharness import clock, user32
+    from windowsharness import clock, user32
     from test_exchange import TAB
     from test_ruleswiz import one_rule
 
@@ -356,14 +356,14 @@ def test_the_client_only_warning_without_an_exchange_mailbox():
 # ----- conditions on mail delivered by Exchange -------------------------------------------------------------------
 
 def _named(server, guid, kind, name, prop_type):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return exstore.named_id(_store(server).names, (guid, kind, name)) << 16 | prop_type
 
 
 def _one_off(name):
     """The sample's first address: (display name, "TYPE:ADDRESS" search key)."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
     from test_ruleswiz import sample
 
     g0 = sample(name)
@@ -418,7 +418,7 @@ def test_a_condition_tests_mail_delivered_by_exchange(name):
     PR_IMPORTANCE (high) and PR_SENSITIVITY (personal), PR_SENDER_SEARCH_KEY, and recipient rows with
     PR_RECIPIENT_TYPE and PR_SEARCH_KEY (the sample's one-off address). The messages that match go to Deleted
     Items."""
-    from orgharness import clock
+    from windowsharness import clock
     from test_realmapi import _with_delete
     from test_ruleswiz import sample
 
@@ -447,7 +447,7 @@ def test_create_rule_on_a_flagged_message_with_categories_delivered_by_exchange(
     subject conditions, "flagged for action" and "assigned to category" first, with the flag text and the
     categories joined with "; ". Ticking the flag and the categories and "delete it" saves a client-only rule named
     after the flag, with no template."""
-    from orgharness import user32
+    from windowsharness import user32
 
     emu, server = _exchange()
     keywords = _named(server, PS_PUBLIC_STRINGS, 1, "Keywords", 0x101E)

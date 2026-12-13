@@ -1,4 +1,4 @@
-"""More Outlook 97 corpus cases (orgharness.o97corpus): a client forward rule (0x012C, "forward it to") forwarding
+"""More Outlook 97 corpus cases (windowsharness.o97corpus): a client forward rule (0x012C, "forward it to") forwarding
 differently shaped messages.
 
 RULESWIZ.DLL links its own copy of MAPI's compressed-RTF code ([MS-OXRTFCP]) and an RTF scanner, which it uses

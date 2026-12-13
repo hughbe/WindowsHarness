@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from orgharness.emu import EmuError
+from windowsharness.emu import EmuError
 
 
 @pytest.fixture
@@ -69,7 +69,7 @@ def test_runaway_loop_hits_budget(emu):
 
 
 def test_an_uncounted_runaway_is_stopped_by_the_watchdog(emu, monkeypatch):
-    from orgharness import emu as emu_module
+    from windowsharness import emu as emu_module
 
     monkeypatch.setattr(emu_module, "WATCHDOG_SECONDS", 2.0)
     emu.uncounted_over = 1_000_000
@@ -97,7 +97,7 @@ def test_a_small_budget_is_still_counted_when_large_ones_are_not(emu):
 
 
 def emu_module_constant(name):
-    from orgharness import emu as emu_module
+    from windowsharness import emu as emu_module
 
     return getattr(emu_module, name)
 
@@ -141,7 +141,7 @@ def test_realloc_shrinks_in_place(emu, flags):
 
 
 def test_crt_realloc_shrinks_in_place_and_frees_at_zero(emu):
-    from orgharness import msvcrt
+    from windowsharness import msvcrt
 
     block = emu.alloc(64)
     emu.write(block, b"abcd")
@@ -179,7 +179,7 @@ def test_wsprintf(emu):
 
 
 def test_nested_call_from_a_stub(emu):
-    from orgharness.winapi import HANDLERS
+    from windowsharness.winapi import HANDLERS
 
     inner = emu.alloc_bytes(b"\xb8\x07\x00\x00\x00\xc3")  # mov eax, 7; ret
     emu.handlers["GetVersion"] = (lambda e: e.call(inner) * 10, 0)
@@ -205,8 +205,8 @@ def test_write_watch_sees_the_program_and_its_stubs(emu):
 def test_the_heap_grows_past_its_first_64_mb_and_snapshots_keep_it():
     """As a Windows heap grows while the process has address space, the emulated heap maps more after its first
     64 MB; a request past HEAP_LIMIT fails with nothing taken. A snapshot taken after growing restores the blocks."""
-    from orgharness import emu as emu_module
-    from orgharness.emu import Emulator
+    from windowsharness import emu as emu_module
+    from windowsharness.emu import Emulator
 
     emu = Emulator()  # its own: the shared one should keep only its first 64 MB mapped
     first_end = emu_module.HEAP_BASE + emu_module.HEAP_SIZE
@@ -228,8 +228,8 @@ def test_the_heap_grows_past_its_first_64_mb_and_snapshots_keep_it():
 def test_lstrlen_is_0_for_a_string_that_runs_into_missing_memory(emu):
     """lstrlenA and lstrlenW catch the access violation and return 0 (ReactOS's kernel32); a string whose NUL comes
     just before missing memory still has its length."""
-    from orgharness import winapi
-    from orgharness.emu import HEAP_BASE
+    from windowsharness import winapi
+    from windowsharness.emu import HEAP_BASE
 
     end = emu.heap_end
     assert all(not (b <= end <= e) for b, e, _ in emu.uc.mem_regions())  # nothing mapped after the heap

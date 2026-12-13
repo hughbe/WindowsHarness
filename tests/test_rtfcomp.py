@@ -2,7 +2,7 @@
 
 import pytest
 
-from orgharness import rtf, rtfcomp
+from windowsharness import rtf, rtfcomp
 
 # [MS-OXRTFCP] 3.1.1 and 3.1.2: the compressed forms of two RTF documents.
 EXAMPLE_1 = b"{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n"

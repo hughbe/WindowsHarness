@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "EMSUIX32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -18,7 +18,7 @@ SOMEONE_FORWARD = {0x3001001E: "Other", 0x3003001E: "other@example.com", 0x30020
 
 @pytest.fixture(scope="module")
 def assistant():
-    from orgharness.emsuix import Assistant
+    from windowsharness.emsuix import Assistant
 
     return Assistant()
 
@@ -31,7 +31,7 @@ def test_move_copy_and_reply(assistant, window, checked, kind):
 
 
 def test_inbox_delete_moves_to_deleted_items(assistant):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     store = StoreSpec(entry_id=b"STORE-1", name="Mailbox", default=True, exchange=True)
     (action,) = assistant.build_actions(INBOX, ["delete"], store=store)
@@ -86,7 +86,7 @@ def test_action_text(assistant, window, checked, settings, text):
 
 def test_move_and_copy_text(assistant):
     """Move and Copy show the folder's PR_DISPLAY_NAME, or the store's when the folder is its PR_IPM_SUBTREE_ENTRYID."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     store = StoreSpec(entry_id=b"STORE-1", name="Mailbox", default=True, exchange=True,
                       folders={b"F-ARCH": "Archive", b"F-TOP": "Top"}, subtree=b"F-TOP")
@@ -337,7 +337,7 @@ def test_form_properties_combined(assistant):
 
 def test_form_property_value_not_in_its_list(assistant):
     """A number with a list of values whose text matches none of them: the restriction can't be made."""
-    from orgharness.emu import EmuError
+    from windowsharness.emu import EmuError
 
     with pytest.raises(EmuError, match="0x80004005"):
         assistant.advanced(properties=[("Level", PAGES, "Huge", None, (("Low", 10), ("High", 30)))])
@@ -357,7 +357,7 @@ STORE_ID = bytes(20) + b"STORE"  # longer than 20 bytes
     ([{"type": "OP_REPLY"}, {"type": "OP_DELETE"}], True, False),
 ])
 def test_client_only(assistant, actions, exchange, needed):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     store = StoreSpec(entry_id=STORE_ID, name="S", exchange=exchange)
     assert assistant.client_only(actions, [store]) is needed
@@ -392,7 +392,7 @@ def test_suffix_exit_level_and_profile(assistant):
 
 
 def test_saving_rules(assistant):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     store = StoreSpec(entry_id=b"STORE", name="Mailbox", default=True, exchange=True)
     rules = assistant.open_rules(store, bytes.fromhex(GUID))
@@ -413,7 +413,7 @@ PR_RULE_ID, PR_RULE_STATE, PR_RULE_PROVIDER = 0x66740014, 0x66770003, 0x6681001E
 
 
 def mailbox(*rules):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     return StoreSpec(entry_id=b"STORE", name="Mailbox", default=True, exchange=True, server_rules=[
         {PR_RULE_ID: rule_id, PR_RULE_STATE: state, PR_RULE_PROVIDER: provider, 0x66760003: 10,
@@ -437,7 +437,7 @@ def deferred_row(provider, days_before_limit, rule_ids, message_class=DEFERRED_A
     ("RuleOrganizer", 30, True, []),
 ])
 def test_another_profiles_old_deferred_actions(assistant, provider, days, full_scan, turned_off):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     store = mailbox((5, 1, "MSFT:TDX Rules" + OTHER), (6, 1, "MSFT:TDX Rules" + OTHER), (7, 3, "RuleOrganizer"))
     assert assistant.handle_deferred(store, bytes.fromhex(GUID), deferred_row(provider, days, [5, 7]), full_scan) == 0
@@ -451,14 +451,14 @@ def test_another_profiles_old_deferred_actions(assistant, provider, days, full_s
 
 @pytest.fixture
 def personal_store():
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
     return StoreSpec(entry_id=bytes(20) + b"PST", name="Personal", folders={b"PST-F": "Archive"})
 
 
 def deferred(assistant, actions, stores=(), message_class=DEFERRED_ACTION, registry=None):
     """Handle this profile's deferred action message whose PR_CLIENT_ACTIONS are `actions`, each from rule 9.
     Returns rule 9's state, what was done to messages, and the error the run stopped with, if any."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     store = mailbox((9, 1, "MSFT:TDX Rules" + GUID))
     messages = {b"DAM": {mapi.PR_CLIENT_ACTIONS: (1, [{**a, "rule_id": 9} for a in actions]), 0x0FFF0102: b"DAM"},
@@ -486,7 +486,7 @@ def test_client_side_copy_and_move(assistant, personal_store):
 
 
 def test_custom_action(assistant):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     mapi.install_custom_action_dll("RULEACT.DLL", 3)
     registry = {(0x80000002, "SOFTWARE\\Microsoft\\Exchange\\Client\\Custom Actions"):  # HKEY_LOCAL_MACHINE
@@ -504,7 +504,7 @@ def test_custom_action(assistant):
 @pytest.mark.parametrize("action", [{"type": "OP_REPLY"},
                                     {"type": "OP_DEFER_ACTION", "data": b"p=       7Missing;x\0"}])
 def test_failed_client_action_marks_the_rule(assistant, action):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     state, done, error = deferred(assistant, [action])
     # ST_ERROR is added and saved at once as a ROW_MODIFY
@@ -535,7 +535,7 @@ def own_row(entry_id, rule_id=9, message_class=DEFERRED_ACTION, props=None):
 
 
 def action_message(entry_id, actions):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     return {mapi.PR_CLIENT_ACTIONS: (1, [{**a, "rule_id": 9} for a in actions]), PR_ENTRYID: entry_id}
 
@@ -548,7 +548,7 @@ def start(assistant, rows=(), messages=None, rules=((9, 1, "MSFT:TDX Rules" + GU
 
 
 def test_start_up(assistant):
-    from orgharness import user32
+    from windowsharness import user32
 
     emu = assistant.emu
     start(assistant)
@@ -570,7 +570,7 @@ def test_start_up(assistant):
 @pytest.mark.parametrize("count, ticks, reads", [(0, 1, 1), (1, 2, 2), (50, 51, 2), (51, 52, 3), (120, 121, 4)])
 def test_start_up_handles_one_message_per_tick(assistant, count, ticks, reads):
     """One message per tick of the timer, reading the table 50 rows at a time, until a read gives none."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     rows = [own_row(b"D%d" % i) for i in range(count)]
@@ -582,7 +582,7 @@ def test_start_up_handles_one_message_per_tick(assistant, count, ticks, reads):
 
 
 def test_a_failed_action_is_listed_in_rules_in_error(assistant):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     missing = {"type": "OP_DEFER_ACTION", "data": b"p=       7Missing;x\0"}
@@ -598,7 +598,7 @@ def test_a_failed_action_is_listed_in_rules_in_error(assistant):
 @pytest.mark.parametrize("code, text", [(6, "Folder to move/copy to does not exist"),
                                         (10, "Unable to locate reply template"), (15, "Changed"), (0, ""), (99, "")])
 def test_deferred_error_is_listed(assistant, code, text):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     store = start(assistant, [own_row(b"DAM", message_class=DEFERRED_ERROR, props={PR_RULE_ERROR: code})])
     assistant.pump()
@@ -609,7 +609,7 @@ def test_deferred_error_is_listed(assistant, code, text):
 
 
 def test_rules_in_error_lists_a_rule_once(assistant):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     errors = [own_row(b"A", 9, DEFERRED_ERROR, {PR_RULE_ERROR: 6}), own_row(b"B", 9, DEFERRED_ERROR, {PR_RULE_ERROR: 7})]
     start(assistant, errors)
@@ -633,7 +633,7 @@ def test_rules_in_error_lists_a_rule_once(assistant):
     (2, None, [], False),  # Close
 ])
 def test_rules_in_error_buttons(assistant, button, answer, listed, removed):
-    from orgharness import mapi, user32
+    from windowsharness import mapi, user32
 
     emu = assistant.emu
     errors = [own_row(b"A", 9, DEFERRED_ERROR, {PR_RULE_ERROR: 6}), own_row(b"B", 8, DEFERRED_ERROR, {PR_RULE_ERROR: 10})]
@@ -663,7 +663,7 @@ def sounds(emu):
 @pytest.mark.parametrize("data, listed", [(b"nT=     8ding.wav;Hello\0", True), (b"nT=     0;Hello\0", True),
                                           (b"nF=     8ding.wav;Hello\0", False)])
 def test_alert_at_start_up(assistant, data, listed):
-    from orgharness import mapi, user32
+    from windowsharness import mapi, user32
 
     emu = assistant.emu
     alert = {"type": "OP_DEFER_ACTION", "data": data}
@@ -679,7 +679,7 @@ def test_alert_at_start_up(assistant, data, listed):
 
 
 def test_alert_when_a_message_arrives(assistant):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     start(assistant, messages={b"DAM": action_message(b"DAM", [ALERT]), b"ORIG": ORIGINAL})
@@ -726,7 +726,7 @@ def test_alerts_for_the_same_message_are_both_listed(assistant):
 def test_new_item_leaves_when_its_message_is_deleted_or_moved(assistant, event, entry_id, kept):
     import struct
 
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     start(assistant, [own_row(b"DAM")], {b"DAM": action_message(b"DAM", [ALERT]), b"ORIG": ORIGINAL})
@@ -749,7 +749,7 @@ def test_new_item_leaves_when_its_message_is_deleted_or_moved(assistant, event, 
 def test_later_reads(assistant, event):
     """TABLE_ROW_ADDED handles the new row; TABLE_CHANGED and TABLE_RELOAD read the whole folder again, at once.
     Only a whole-folder read gives up on another profile's old rules."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     store = start(assistant, rules=((5, 1, "MSFT:TDX Rules" + OTHER), (9, 1, "MSFT:TDX Rules" + GUID)),
@@ -771,7 +771,7 @@ def test_later_reads(assistant, event):
 @pytest.mark.parametrize("dropped", [None, 0x66750102, 0x30070040, 0x001A001E])  # PR_RULE_IDS, PR_CREATION_TIME
 def test_a_new_row_needs_all_ten_columns(assistant, dropped):
     """A TABLE_ROW_ADDED whose row hasn't all ten columns is ignored."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = assistant.emu
     start(assistant, messages={b"DAM": action_message(b"DAM", [ALERT]), b"ORIG": ORIGINAL})
@@ -793,7 +793,7 @@ def test_a_new_row_needs_all_ten_columns(assistant, dropped):
 def test_read_opens_the_message_in_its_form(assistant, message_class, forms):
     """Read: IMAPIFormMgr::LoadForm for the message's class, then IMAPIForm::DoVerb with verb 0 (open). With no
     form for the class, IPM is tried, and then a message is shown."""
-    from orgharness import user32
+    from windowsharness import user32
 
     emu = assistant.emu
     start(assistant, [own_row(b"DAM")], {b"DAM": action_message(b"DAM", [ALERT]),
@@ -832,8 +832,8 @@ def test_stores_table_changes(assistant):
     """The stores table's TABLE_ROW_ADDED, TABLE_ROW_DELETED and TABLE_ROW_MODIFIED update the extension's store
     list. The mailbox (private store, flag 2) or the default store (8) tells the watcher, which re-reads "back-patched
     only" and, for the mailbox, stops or starts watching its Deferred Action Folder."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
 
     emu = assistant.emu
     store = start(assistant, messages={b"DAM": action_message(b"DAM", [ALERT]), b"ORIG": ORIGINAL},
@@ -883,8 +883,8 @@ MOVE = {"type": "OP_MOVE", "store": bytes(20) + b"PST", "folder": b"PST-F"}
 def test_back_patched_only(assistant, download, mailbox_default, back_patched_only, when, back_patched, action):
     """With TRANSPORT_DOWNLOAD in the profile and the mailbox not the default store, only messages whose
     PR_DAM_BACK_PATCHED is true are run, TABLE_ROW_MODIFIED is handled, and OP_MOVE is skipped."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
 
     emu = assistant.emu
     personal = StoreSpec(entry_id=bytes(20) + b"PST", name="Personal", folders={b"PST-F": "Archive"},
@@ -920,8 +920,8 @@ def test_back_patched_only(assistant, download, mailbox_default, back_patched_on
 def test_copy_keeps_the_message_flags_but_not_a_read_receipt(assistant, flags, copied):
     """The copy is a new message in the target folder that the original is copied to (CopyTo). Its
     PR_MESSAGE_FLAGS are then the original's without MSGFLAG_RN_PENDING."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
 
     personal = StoreSpec(entry_id=bytes(20) + b"PST", name="Personal", folders={b"PST-F": "Archive"})
     start(assistant, [own_row(b"DAM")], {b"DAM": action_message(b"DAM", [COPY]),

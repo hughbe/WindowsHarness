@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import mapi, richedit as re_, user32
-from orgharness.emu import Emulator
+from windowsharness import mapi, richedit as re_, user32
+from windowsharness.emu import Emulator
 
 WS_CHILD, WS_VISIBLE, WS_POPUP = 0x40000000, 0x10000000, 0x80000000
 

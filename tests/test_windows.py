@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import user32
-from orgharness.emu import Emulator
+from windowsharness import user32
+from windowsharness.emu import Emulator
 
 WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_SHOWWINDOW = 0x6, 0x7, 0x8, 0x18
 WM_ACTIVATEAPP, WM_NCACTIVATE, WM_COMMAND = 0x1C, 0x86, 0x111
@@ -405,7 +405,7 @@ def test_a_character_accelerator_matches_the_character_and_a_bad_table_nothing(e
 
 
 def test_get_update_rgn_copies_the_update_region_and_gives_its_type(emu):
-    from orgharness import gdi32
+    from windowsharness import gdi32
 
     hwnd = make(emu, WS_VISIBLE)
     user32.windows(emu)[hwnd].update = None

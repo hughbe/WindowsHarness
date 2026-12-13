@@ -9,7 +9,7 @@ import os
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 RULES_REPO = os.path.join(os.path.dirname(binary.REPO_DIR), "OutlookRulesReader")
 RESOURCES = os.path.join(RULES_REPO, "Tests", "OutlookRulesReaderTests", "Resources")
@@ -28,7 +28,7 @@ def read(path):
 
 @pytest.fixture(scope="module")
 def wizard():
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness.ruleswiz import RulesWizard
 
     return RulesWizard()
 
@@ -42,7 +42,7 @@ def empty_rule():
 def test_version_range(wizard, version, accepted):
     """Outlook 97 reads its own copy at versions 960706-970102 (Decompilation §3.5). Any other version is
     refused with a message, and the rules file is deleted."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
 
     verdict = wizard.load(profile_stream(empty_rule(), version))
     assert verdict.error is None
@@ -61,7 +61,7 @@ def test_export_is_not_a_profile_stream(wizard):
 
 
 def test_reads_the_profile_when_there_is_no_file(wizard):
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
 
     data = profile_stream(empty_rule())
     verdict = wizard.load(data, where="profile")
@@ -73,7 +73,7 @@ def test_reads_the_profile_when_there_is_no_file(wizard):
 @pytest.mark.parametrize("path", SAMPLES, ids=os.path.basename)
 def test_round_trip(wizard, path):
     """Every Outlook 97 sample, as Outlook 97's own copy, loads without a message and saves back unchanged."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
 
     data = profile_stream(read(path))
     verdict = wizard.load(data)
@@ -85,7 +85,7 @@ def test_round_trip(wizard, path):
 
 import struct
 
-from orgharness.ruleswiz import profile_stream
+from windowsharness.ruleswiz import profile_stream
 
 BAD_FORMAT = "There was an error reading your rules:   has a bad format."
 
@@ -109,7 +109,7 @@ def put(data, at, fmt, value):
 def stream_at(g0, version, directory=b"C:\\TEMPLATES"):
     """A G1 stream with only the footer fields `version` has: TemplateDirectory from 960723, Timestamp from
     960820, Unknown from 960925."""
-    from orgharness.ruleswiz import NEW_PROFILE_HEADER
+    from windowsharness.ruleswiz import NEW_PROFILE_HEADER
 
     out = struct.pack("<I8I", version, *NEW_PROFILE_HEADER) + g0
     if version >= 960723:
@@ -238,7 +238,7 @@ def test_bad_object_tag_is_refused(wizard, tag, message):
 
 def test_refusal_resets_the_settings(wizard):
     """After a refusal, the next save writes the default header fields and no rules."""
-    from orgharness.ruleswiz import NEW_PROFILE_HEADER
+    from windowsharness.ruleswiz import NEW_PROFILE_HEADER
 
     g0, _, _, first, _ = subject_contains()
     wizard.load(profile_stream(put(g0, first, "<I", 0x7777)))
@@ -251,8 +251,8 @@ def test_refusal_takes_outlook_s_rules_off_the_server(wizard):
     """After a refusal Outlook 97 updates the first Exchange mailbox it finds, default store or not, with no rules:
     its own server rules (PR_RULE_PROVIDER "RuleOrganizer") go and the others stay. With no Exchange mailbox
     nothing is updated."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
 
     g0, _, _, first, _ = subject_contains()
     bad = profile_stream(put(g0, first, "<I", 0x7777))
@@ -279,7 +279,7 @@ def test_refusal_takes_outlook_s_rules_off_the_server(wizard):
 def test_stream_cut_short_gives_the_same_result_whatever_is_in_memory(wizard):
     """A stream that ends early is refused, accepted or crashes according to where it ends. Filling the heap, the
     stack and the memory after the stream's buffer with other bytes changes nothing."""
-    from orgharness import emu as emu_module
+    from windowsharness import emu as emu_module
 
     emu, data = wizard.emu, profile_stream(sample("BodyContains"))
     heap_alloc, more_name = emu.handlers["HeapAlloc"], "MAPI32#15"
@@ -417,7 +417,7 @@ def import_with_stores(wizard, data, stores):
 @pytest.mark.parametrize("name", FOLDER_SAMPLES)
 def test_folder_resolves(wizard, name):
     """A folder in a store of the profile is kept, with the name the store gives it."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     data = read(next(s for s in SAMPLES if s.endswith(name)))
     folder, store, folder_name = folder_of(data)
@@ -434,7 +434,7 @@ def test_folder_resolves(wizard, name):
 
 
 def test_read_only_folder_counts_as_missing(wizard):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     data = read(next(s for s in SAMPLES if s.endswith("Outlook97_MoveToFolder.rwz")))
     folder, store, folder_name = folder_of(data)
@@ -446,7 +446,7 @@ def test_read_only_folder_counts_as_missing(wizard):
 
 def test_folders_are_checked_by_the_dialog_not_the_load(wizard):
     """Loading Outlook 97's own copy keeps a folder whose store is gone; opening the dialog checks it."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     data = read(next(s for s in SAMPLES if s.endswith("Outlook97_MoveToFolder.rwz")))
     folder, store, folder_name = folder_of(data)
@@ -490,7 +490,7 @@ def named(wizard, name, kind: int) -> int:
     """The tag of a named property of type `kind`: a string name in PS_PUBLIC_STRINGS, or a number in PSETID_Common
     (0x8530 is PidLidFlagRequest, 0x8503 PidLidReminderSet). The store gives IDs from 0x8000 in the order names are
     first asked for, so earlier runs decide them; a name not asked for yet gets the next one, as it would."""
-    from orgharness.mapi import PS_PUBLIC_STRINGS
+    from windowsharness.mapi import PS_PUBLIC_STRINGS
 
     key = (PS_PUBLIC_STRINGS, 1, name) if isinstance(name, str) else (PSETID_COMMON, 0, name)
     names = wizard.emu.__dict__.setdefault("_named_props", {})
@@ -498,7 +498,7 @@ def named(wizard, name, kind: int) -> int:
 
 
 def matches(wizard, sample, props, recipients=(), g0=None):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     g0 = g0 if g0 is not None else read(next(s for s in SAMPLES if s.endswith(f"Outlook97_{sample}.rwz")))
     wizard.stores = [StoreSpec(STORE, "Mailbox", {COPIES: "Copies"}, default=True)]
@@ -615,7 +615,7 @@ def test_date_span(wizard):
 
 
 def test_delete_moves_to_deleted_items(wizard):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True)]
     try:
@@ -652,7 +652,7 @@ def rule_set(*bodies):
 
 
 def run_on(wizard, g0, props=None, mode=0, stores=None, recipients=()):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     wizard.stores = stores or [StoreSpec(STORE, "Mailbox", {}, default=True)]
     try:
@@ -719,7 +719,7 @@ def test_play_sound(wizard):
     wizard.emu.state.pop("sounds_played", None)
     run_on(wizard, g0)
     assert wizard.emu.state.get("sounds_played") is None  # the file isn't there: nothing is played
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True)]
     try:
@@ -882,7 +882,7 @@ PROMPT_OFF = (0, 0, 0, 0, 0, 2, 0, 1)  # "Prompt to convert Inbox Assistant rule
 
 
 def mailbox(**kw):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     return StoreSpec(b"STORE-1", "Mailbox", default=True, exchange=True, **kw)
 
@@ -901,7 +901,7 @@ def upload(wizard, g0, store=None, header=None):
 
 def test_upload_needs_an_exchange_mailbox(wizard):
     """Only a store whose provider is Exchange's private store gets the rules."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     update, _ = upload(wizard, sample("Delete"), StoreSpec(b"STORE-1", "Personal Folders", default=True))
     assert update.changes == [] and update.rules == [{"enabled": 1, "run_error": 0, "server_rule": 0}]
@@ -965,7 +965,7 @@ def test_people_server_form(wizard, name, wrap):
     """The sample's address is a one-off entry ID, which the address book opens (MAPI opens one-offs itself), so
     the test is its search key (PR_SENDER_SEARCH_KEY, or a recipient's PR_SEARCH_KEY), RELOP_EQ, inside a
     RES_COMMENT that carries the address: a count of 1, the entry ID, the display name and PR_DISPLAY_TYPE."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
 
     g0 = sample(name)
     at = g0.find(MAPI_ONE_OFF_UID) - 4
@@ -1073,7 +1073,7 @@ MOVE_TO_X = {"type": "OP_MOVE", "store": b"STORE-1", "folder": b"FOLDER-X"}
 
 
 def open_with_assistant_rules(wizard, rows, answers, header=(0, 0, 0, 0, 0, 2, 1, 1)):
-    from orgharness.ruleswiz import IDOK
+    from windowsharness.ruleswiz import IDOK
 
     store = mailbox(server_rules=rows, folders={b"FOLDER-X": "Archive"})
     wizard.stores = [store]
@@ -1085,7 +1085,7 @@ def open_with_assistant_rules(wizard, rows, answers, header=(0, 0, 0, 0, 0, 2, 1
 
 
 def test_prompt_converts_on_yes(wizard):
-    from orgharness.ruleswiz import ASSISTANT_PROMPT, IDOK
+    from windowsharness.ruleswiz import ASSISTANT_PROMPT, IDOK
 
     rows = [assistant_rule(1, "move", ("CONTENT", 0x10001, SUBJECT, "alpha"), [MOVE_TO_X]),
             assistant_rule(2, "delete", ("CONTENT", 0x10001, SUBJECT, "beta"), [{"type": "OP_DELETE"}])]
@@ -1183,7 +1183,7 @@ def test_conversion_of_actions(wizard, action, element):
 def test_conversion_crashes_on_some_actions(wizard, action):
     """These actions become 0x013D, which has no definition. Adding it to the rule reads the definition through a
     null pointer, and no exception handler in RULESWIZ.DLL takes the access violation."""
-    from orgharness.emu import EmuError
+    from windowsharness.emu import EmuError
 
     rows = [assistant_rule(1, "r", ("CONTENT", 0x10001, SUBJECT, "alpha"), [action])]
     wizard.emu.events.clear()
@@ -1194,7 +1194,7 @@ def test_conversion_crashes_on_some_actions(wizard, action):
 
 
 def test_failed_upload_after_converting(wizard):
-    from orgharness.ruleswiz import IDOK
+    from windowsharness.ruleswiz import IDOK
 
     rows = [assistant_rule(1, "move", ("CONTENT", 0x10001, SUBJECT, "alpha"), [MOVE_TO_X])]
     store = open_with_assistant_rules(wizard, rows, [(IDOK, {})])
@@ -1246,7 +1246,7 @@ def test_opening_the_window_updates_an_out_of_date_server(wizard):
     wizard.stores = [store]
     try:
         for header, uploads in (((0, 0, 0, 0, 1, 2, 0, 1), 1), ((0, 0, 0, 0, 1, 1, 0, 1), 0), ((0, 0, 0, 0, 0, 2, 0, 1), 0)):
-            from orgharness import mapi
+            from windowsharness import mapi
 
             mapi.server_rule_changes(wizard.emu).clear()
             wizard.load(profile_stream(sample("Delete"), header=header))
@@ -1257,8 +1257,8 @@ def test_opening_the_window_updates_an_out_of_date_server(wizard):
 
 
 def test_no_mailbox_marks_the_server_out_of_date(wizard):
-    from orgharness.mapi import StoreSpec
-    from orgharness.ruleswiz import APP_SERVER_OUT_OF_DATE
+    from windowsharness.mapi import StoreSpec
+    from windowsharness.ruleswiz import APP_SERVER_OUT_OF_DATE
 
     update, _ = upload(wizard, sample("Delete"), StoreSpec(b"STORE-1", "Personal Folders", default=True))
     assert update.changes == [] and wizard.emu.u32(wizard.app + APP_SERVER_OUT_OF_DATE) == 1
@@ -1273,7 +1273,7 @@ def test_no_mailbox_marks_the_server_out_of_date(wizard):
     (2, True, 2, 0, False),  # Cancel: neither
 ])
 def test_rules_wizard_command(wizard, mode, changed, button, uploads, saved):
-    from orgharness.ruleswiz import DIALOG_CHANGED, RULES_WINDOW
+    from windowsharness.ruleswiz import DIALOG_CHANGED, RULES_WINDOW
 
     wizard.stores = [mailbox()]
     try:
@@ -1309,7 +1309,7 @@ DEFERRED_ACTION = "IPC.Microsoft Exchange 4.0.Deferred Action"
 def deferred_action(wizard, store, n, provider="RuleOrganizer", message_class=DEFERRED_ACTION, data=b"1", subject="hello"):
     """Put an original message in the Inbox and a deferred action message for it in the Deferred Action Folder, as
     Exchange does when a rule it was given hands a message back. Returns (the original, the folder's row)."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = wizard.emu
     original_id, dam_id = f"MESSAGE-{n}".encode(), f"DAM-{n}".encode()
@@ -1326,8 +1326,8 @@ def deferred_action(wizard, store, n, provider="RuleOrganizer", message_class=DE
 
 def start_with_deferred_actions(wizard, g0, messages):
     """Load the rules, put the deferred action messages in the folder, and open Outlook's main window."""
-    from orgharness import mapi
-    from orgharness.ruleswiz import DEFERRED_ACTION_HANDLER
+    from windowsharness import mapi
+    from windowsharness.ruleswiz import DEFERRED_ACTION_HANDLER
 
     store = mailbox()
     wizard.stores = [store]
@@ -1351,9 +1351,9 @@ def test_deferred_actions_back_patched_only(wizard, download, mailbox_default, b
     """With TRANSPORT_DOWNLOAD in MAPI's global profile section and the mailbox not the default store, a deferred
     action message whose PR_DAM_BACK_PATCHED is false is left in the folder, at start-up too, and a modified row is
     handled. The rules run only at start-up, as always."""
-    from orgharness import mapi
-    from orgharness.mapi import PB_GLOBAL_PROFILE_SECTION_GUID, StoreSpec
-    from orgharness.ruleswiz import DEFERRED_ACTION_HANDLER
+    from windowsharness import mapi
+    from windowsharness.mapi import PB_GLOBAL_PROFILE_SECTION_GUID, StoreSpec
+    from windowsharness.ruleswiz import DEFERRED_ACTION_HANDLER
 
     emu = wizard.emu
     store = mailbox()
@@ -1386,7 +1386,7 @@ def test_deferred_actions_back_patched_only(wizard, download, mailbox_default, b
     assert (keywords_tag(wizard) in original.props) == (handled and when == "start")
 
 def deleted_deferred_actions(wizard):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     return [i for a in mapi.actions(wizard.emu) if a[0] == "DeleteMessages" and a[1] == "Deferred Action" for i in a[2]]
 
@@ -1419,7 +1419,7 @@ def test_deferred_actions_retest_conditions(wizard):
 
 def test_deferred_actions_repeat_server_actions(wizard):
     """A forward the server already did is done again: the message is forwarded twice."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     try:
         start_with_deferred_actions(wizard, rule_set(one_rule("Forward"), one_rule("AssignToCategory")), [{}])
@@ -1456,7 +1456,7 @@ def test_deferred_error_is_deleted(wizard):
 def test_deferred_action_arriving_later_is_deleted_unrun(wizard):
     """After the start, the handler watches the folder; a deferred action message that arrives then is deleted
     without running the rules (Outlook ran them when the message itself arrived)."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     try:
         store, _ = start_with_deferred_actions(wizard, sample("AssignToCategory"), [])
@@ -1480,7 +1480,7 @@ NOT_SET = ("A value in the Rule Description box has not been set.\nTo set a valu
 
 
 def open_window(wizard, g0=b"\0\0"):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True, exchange=True)]
     assert wizard.load(profile_stream(g0)).messages == []
@@ -1512,7 +1512,7 @@ def element_ids(data):
     return ids
 
 
-from orgharness.ruleswiz import make_rule as make, next_page  # noqa: E402
+from windowsharness.ruleswiz import make_rule as make, next_page  # noqa: E402
 
 
 def test_new_rule_templates(wizard):
@@ -1597,7 +1597,7 @@ def test_loading_sorts_the_elements(wizard):
 def test_new_rule_default_name_is_the_first_condition_value(wizard):
     """The name is filled in when the last page is first shown, from the first condition's value. It isn't changed
     afterwards."""
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         rule.choose_template(1)
@@ -1630,7 +1630,7 @@ def test_new_rule_default_name_without_a_condition(wizard, actions, exceptions, 
 
 
 def test_words_are_kept_as_typed(wizard):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         make(rule, [0xCF], [0x12D], values=[(1, lambda h: set_text(wizard.emu, h, 2701, 'alpha; beta, "gamma"'))])
@@ -1641,7 +1641,7 @@ def test_words_are_kept_as_typed(wizard):
 
 
 def test_categories_are_tidied(wizard):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         make(rule, [0xD7], [0x12D], values=[(1, lambda h: set_text(wizard.emu, h, 1801, "  Alpha ;; Beta, Gamma;  "))])
@@ -1655,7 +1655,7 @@ def test_categories_are_tidied(wizard):
 @pytest.mark.parametrize("condition, control, text", [(0xCD, 2701, ""), (0xD7, 1801, " ; ")])
 def test_empty_value_is_not_set(wizard, condition, control, text):
     """An empty Search Text or Categories counts as not set: Next stays on the page."""
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         return make(rule, [condition], [0x12D], values=[(1, lambda h: set_text(wizard.emu, h, control, text))])
@@ -1681,7 +1681,7 @@ def test_next_checks_this_page_and_earlier(wizard):
 
 
 def test_size_range_must_not_be_reversed(wizard):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         def fill(h):
@@ -1737,7 +1737,7 @@ def test_reply_template_and_its_directory(wizard):
 
 
 def test_template_dialog_starts_in_the_last_directory(wizard):
-    from orgharness import winapi
+    from windowsharness import winapi
 
     emu, starts = wizard.emu, []
 
@@ -1765,7 +1765,7 @@ FOLDERS = {b"FOLDER-PROJECTS": "Projects", b"FOLDER-RO": "Shared", b"FOLDER-TOP"
 
 
 def folder_rule(wizard, folder, action=0x12C):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     def script(rule):
         wizard.emu.state["choose_folder"] = (STORE, folder) if folder else None
@@ -1846,7 +1846,7 @@ def test_recipients_are_kept_as_the_address_book_gives_them(wizard):
 
 
 def test_uses_the_form(wizard):
-    from orgharness.mapi import FormSpec
+    from windowsharness.mapi import FormSpec
 
     def script(rule):
         wizard.emu.state["choose_form"] = FormSpec("Vacation Request", "IPM.Note.Vacation")
@@ -1881,8 +1881,8 @@ def doc_properties(data, names):
 def properties_rule(wizard, picks, condition=None, value=None, forms=()):
     """Make a "with selected properties of documents or forms" rule: pick each field from the Field menu (a path
     of menu texts), choose the condition and type the value, Add to List, then OK."""
-    from orgharness import user32
-    from orgharness.ruleswiz import choose, set_text
+    from windowsharness import user32
+    from windowsharness.ruleswiz import choose, set_text
 
     emu = wizard.emu
 
@@ -1925,7 +1925,7 @@ def test_document_property_pair_needs_the_property(wizard):
     """The pair Outlook 97 writes for a document property (MatchIfMissing 1, then the same record with 0) behaves
     like the second record alone: a message without the property doesn't match, and one with it matches only on
     its value."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     data = properties_rule(wizard, ["Document fields/Author"], 1, "Smith")
     assert [r["missing"] for r in doc_properties(data, ["Author"])] == [1, 0]
@@ -1954,7 +1954,7 @@ def test_document_property_values(wizard, field, condition, value, expect):
 
 def test_form_fields(wizard):
     """A form's field is one record, under its own name and type; the forms' names and classes are listed."""
-    from orgharness.mapi import FormSpec
+    from windowsharness.mapi import FormSpec
 
     forms = [FormSpec("Vacation Request", "IPM.Note.Vacation", [(0x0002, "Days")]),
              FormSpec("Expense Report", "IPM.Note.Expense", [(0x0003, "Total")])]
@@ -1966,8 +1966,8 @@ def test_form_fields(wizard):
 
 
 def test_form_field_types_offered(wizard):
-    from orgharness import user32
-    from orgharness.mapi import FormSpec
+    from windowsharness import user32
+    from windowsharness.mapi import FormSpec
 
     kinds = (0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0x14, 0x1E, 0x1F, 0x40, 0x48, 0x102, 0x1003, 0x101E)
     form = FormSpec("Every Type", "IPM.Note.Types", [(k, f"T{k:04X}") for k in kinds])
@@ -1997,7 +1997,7 @@ def test_form_field_types_offered(wizard):
 @pytest.mark.parametrize("kind, value, string", [(0x1003, None, (-1, "")),  # no condition to choose
                                                  (0x001F, "uni", (0, ""))])  # the text is dropped
 def test_form_fields_outlook_97_mishandles(wizard, kind, value, string):
-    from orgharness.mapi import FormSpec
+    from windowsharness.mapi import FormSpec
 
     form = FormSpec("Odd", "IPM.Note.Odd", [(kind, "Field")])
     data = properties_rule(wizard, ["Forms...", "Odd/Field"], 0 if value else None, value, [form])
@@ -2013,8 +2013,8 @@ CLIENT_ONLY = ('This rule, "{}," is a client-only rule, and will process only wh
 
 def rename(wizard, name):
     """Make one rule, select it in the Rules Wizard window and rename it; return the messages and the file."""
-    from orgharness import user32
-    from orgharness.ruleswiz import set_text
+    from windowsharness import user32
+    from windowsharness.ruleswiz import set_text
 
     emu = wizard.emu
     try:
@@ -2048,7 +2048,7 @@ def test_rename(wizard, name, saved, message):
 
 
 def test_new_rule_needs_a_name(wizard):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     def script(rule):
         make(rule, [0xC8], [0x12D])
@@ -2061,7 +2061,7 @@ def test_new_rule_needs_a_name(wizard):
 
 @pytest.mark.parametrize("minutes, saved", [("30", 30), ("120", 120), ("0", None), ("121", None)])
 def test_defer_delivery_and_cc(wizard, minutes, saved):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     emu = wizard.emu
 
@@ -2084,7 +2084,7 @@ def test_defer_delivery_and_cc(wizard, minutes, saved):
 
 
 def test_custom_actions_come_from_the_registry(wizard):
-    from orgharness.ruleswiz import choose
+    from windowsharness.ruleswiz import choose
 
     emu = wizard.emu
     key = (0x80000002, "SOFTWARE\\Microsoft\\Exchange\\Client\\Custom Actions")  # HKEY_LOCAL_MACHINE
@@ -2126,7 +2126,7 @@ def test_event_warning_needs_a_change(wizard, tick, warned):
 
 @pytest.mark.parametrize("stores", ["exchange", "personal", "none"])
 def test_client_only_message_without_exchange(wizard, stores):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     try:
         wizard.stores = {"exchange": [StoreSpec(STORE, "Mailbox", {}, default=True, exchange=True)],
@@ -2157,7 +2157,7 @@ NO_RULES = "There are no rules in your current selection. Do you wish to proceed
 
 def saved_with_server(wizard, script=lambda rule: (make(rule, [0xC8], [0x12D]), rule.finish())):
     """Make a rule in the window and click OK: the file, and the mailbox it was uploaded to."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     mailbox = StoreSpec(STORE, "Mailbox", {}, default=True, exchange=True)
     wizard.stores = [mailbox]
@@ -2176,8 +2176,8 @@ def saved_with_server(wizard, script=lambda rule: (make(rule, [0xC8], [0x12D]), 
     ("empty", 3, True, 0, 0, [NO_RULES]),  # Server, which has no rules: asked, then the local rules go
 ])
 def test_window_compares_with_the_server(wizard, server, answer, opened, rules, uploaded, messages):
-    from orgharness.emu import EmuError
-    from orgharness.mapi import StoreSpec
+    from windowsharness.emu import EmuError
+    from windowsharness.mapi import StoreSpec
 
     try:
         data, mailbox = saved_with_server(wizard)
@@ -2205,7 +2205,7 @@ IDCANCEL_BUTTON = 2
 
 
 def test_modify_opens_on_the_rule(wizard):
-    from orgharness.ruleswiz import choose, set_text
+    from windowsharness.ruleswiz import choose, set_text
 
     emu = wizard.emu
 
@@ -2250,7 +2250,7 @@ SERVER_ANSWER = 3
 
 def server_has(wizard, *scripts):
     """Rules made in the window and uploaded to a new mailbox: the mailbox."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     mailbox = StoreSpec(STORE, "Mailbox", {b"FOLDER-PROJECTS": "Projects"}, default=True, exchange=True)
     wizard.stores = [mailbox]
@@ -2273,7 +2273,7 @@ def read_back(wizard, mailbox, local=b"\0\0"):
 
 
 def test_server_rules_are_read_back(wizard):
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     emu = wizard.emu
 
@@ -2358,8 +2358,8 @@ def test_window_buttons(wizard):
 
 
 def test_failed_action_goes_to_rules_in_error(wizard):
-    from orgharness import user32
-    from orgharness.mapi import StoreSpec
+    from windowsharness import user32
+    from windowsharness.mapi import StoreSpec
 
     try:
         wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True, exchange=True)]
@@ -2380,9 +2380,9 @@ def create_rule(wizard, ticks, item_props=None):
     """Install the extension in a read note (context 7), then choose Create Rule... on a message and tick
     `ticks` on the conditions page. Returns the name and whether Finish closed the wizard (None and False when Next
     is refused), and the saved file."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
-    from orgharness.ruleswiz import IID_IEXCHEXTCOMMANDS, NewRule
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
+    from windowsharness.ruleswiz import IID_IEXCHEXTCOMMANDS, NewRule
 
     emu = wizard.emu
     wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True, exchange=True)]
@@ -2405,7 +2405,7 @@ def create_rule(wizard, ticks, item_props=None):
         commands, base = emu.u32(out), emu.alloc(4)
         emu.put_u32(base, 0x5000)
         emu.call(emu.u32(emu.u32(commands) + 12), commands, callback.address, 0, 0, base, 0, 0, 0)  # InstallCommands
-        menu = [i["text"] for i in __import__("orgharness.user32", fromlist=["menus"]).menus(emu)[callback.menu]]
+        menu = [i["text"] for i in __import__("windowsharness.user32", fromlist=["menus"]).menus(emu)[callback.menu]]
         seen = {}
 
         def script(sheet):
@@ -2440,7 +2440,7 @@ def create_rule(wizard, ticks, item_props=None):
     ([0xCE], None, None),  # not filled in: Next refuses
 ])
 def test_create_rule_from_a_message(wizard, ticks, name, saved):
-    from orgharness.mapi import PS_PUBLIC_STRINGS
+    from windowsharness.mapi import PS_PUBLIC_STRINGS
 
     names = wizard.emu.__dict__.setdefault("_named_props", {})  # the IDs GetIDsFromNames gives, as one store would
     keywords = names.setdefault((PS_PUBLIC_STRINGS, 1, "Keywords"), 0x8000 + len(names))
@@ -2492,9 +2492,9 @@ def test_read_back_drops_message_class_rules(wizard, restriction):
 
 
 def test_read_back_form_and_date(wizard):
-    from orgharness import user32
-    from orgharness.mapi import FormSpec
-    from orgharness.ruleswiz import set_text
+    from windowsharness import user32
+    from windowsharness.mapi import FormSpec
+    from windowsharness.ruleswiz import set_text
 
     emu = wizard.emu
 
@@ -2547,8 +2547,8 @@ CUSTOM_ACTIONS = (0x80000002, "SOFTWARE\\Microsoft\\Exchange\\Client\\Custom Act
 def custom_action_rule(wizard, options="/copies=2", value="Print 2 copies"):
     """Choose the custom action "Print it" (export 3 of RULEACT.DLL) and click Change; the action gives options and
     value. Returns the saved file."""
-    from orgharness import mapi, user32
-    from orgharness.ruleswiz import choose
+    from windowsharness import mapi, user32
+    from windowsharness.ruleswiz import choose
 
     emu = wizard.emu
     mapi.install_custom_action_dll("RULEACT.DLL", 3)
@@ -2588,7 +2588,7 @@ def test_custom_action_change(wizard):
 
 @pytest.mark.parametrize("location, export", [(b"RULEACT.DLL;3", 3), (b"RULEACT.DLL\x003", 1)])
 def test_custom_action_run(wizard, location, export):
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     data = custom_action_rule(wizard).replace(b"RULEACT.DLL\x003", location)
     wizard.emu.events.clear()
@@ -2619,7 +2619,7 @@ ADDRESS_TYPE, SEARCH_KEY, RECIPIENT_TYPE, RECIPIENT_ENTRYID = 0x3002001E, 0x300B
 def sent_to_copies(wizard, recipients, book):
     """Run "sent to" (Outlook97_SentTo.rwz, plus a copy action) with this recipient table and address book.
     Returns whether the rule matched, or the error."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     g0 = sample("From")
     start = g0.find(b"SMTP:")
@@ -2653,7 +2653,7 @@ def test_recipient_with_no_address_type_crashes(wizard):
 
 def test_reply_using_a_template(wizard):
     """0x012F goes through Outlook's object model: the template, the sender as recipient, then Send."""
-    from orgharness.mapi import StoreSpec
+    from windowsharness.mapi import StoreSpec
 
     try:
         wizard.stores = [StoreSpec(STORE, "Mailbox", {}, default=True)]
@@ -2672,8 +2672,8 @@ def rescan(wizard, rows, event=1):
     """Start the deferred action handler, put `rows` (provider, creation time relative to the handler's limit,
     class) in the folder, and send the table notification `event`. Returns the deleted messages and whether
     each original had its rules run."""
-    from orgharness import mapi
-    from orgharness.ruleswiz import DEFERRED_ACTION_HANDLER
+    from windowsharness import mapi
+    from windowsharness.ruleswiz import DEFERRED_ACTION_HANDLER
 
     emu = wizard.emu
     try:
@@ -2725,7 +2725,7 @@ def out_of_office_rule(rule_id, provider="MSFT:TDX OOF Rules"):
 
 
 def test_out_of_office_rules_are_left_alone(wizard):
-    from orgharness.ruleswiz import IDOK
+    from windowsharness.ruleswiz import IDOK
 
     try:
         store = open_with_assistant_rules(wizard, [out_of_office_rule(1)], [(IDOK, {})])
@@ -2741,7 +2741,7 @@ def test_out_of_office_rules_are_left_alone(wizard):
 
 def test_assistant_provider_case(wizard):
     """The count checks the provider again with case; switching off needs "MSFT" in capitals."""
-    from orgharness.ruleswiz import IDOK
+    from windowsharness.ruleswiz import IDOK
 
     lower = out_of_office_rule(1, "msft:tdx rules")
     try:
@@ -2760,8 +2760,8 @@ EXCHEXT_IID = "%02x0d020000000000c000000000000046"  # IExchExt is 0x11, IExchExt
 
 def install_extension(wizard, context, g0=b"\0\0", standard=None):
     """Make the extension, install it in `context` and give back (its object, the callback, Install's result)."""
-    from orgharness import mapi
-    from orgharness.mapi import StoreSpec
+    from windowsharness import mapi
+    from windowsharness.mapi import StoreSpec
 
     emu = wizard.emu
     wizard.stores = [StoreSpec(STORE, "Mailbox", standard or {}, default=True, exchange=True)]
@@ -2785,7 +2785,7 @@ def interface(wizard, extension, n):
     (7, True, [b"Create &Rule..."]), (11, True, []), (12, False, None), (14, False, None),
 ])
 def test_extension_contexts(wizard, context, installs, menu):
-    from orgharness import user32
+    from windowsharness import user32
 
     emu = wizard.emu
     try:
@@ -2803,7 +2803,7 @@ def test_extension_contexts(wizard, context, installs, menu):
 
 
 def test_extension_declines_other_versions(wizard):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     try:
         for version, hr in ((0x000C0000, 1), (0x000D1234, 0), (0x000E0000, 1)):
@@ -2838,7 +2838,7 @@ def test_extension_help_texts(wizard):
 
 
 def inbox_message(wizard, entry_id=b"MSG-1"):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     props = {mapi.PR_ENTRYID: entry_id, 0x0E090102: b"FOLDER-INBOX", 0x0FFB0102: STORE, 0x0FF70003: 1,
              CLASS: "IPM.Note", SUBJECT: "hello"}
@@ -2854,7 +2854,7 @@ def inbox_message(wizard, entry_id=b"MSG-1"):
     ("NotifyRead", b"FOLDER-INBOX", False),  # no rule for received messages
 ])
 def test_new_mail_notification_runs_the_rules(wizard, name, parent, ran):
-    from orgharness import mapi
+    from windowsharness import mapi
 
     emu = wizard.emu
     try:
@@ -3011,7 +3011,7 @@ def test_only_schema_0_is_read(wizard, schema):
 
 # ----- the samples of Outlook 97's bugs in the library's repository (spec/OutlookBugs.md) ---------------------
 def bug_sample(name):
-    from orgharness import rwzparity
+    from windowsharness import rwzparity
 
     path = os.path.join(rwzparity.RESOURCES, "Bugs", name)
     if not os.path.exists(path):
@@ -3043,9 +3043,9 @@ def test_an_address_property_mapi_refuses_makes_the_save_fail(wizard):
     ScDupPropset. The save ignores them again and writes a block size and data it never set: here the size was
     0x10004800, the memory file grew to it, and copying that much from the pointer, an address in the stack, ran off
     the stack's end. Nothing caught the access violation, and the rules file was left as it was."""
-    from orgharness import mapi
-    from orgharness.emu import EmuError
-    from orgharness.ruleswiz import SAVE
+    from windowsharness import mapi
+    from windowsharness.emu import EmuError
+    from windowsharness.ruleswiz import SAVE
 
     data = profile_stream(bug_sample("Bug_Outlook97_RecipientTypeUnspecified.rwz"))
     verdict = wizard.load(data)
@@ -3066,7 +3066,7 @@ def test_an_address_pointing_at_missing_memory_makes_the_save_fail(wizard):
     the save faults copying from the pointer it never set."""
     from unicorn import UC_HOOK_CODE
     from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ESP
-    from orgharness.emu import EmuError
+    from windowsharness.emu import EmuError
 
     data = bug_sample("Bug_Outlook97_AddressPointsNowhere.rwz")
     emu = wizard.emu
@@ -3124,7 +3124,7 @@ def test_a_string_count_from_past_the_end_reads_almost_a_million_strings():
     bytes, inside the form names of 0x00DF. The count of names is the file's last byte and three stale bytes of the
     buffer, the start of the version stamp: 0xECD01. Outlook 97 reads 970,497 names, about 1.3 billion instructions,
     then refuses the file with "has a bad format." and keeps no rules. Run uncounted, as the parity fuzzer runs it."""
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness.ruleswiz import RulesWizard
 
     data = bug_sample("Bug_Outlook97_CutInAStringList.rwz")
     wizard = RulesWizard()
@@ -3268,7 +3268,7 @@ def test_conversion_of_inbox_assistant_form_properties(wizard, condition, elemen
 def test_conversion_crashes_on_unread(wizard, condition):
     """A RES_BITMASK whose mask hasn't MSGFLAG_HASATTACH becomes 0x00DD (0x0209 inside RES_NOT), which Outlook 97's
     table doesn't have: adding it reads the definition through a null pointer, as for 0x013D."""
-    from orgharness.emu import EmuError
+    from windowsharness.emu import EmuError
 
     rows = [assistant_rule(1, "r", condition, [MOVE_TO_X])]
     try:
@@ -3371,7 +3371,7 @@ def test_people_the_address_book_cannot_open_are_uploaded_by_name(wizard, elemen
 @pytest.mark.parametrize("element", [0xCD, 0xCE, 0xCF])
 def test_word_conditions_read_back(wizard, element):
     """Words in the subject, the body, or either, and "delete it", made in the window, uploaded and read back."""
-    from orgharness.ruleswiz import set_text
+    from windowsharness.ruleswiz import set_text
 
     emu = wizard.emu
 
@@ -3397,8 +3397,8 @@ def test_word_conditions_read_back(wizard, element):
     (0xE5, "Specify a word or phrase to search for in the recipient's address:"),
     (0xE6, "Specify a word or phrase to search for in the sender's address:")])
 def test_search_text_prompts(wizard, element, prompt):
-    from orgharness.ruleswiz import set_text
-    from orgharness.user32 import windows
+    from windowsharness.ruleswiz import set_text
+    from windowsharness.user32 import windows
 
     emu, seen = wizard.emu, {}
 

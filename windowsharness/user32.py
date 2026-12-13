@@ -1634,7 +1634,7 @@ const("SetWindowsHookA", 2, 0x7000)
 
 @api("GetCursorPos", 1)
 def GetCursorPos(emu, p):
-    x, y = emu.state.get("cursor", (0, 0))  # set by orgharness.ui's mouse actions, in screen coordinates
+    x, y = emu.state.get("cursor", (0, 0))  # set by OrgPlusChartReader's orgharness.ui mouse actions, in screen coordinates
     emu.write(p, struct.pack("<2i", x, y))
     return 1
 
@@ -1870,7 +1870,7 @@ def _popup_holding(emu, menu: int, cmd: int):
 # Menus are loaded from the program's menu resources and kept as Python lists
 # of items: {"id", "text", "state", "sub"}. The program enables, greys and
 # checks items as Windows would let it, so a driver can tell which commands
-# a user could choose (see orgharness.ui).
+# a user could choose (see OrgPlusChartReader's orgharness.ui).
 
 MF_GRAYED, MF_DISABLED, MF_CHECKED, MF_POPUP, MF_END = 0x1, 0x2, 0x8, 0x10, 0x80
 MF_BYPOSITION, MF_SEPARATOR = 0x400, 0x800

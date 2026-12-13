@@ -1,4 +1,4 @@
-from orgharness import cfg
+from windowsharness import cfg
 
 
 def test_if_else_joins_after_both_arms():

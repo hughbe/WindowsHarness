@@ -13,7 +13,7 @@ import struct
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "EMSMDB32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -38,7 +38,7 @@ FORM_CONDITIONS = "Inbox Assistant rule #{} failed to import; it contains form c
 # ----- writing restrictions and actions as a ROP buffer carries them ---------------------------------------------------
 def _tagged(tag, value) -> bytes:
     """A TaggedPropertyValue (MS-OXCDATA 2.11.4)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     if tag & 0xFFFF == 0x0005:  # PT_DOUBLE
         return struct.pack("<Id", tag, value)
@@ -73,7 +73,7 @@ def _res(spec) -> bytes:
 
 
 def _encoded(raw, read):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     try:
         decoded = read(exstore.In(raw))
@@ -83,14 +83,14 @@ def _encoded(raw, read):
 
 
 def condition(spec):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return _encoded(_res(spec), exstore.read_restriction)
 
 
 def actions(*blocks):
     """A RuleAction: NoOfActions and the ActionBlocks, each (type, flavor, flags, data) (MS-OXORULE 2.2.5)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     raw = struct.pack("<H", len(blocks))
     for kind, flavor, flags, data in blocks:
@@ -144,7 +144,7 @@ class Mailbox:
     Assistant writes a move (its Delete's action with the folder changed)."""
 
     def __init__(self, server):
-        from orgharness import exstore
+        from windowsharness import exstore
 
         self.store = server.store(server.mailboxes[0])
         self.inbox = self.store.special[exstore.SPECIAL.index("Inbox")]
@@ -155,20 +155,20 @@ class Mailbox:
         self.real_move = move
 
     def folder_action(self, kind, folder=None, flags=0):
-        from orgharness import exstore
+        from windowsharness import exstore
 
         folder_eid = b"\x01" + struct.pack("<QQI", (folder or self.archive).fid, 0, 0)  # a ServerEid
         data = struct.pack("<BH", 1, len(self.store_eid)) + self.store_eid + struct.pack("<H", 21) + folder_eid
         return (kind, 0, flags, data)
 
     def move(self):
-        from orgharness import exstore
+        from windowsharness import exstore
 
         return actions(self.folder_action(exstore.OP_MOVE))
 
 
 def row(name, cond, acts, provider="MSFT:TDX Rules", state=1, sequence=0):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return {exstore.PR_RULE_PROVIDER: provider, exstore.PR_RULE_NAME: name, exstore.PR_RULE_STATE: state,
             exstore.PR_RULE_SEQUENCE: sequence, exstore.PR_RULE_LEVEL: 0, exstore.PR_RULE_CONDITION: cond,
@@ -184,7 +184,7 @@ def run(make_rows, rwz=None, keys=(ENTER, "look", ENTER), limit=False):
     and the rows `make_rows(mailbox)` gives as the Inbox's server rules: Tools, Rules Wizard, then `keys` ("look"
     records the active window's title and its controls' texts). With `limit`, the server allows no more than the
     rules' size before the run (MS-OXORULE 3.2.5.2). Returns what happened."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
     from test_exchange import _exchange
 
     rule = _real_assistant_rule()  # before _exchange: it makes its own Outlook
@@ -355,7 +355,7 @@ def test_the_size_is_in_kilobytes_rounded_up(converted_conditions):
 def test_a_flag_test_converts_to_one_flagged_condition():
     """PR_FLAG_STATUS 2 alone gives "Any"; the flag text (PidLidFlagRequest, a named property of the store), alone
     or with it, gives that text."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     def rows(box):
         lid = exstore.named_id(box.store.names, (PSETID_COMMON, 0, 0x8530)) << 16 | 0x001E
@@ -453,7 +453,7 @@ def test_the_form_properties_convert_only_with_several_values():
 def test_an_action_without_an_element_ends_outlook(name, make):
     """OP_OOF_REPLY, OP_BOUNCE and OP_MARK_AS_READ become 0x013D, which Outlook 97's table doesn't have: an access
     violation in RULESWIZ.DLL ends Outlook. Nothing is saved; the rule read before it is already off."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     out = run(lambda box: [row("first", condition(("CONTENT", 0x10001, SUBJECT, "alpha")), box.move()),
                            row(name, condition(("CONTENT", 0x10001, SUBJECT, "beta")), make(box))], keys=(ENTER,))
@@ -490,7 +490,7 @@ def _one(box):
 def test_yes_converts_and_keeps_the_settings():
     """Yes (the default, from ConvertInboxAssistantRules 1): the rule is converted, the Assistant's turned off, and
     the file is saved with both settings still 1. The converted rule is uploaded as a RuleOrganizer rule."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     out = run(_one)
     assert out.stopped.kind == "idle" and out.prompted and out.messages == []
@@ -564,7 +564,7 @@ def test_with_an_assistant_rule_a_lower_case_rule_is_converted_but_stays_on():
 def test_the_real_assistant_s_rule_with_a_name_and_provider_data_converts():
     """The Inbox Assistant's own row ("Hello" in the subject, Delete) given a name and provider data: it converts
     to "with specific words in the subject" and a move to Deleted Items, and is turned off."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     out = run(lambda box: [{**{k: v for k, v in box.real_rule.items() if k != exstore.PR_RULE_ID},
                             exstore.PR_RULE_NAME: "assistant", exstore.PR_RULE_PROVIDER_DATA: bytes(8)}])
@@ -604,7 +604,7 @@ def test_after_the_crash_outlook_asks_again_and_fails_on_the_same_rule():
     """Three rules, the second an OP_BOUNCE: Yes ends Outlook with only the first rule turned off and nothing saved;
     no top-level exception filter of Outlook's catches it, and Windows' error box is left on. Started again on the
     rules as the server then has them, Outlook asks again, fails at the same place, and turns nothing more off."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     def rows(box):
         subject = lambda word: condition(("CONTENT", 0x10001, SUBJECT, word))

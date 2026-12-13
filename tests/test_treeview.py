@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import treeview as tv, user32
-from orgharness.emu import Emulator
+from windowsharness import treeview as tv, user32
+from windowsharness.emu import Emulator
 
 WS_CHILD, WS_VISIBLE, WS_POPUP = 0x40000000, 0x10000000, 0x80000000
 STYLE = WS_CHILD | WS_VISIBLE | tv.TVS_HASBUTTONS | tv.TVS_HASLINES | tv.TVS_LINESATROOT

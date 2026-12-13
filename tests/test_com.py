@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from orgharness import binary, com, registry, typelib
-from orgharness.emu import Emulator
+from windowsharness import binary, com, registry, typelib
+from windowsharness.emu import Emulator
 
 HKCR = 0x80000000
 CLSID = "{0006F033-0000-0000-C000-000000000046}"

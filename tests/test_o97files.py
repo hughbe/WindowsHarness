@@ -7,7 +7,7 @@ without their event element or with event flags Outlook doesn't write, and a rul
 
 What each test asserts is what Outlook 97 was seen to do: the messages it showed, the rules its window then listed
 (with Outlook's own descriptions of them), and what it saved (OK) and exported again. The Rules Wizard window's steps
-are o97corpus's (orgharness.o97corpus.case_steps): the window opened, Import Rules, the rules described, Export
+are o97corpus's (windowsharness.o97corpus.case_steps): the window opened, Import Rules, the rules described, Export
 Rules (to C:\\EXPORT.RWZ) and OK (C:\\WINDOWS\\OUTLOOK.RWZ)."""
 
 import struct
@@ -38,14 +38,14 @@ class Seen:
 def _three():
     """Window_Three's rules: First ("sent directly to me", delete it), Second ("budget" in the subject, mark it as
     high importance) and Third (for sent mail, with an attachment, notify me when it is read)."""
-    from orgharness import o97corpus as oc
+    from windowsharness import o97corpus as oc
 
     return next(c for c in oc._window_cases() if c.name == "Three").rules
 
 
 def _dates_rule():
     """A rule with 0x00E1 ("received in a specific date span") after 3/15/97 and before 4/1/97."""
-    from orgharness import o97corpus as oc
+    from windowsharness import o97corpus as oc
 
     return [oc.RuleSpec([(0xE1, oc.dates(("3/15/97", 35504.0), ("4/1/97", 35521.0)))], [oc.DELETE_IT], name="Dates")]
 
@@ -53,7 +53,7 @@ def _dates_rule():
 def imported(edit: Callable[[bytes], bytes], rules=None, then: Sequence[Callable] = ()) -> Seen:
     """The rules (Window_Three's by default) made in the Rules Wizard window and exported to BASE, then deleted;
     BASE edited into HAND, and HAND imported. Then `then` (steps in the window), and the window's usual end."""
-    from orgharness import o97corpus as oc
+    from windowsharness import o97corpus as oc
 
     rules = list(rules if rules is not None else _three())
     base = []
@@ -72,8 +72,8 @@ def imported(edit: Callable[[bytes], bytes], rules=None, then: Sequence[Callable
 def started(edit: Callable[[bytes], bytes], then: Sequence[Callable] = (), coverage: Optional[dict] = None) -> Seen:
     """Outlook started afresh with Window_Three's own copy (made in this run) edited by `edit` as its rules file, in
     the profile that copy was saved in; then the Rules Wizard window opened, `then`, and the window's usual end.
-    With `coverage`, RULESWIZ.DLL's blocks run are added to it (orgharness.coverage)."""
-    from orgharness import checkpoint, exchange, o97corpus as oc, outlook97, registry, user32
+    With `coverage`, RULESWIZ.DLL's blocks run are added to it (windowsharness.coverage)."""
+    from windowsharness import checkpoint, exchange, o97corpus as oc, outlook97, registry, user32
 
     def make():
         own, profile, server = oc._left_by("Three")
@@ -113,7 +113,7 @@ def started(edit: Callable[[bytes], bytes], then: Sequence[Callable] = (), cover
 def answer_conflict(emu) -> None:
     """A step: if the Rules Wizard asks "Rules created in this profile conflict with rules on the Microsoft Exchange
     Server..." (dialog 234), Client, which keeps the rules Outlook loaded; otherwise nothing."""
-    from orgharness import o97corpus as oc
+    from windowsharness import o97corpus as oc
 
     try:
         oc._control(emu, oc.CONFLICT_SERVER)
@@ -175,7 +175,7 @@ def utf16_name(text: str) -> bytes:
 def modify(index: int = 0, nexts: int = 3) -> list:
     """Steps: the window's rule `index` (0 is the first imported, Third) opened with Modify, Next `nexts` times
     (the conditions, actions and exceptions pages), then the wizard's Cancel."""
-    from orgharness import o97corpus as oc
+    from windowsharness import o97corpus as oc
 
     return oc.press(index, oc.MODIFY) + [oc.click(text=b"&Next >")] * nexts + [oc.click(oc.IDCANCEL)]
 

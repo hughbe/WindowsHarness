@@ -9,7 +9,7 @@ import uuid
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "EMSMDB32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -24,7 +24,7 @@ def _exchange(pst=False, rules=None, rules_wizard=True, others=()):
     """_new_exchange()'s Outlook and server, made once per test process for each set of arguments and put back as
     made for each later test (checkpoint.reuse). Started with nothing changed but drive()'s steps, Outlook starts
     from a checkpoint of its first idle (outlook97.start)."""
-    from orgharness import checkpoint
+    from windowsharness import checkpoint
 
     def make():
         emu, server = _new_exchange(pst, rules, rules_wizard, others)
@@ -41,7 +41,7 @@ def _new_exchange(pst=False, rules=None, rules_wizard=True, others=()):
     starts with Personal Folders, its default store, so new mail is delivered there. With `rules`, OUTLOOK.RWZ
     holds them, and the profile has the rules' profile section, as once Outlook has saved rules in it. `others` are
     more mailboxes on the server, as (alias, display name, SMTP address)."""
-    from orgharness import exchange, outlook97, realmapi as rm
+    from windowsharness import exchange, outlook97, realmapi as rm
 
     emu = outlook97.emulator(profile=None, real_mapi=True)
     outlook97.install_exchange_client(emu)
@@ -69,7 +69,7 @@ def _new_exchange(pst=False, rules=None, rules_wizard=True, others=()):
 
 
 def _section(emu, uid):
-    from orgharness import registry
+    from windowsharness import registry
 
     for key, values in registry.table(emu).items():
         if isinstance(key, tuple) and key[-1].endswith(PROFILES + uid):
@@ -82,7 +82,7 @@ def test_configuring_the_service_resolves_the_mailbox_in_the_directory():
     "kim" by ambiguous name resolution (PR_ANR), reads the entry's DN and home store, finds the home server's
     Minimal Entry ID from its DN and reads its network addresses, then unbinds. The profile then has the home server,
     the user's DN, the server's DN and addresses, and the mailbox store "Mailbox - kim"."""
-    from orgharness import registry
+    from windowsharness import registry
 
     emu, server = _exchange()
     assert [(name, op) for name, op, *_ in server.log] == [("NSPI", op) for op in (0, 12, 5, 3, 7, 9, 1)]
@@ -100,7 +100,7 @@ def test_outlook_97_starts_at_the_mailbox_s_inbox():
     """EMSMDB32 tries a server on this machine first (ncalrpc), then TCP with the server's name, authenticated as
     "Exchange" (RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT). It connects (EcDoConnect, client version 5.1457.3)
     and sends its operations (EcDoRpc) XORed with 0xA5. Outlook comes up at the mailbox's Inbox."""
-    from orgharness import outlook97, user32
+    from windowsharness import outlook97, user32
 
     emu, server = _exchange()
     steps = outlook97.drive(emu, [ESC])
@@ -121,7 +121,7 @@ def test_a_rule_made_in_the_rules_wizard_is_uploaded_as_a_server_rule():
     "RuleOrganizer", and adds one rule (RopModifyRules). Its condition is "PR_MESSAGE_CLASS exists", its action a
     move to Deleted Items, with a ServerEid for the folder. The provider data is version 1 with the time of the save,
     the same OLE date as the rules file's footer Timestamp."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange()
     N = ord("N")
@@ -155,14 +155,14 @@ RECIPIENTS = [{0x3001001E: "Kim Ellis", 0x3002001E: "EX", 0x3003001E: KIM_DN, 0x
 
 
 def _note(emu):
-    from orgharness import user32
+    from windowsharness import user32
 
     return [user32.window_text(emu, w.hwnd) for w in list(user32.windows(emu).values()) if w.cls.name == "RICHEDIT20A"]
 
 
 def _rop_buffers(server, start=0):
     """Each EcDoRpc after `start` in the server's log: the client's ROP buffer and the reply's, un-XORed."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     for name, op, request, reply in server.log[start:]:
         if (name, op) == ("EMSMDB", 2):
@@ -174,7 +174,7 @@ def test_a_fast_transfer_upload_takes_back_what_a_download_gives():
     7-byte pieces to an upload context (RopFastTransferDestinationConfigure, CopyTo) on a new message in another
     store: it gets the same properties, a named one given the target store's ID for the name, the recipients and
     an attachment holding an embedded message."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     source, target = exstore.MailboxStore("kim"), exstore.MailboxStore("lee")
     name = (b"\x29\x03\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46", 1, "Days")
@@ -211,7 +211,7 @@ def test_a_saved_server_restores_with_its_mail_and_serves_a_new_emulator():
     """exchange.snapshot keeps the server's mailboxes, stores and logs, without the emulator it was installed in or
     its open sessions; exchange.restore gives it back, ready to install in a new emulator. The original keeps
     running: its emulator and sessions are still there."""
-    from orgharness import exchange, exstore, outlook97
+    from windowsharness import exchange, exstore, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=[LEE])
     message = server.deliver("lee", MAIL, RECIPIENTS)
@@ -234,7 +234,7 @@ def test_a_message_in_the_inbox_opens_in_a_read_note():
     Enter). EMSMDB32 builds the subject from RopOpenMessage's SubjectPrefix and NormalizedSubject, which it always
     reads as Unicode, and the recipients from its RecipientRows. Outlook asks for PR_RTF_COMPRESSED, not PR_BODY,
     and marks the message read (RopSetMessageReadFlag)."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange()
     message = server.deliver("kim", MAIL, RECIPIENTS)
@@ -250,7 +250,7 @@ def test_mail_delivered_while_outlook_runs_reaches_it_by_push_notification():
     """At start-up EMSMDB32 binds a UDP socket and registers it (EcRRegisterPushNotification) with an 8-byte
     context. Mail delivered while Outlook runs: the server sends the context to that socket, the client sends an
     empty ROP buffer, and the reply carries RopNotify: NewMail first. The message then opens from the Inbox."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu, server = _exchange()
     seen = {}
@@ -277,7 +277,7 @@ def test_a_client_only_rule_runs_on_mail_delivered_while_outlook_runs():
     saves it and moves it to Deleted Items (RopMoveCopyMessages). Then it opens the deferred action message and its
     PR_CLIENT_ACTIONS, opens the original by PR_DAM_ORIGINAL_ENTRYID (its Inbox entry ID), and deletes the deferred
     action message without running the rule again."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange()
     store = server.store(server.mailboxes[0])
@@ -324,7 +324,7 @@ def test_mail_delivered_to_personal_folders_back_patches_the_deferred_action_mes
     entry ID (24 bytes for Personal Folders). Outlook runs the rule on the new message in Personal Folders and moves
     it to Deleted Items there. The Rules Wizard handles the deferred action message only once the server has marked
     it back-patched, and deletes it."""
-    from orgharness import clock, exstore, outlook97, realmapi as rm
+    from windowsharness import clock, exstore, outlook97, realmapi as rm
 
     emu, server = _exchange(pst=True)
     store = server.store(server.mailboxes[0])
@@ -364,7 +364,7 @@ def _forward_and_category(rules):
     """Mail delivered while Outlook isn't running, to a mailbox whose server rules are those Outlook 97 uploaded
     for Outlook97_Forward.rwz and Outlook97_AssignToCategory.rwz, then Outlook started with `rules` as its rules
     file. Returns the server, the message and the IDs of the ROPs Outlook sent after the delivery."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     uploaded = _uploaded_forward_and_category()[0]
     emu, server = _exchange(rules=rules)
@@ -385,8 +385,8 @@ def _uploaded_forward_and_category():
     """Outlook 97 with Outlook97_Forward.rwz's and Outlook97_AssignToCategory.rwz's rules in its rules file; the
     Rules Wizard opened, the first rule moved down and up again, and OK, which uploads both. Returns the server's
     rules and the rules file Outlook then wrote (made once)."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
     if not _UPLOADED:
@@ -407,7 +407,7 @@ def test_an_uploaded_forward_rule_isn_t_run_again_for_a_deferred_action_message(
     starts it runs its rules on the message for it, but not the forward rule: the message's store is an Exchange
     mailbox (PR_MDB_PROVIDER) and the rule has been uploaded and needs nothing from the client. The category is set,
     the deferred action message deleted, and no message submitted (RopSubmitMessage): one forward went out."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rules, rwz = _uploaded_forward_and_category()
     assert [[a["type"] for a in rule[exstore.PR_RULE_ACTIONS].decoded] for rule in rules] == [
@@ -428,8 +428,8 @@ def test_a_forward_rule_not_marked_as_uploaded_forwards_the_message_again():
     writes its PR_RTF_COMPRESSED through a stream (RopOpenStream), sets the recipients (RopRemoveAllRecipients,
     RopModifyRecipients) and submits it (RopSubmitMessage), with PidTagSentMailSvrEID naming Sent Items. So the
     message is forwarded twice: by the server, and by Outlook, from Kim Ellis."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
     server, message, rops = _forward_and_category(profile_stream(rule_set(one_rule("Forward"),
@@ -455,7 +455,7 @@ _ASSISTANT = []
 
 def _click_ok(title):
     """A step: click the OK button of the window titled `title` (the Inbox Assistant's OK has no key)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -468,7 +468,7 @@ def _assistant_rules():
     """Outlook 97 without the Rules Wizard, so its Tools menu has Exchange's Inbox Assistant: Tools, Inbox
     Assistant, Add Rule, "Hello" in Subject, Delete, OK, and the Inbox Assistant's OK. Returns the Inbox's server
     rules and the IDs of the ROPs Outlook sent (made once)."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     if not _ASSISTANT:
         emu, server = _exchange(rules_wizard=False)
@@ -488,7 +488,7 @@ def test_the_inbox_assistant_saves_its_rule_through_the_exchange_client():
     RopModifyRules: provider "MSFT:TDX Rules", the subject test, and Delete as a move to Deleted Items with the
     action's flags 1. Ticking Delete also ticks "Do not process subsequent rules", so the state is ST_ENABLED |
     ST_EXIT_LEVEL. The rule has no PR_RULE_NAME and no PR_RULE_PROVIDER_DATA."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (rule,), rops = _assistant_rules()
     assert rops.count(0x41) == 1
@@ -506,7 +506,7 @@ def _convert(rules, missing_rule_name="", steps=None):
     `missing_rule_name` for a rule with no PR_RULE_NAME (None: an error). `steps` replace the keys after Escape,
     with "look" for a look at the active window. Returns the emulator, the server, what stopped Outlook, the windows
     seen, and the IDs of the ROPs sent."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
     from test_outlook97 import NO_RULES_PROMPT_ON
 
     emu, server = _exchange(rules=NO_RULES_PROMPT_ON)
@@ -532,7 +532,7 @@ def test_the_rules_wizard_converts_none_of_the_inbox_assistant_s_own_rules():
     PR_RULE_PROVIDER_DATA first. The server has none (MS-OXORULE keeps it only when the client sets it), so the
     column is PT_ERROR and its value, MAPI_E_NOT_FOUND, is taken as the data's size: MAPIAllocateBuffer fails, and
     the conversion stops without a message. No rule is converted or turned off, and the rules file stays empty."""
-    from orgharness import exstore
+    from windowsharness import exstore
     from test_outlook97 import CONVERT_PROMPT, NO_RULES_PROMPT_ON
 
     rules, _ = _assistant_rules()
@@ -549,7 +549,7 @@ def test_the_rules_wizard_converts_none_of_the_inbox_assistant_s_own_rules():
 def test_the_rules_wizard_asks_again_to_convert_the_inbox_assistant_s_rule():
     """The conversion of the Inbox Assistant's own rule stops with nothing saved and the rule still on, so when the
     Rules Wizard is opened again (after Cancel) it asks again, and stops again."""
-    from orgharness import exstore
+    from windowsharness import exstore
     from test_outlook97 import CONVERT_PROMPT, NO_RULES_PROMPT_ON
 
     rules, _ = _assistant_rules()
@@ -570,7 +570,7 @@ def test_converting_an_inbox_assistant_rule_with_no_name_ends_outlook_if_the_ser
     takes PR_RULE_NAME as a string. The Inbox Assistant never writes one. On a server that gives an error for it,
     the column is PT_ERROR and Outlook reads its value, MAPI_E_NOT_FOUND, as a pointer: an access violation in
     RULESWIZ.DLL ends Outlook."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rules, _ = _assistant_rules()
     emu, server, stopped, seen, rops = _convert([{**rule, exstore.PR_RULE_PROVIDER_DATA: bytes(8)} for rule in rules],
@@ -586,7 +586,7 @@ def test_converting_an_inbox_assistant_rule_with_provider_data_and_an_empty_name
     """The same rule on a server that gives "" for the missing PR_RULE_NAME, as Exchange 5.0 did: the Rules Wizard
     converts it, under a name of its own, "Inbox Assistant rule #1", uploads it as a RuleOrganizer rule, and turns
     the Inbox Assistant's rule off (ST_ENABLED cleared)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rules, _ = _assistant_rules()
     emu, server, stopped, seen, rops = _convert([{**rule, exstore.PR_RULE_PROVIDER_DATA: bytes(8)} for rule in rules])
@@ -614,8 +614,8 @@ def test_a_send_rule_acts_on_a_message_sent_through_exchange(name):
     * "defer delivery" (1 minute): PR_DEFERRED_DELIVERY_TIME a minute after the rule ran, and none of
       PidTagDeferredSendTime, PidTagDeferredSendNumber and PidTagDeferredSendUnits, by which MS-OXOMSG's server
       defers a message, so the server sends it at once."""
-    from orgharness import clock, exstore, outlook97, user32
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import clock, exstore, outlook97, user32
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
     emu, server = _exchange(rules=profile_stream(rule_set(one_rule(name))))
@@ -658,7 +658,7 @@ def _conflict(rwz, server_rules, keys):
     """Outlook 97 with `rwz` as its rules file and `server_rules` added to the Inbox's server rules (new rule
     IDs), the Rules Wizard opened, then `keys`. Returns the server's rules, the rules file, Outlook's messages and,
     for each step that is the string "look", the text of the active window's controls."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules=rwz)
     store = server.store(server.mailboxes[0])
@@ -683,7 +683,7 @@ def _names(rwz):
 
 
 def _samples():
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
     return profile_stream(rule_set(one_rule("Forward"), one_rule("AssignToCategory")))
@@ -699,7 +699,7 @@ def test_picking_server_reads_the_server_s_rules_back_through_the_exchange_clien
     all. Removing the old server rules, Outlook seeks row 0, then row 1, of the table it opened before; the model's
     table drops each removed row at once (MS-OXCTABL 3.1.1: tables are dynamic), so the second old rule is now row
     0 and stays. The Rules Wizard opened again doesn't ask."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     uploaded, _ = _uploaded_forward_and_category()
     rules, rwz, messages, seen = _conflict(_samples(), uploaded, ["look", (ALT, ord("S")), ENTER, ALT, ord("T"),
@@ -719,7 +719,7 @@ def test_picking_client_uploads_the_local_rules_but_asks_again_until_the_file_is
     your current selection. Do you wish to proceed?" (Yes). It uploads the two local rules at once, again leaving
     every other old rule. OK with nothing changed doesn't write the rules file, so its rules still have ServerRule
     0, and the Rules Wizard opened again asks again."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     uploaded, _ = _uploaded_forward_and_category()
     rules, rwz, messages, seen = _conflict(_samples(), uploaded, ["look", (ALT, ord("C")), ENTER, ALT, ord("T"),
@@ -734,7 +734,7 @@ def test_picking_client_uploads_the_local_rules_but_asks_again_until_the_file_is
 def test_rules_uploaded_with_the_file_s_timestamp_don_t_conflict():
     """The server and the rules file as Outlook left them after uploading: Outlook doesn't ask. Saving again (the
     first rule moved down and up, OK) removes the first old rule and leaves the second, as above."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     uploaded, rwz = _uploaded_forward_and_category()
     rules, _, messages, seen = _conflict(rwz, uploaded, ["look", HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
@@ -754,7 +754,7 @@ def _public(rights, keys, rules_wizard=False, messages=(), folder=None, others=(
     """Outlook 97 with a public folder, Projects, in All Public Folders, whose PidTagMemberRights for Kim are
     `rights` (MS-OXCPERM), with its directory object. Drives `keys` and returns the folder, the server and what
     the steps saw."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange(rules_wizard=rules_wizard, others=others)
     public = server.public_store()
@@ -771,7 +771,7 @@ def _public(rights, keys, rules_wizard=False, messages=(), folder=None, others=(
 
 def _second_page(emu):
     """A step: the Properties sheet's second page (Administration for an owner), as PSM_SETCURSEL picks it."""
-    from orgharness import propsheet, user32
+    from windowsharness import propsheet, user32
 
     user32.send(emu, propsheet.sheets(emu)[-1].hwnd, 0x465, 1, 0)
 
@@ -779,7 +779,7 @@ def _second_page(emu):
 def _buttons(name):
     """A step that records the active window's buttons as {text: enabled} in seen[name]."""
     def make(seen):
-        from orgharness import user32
+        from windowsharness import user32
 
         def step(emu):
             windows = user32.windows(emu)
@@ -793,7 +793,7 @@ def _buttons(name):
 
 def _page_button(ident):
     """A step that clicks the current property sheet page's control `ident`."""
-    from orgharness import propsheet, user32
+    from windowsharness import propsheet, user32
 
     def step(emu):
         windows, page = user32.windows(emu), propsheet.sheets(emu)[-1].page_window()
@@ -803,7 +803,7 @@ def _page_button(ident):
 
 def _page_enabled(name, ident):
     def make(seen):
-        from orgharness import propsheet, user32
+        from windowsharness import propsheet, user32
 
         def step(emu):
             windows, page = user32.windows(emu), propsheet.sheets(emu)[-1].page_window()
@@ -822,7 +822,7 @@ def test_the_folder_assistant_saves_a_public_folder_s_rule_through_the_exchange_
     Sender, Delete, Reply with and Forward. Ticking Delete ticks "Do not process subsequent rules" and greys it
     and Return to Sender out. The rule reaches the folder's rules table with provider "MSFT:TDX Rules", state
     ST_ENABLED | ST_EXIT_LEVEL, and OP_DELETE, not the Inbox Assistant's move to Deleted Items."""
-    from orgharness import exstore, user32
+    from windowsharness import exstore, user32
 
     projects, server, seen = _public(exstore.RIGHTS_OWNER, PROJECTS_PROPERTIES + [
         _second_page, _page_enabled("button", FOLDER_ASSISTANT), _page_button(FOLDER_ASSISTANT),
@@ -841,8 +841,8 @@ def test_the_folder_assistant_saves_a_public_folder_s_rule_through_the_exchange_
 
 
 def _page_titles(seen):
-    from orgharness import dialogs, propsheet
-    from orgharness.winapi import find_resource
+    from windowsharness import dialogs, propsheet
+    from windowsharness.winapi import find_resource
 
     def step(emu):
         sheet, titles = propsheet.sheets(emu)[-1], []
@@ -863,7 +863,7 @@ def test_a_public_folder_s_properties_have_no_administration_tab_for_a_user_who_
     Summary and Internet News: no Administration tab, so no Folder Assistant. Summary reads the permissions
     table (RopGetPermissionsTable) and names the user's role, Reviewer. An owner gets Administration, Form,
     Permissions and Internet News."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rights = exstore.RIGHTS_FOLDER_VISIBLE | exstore.RIGHTS_READ_ANY
     _, server, seen = _public(rights, PROJECTS_PROPERTIES + [_page_titles, _second_page, _texts("summary")])
@@ -876,7 +876,7 @@ def test_a_public_folder_s_properties_have_no_administration_tab_for_a_user_who_
 def _texts(name):
     """A step that records the current property sheet page's controls' texts in seen[name]."""
     def make(seen):
-        from orgharness import propsheet, user32
+        from windowsharness import propsheet, user32
 
         def step(emu):
             windows, page = user32.windows(emu), propsheet.sheets(emu)[-1].page_window()
@@ -891,7 +891,7 @@ def test_a_rules_wizard_move_to_a_public_folder_is_uploaded_with_the_public_stor
     """A Rules Wizard rule, on all messages, "move it to" Projects: the server rule's OP_MOVE has
     FolderInThisStore 0, the public store's entry ID (EMSMDB.DLL's wrapped store entry ID) and the folder's
     long-term entry ID (eitLTPublicFolder, 3). Saving it sends RopIdFromLongTermId."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     keys = [ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
             (ALT, ord("N")), HOME, SPACE, TAB, ENTER, END, RIGHT, DOWN, DOWN, RIGHT, DOWN, ENTER,
@@ -914,7 +914,7 @@ MODERATED_FOLDER = 4000  # the Administration page's Moderated Folder... button
 
 def _pick(title, name="Kim"):
     """Steps that pick `name` in the address book dialog titled `title`: type the name, Add, OK."""
-    from orgharness import user32
+    from windowsharness import user32
 
     return [lambda emu: user32.type_text(emu, name), (ALT, ord("A")), _click_ok(title)]
 
@@ -941,7 +941,7 @@ def test_a_moderated_public_folder_gets_two_rules_and_a_reply_template():
       SMTP address (here Kim's, who is the moderator too).
 
     Turning the option off again removes both rules and the template."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     keys = PROJECTS_PROPERTIES + [
         _second_page, _page_button(MODERATED_FOLDER), (ALT, ord("S")), (ALT, ord("O")),
@@ -986,7 +986,7 @@ def test_check_names_in_the_moderated_folder_dialog_resolves_the_forward_recipie
     """"Kim" typed into the Moderated Folder dialog's "Forward new items to" box and Check Names (Alt+K): EMSABP32
     sends NspiResolveNames (opnum 19) and, for the MID_RESOLVED it gets back, puts Kim's row into the box as an
     embedded object. OK then saves the same OP_FORWARD to Kim as picking Kim from the address book does."""
-    from orgharness import exstore, user32
+    from windowsharness import exstore, user32
 
     def forward_box(emu):
         ws = user32.windows(emu)
@@ -1014,7 +1014,7 @@ def test_a_moderated_folder_s_custom_response_is_a_template_written_in_an_outloo
     ClientData) and opens it in Outlook 97's "Untitled - Message" window. Closing it and saving keeps the subject
     and body. The rule is the Standard Response one except that OP_REPLY has flavor 0, so the server sends the
     template's own text; its data still names the template by folder and message ID."""
-    from orgharness import exstore, user32
+    from windowsharness import exstore, user32
 
     titles = []
 
@@ -1046,7 +1046,7 @@ def test_the_inbox_assistant_hides_other_profiles_rules_when_show_rules_for_all_
     profile's (the provider followed by another GUID). The window starts with "Show rules for all profiles"
     on, because the profile's GUID is made then, and lists both. Turning it off lists only this profile's.
     After OK, the window opens with it off, and the other profile's rule is still on the server."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     (rule,), _ = _assistant_rules()
     emu, server = _exchange(rules_wizard=False)
@@ -1090,7 +1090,7 @@ def test_the_out_of_office_assistant_in_outlook_97_saves_the_oof_state_the_autor
 
     The window then opens on Out of the Office with the text. "In the Office" and OK clear PR_OOF_STATE and leave
     the rules and the template."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False)
     store = server.store(server.mailboxes[0])
@@ -1136,7 +1136,7 @@ def test_the_out_of_office_assistant_in_outlook_97_saves_the_oof_state_the_autor
 
 
 def _deferred_action_folder(server):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Deferred Action")]
 
@@ -1148,7 +1148,7 @@ def test_an_inbox_assistant_alert_reaches_new_items_of_interest_through_a_deferr
     profile's GUID, and its one action is OP_DEFER_ACTION "nT=     0;Look". Mail that matches leaves a deferred
     action message in the Deferred Action Folder; the extension takes it at once, shows New Items of Interest
     with the text, and deletes the message."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False)
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
@@ -1186,7 +1186,7 @@ def test_rules_in_error_lists_a_failed_client_action_and_the_server_s_deferred_e
     second. The extension fails the custom action, sets ST_ERROR on the first rule, and lists it in Rules in
     Error with "Failed to perform client side action"; then it lists the second with "Folder to move/copy to does
     not exist", selected as the newer. Both messages are deleted."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     (rule,), _ = _assistant_rules()
     emu, server = _exchange(rules_wizard=False)
@@ -1244,7 +1244,7 @@ def test_the_inbox_assistant_s_received_dates_are_local_days_saved_in_utc(bias, 
     and both times are local times turned into UTC (LocalFileTimeToFileTime). The clock is at 1996-01-01 00:00
     UTC."""
     import datetime
-    from orgharness import exstore, outlook97, winapi
+    from windowsharness import exstore, outlook97, winapi
 
     emu, server = _exchange(rules_wizard=False)
     if bias is not None:
@@ -1271,7 +1271,7 @@ def test_an_inbox_assistant_reply_template_is_written_in_an_outlook_97_message_w
     Outlook 97's own message window, "Untitled - Message". Closing it asks "Do you want to save changes?"; Yes
     saves the subject and body, with Outlook's PidLidCurrentVersion and PidLidCurrentVersionName. The rule's
     OP_REPLY names the template by its folder and message IDs."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False)
     emu.message_answers = {"save changes": 6}  # IDYES
@@ -1324,7 +1324,7 @@ def _form_description(message_class, name, comment, properties=()):
 
 def _in_active(cls, click=True):
     """A step: click (or focus) the active window's first control of class `cls`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1336,7 +1336,7 @@ def _in_active(cls, click=True):
 
 def _in_form_properties(cls):
     """A step: click the Advanced dialog's form property row's control of class `cls` (its check box or its box)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1351,7 +1351,7 @@ def _forms_rule(keys, properties=()):
     (IPM.Note.Leave) in the organization's, the EForms Registry for the user's locale on the public store. Drives
     the Inbox Assistant's Add Rule and Advanced dialog with `keys`, then Delete, OK and OK. Returns the rule's
     condition, the server and what the steps saw."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False)
     store = server.store(server.mailboxes[0])
@@ -1387,7 +1387,7 @@ def _forms_rule(keys, properties=()):
 
 def _close(emu):
     """A step: the Select Forms dialog's Close button."""
-    from orgharness import user32
+    from windowsharness import user32
 
     windows = user32.windows(emu)
     dialog = user32.GetActiveWindow(emu)
@@ -1440,7 +1440,7 @@ def test_a_form_s_property_from_its_library_description_gives_a_form_property_te
     Select Forms, the Advanced dialog's Properties list has a row for it: ticking it and typing "Apollo" adds the
     form properties' comment (kind 4, one property) with RES_EXIST and RES_CONTENT (0x50001) on the ID the server
     gave the name, after the selected forms."""
-    from orgharness import user32
+    from windowsharness import user32
 
     condition, server, _ = _forms_rule([(ALT, ord("A")), _close, _in_form_properties("BUTTON"),
                                         _in_form_properties("RICHEDIT"), lambda emu: user32.type_text(emu, "Apollo")],
@@ -1458,7 +1458,7 @@ def test_a_form_s_property_from_its_library_description_gives_a_form_property_te
 def _forms_manager_list(n):
     """A step: click the first row of the Forms Manager's list `n` (0 the library on the left, 1 the one on the
     right)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1475,7 +1475,7 @@ def test_the_forms_manager_copies_a_form_with_flags_2_and_installs_one_hidden():
     properties and the flags (0x68060003) 2. Install... with Vacation Request's .cfg, Hidden ticked in the Form
     Properties dialog, puts its description there with Hidden (0x6803000B) true, the flags 0 and the conflict flag
     (0x6808000B) false."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import VACATION_CFG
 
     emu, server = _exchange(rules_wizard=False)
@@ -1523,7 +1523,7 @@ def test_the_forms_manager_s_update_copies_again_and_with_flag_1_keeps_one_host(
     0x3 and the Forms Manager opened again, Update copies all but 0x68280102 and the attachments, leaves the form
     host map (0x68051003) with this computer's host only, and gives the flags the original's with 0x1 and without
     0x2: 0x1. Delete asks "Do you want to delete the selected form(s)?" and, with Yes, deletes the description."""
-    from orgharness import outlook97, user32
+    from windowsharness import outlook97, user32
 
     emu, server = _exchange(rules_wizard=False)
     emu.message_answers = {"delete the selected": 6}
@@ -1570,7 +1570,7 @@ def test_opening_an_item_caches_its_form_with_flags_4():
     description in the local forms cache (FRMCACHE.DAT) with the flags (0x68060003) 0x4, which Select Forms leaves
     out, and the hidden (0x6803000B) and conflict (0x6808000B) flags as Personal Forms has them, both true. The
     description in Personal Forms keeps flags 0."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import VACATION_CFG, _form_cache_description
 
     emu, server = _exchange(rules_wizard=False)
@@ -1599,7 +1599,7 @@ def test_opening_an_item_caches_its_form_with_flags_4():
 
 def _typed(text):
     """A step: type `text` into the control with the focus."""
-    from orgharness import user32
+    from windowsharness import user32
 
     return lambda emu: user32.type_text(emu, text)
 
@@ -1611,7 +1611,7 @@ OPEN_LEES_INBOX = [ALT, ord("F"), DOWN, DOWN, ENTER, ENTER, _typed("Lee"), _clic
 
 def _lees_inbox(server):
     """Lee's mailbox and Inbox, which Lee shares with Kim (reviewer: read and see the folder)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     lee = server.store(server.mailboxes[1])
     inbox = lee.special[exstore.SPECIAL.index("Inbox")]
@@ -1627,7 +1627,7 @@ def test_another_user_s_inbox_opens_but_the_assistants_keep_to_kim_s_own_mailbox
     Deferred Action Folder when mail reaches Lee: Kim's Outlook opens only Lee's root and Inbox, so the message
     stays there and New Items of Interest doesn't appear. From Lee's window, Tools has the Inbox Assistant as its
     fifth item, and it lists Kim's own Inbox rules, now none."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False, others=[LEE])
     kim = server.store(server.mailboxes[0])
@@ -1674,7 +1674,7 @@ def test_the_rules_wizard_leaves_another_user_s_deferred_action_messages_alone()
     Inbox, and Kim's rules file has both. Mail reaching Lee while Kim has Lee's Inbox open is forwarded by the
     server and leaves a deferred action message for the category rule in Lee's Deferred Action Folder. Kim's
     Outlook doesn't run its rules on it: the message stays, and Lee's mail gets no category."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     uploaded, rwz = _uploaded_forward_and_category()
     emu, server = _exchange(rules=rwz, others=[LEE])
@@ -1696,7 +1696,7 @@ def test_the_rules_wizard_leaves_another_user_s_deferred_action_messages_alone()
 def _missing_folder_move():
     """An OP_MOVE to a folder of the mailbox that doesn't exist: the Inbox Assistant's Delete, with its target
     changed. Mail it matches makes the server write a deferred error message (PR_RULE_ERROR 6)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (rule,), _ = _assistant_rules()
     (move,) = rule[exstore.PR_RULE_ACTIONS].decoded
@@ -1713,7 +1713,7 @@ def test_outlook_97_deletes_a_deferred_error_for_its_own_rule_and_shows_nothing(
     deferred error message for it and a deferred action message for the second. Outlook 97 deletes both. For
     the error it shows nothing: no Rules in Error, no message, and its rules file is unchanged. The server marked
     the rule ST_ERROR."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     uploaded, rwz = _uploaded_forward_and_category()
     emu, server = _exchange(rules=rwz)
@@ -1749,8 +1749,8 @@ def test_the_out_of_office_assistant_and_the_rules_wizard_leave_each_other_s_rul
     Office and an AutoReply text it saves its rule (MSFT:TDX OOF Rules, sequence 50). A Rules Wizard upload of
     Outlook97_Forward.rwz's and Outlook97_AssignToCategory.rwz's rules adds two RuleOrganizer rules and leaves it;
     the assistant, saving before or after the upload, leaves the RuleOrganizer rules."""
-    from orgharness import exstore, outlook97, user32
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97, user32
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
     emu, server = _exchange(rules=profile_stream(rule_set(one_rule("Forward"), one_rule("AssignToCategory"))))
@@ -1789,7 +1789,7 @@ DELEGATE_CONDITION = {"rt": 0, "list": [
 
 def _click_id(control_id):
     """A step: click the active window's control (at any depth) whose ID is `control_id`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1806,7 +1806,7 @@ def _click_id(control_id):
 
 def _ok_active(emu):
     """A step: click the active window's OK."""
-    from orgharness import user32
+    from windowsharness import user32
 
     windows = user32.windows(emu)
     dialog = windows[user32.GetActiveWindow(emu)]
@@ -1820,7 +1820,7 @@ def _add_delegate(name, *permissions):
 
 
 def _delegates_listbox(emu):
-    from orgharness import propsheet, user32
+    from windowsharness import propsheet, user32
 
     windows = user32.windows(emu)
     page = propsheet.sheets(emu)[-1].page_window()
@@ -1829,7 +1829,7 @@ def _delegates_listbox(emu):
 
 def _delegates_list(seen, key):
     """A step: the names in the Delegates page's list, as seen[key]."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         seen[key] = [text for text, _ in user32.windows(emu)[_delegates_listbox(emu)[1]].control["items"]]
@@ -1838,14 +1838,14 @@ def _delegates_list(seen, key):
 
 def _select_first(emu):
     """A step: click the Delegates page's first delegate."""
-    from orgharness import user32
+    from windowsharness import user32
 
     user32.click(emu, _delegates_listbox(emu)[1], 4, 4)
 
 
 def _remove(emu):
     """A step: click the Delegates page's Remove."""
-    from orgharness import user32
+    from windowsharness import user32
 
     page = _delegates_listbox(emu)[0]
     windows = user32.windows(emu)
@@ -1855,7 +1855,7 @@ def _remove(emu):
 def _delegates(keys, others=(LEE,)):
     """Outlook 97 without the Rules Wizard, with `others` as more mailboxes, then the steps `keys(server)`.
     Returns Kim's store, the rules of Kim's Inbox, and Kim's directory entry's PR_EMS_AB_PUBLIC_DELEGATES."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=others)
     kim = server.store(server.mailboxes[0])
@@ -1874,7 +1874,7 @@ def _rights(kim):
 
 def _delegated_to(rule):
     """The names an OP_DELEGATE rule delegates to, and its other actions."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (action, *rest) = rule[exstore.PR_RULE_ACTIONS].decoded
     assert action["type"] == exstore.OP_DELEGATE
@@ -1890,7 +1890,7 @@ def test_a_delegate_gets_editor_on_the_calendar_and_tasks_and_a_rule_for_meeting
     Inbox gets one rule, provider "Schedule+ EMS Interface", sequence 0, ST_ENABLED: meeting messages
     (PR_MESSAGE_CLASS with the prefix IPM.Schedule.Meeting) without PidTagDelegatedByRule, unless
     PR_SENSITIVITY is 2 (Private), are delegated (OP_DELEGATE) to Lee. Opened again, the page lists Lee."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     seen = {}
     kim, rules, delegates = _delegates(lambda server: DELEGATES + _add_delegate("Lee") + [_ok_active] + DELEGATES + [
@@ -1924,7 +1924,7 @@ def test_the_delegates_page_s_meeting_options_change_the_rule(control):
     """"Send meeting requests and responses only to my delegates, not to me" (1110) adds OP_DELETE after the
     OP_DELEGATE. Unticking "Delegate receives copies of meeting-related messages sent to me" (1230) in Delegate
     Permissions leaves the Inbox without a delegate rule, though Lee is still a delegate."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     if control == 1110:
         keys = DELEGATES + _add_delegate("Lee") + [_click_id(1110), _ok_active]
@@ -1948,7 +1948,7 @@ def test_two_delegates_share_one_rule_and_removing_one_rewrites_every_rule():
     lose them, and the rules are written again with ROWLIST_REPLACE: the delegate rule names only the delegate
     left, and the Inbox Assistant's rule is written back as it was (with a new PR_RULE_ID). The page finds its
     rule by PR_RULE_PROVIDER and an empty PR_RULE_NAME, which the server returns for a rule saved without one."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     seen = {}
 
@@ -1985,7 +1985,7 @@ def test_two_delegates_share_one_rule_and_removing_one_rewrites_every_rule():
 
 def _sheet_page(index):
     """A step: the Properties sheet's page `index`, as PSM_SETCURSEL picks it."""
-    from orgharness import propsheet, user32
+    from windowsharness import propsheet, user32
 
     return lambda emu: user32.send(emu, propsheet.sheets(emu)[-1].hwnd, 0x465, index, 0)
 
@@ -2020,7 +2020,7 @@ def test_the_properties_of_another_user_s_inbox_follow_the_user_s_role(role, rig
 def _controls(seen, key, page=False):
     """A step: the active dialog's (or, with `page`, the Properties sheet's page's) title and its controls, as
     seen[key]: {control ID: (text, enabled, visible, check, selection, style)}."""
-    from orgharness import propsheet, user32
+    from windowsharness import propsheet, user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -2042,7 +2042,7 @@ def test_the_delegate_summary_message_reaches_the_delegate_and_stays_in_the_outb
     "/o=Example/…" both ways only "/" is shared and the rest starts "O=Example". The server builds
     "/O=Example/ou=Site/cn=Recipients/cn=lee" back and delivers to Lee. The message has no
     PidTagDeleteAfterSubmit, so it stays in the Outbox, with its copy in Sent Items (PidTagSentMailSvrEID)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     seen = {}
 
@@ -2105,7 +2105,7 @@ def test_a_delegate_s_properties_are_the_address_book_s_details_from_the_server_
 
     def keys(server):
         def tabs(emu):
-            from orgharness import propsheet
+            from windowsharness import propsheet
 
             sheet = propsheet.sheets(emu)[-1]
             seen["tabs"] = [sheet.title(i) for i in range(len(sheet.pages))]
@@ -2128,7 +2128,7 @@ def test_the_mail_user_template_is_encoded_as_ms_oxoabkt_s_example():
     """The server's TRowSet for MS-OXOABKT 4.2's template: Type 1, 0x41 rows, and each control's string after the
     rows, at the offsets the example gives (Row0 "General" at 0x92C, Row1 "Name" at 0x934, Row2 "&First:" at
     0x939)."""
-    from orgharness import exchange
+    from windowsharness import exchange
 
     data = exchange.template_data(exchange.MAIL_USER_TEMPLATE, 1252)
     assert struct.unpack_from("<II", data) == (1, 0x41)
@@ -2144,7 +2144,7 @@ TO_KIM = [{0x3001001E: "Kim Ellis", 0x3002001E: "EX", 0x3003001E: KIM_DN, 0x0C15
 
 
 def _subjects(server, alias, folder="Inbox"):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     store = server.store(next(m for m in server.mailboxes if m.alias == alias))
     return {m.props.get(exstore.PR_NORMALIZED_SUBJECT, m.props.get(exstore.PR_SUBJECT)): m
@@ -2159,7 +2159,7 @@ def test_the_server_runs_the_delegate_rule(only_delegates):
     received-representing properties from the address book and PidTagDelegatedByRule. A Private one, one already
     delegated by a rule and a plain message aren't delegated. With "Send meeting requests and responses only to
     my delegates, not to me", OP_DELETE deletes Kim's copy of the meeting request."""
-    from orgharness import exchange, exstore
+    from windowsharness import exchange, exstore
 
     def keys(server):
         def deliver(emu):
@@ -2195,7 +2195,7 @@ PR_AUTO_RESPONSE_SUPPRESS = 0x3FDF0003
 
 
 def _replies(server, alias):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     store = server.store(next(m for m in server.mailboxes if m.alias == alias))
     return [m for m in store.special[exstore.SPECIAL.index("Inbox")].messages
@@ -2211,7 +2211,7 @@ def test_the_server_sends_the_out_of_office_assistant_s_autoreply_once_to_each_s
     rule's condition held, so Sam is on the list and Sam's second gets none either. "In the Office", OK, "Out of
     the Office", OK sets PidTagOutOfOfficeState twice, which clears the lists (MS-OXCSTOR 2.2.2.1.2.4): Lee and Sam
     each get a reply."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
 
@@ -2250,7 +2250,7 @@ def test_the_server_sends_the_inbox_assistant_s_reply_with_template():
     the template's class IPM.Note.Rules.ReplyTemplate.Microsoft; a "Hello" with PidTagAutoResponseSuppress 0x20
     gets none, nor does mail with another subject. A rule whose template has gone makes a deferred error message
     with "Error retrieving the reply template" (0x0A) and gets ST_ERROR."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(SAM,))
     emu.message_answers = {"save changes": 6}  # IDYES
@@ -2287,7 +2287,7 @@ def test_the_server_sends_the_inbox_assistant_s_reply_with_template():
 def _post_to_projects(server, alias, props):
     """`alias` sends `props` to the Projects public folder, from the mailbox (its PidTagSender* as the server's
     transport sets them)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     mailbox = next(m for m in server.mailboxes if m.alias == alias)
     sender = server.sender(mailbox)
@@ -2304,7 +2304,7 @@ def test_the_server_runs_the_folder_assistant_s_return_to_sender_rule():
     own have (REPORT.IPM.Note.NDR, "Undeliverable: Hello", from System Administrator) whose one recipient row is
     the folder, with the bounce code's meaning as PR_REPORT_TEXT, and the message embedded as an attachment.
     "Other" stays."""
-    from orgharness import exchange, exstore
+    from windowsharness import exchange, exstore
 
     def post(seen):
         def step(emu):
@@ -2343,7 +2343,7 @@ def test_outlook_opens_the_server_s_non_delivery_report():
     The message as sent has PidTagSubjectPrefix and PidTagNormalizedSubject, not PidTagSubject; the server joins
     them (MS-OXCMSG 2.2.1.46). Opening the report reads its attachment table, whose rows need PidTagMid, and shows
     the embedded message's icon through OLE's data cache and embedding helper."""
-    from orgharness import clock, exstore, outlook97, user32
+    from windowsharness import clock, exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False, others=(SAM,))
     kim, sam = server.mailboxes
@@ -2385,7 +2385,7 @@ def test_outlook_opens_a_message_with_an_embedded_message():
     and the message in it (RopOpenEmbeddedMessage) to show its icon. That goes through OLE: the icon and label as a
     metafile picture, a data cache saved to the attachment's storage, and an embedding helper, which Outlook asks
     for IRunnableObject. The note opens with no error."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False, others=(SAM,))
     kim = server.mailboxes[0]
@@ -2420,7 +2420,7 @@ def test_the_server_runs_the_moderated_folder_s_rules():
     the reply template (OP_REPLY), on behalf of the folder and with no actual sender, and deletes it (OP_DELETE).
     Mail from Kim passes, so it stays in the folder with PR_INTERNET_APPROVED (`0x1030001E`) set to the forward
     address's SMTP address, Kim's (OP_TAG)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     def post(seen):
         def step(emu):
@@ -2449,7 +2449,7 @@ def test_a_distribution_list_moderates_a_folder_by_its_membership():
     answers it from the list's PidTagAddressBookMember (MS-OXCDATA 2.12.5.1): Lee's post stays, and Sam's is
     forwarded to Sam and deleted. OP_TAG sets PR_INTERNET_APPROVED to the forward address's SMTP address
     (sam@example.com), not a moderator's."""
-    from orgharness import exchange, exstore
+    from windowsharness import exchange, exstore
 
     def moderators(seen):
         def step(emu):
@@ -2484,7 +2484,7 @@ def test_a_distribution_list_moderates_a_folder_by_its_membership():
 def _outlook_as(server, alias):
     """Another Outlook 97 process on the same server: a new emulator whose profile's Exchange service is for
     mailbox `alias`."""
-    from orgharness import exchange, outlook97, realmapi
+    from windowsharness import exchange, outlook97, realmapi
 
     emu = outlook97.emulator(profile=None, real_mapi=True)
     outlook97.install_exchange_client(emu)
@@ -2498,7 +2498,7 @@ def _outlook_as(server, alias):
 
 def _active_form(seen, key):
     """A step: the active window's title and its controls' texts, as seen[key]."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows, active = user32.windows(emu), user32.GetActiveWindow(emu)
@@ -2522,7 +2522,7 @@ def test_outlook_sends_a_meeting_request_that_the_delegate_rule_copies_and_both_
     2.11.6). Kim gets it; the delegate rule sends Lee a copy with Kim as received representing. The copies carry
     named properties, with the IDs of the server's private database, which all three mailboxes are in. Kim and Lee
     each open theirs (Home, Enter): Outlook's meeting form, "Planning - Meeting", organizer Sam Hill."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     steps = outlook97.drive(emu, [ESC] + DELEGATES + _add_delegate("Lee") + [_ok_active])
@@ -2554,7 +2554,7 @@ def test_set_receive_folder_follows_ms_oxcstor():
     (0x80004005), and any class on a public folders logon (0x80040102)."""
     import struct
 
-    from orgharness import exstore
+    from windowsharness import exstore
 
     _emu, server = _exchange(rules_wizard=False)
     session = exstore.Session(server, server.mailboxes[0])
@@ -2593,7 +2593,7 @@ def test_table_bookmarks_follow_ms_oxctabl():
     row is deleted, RowNoLongerVisible is TRUE and the seek starts from the next row."""
     import struct
 
-    from orgharness import exstore
+    from windowsharness import exstore
 
     _emu, server = _exchange(rules_wizard=False)
     session = exstore.Session(server, server.mailboxes[0])
@@ -2648,7 +2648,7 @@ def test_a_multivalue_instance_column_gives_a_row_per_value():
     PidTagInstanceNum (MS-OXCTABL 2.2.1.1-2). A row without the property stays one row, without it."""
     import struct
 
-    from orgharness import exstore
+    from windowsharness import exstore
 
     _emu, server = _exchange(rules_wizard=False)
     session = exstore.Session(server, server.mailboxes[0])
@@ -2671,7 +2671,7 @@ def _publish_delegates(server, alias, delegates, dont_mail):
     the site's folder under SCHEDULE+ FREE BUSY, subject "USER-" and the address from "/cn" in upper case, with the
     delegate information properties of 2.2.1.3 (MS-OXODLGT 2.2.2.2): the delegates' names and Permanent Entry
     IDs, PidTagScheduleInfoDelegatorWantsCopy TRUE and PidTagScheduleInfoDontMailDelegates `dont_mail`."""
-    from orgharness import exchange, exstore
+    from windowsharness import exchange, exstore
 
     mailbox = next(m for m in server.mailboxes if m.alias == alias)
     dn = server.dn(mailbox)
@@ -2702,7 +2702,7 @@ def test_outlook_mails_the_delegates_in_the_recipient_s_free_busy_unless_told_no
     from unicorn import UC_HOOK_CODE
     from unicorn.x86_const import UC_X86_REG_ECX
 
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     _emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     _publish_delegates(server, "kim", ["lee"], dont_mail)
@@ -2740,7 +2740,7 @@ def delegated_meeting():
     """The server once Kim has added Lee on the Delegates page, with Editor on Inbox too (Alt+I, the role list's
     fourth entry), and Sam's Outlook has sent Kim "Planning": the request in Kim's Inbox and the delegate rule's copy
     in Lee's (exchange.snapshot)."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     inbox_editor = [(ALT, ord("I")), DOWN, DOWN, DOWN]
@@ -2758,7 +2758,7 @@ def _meeting_status(server, alias, folder):
     """(message class, PidLidBusyStatus, PidLidResponseStatus) of each item in the mailbox's folder."""
     import uuid
 
-    from orgharness import exstore
+    from windowsharness import exstore
 
     store = server.store(next(m for m in server.mailboxes if m.alias == alias))
     appointment = uuid.UUID("00062002-0000-0000-C000-000000000046").bytes_le  # PSETID_Appointment
@@ -2775,7 +2775,7 @@ def test_a_delegate_answers_the_delegate_rule_s_copy_as_themself(delegated_meeti
     response now"). Outlook 97 doesn't read the copy's received representing properties: the acceptance goes to
     Sam from Lee alone (PR_SENT_REPRESENTING_NAME "Lee Park"), the appointment goes in Lee's own Calendar, and Kim's
     Calendar gets nothing."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
@@ -2791,8 +2791,8 @@ def _recipient_objects(emu, control_id):
     """The control `control_id` in the active window, a RichEdit, as its text and, for each embedded object (through
     EM_GETOLEINTERFACE's IRichEditOle), the object's full user type and the text it draws (IViewObject::Draw into
     the control's DC). RichEdit 2.0's REOBJECT is 0x38 bytes: GetObject refuses a cbStruct of 0x3C."""
-    from orgharness import user32
-    from orgharness.winapi import HANDLERS
+    from windowsharness import user32
+    from windowsharness.winapi import HANDLERS
 
     def method(obj, slot, *args):
         return emu.call(emu.u32(emu.u32(obj) + 4 * slot), obj, *args) & 0xFFFFFFFF
@@ -2839,7 +2839,7 @@ def test_the_meeting_form_s_to_box_holds_the_recipient_as_an_object(delegated_me
     """Lee opens the delegate rule's copy of "Planning". The form's To box (4106) reads as one space: it holds one
     embedded object, an "Outlook Recipient" (class {000611F0-0000-0000-C000-000000000046}, whose GetUserType goes
     to OleRegGetUserType), which draws "Kim Ellis"."""
-    from orgharness import exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
@@ -2861,7 +2861,7 @@ def test_a_delegate_answers_in_kim_s_inbox_on_kim_s_behalf(delegated_meeting):
     appointment goes in Kim's Calendar as busy and accepted, and the request leaves Kim's Inbox. Lee's Outlook,
     idle, puts the delegate rule's copy in Lee's own Calendar as tentative and not responded, as with any request
     it gets."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
@@ -2886,7 +2886,7 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
     representing. Kim keeps hers. Each opens theirs: "Accepted: Review - Meeting Response", from Sam Hill to Kim
     Ellis. Kim's shows who has answered ("No attendees have declined."); Lee's, with no such meeting in Lee's
     Calendar, shows "Unknown"."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     kim = _outlook_as(server, "kim")
@@ -2920,7 +2920,7 @@ def test_the_delegate_rule_copies_a_cancellation_that_the_delegate_opens(delegat
     meeting" (Enter) opens the cancellation, sent with Alt+S. The appointment goes to Sam's Deleted Items. The
     cancellation (IPM.Schedule.Meeting.Canceled) reaches Kim, and the delegate rule copies it to Lee with Kim as
     received representing. Lee opens it: "Canceled: Planning - Meeting", Show time as Free."""
-    from orgharness import clock, exchange, outlook97
+    from windowsharness import clock, exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     sam = _outlook_as(server, "sam")
@@ -2962,7 +2962,7 @@ def test_outlook_opens_the_server_s_replies(kind):
     went to (Home, Enter). Both classes, IPM.Note.Rules.OofTemplate.Microsoft and
     IPM.Note.Rules.ReplyTemplate.Microsoft, open in Outlook's message form, from Kim Ellis, with the template's
     text. The AutoReply template has no subject, so the window is "Untitled - Message"."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     emu.message_answers = {"save changes": 6}  # IDYES
@@ -3000,7 +3000,7 @@ def test_the_hidden_resource_box_shows_the_free_busy_message_s_resource_type(cli
     Delegates page's box 1109, "This account represents a conference room or other resource (hidden because direct
     scheduling with Outlook isn't supported)", is ticked and still hidden. OK keeps 1; a click sent to the box
     clears it, and OK then writes 0."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE,))
     steps = outlook97.drive(emu, [ESC] + DELEGATES + _add_delegate("Lee") + [_ok_active])
@@ -3031,7 +3031,7 @@ def test_large_values_follow_ms_oxcprpt_and_ms_oxctabl():
     from one stream's seek pointer to another's and moves both (MS-OXCPRPT 3.2.5.19)."""
     import struct
 
-    from orgharness import exstore
+    from windowsharness import exstore
 
     _emu, server = _exchange(rules_wizard=False)
     session = exstore.Session(server, server.mailboxes[0])

@@ -19,7 +19,7 @@ finding:
 Findings are grouped by a signature (the kind, the library's error and Outlook 97's message), and the first case
 of each group is kept in the output directory with what each side said.
 
-    python -m orgharness.rwzparity --cases 500 --out /tmp/parity [--seed 1] [--mutations 1-3]
+    python -m windowsharness.rwzparity --cases 500 --out /tmp/parity [--seed 1] [--mutations 1-3]
 """
 
 from __future__ import annotations

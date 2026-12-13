@@ -6,8 +6,8 @@ import struct
 
 import pytest
 
-from orgharness import kernel, processes, system, threads, user32, winapi
-from orgharness.emu import Emulator
+from windowsharness import kernel, processes, system, threads, user32, winapi
+from windowsharness.emu import Emulator
 
 BASE, TEXT, IMPORTS, DATA = 0x400000, 0x1000, 0x1100, 0x1300
 
@@ -123,7 +123,7 @@ def test_a_wait_that_does_not_wait_still_takes_what_it_finds(emu):
 
 
 def test_a_timer_wakes_only_its_window_s_thread(emu):
-    from orgharness import clock
+    from windowsharness import clock
 
     hwnd = user32.CreateWindowExA(emu, 0, _text(emu, "STATIC"), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
     user32.SetTimer(emu, hwnd, 1, 10, 0)

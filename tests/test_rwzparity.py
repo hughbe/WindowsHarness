@@ -1,4 +1,4 @@
-"""The parity fuzzer (orgharness/rwzparity.py): Outlook 97's Rules Wizard and the OutlookRulesReader library agree on
+"""The parity fuzzer (windowsharness/rwzparity.py): Outlook 97's Rules Wizard and the OutlookRulesReader library agree on
 every Outlook 97 sample as it is, and a change is replayed exactly. Skipped without the library's rwzjson tool
 (OutlookRulesReader/Tools/RulesParity: swift build -c release)."""
 import os
@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from orgharness import binary, rwzparity
+from windowsharness import binary, rwzparity
 
 pytestmark = pytest.mark.skipif(not os.path.exists(rwzparity.RWZJSON) or not os.path.exists(binary.RULESWIZ_INSTALLER),
                                 reason="needs the OutlookRulesReader repository and its rwzjson tool")

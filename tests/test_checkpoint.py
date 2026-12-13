@@ -1,4 +1,4 @@
-"""Checkpoints of a running setup (orgharness.checkpoint) and resuming a run stopped idle (Emulator.resume)."""
+"""Checkpoints of a running setup (windowsharness.checkpoint) and resuming a run stopped idle (Emulator.resume)."""
 import struct
 
 import pytest
@@ -14,7 +14,7 @@ class Slotted:
 def test_a_checkpoint_puts_python_state_back_into_the_same_objects():
     """Dicts, lists, sets, bytearrays, closure cells and slots get their contents back, in the objects that held
     them; objects made since are dropped by whatever held them."""
-    from orgharness.checkpoint import Checkpoint
+    from windowsharness.checkpoint import Checkpoint
 
     inner = {"a": 1}
     counter = [0]
@@ -45,7 +45,7 @@ def test_a_checkpoint_puts_python_state_back_into_the_same_objects():
 
 
 def test_unchanged_can_ignore_an_attribute():
-    from orgharness.checkpoint import Checkpoint
+    from windowsharness.checkpoint import Checkpoint
 
     class Thing:
         pass
@@ -65,8 +65,8 @@ def test_a_checkpoint_puts_an_emulator_s_memory_and_hooks_back():
     from unicorn import UC_HOOK_CODE
     from unicorn.x86_const import UC_X86_REG_EBX
 
-    from orgharness.checkpoint import Checkpoint
-    from orgharness.emu import Emulator
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
 
     emu = Emulator()
     block = emu.alloc_bytes(b"before")
@@ -85,7 +85,7 @@ def test_a_checkpoint_puts_an_emulator_s_memory_and_hooks_back():
 
 
 def test_reuse_makes_once_and_puts_back_as_made():
-    from orgharness import checkpoint
+    from windowsharness import checkpoint
 
     made = []
 
@@ -112,8 +112,8 @@ def _get_message(emu):
 def test_a_run_stopped_idle_in_getmessage_resumes_where_it_stopped():
     """GetMessageA with nothing queued and no driver stops the run, idle, in the main thread's outermost call;
     resume() runs the stub again, which now takes the WM_QUIT posted meanwhile, and the call returns 0."""
-    from orgharness import user32
-    from orgharness.emu import Emulator, EmuError
+    from windowsharness import user32
+    from windowsharness.emu import Emulator, EmuError
 
     emu = Emulator()
     code = _get_message(emu)
@@ -133,9 +133,9 @@ def test_a_file_mapping_s_views_stay_shared_after_restores():
     """Views of one section show the same host buffer (winapi.MapViewOfFileEx). A checkpoint made before the views
     unmaps them; one made with them maps each onto the buffer again, so a write through one still shows in the
     other, and the buffer's contents come back too."""
-    from orgharness import winapi
-    from orgharness.checkpoint import Checkpoint
-    from orgharness.emu import Emulator
+    from windowsharness import winapi
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
 
     emu = Emulator()
     before = Checkpoint(emu)
@@ -158,8 +158,8 @@ def test_state_a_hook_keeps_comes_back():
     keeps is put back too."""
     from unicorn import UC_HOOK_CODE
 
-    from orgharness.checkpoint import Checkpoint
-    from orgharness.emu import Emulator
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
 
     emu = Emulator()
     seen = []
@@ -173,7 +173,7 @@ def test_state_a_hook_keeps_comes_back():
 
 def test_reuse_keeps_the_last_two_setups():
     """Each setup holds its emulators, so only the two used last are kept: a third makes the oldest again."""
-    from orgharness import checkpoint
+    from windowsharness import checkpoint
 
     made = []
 

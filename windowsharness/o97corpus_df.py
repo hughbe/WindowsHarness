@@ -1,4 +1,4 @@
-"""More Outlook 97 corpus cases (orgharness.o97corpus): the Rules Wizard window's own buttons and keys, and the edges of
+"""More Outlook 97 corpus cases (windowsharness.o97corpus): the Rules Wizard window's own buttons and keys, and the edges of
 the value dialogs: values refused and then given again, values set and then changed, dialogs cancelled.
 
 Where Outlook refuses what was typed (a message box, or a beep), the case goes on as a user would, with a value

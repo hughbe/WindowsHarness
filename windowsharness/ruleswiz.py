@@ -19,7 +19,7 @@ The stream must be a G1 stream at version 960706–970102: Outlook 97 refuses
 any other version with a message. `load(data, where="profile")` puts the
 stream in the profile instead of the file.
 
-The session and profile section are fake MAPI objects (`orgharness.mapi`). The session has the message
+The session and profile section are fake MAPI objects (`windowsharness.mapi`). The session has the message
 stores in `wizard.stores` (`mapi.StoreSpec`), none by default; a folder rule's folder resolves only if its
 store and folder are there.
 """

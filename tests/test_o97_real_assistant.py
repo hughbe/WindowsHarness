@@ -9,7 +9,7 @@ import struct
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "EMSMDB32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -36,7 +36,7 @@ IMPORTANCE, IMPORTANCE_LIST, SENSITIVITY, SENSITIVITY_LIST = 2157, 2004, 2161, 2
 
 
 def _find(emu, control_id, window=None):
-    from orgharness import user32
+    from windowsharness import user32
 
     windows = user32.windows(emu)
     active = window or user32.GetActiveWindow(emu)
@@ -51,14 +51,14 @@ def _find(emu, control_id, window=None):
 
 def click(control_id):
     """A step: click the active window's control whose ID is `control_id`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     return lambda emu: user32.click(emu, _find(emu, control_id), 2, 2)
 
 
 def typed(control_id, text):
     """A step: click into the active window's control `control_id` and type `text`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         user32.set_focus(emu, _find(emu, control_id))
@@ -68,7 +68,7 @@ def typed(control_id, text):
 
 def ok(title):
     """A step: click the OK button of the window titled `title`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -79,7 +79,7 @@ def ok(title):
 
 def pick(control_id, index):
     """A step: choose item `index` of the active window's combo box `control_id`, as the user's click does."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         box = _find(emu, control_id)
@@ -91,7 +91,7 @@ def pick(control_id, index):
 
 def listed(seen, key="list"):
     """A step: the Inbox Assistant's rule list (2108), as its items."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         seen[key] = drawn(emu, _find(emu, 2108))
@@ -106,7 +106,7 @@ def shows(drawn_texts, *texts):
 
 def drawn(emu, hwnd):
     """The texts a window draws when it is painted again (an owner-drawn list's are drawn by its dialog)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     emu.gdi_log.clear()
     user32.invalidate(emu, hwnd, None, True, False)
@@ -121,7 +121,7 @@ def assistant_rule(keys, setup=None, others=(), pst=False, messages=()):
     """Outlook 97 without the Rules Wizard: Tools, Inbox Assistant, Add Rule, `keys` in the Edit Rule dialog, its
     OK, and the Inbox Assistant's OK. Returns the Inbox's rules, the server and what the steps saw (the rule list
     as "list")."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -140,13 +140,13 @@ def assistant_rule(keys, setup=None, others=(), pst=False, messages=()):
 
 
 def condition(rule):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return rule[exstore.PR_RULE_CONDITION].decoded
 
 
 def actions(rule):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return rule[exstore.PR_RULE_ACTIONS].decoded
 
@@ -320,14 +320,14 @@ def test_the_inbox_assistant_s_advanced_dialog_opens_on_selected_forms_with_fold
     library."""
     if setup == "expense":
         def setup(emu, server, seen):
-            from orgharness import exstore
+            from windowsharness import exstore
 
             from test_exchange import _form_description
 
             store = server.store(server.mailboxes[0])
             store.add_message(store.special[exstore.SPECIAL.index("Inbox")],
                               _form_description("IPM.Note.Expense", "Expense Report", "Claim travel expenses", ()))
-    from orgharness import user32
+    from windowsharness import user32
 
     seen = {}
 
@@ -346,7 +346,7 @@ def test_the_inbox_assistant_s_advanced_dialog_opens_on_selected_forms_with_fold
 def choose_folder(*path):
     """A step: in the folder dialog (its tree, 3612), open each folder of `path` by its name, select the last,
     and OK, as the user's clicks do."""
-    from orgharness import treeview, user32
+    from windowsharness import treeview, user32
 
     def step(emu):
         tree_window = _find(emu, 3612)
@@ -365,7 +365,7 @@ def choose_folder(*path):
 
 def folder_names(seen):
     """A step: the folder dialog's tree, as (depth, name) of each item, opened as far as it goes."""
-    from orgharness import treeview, user32
+    from windowsharness import treeview, user32
 
     def step(emu):
         win = user32.windows(emu)[_find(emu, 3612)]
@@ -384,7 +384,7 @@ def folder_names(seen):
 
 def archive(emu, server, seen):
     """Set-up: a folder "Archive" in Kim's mailbox, under the top of the information store."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     store = server.store(server.mailboxes[0])
     seen["archive"] = store.folder("Archive", store.special[exstore.SPECIAL.index("Top of Information Store")])
@@ -418,7 +418,7 @@ def test_move_and_copy_to_a_folder_of_the_mailbox(keys, check, provider, text):
     (rule,) = rules
     print(actions(rule), seen["list"])
     check(rule, server, seen)
-    from orgharness import exstore
+    from windowsharness import exstore
     assert rule[exstore.PR_RULE_PROVIDER] == provider
     assert shows(seen["list"], b"SUBJECT:hello", text)
 
@@ -427,7 +427,7 @@ def test_move_and_copy_to_a_folder_of_the_mailbox(keys, check, provider, text):
 def test_move_to_the_top_of_the_mailbox_shows_the_store_s_name():
     """Move to the top of the mailbox's folders (its PR_IPM_SUBTREE_ENTRYID): the rule list shows the store's
     name."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (rule,), server, seen = assistant_rule([typed(SUBJECT_BOX, "hello"), click(MOVE), click(MOVE_FOLDER),
                                             choose_folder(*MAILBOX)], setup=archive, others=[LEE])
@@ -482,7 +482,7 @@ def test_alert_with_writes_its_data_and_text(keys, data, text):
     """Alert with, Action...: "Notify with the text" (2057, on), its text (2077), Play (2058) and the sound's
     file (2070), a wave file that is there (OK refuses one that can't be played). OP_DEFER_ACTION with the
     alert's data, and the rule's provider gets the profile's GUID."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (rule,), _, seen = assistant_rule([typed(SUBJECT_BOX, "hello"), click(ALERT), click(ALERT_ACTION)] + keys +
                                       [ok(b"Alert Actions")], setup=wave)
@@ -498,7 +498,7 @@ def test_alert_with_writes_its_data_and_text(keys, data, text):
 def test_do_not_process_subsequent_rules_adds_st_exit_level_and_no_text():
     """Forward to Lee and "Do not process subsequent rules": the state is ST_ENABLED | ST_EXIT_LEVEL, and the rule
     list shows only the forward."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     (rule,), _, seen = assistant_rule([typed(SUBJECT_BOX, "hello"), click(FORWARD), typed(FORWARD_BOX, "Lee"), CHECK,
                                        click(EXIT)], others=[LEE])
@@ -508,7 +508,7 @@ def test_do_not_process_subsequent_rules_adds_st_exit_level_and_no_text():
 @pytest.mark.timeout(900)
 def test_reply_with_needs_a_template():
     """Reply with ticked and no template made: the Edit Rule dialog's OK refuses the rule."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     from test_exchange import _exchange
 
@@ -522,13 +522,13 @@ def test_reply_with_needs_a_template():
 
 def adcontac(emu, server, seen):
     """Set-up: Exchange 5.5's sample custom action, AdContac.dll, installed as its read-me says."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     outlook97.install_custom_action(emu, "AdContac.DLL", "ADCONTAC.REG", "D:\\WINNT\\SYSTEM32")
 
 
 def custom_items(seen):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         seen["custom"] = [text for text, _ in user32.windows(emu)[_find(emu, CUSTOM_LIST)].control["items"]]
@@ -541,7 +541,7 @@ def test_custom_lists_the_registry_s_custom_actions_and_writes_their_name_and_co
     AdContac's. The box beside it (2044) is read-only, so typing in it changes nothing. Picking the action gives
     OP_DEFER_ACTION "p=", the name's length in 8 characters, the name, ";" and its command, here none. The rule
     needs this computer: its provider has the profile's GUID. The rule list shows "CUSTOM:" and the name."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     got = {}
 
@@ -564,7 +564,7 @@ def test_custom_lists_the_registry_s_custom_actions_and_writes_their_name_and_co
 # ----- which rules are the assistant's, and saving ------------------------------------------------------------------
 
 def _count(seen, key):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         seen.setdefault(key, []).append(len(user32.windows(emu)[_find(emu, 2108)].control["items"]))
@@ -588,7 +588,7 @@ GUID = "0123456789ABCDEF0123456789ABCDEF"
 def test_the_inbox_assistant_lists_rules_by_their_provider(provider, listed):
     """A rule on the Inbox with `provider`: listed with "Show rules for all profiles" on, as it is when the
     profile's GUID is first made, and then off. The rule is left on the server either way."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -608,7 +608,7 @@ def test_the_inbox_assistant_lists_rules_by_their_provider(provider, listed):
 
 def _modify_rules(seen):
     """Set-up: record each RopModifyRules the server gets, as (flags, [(RuleDataFlags, the property tags sent)])."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     def setup(emu, server, s):
         session = exstore.Session
@@ -663,7 +663,7 @@ def base_rule():
 def defer_rule(store, rule, data, provider="MSFT:TDX Rules", sequence=100):
     """`rule` (base_rule()) with one action, OP_DEFER_ACTION with `data`, added to the Inbox of `store`. Its
     provider is the name alone unless given, which is this profile's. Returns it."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_DEFER_ACTION, 0, 0) + data
     inbox = store.special[exstore.SPECIAL.index("Inbox")]
@@ -676,7 +676,7 @@ def defer_rule(store, rule, data, provider="MSFT:TDX Rules", sequence=100):
 
 def new_items(seen, key="new items"):
     """A step: the windows shown, and New Items of Interest's text (1004) and list (1003), when it is shown."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -692,13 +692,13 @@ def new_items(seen, key="new items"):
 
 
 def _daf(server):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Deferred Action")]
 
 
 def run_outlook(emu, keys):
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     steps = outlook97.drive(emu, [ESC] + keys)
     stopped = outlook97.start(emu)
@@ -716,7 +716,7 @@ def test_an_alert_for_mail_that_arrives_plays_its_sound_and_lists_the_message(da
     message, which the extension handles at once. It plays the sound asynchronously (sndPlaySound with
     SND_ASYNC) and, with T, lists the message in New Items of Interest with the alert's text. The deferred action
     message is deleted."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -742,7 +742,7 @@ def test_an_alert_found_at_start_up_makes_no_sound():
     message is in the Deferred Action Folder when Outlook starts. The extension, on the timer of its hidden
     DafProcessorClass window, lists the message in New Items of Interest but plays no sound, and deletes the
     deferred action message."""
-    from orgharness import user32
+    from windowsharness import user32
 
     from test_exchange import _exchange
 
@@ -767,7 +767,7 @@ def test_an_alert_found_at_start_up_makes_no_sound():
 def test_two_alerts_for_one_message_are_both_listed():
     """Two alert rules match one message: two deferred action messages, and New Items of Interest lists the
     message twice. The newest is selected, and the box shows its text."""
-    from orgharness import user32
+    from windowsharness import user32
 
     from test_exchange import _exchange
 
@@ -788,7 +788,7 @@ def test_two_alerts_for_one_message_are_both_listed():
 def test_an_alert_whose_message_is_gone_is_skipped():
     """The message an alert's deferred action message names was deleted before Outlook started: the alert is
     skipped without an error, and the deferred action message is deleted."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -809,7 +809,7 @@ def wait(emu):
 
 
 def _shown(emu, title):
-    from orgharness import user32
+    from windowsharness import user32
 
     return any(w.text == title and user32.IsWindowVisible(emu, h) for h, w in user32.windows(emu).items())
 
@@ -818,7 +818,7 @@ def _shown(emu, title):
 def test_other_classes_in_the_deferred_action_folder_are_left():
     """A message of another class (IPC.Note) in the Deferred Action Folder, with this profile's provider, is left
     there."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -858,7 +858,7 @@ def test_another_profile_s_old_deferred_action_message_turns_off_its_rules(provi
     lists the first and the third in PR_RULE_IDS. The clock is at 1 January 1996, so 60 days back is 2 November
     1995. When Outlook starts, the extension's whole-folder read gives up on an old message of another profile:
     it clears ST_ENABLED in each rule listed, whatever its provider, and deletes the message. Others are left."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -890,7 +890,7 @@ def test_another_profile_s_old_deferred_action_message_turns_off_its_rules(provi
 
 def rules_in_error(seen, key="errors"):
     """A step: Rules in Error, when shown: its list (1008), the selected row and the Error box (1011)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -908,7 +908,7 @@ def errors_at_start(codes, keep=(True,)):
     """Outlook 97 with Inbox Assistant rules ("Hello" in Subject, Delete) on the server, one for each of `codes`,
     and for each a deferred error message with that PR_RULE_ERROR, made as the server makes them; a rule whose
     `keep` is false is then taken off the server. Returns the emulator, the server and the rules."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -937,7 +937,7 @@ def test_a_deferred_error_at_start_up_is_listed_in_rules_in_error(code, text):
     """A deferred error message with PR_RULE_ERROR `code` in the Deferred Action Folder when Outlook starts: Rules
     in Error lists the rule by its description, selected, with the code's text in the Error box. The message is
     deleted; the rule is left as the server left it (ST_ENABLED | ST_ERROR)."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     emu, server, (rule,) = errors_at_start([code])
     seen = {}
@@ -967,7 +967,7 @@ def test_rules_in_error_lists_each_rule_once_and_selects_the_newest():
 def test_rules_in_error_s_buttons(button, answer, left, shown):
     """Rules in Error with two rules listed. Delete Rule asks "Are you sure you wish to delete the rule?"; Yes
     takes the selected rule off the server and out of the list. Close hides the window."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     emu, server, made = errors_at_start([6, 10])
     emu.message_answers = {"delete the rule": answer} if answer else {}
@@ -983,7 +983,7 @@ def test_rules_in_error_s_buttons(button, answer, left, shown):
 
 
 def _close_errors(emu):
-    from orgharness import user32
+    from windowsharness import user32
 
     windows = user32.windows(emu)
     (window,) = [h for h, w in windows.items() if w.text == b"Rules in Error" and user32.IsWindowVisible(emu, h)]
@@ -991,7 +991,7 @@ def _close_errors(emu):
 
 
 def _titles(seen, key):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         seen[key] = sorted(w.text for h, w in user32.windows(emu).items()
@@ -1000,7 +1000,7 @@ def _titles(seen, key):
 
 
 def _new_items_button(ident):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1038,14 +1038,14 @@ def test_an_alert_s_item_leaves_the_list_when_its_message_is_deleted():
     seen = {}
 
     def main_window(emu):
-        from orgharness import user32
+        from windowsharness import user32
 
         windows = user32.windows(emu)
         (main,) = [h for h, w in windows.items() if w.text == b"Inbox - Microsoft Outlook"]
         user32.set_focus(emu, main)
     run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen, "before"), main_window, HOME, 0x2E,
                       wait, new_items(seen)])
-    from orgharness import exstore
+    from windowsharness import exstore
     store = server.store(server.mailboxes[0])
     assert [m.props.get(0x0037001E) for m in store.special[exstore.SPECIAL.index("Deleted Items")].messages] == [
         "Hello"]
@@ -1061,7 +1061,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
     transport downloads the message to Personal Folders' Inbox and has the deferred action message back-patched.
     Only then the extension handles it: a copy is made in the folder; a move isn't done, and its deferred action
     message is just deleted."""
-    from orgharness import clock, exstore, realmapi as rm
+    from windowsharness import clock, exstore, realmapi as rm
 
     seen = {}
 
@@ -1079,7 +1079,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
     keys = [typed(SUBJECT_BOX, "Hello")] + (
         [click(MOVE), click(MOVE_FOLDER)] if move else [click(COPY), click(COPY_FOLDER)]) + [
         lambda emu: folder_names(seen)(emu), choose_folder(b"Microsoft Exchange", b"Personal Folders", b"Deleted Items")]
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     from test_exchange import _exchange
 
@@ -1106,7 +1106,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
 def test_a_rule_s_second_deferred_error_is_dropped():
     """Two deferred error messages for one rule, `6` then `10`: Rules in Error lists the rule once, with the first
     error's text. Both messages are deleted."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -1131,7 +1131,7 @@ def test_a_rule_s_second_deferred_error_is_dropped():
 @pytest.mark.timeout(900)
 def test_new_items_of_interest_s_close_hides_it_and_empties_the_list():
     """An alert lists its message; Close hides the window. The next alert shows it again with only its own item."""
-    from orgharness import user32
+    from windowsharness import user32
 
     from test_exchange import _exchange
 
@@ -1180,7 +1180,7 @@ def one_property_form(prop_type, values=None):
 def in_grid(cls, index=None, text=None):
     """A step on the Advanced dialog's form property row: click its control of class `cls`; for a combo box choose
     item `index` as the user's click does; for a box type `text`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         windows = user32.windows(emu)
@@ -1207,7 +1207,7 @@ def form_property_test(prop_type, keys, values=None):
     """The Inbox Assistant's rule for Expense Report with its one property set by `keys` (after ticking it), and
     Delete. Returns the form properties' comment, the server's ID for "Amount" (with `values`, "AmountIndex") as a
     tag of `prop_type`, and what the steps saw."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _close, _in_active
 
@@ -1217,7 +1217,7 @@ def form_property_test(prop_type, keys, values=None):
         seen["server"] = server
 
     def combo(emu):
-        from orgharness import user32
+        from windowsharness import user32
 
         windows = user32.windows(emu)
         dialog = windows[user32.GetActiveWindow(emu)]
@@ -1356,7 +1356,7 @@ def test_a_form_property_with_a_list_of_values_takes_names_typed_in_its_box(prop
 def test_the_advanced_dialog_refuses_a_value_not_in_the_list_or_an_empty_box(prop_type, values, typed_text, message):
     """A ticked property whose box holds a name that isn't one of its values, or nothing, stops OK: the Advanced
     dialog shows a message and stays open. Cancel leaves the rule without an Advanced condition."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _close, _in_active
 
@@ -1367,7 +1367,7 @@ def test_the_advanced_dialog_refuses_a_value_not_in_the_list_or_an_empty_box(pro
     seen_open = {}
 
     def still_open(emu):
-        from orgharness import user32
+        from windowsharness import user32
 
         seen_open["open"] = user32.windows(emu)[user32.GetActiveWindow(emu)].text
     typing = [] if typed_text is None else [in_grid("COMBOBOX" if values else "RICHEDIT", text=typed_text)]
@@ -1394,7 +1394,7 @@ def test_a_date_form_property_is_before_or_after_the_start_of_the_day(comparison
 def test_two_form_properties_are_anded_with_more_than_one_true():
     """Two properties set (a number and a text) give the comment with "more than one" (0x6001000B) true, around a
     RES_AND of the two properties' RES_ANDs in the dialog's order."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import PS_PUBLIC_STRINGS, _close, _form_description, _in_active
 
@@ -1409,7 +1409,7 @@ def test_two_form_properties_are_anded_with_more_than_one_true():
         store.add_message(store.special[exstore.SPECIAL.index("Inbox")], description)
 
     def row(n, cls, text=None):
-        from orgharness import user32
+        from windowsharness import user32
 
         def step(emu):
             windows = user32.windows(emu)
@@ -1441,7 +1441,7 @@ def test_a_registered_custom_action_runs_through_its_dll():
     the sender to the Personal Address Book, which this profile lacks: its address book's CreateEntry fails and
     Command returns MAPI_E_NOT_FOUND. That is a failed client action: the rule gets ST_ERROR and is listed in Rules
     in Error, and the deferred action message is deleted."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -1461,7 +1461,7 @@ def test_a_registered_custom_action_runs_through_its_dll():
 def test_the_start_up_read_handles_one_message_per_tick():
     """Four deferred action messages (alerts without text, so nothing is shown) in the folder when Outlook starts:
     the extension deletes them one at a time, 0.75 seconds apart."""
-    from orgharness import clock, exstore
+    from windowsharness import clock, exstore
 
     from test_exchange import _exchange
 
@@ -1497,7 +1497,7 @@ def _put_dam(server, rule_ids, data=ALERT_WITH_SOUND, provider="MSFT:TDX Rules",
     """A deferred action message, with one OP_DEFER_ACTION of `data`, for a new message in the Inbox, both put in
     their folders with no notification, as the server makes them. PR_RULE_IDS lists `rule_ids`. Its creation time
     is `made` (a date) or the emulator's clock. The properties in `drop` are left out, as another client could."""
-    from orgharness import exstore, winapi
+    from windowsharness import exstore, winapi
 
     store = server.store(server.mailboxes[0])
     inbox = store.special[exstore.SPECIAL.index("Inbox")]
@@ -1523,7 +1523,7 @@ def _announce(server, dams, event, seen=None):
     MS-OXCNOTIF gives the events: "added" a TableRowAdded and "modified" a TableRowModified for each, with the
     table's columns; "changed" the basic TableChanged."""
     def step(emu):
-        from orgharness import clock
+        from windowsharness import clock
 
         made = dams()
         for session in server.sessions(server.mailboxes[0]):
@@ -1553,7 +1553,7 @@ def test_the_deferred_action_folder_s_table_events(event):
     TableRowAdded handles the new alert at once, with its sound, and leaves the other profile's message alone.
     TableChanged reads the whole folder again at once: the alert too, with its sound, and the other profile's old
     message turns its rule off. TableRowModified is ignored when the mailbox is the default store."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -1593,7 +1593,7 @@ def test_a_new_row_without_one_of_the_ten_properties_is_still_handled(dropped, s
     still has ten values, and the callback's test of cValues (0x6C775D9E) passes. The message is handled and
     deleted either way. Its alert sounds without PR_CREATION_TIME, but not without PR_RULE_IDS or
     PR_MESSAGE_CLASS."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     from test_exchange import _exchange
 
@@ -1654,7 +1654,7 @@ def test_the_folder_assistant_s_advanced_dialog(choice, size):
     Advanced...: the dialog opens on "Show properties of" Selected forms, with Folder and Document enabled (in the
     Inbox Assistant Folder is greyed out) and "Only unread items" greyed out. Folder chosen alone sets nothing, so
     the rule has no Advanced restriction; with "At least 5" too, the Advanced comment holds Folder (0x68010003 2)."""
-    from orgharness import exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     from test_exchange import FOLDER_ASSISTANT, PROJECTS_PROPERTIES, _click_ok, _exchange, _page_button, _second_page
 

@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "OUTLOOK.EXE")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -20,7 +20,7 @@ def run(steps):
     """Start Outlook 97 with the Rules Wizard installed and act as the user (outlook97.drive): each time it waits
     for input, press the next step's keys (a tuple is pressed together, as Alt+T), or call it with the emulator if
     it is callable. Returns the emulator and the EmuError that stopped it."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu = outlook97.emulator()
     outlook97.install_rules_wizard(emu)
@@ -29,7 +29,7 @@ def run(steps):
 
 
 def active_title(emu):
-    from orgharness import user32
+    from windowsharness import user32
 
     return user32.windows(emu)[user32.GetActiveWindow(emu)].text
 
@@ -53,7 +53,7 @@ MAKE_DELETE_RULE = [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T"
 def test_a_rule_made_from_the_keyboard_is_saved():
     """Tools, Rules Wizard; New; the type "Build as I go"; Next; Next; tick "delete it" (the third action); Next;
     Next; Enter for Finish; Enter for OK. Outlook asks about a rule for every message and saves the rule."""
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness.ruleswiz import RulesWizard
 
     emu, stopped = run(MAKE_DELETE_RULE)
     assert stopped.kind == "idle" and emu.messages == [EVERY_MESSAGE]
@@ -69,7 +69,7 @@ def test_a_rule_made_from_the_keyboard_is_saved():
 def test_outlook_runs_the_rule_on_a_message_that_arrives():
     """With "delete it" made from the keyboard, a message delivered to the Inbox (the store's fnevObjectCreated and
     fnevNewMail, heard when Outlook next pumps messages) is moved to Deleted Items by the Rules Wizard in Outlook."""
-    from orgharness import mapistore
+    from windowsharness import mapistore
 
     arrived = []
     emu, stopped = run(MAKE_DELETE_RULE + [lambda emu: arrived.append(mapistore.receive_message(
@@ -83,7 +83,7 @@ def test_outlook_runs_the_rule_on_a_message_that_arrives():
 
 def add_folder(emu, name):
     """A folder made at the top of the default store, as another client would make it; Outlook hears of it."""
-    from orgharness import mapistore
+    from windowsharness import mapistore
 
     data = mapistore.default_store(emu)
     top = next(n for n in data.nodes.values() if n.props.get(mapistore.PR_DISPLAY_NAME) == "Top of Personal Folders")
@@ -97,7 +97,7 @@ def test_a_rule_that_moves_to_a_folder_chosen_in_outlooks_folder_chooser():
     """"Move it to the specified folder" ticked (the first action); Tab to the description and Enter opens the
     folder link: Outlook's own Choose Folder dialog, with its folder tree focused and the Inbox selected. "P" finds
     Projects and Enter is OK. A message that then arrives is moved there by Outlook, with the sender filled in."""
-    from orgharness import mapistore, treeview, user32
+    from windowsharness import mapistore, treeview, user32
 
     seen, made, arrived = {}, [], []
 
@@ -133,7 +133,7 @@ def test_a_folder_made_from_the_folder_chooser_is_chosen():
     """In Outlook's folder chooser, New... (Alt+N) opens Create New Folder; the name is typed into its Rich Edit box
     and Enter makes the folder, under the selected folder (the Inbox), for mail items. Outlook asks whether to add a
     shortcut to the Outlook Bar (Enter is No), and the chooser selects the new folder, so Enter chooses it."""
-    from orgharness import mapistore, treeview, user32
+    from windowsharness import mapistore, treeview, user32
 
     asked, selected = [], []
 
@@ -169,7 +169,7 @@ def test_a_rule_for_sent_mail_runs_on_a_message_sent_from_a_new_message_form():
     "Kim" in To, a subject, a body, and Alt+S sends it. Outlook checks the name in the address book (MAPI_DIALOG),
     writes the message with its body as compressed RTF, the Rules Wizard copies it to Projects, and Outlook submits
     it. The store gives both the plain text of the RTF."""
-    from orgharness import mapistore as ms, user32
+    from windowsharness import mapistore as ms, user32
 
     def typed(text):
         return lambda emu: user32.type_text(emu, text)
@@ -210,8 +210,8 @@ def test_create_rule_on_a_message_opened_from_the_inbox():
     store made from PR_BODY. Tools, Create Rule (Alt, T, C) opens the wizard at the conditions page, with "from",
     "sent to", the two subject conditions and importance first. "from" and "delete it" ticked, Next twice and Finish
     save a rule named after the sender with no template, which RULESWIZ.DLL describes as "from Kim Ellis"."""
-    from orgharness import mapistore as ms, mapisys, user32
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness import mapistore as ms, mapisys, user32
+    from windowsharness.ruleswiz import RulesWizard
 
     sender = mapisys.one_off_entry_id("Kim Ellis", "SMTP", "kim@example.com")
     me = mapisys.one_off_entry_id("Outlook", "SMTP", "outlook@example.com")
@@ -256,8 +256,8 @@ def test_create_rule_on_a_flagged_message_with_categories():
     from the Inbox: Create Rule lists "flagged for action" and "assigned to category" first, with the message's
     flag text and its categories joined with "; ". Ticking both and "delete it" saves a client-only rule named
     after the flag."""
-    from orgharness import mapistore as ms, mapisys, user32
-    from orgharness.mapi import PS_PUBLIC_STRINGS
+    from windowsharness import mapistore as ms, mapisys, user32
+    from windowsharness.mapi import PS_PUBLIC_STRINGS
 
     sender = mapisys.one_off_entry_id("Kim Ellis", "SMTP", "kim@example.com")
     seen = {}
@@ -287,7 +287,7 @@ def test_create_rule_on_a_flagged_message_with_categories():
     assert seen["conditions"][:5] == [0xCB, 0xCD, 0xCF, 0xD0, 0xD7]  # no recipients, importance or sensitivity
     data = bytes(emu.files[RULES])
     assert b"\x0aFollow up\t\x01" in data and b"Work; Home" in data  # named after the flag, no template
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness.ruleswiz import RulesWizard
 
     wizard = RulesWizard()
     assert wizard.load(data).messages == []
@@ -302,7 +302,7 @@ def test_outlook_s_own_callback_version():
     Wizard's own callback for custom actions gives 0x01030400), and E_INVALIDARG for others."""
     from unicorn import UC_HOOK_CODE
 
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     install = 0x1000B6F7 - 0x10000000  # IExchExt::Install's offset in RULESWIZ.DLL, wherever it is put
     callbacks, answers = [], {}
@@ -355,8 +355,8 @@ def _start_on_exchange(rules):
     `rules` (a function of the mailbox and its Archive folder giving the rows) as server rules. OUTLOOK.RWZ has no
     rules and the "prompt to convert" flag set. Escape, Tools, Rules Wizard; the user's view of the window that
     asks is recorded; Enter answers Yes. Returns (emulator, mailbox, what stopped it, the window seen)."""
-    from orgharness import mapisys, mapistore, outlook97, user32
-    from orgharness.ruleswiz import RULES_SECTION
+    from windowsharness import mapisys, mapistore, outlook97, user32
+    from windowsharness.ruleswiz import RULES_SECTION
 
     emu = outlook97.emulator(profile=None)
     mapisys.create_profile(emu, "Outlook", True)
@@ -386,7 +386,7 @@ def test_converting_an_assistant_rule_with_no_rules_wizard_form_ends_outlook():
     in Outlook's message loop and reaches OUTLOOK.EXE's start-up code, which calls UnhandledExceptionFilter and
     ends the process with the exception code. Nothing is saved; the rule converted before the failing one has
     already been turned off on the server. The next start asks again and fails on the same rule."""
-    from orgharness import mapi
+    from windowsharness import mapi
 
     def rules(mailbox, archive):
         move = {"type": "OP_MOVE", "store": mailbox.store_entry_id(), "folder": archive}

@@ -19,7 +19,7 @@ EVERY_MESSAGE = "This rule will be applied to every message you receive. Is this
 
 def standin(res):
     """A restriction as exstore reads it from the ROP buffer, in the tuple form of mapi.py's stand-in."""
-    from orgharness import exstore as x
+    from windowsharness import exstore as x
 
     if res is None:
         return None
@@ -49,7 +49,7 @@ OPS = {1: "OP_MOVE", 2: "OP_COPY", 3: "OP_REPLY", 4: "OP_OOF_REPLY", 5: "OP_DEFE
 
 def actions(rule):
     """The rule's actions as (count, [{"type", "flavor", "flags", "data"}]), as test_ruleswiz.py writes them."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     decoded = rule[exstore.PR_RULE_ACTIONS].decoded
     return (len(decoded), [{"type": OPS[a["type"]], "flavor": a["flavor"], "flags": a["flags"], "data": a["data"]}
@@ -57,7 +57,7 @@ def actions(rule):
 
 
 def condition(rule):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return standin(rule[exstore.PR_RULE_CONDITION].decoded)
 
@@ -75,7 +75,7 @@ def rule_fields(rwz, bodies):
 def upload(rwz, keys=OK_AFTER_A_CHANGE, before=None, others=(), pst=False, messages=None):
     """Outlook 97 on Exchange with `rwz` as its rules file; `before(server, inbox)` changes the server first; the
     Rules Wizard opened and `keys`. Returns the Inbox's server rules, the rules file and Outlook's messages."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
 
     emu, server = _exchange(rules=rwz, others=others, pst=pst)
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
@@ -95,7 +95,7 @@ def saved_at(rwz):
 
 def version_1(rule, rwz):
     """Provider data version 1, 0, and the time of the save: 0x18 bytes, nothing for Outlook to finish."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     data = rule[exstore.PR_RULE_PROVIDER_DATA]
     return len(data) == 0x18 and data[:8] == struct.pack("<II", 1, 0) and data[8:16] == saved_at(rwz) \
@@ -140,8 +140,8 @@ _BATCH = []
 
 def _uploaded_batch():
     """_batch()'s rules uploaded by OK after a change (made once): {label: server rule}, the rules file, messages."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, rule_set
 
     if not _BATCH:
@@ -157,7 +157,7 @@ def _uploaded_batch():
 def test_every_rule_of_the_batch_is_uploaded_in_order_and_recorded():
     """Every rule is on, for arriving mail, and is uploaded: PR_RULE_SEQUENCE numbers them from 0 in file order,
     each named as in the file, provider RuleOrganizer, level 0; ServerRule is 1 in the saved file."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rows, rwz, messages, bodies, _ = _uploaded_batch()
     assert messages == []
@@ -182,7 +182,7 @@ def test_people_server_form_of_a_one_off_address(name, wrap):
     """The sample's address is a one-off entry ID, which MAPI opens: the test of its search key inside a RES_COMMENT
     carrying the address as the address book gives it (a count of 1, the entry ID, the display name and
     PR_DISPLAY_TYPE)."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
     from test_ruleswiz import sample
 
     g0 = sample(name)
@@ -234,7 +234,7 @@ def test_client_only_elements_are_handed_back_with_the_whole_rule():
     the recipient's address: every message (PR_MESSAGE_CLASS exists, or the restriction of the rule's other
     conditions), one OP_DEFER_ACTION "1", and provider data version 2 with the rule as in an export and 8 zero
     bytes."""
-    from orgharness import exstore
+    from windowsharness import exstore
     from test_ruleswiz import CLASS, DEFER_TO_CLIENT, one_rule
 
     rows, rwz, *_ = _uploaded_batch()
@@ -251,7 +251,7 @@ def test_client_only_elements_are_handed_back_with_the_whole_rule():
 
 @pytest.mark.timeout(900)
 def test_hidden_action_0x0140_is_a_deferred_action_of_its_own():
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rows, rwz, *_ = _uploaded_batch()
     rule = rows["Hidden0x0140"]
@@ -261,7 +261,7 @@ def test_hidden_action_0x0140_is_a_deferred_action_of_its_own():
 
 @pytest.mark.timeout(900)
 def test_delete_is_a_move_to_deleted_items_that_ends_the_rules():
-    from orgharness import exstore
+    from windowsharness import exstore
     from test_ruleswiz import CLASS
 
     rows, rwz, *_, server = _uploaded_batch()
@@ -275,7 +275,7 @@ def test_delete_is_a_move_to_deleted_items_that_ends_the_rules():
 
 @pytest.mark.timeout(900)
 def test_forward_is_an_op_forward():
-    from orgharness import exstore
+    from windowsharness import exstore
 
     rows, rwz, *_ = _uploaded_batch()
     (action,) = rows["Forward"][exstore.PR_RULE_ACTIONS].decoded
@@ -287,7 +287,7 @@ def test_forward_is_an_op_forward():
 def test_the_exceptions_sample_uploads_22_rules():
     """Every exception is RES_NOT around its condition's form, except the size range's, which negates a strict
     range."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import CLASS, PROMPT_OFF, SUBJECT, sample
 
     rules, *_ = upload(profile_stream(sample("Exceptions"), header=PROMPT_OFF))
@@ -304,8 +304,8 @@ def test_the_exceptions_sample_uploads_22_rules():
 @pytest.mark.timeout(900)
 def test_event_flags_and_upload():
     """A rule isn't uploaded only when its 0x0190 flags have 0x4 without 0x1; the others are numbered in order."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, event_flags, rule_set, sample
 
     flags = (1, 4, 5, 8, 9, 0xC, 0, 2, 0xFFFFFFFF)
@@ -319,8 +319,8 @@ def test_event_flags_and_upload():
 @pytest.mark.timeout(900)
 def test_what_is_not_uploaded():
     """Disabled rules, and rules for sent messages, aren't uploaded; the others are numbered in order."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, one_rule, rule_set
 
     n = one_rule("Importance")[0]
@@ -334,7 +334,7 @@ def test_what_is_not_uploaded():
 @pytest.mark.timeout(900)
 def test_for_each_message_adds_nothing_to_the_server_condition():
     """0x0064 with ItemTypes 0, 1 or 2, and "with word in the subject": the same restriction each time."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, SUBJECT, item_types, rule_set, sample
 
     bodies = [item_types(sample("SubjectContains"), v)[2:] for v in (0, 1, 2)]
@@ -349,7 +349,7 @@ PEOPLE_BUTTON = {0xCB: (ALT, ord("F")), 0xCC: (ALT, ord("O"))}  # From ->, To ->
 
 
 def _look(seen, key):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -361,7 +361,7 @@ def _look(seen, key):
 def _people_rule(element, name, between=()):
     """Steps: a new rule for arriving mail, `element` (0xCB from, 0xCC sent to) with `name` typed in the address
     book and added, then `between`, "delete it", and Finish and OK."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import _typed
 
     N = ord("N")
@@ -377,8 +377,8 @@ def test_exchange_people_server_form(element, dist_list):
     """An Exchange mail user (Lee) or distribution list (Team, whose member is Lee) picked in the address book
     (EMSABP32): the test of the search key in the RES_COMMENT that carries the address; for a list in "from", a
     RES_OR with PR_SENDER_ENTRYID RELOP_MEMBER_OF_DL the list's entry ID."""
-    from orgharness import exchange
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exchange
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF
 
     def before(server, inbox):
@@ -414,8 +414,8 @@ def test_people_the_address_book_cannot_open_are_uploaded_by_name():
     """The From and SentTo samples with their one-off entry ID's provider UID changed to one no address book in
     the profile has, so MAPI can't open it: the test is of the display name (PR_SENDER_NAME, or a recipient's
     PR_DISPLAY_NAME), substring, ignoring case, loose."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, rule_set, sample
 
     unknown = bytes(range(0x10, 0x20))
@@ -433,8 +433,8 @@ def test_an_exchange_entry_gone_from_the_directory_still_opens(element):
     the same, as an object whose PR_DISPLAY_NAME and PR_SEARCH_KEY are the DN as the entry ID has it. So the rule
     is uploaded as for an entry it opened: the RES_COMMENT, with the rule's own display name, around a test of that
     search key."""
-    from orgharness import exchange
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exchange
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF
 
     seen = {}
@@ -463,7 +463,7 @@ def test_an_exchange_entry_gone_from_the_directory_still_opens(element):
 def _folder_rule(element, seen):
     """Steps: a new rule for every arriving message with `element` (0x012C move, 0x0139 copy) to a folder made in
     the folder chooser with New... (Projects, under the Inbox), Finish and OK."""
-    from orgharness import outlook97, treeview, user32
+    from windowsharness import outlook97, treeview, user32
     from test_realmapi import _typed
 
     def answer(emu):
@@ -486,8 +486,8 @@ def test_move_and_copy_go_to_the_folder_picked_in_the_chooser(element, op):
     """The rule's action is OP_MOVE or OP_COPY with FolderInThisStore 1, the mailbox's store entry ID (EMSMDB.DLL's
     wrapped entry ID, ending in the mailbox's DN), and the folder as a 21-byte ServerEid with the folder's ID, as
     EMSMDB32 sends a folder in the mailbox the rules are in."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF
 
     seen = {}
@@ -509,8 +509,8 @@ def test_forward_sends_the_parameter_s_recipients_as_the_address_book_gives_them
     """OP_FORWARD's data (MS-OXORULE 2.2.5.1.2.2) is the sample's one recipient with eleven properties: those of the
     one-off as MAPI opens it (its entry ID with the flags 0x1000, PR_TRANSMITABLE_DISPLAY_NAME in quotes,
     PR_SEND_RICH_INFO, PR_SEND_INTERNET_ENCODING), then PR_RECIPIENT_TYPE (MAPI_TO) and PR_SEARCH_KEY."""
-    from orgharness import exstore
-    from orgharness.mapisys import MAPI_ONE_OFF_UID
+    from windowsharness import exstore
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID
 
     rows, *_ = _uploaded_batch()
     (action,) = rows["Forward"][exstore.PR_RULE_ACTIONS].decoded
@@ -535,8 +535,8 @@ def header_of(rwz):
 @pytest.mark.timeout(900)
 def test_only_its_own_server_rules_are_replaced():
     """Server rules whose provider is RuleOrganizer, ignoring case, are removed; RuleOrganizer2's stays."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, one_rule, rule_set
 
     template = _uploaded_batch()[0]["Delete"]
@@ -569,7 +569,7 @@ def _two():
     (2, "change, Cancel", 0, False),  # Cancel: neither
 ])
 def test_when_the_window_uploads(mode, keys, uploads, saved):
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import rule_set
 
     rwz = profile_stream(rule_set(*_two()), header=(0, 0, 0, 0, 0, mode, 0, 1))
@@ -587,7 +587,7 @@ def test_when_the_window_uploads(mode, keys, uploads, saved):
 def test_opening_the_window_updates_an_out_of_date_server(out_of_date, mode, uploads):
     """ServerRulesOutOfDate is read when the Rules Wizard window opens: set, with updates automatic, the window
     uploads at once (closed with Cancel)."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     rules, *_ = upload(profile_stream(sample("Delete"), header=(0, 0, 0, 0, out_of_date, mode, 0, 1)), [ESC])
@@ -598,7 +598,7 @@ def test_opening_the_window_updates_an_out_of_date_server(out_of_date, mode, upl
 def test_an_update_that_reaches_the_mailbox_clears_server_rules_out_of_date():
     """ServerRulesOutOfDate set, updates automatic: the window uploads when it opens, and the file saved by OK
     after a change has it cleared."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     from test_ruleswiz import rule_set
@@ -613,7 +613,7 @@ def test_a_rule_the_server_refuses_is_turned_off_unless_handed_back():
     """The server allows no rules (MS-OXORULE 3.2.5.2's limit, ecNotEnoughMemory): a rule the server would have run
     by itself is turned off, rules handed back to Outlook stay on, none is marked as uploaded; then a message.
     ServerRulesOutOfDate is cleared all the same."""
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import PROMPT_OFF, one_rule, rule_set
 
     def before(server, inbox):
@@ -634,7 +634,7 @@ def test_a_rule_the_server_refuses_is_turned_off_unless_handed_back():
 def test_without_an_exchange_mailbox_nothing_is_uploaded_and_the_server_is_marked_out_of_date():
     """Personal Folders and Internet Mail only: OK after a change saves the rules, with ServerRule 0 and
     ServerRulesOutOfDate set."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import _with_rules
     from test_ruleswiz import rule_set
 
@@ -651,8 +651,8 @@ def test_a_rules_file_it_refuses_takes_its_rules_off_the_server(exchange):
     """A rules file Outlook 97 can't read ("has a bad format", when Outlook starts): it updates the Exchange
     mailbox with no rules, so its own server rules go and the others stay. Without an Exchange mailbox only the
     message."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_realmapi import _with_rules
     from test_ruleswiz import BAD_FORMAT, put, subject_contains
 
@@ -679,8 +679,8 @@ def test_the_first_upload_goes_to_the_mailbox_and_gives_the_profile_a_guid():
     """Personal Folders the default store, the Exchange mailbox second: the rules go to the mailbox. The rules'
     profile section had no profile GUID; after the upload it has one (0x60020048, 16 bytes) and "show rules for all
     profiles" (0x6001000B) true."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_exchange import _section
     from test_realmapi import RULES_SECTION
     from test_ruleswiz import PROMPT_OFF, rule_set
@@ -710,8 +710,8 @@ def test_the_options_dialog(keys, expected):
     """Updates set to Manually; the Rules Wizard window's Options...: Update Now uploads there and then, before the
     dialog's OK. "Automatically" clicked and OK doesn't upload; nor does the window's Cancel. But OK in the Options
     dialog sets ServerRulesOutOfDate, so with updates now automatic the window uploads when it next opens."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import rule_set
 
     emu, server = _exchange(rules=profile_stream(rule_set(*_two()), header=(0, 0, 0, 0, 0, 1, 0, 1)))
@@ -727,8 +727,8 @@ def test_the_options_dialog(keys, expected):
 
 @pytest.mark.timeout(900)
 def test_ok_in_the_options_dialog_sets_server_rules_out_of_date():
-    from orgharness import outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import rule_set
 
     emu, server = _exchange(rules=profile_stream(rule_set(*_two()), header=(0, 0, 0, 0, 0, 1, 0, 1)))
@@ -750,7 +750,7 @@ def test_create_rule_uploads_its_rule(refused):
     Updates are automatic in a new profile, so the rule goes to the server at once, and the saved file has its
     ServerRule 1. When the server refuses it, the longer message, and the file has ServerRule 0, the rule still on,
     and ServerRulesOutOfDate set."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
     from test_exchange import MAIL, RECIPIENTS
     from test_ruleswiz import SUBJECT
 
@@ -782,8 +782,8 @@ def test_client_only_actions_are_handed_back_and_send_rules_are_not_uploaded():
     """The samples of each client-only action, uploaded: every message (PR_MESSAGE_CLASS exists), one
     OP_DEFER_ACTION "1", provider data version 2 with the rule. The samples for sent mail aren't uploaded and keep
     ServerRule 0."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import CLASS, DEFER_TO_CLIENT, PROMPT_OFF, one_rule, rule_set
 
     bodies = [one_rule(n) for n in CLIENT_ACTIONS + SEND_ACTIONS]
@@ -803,8 +803,8 @@ def test_the_other_samples():
     action), EmptyRule (no action) and CreateRuleCategories (0x00D7): all handed back. ElementOrder's restriction is
     RES_AND of each condition and each negated exception; a rule with only client-only conditions, or none, gets
     PR_MESSAGE_CLASS exists."""
-    from orgharness import exstore
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import CLASS, DEFER_TO_CLIENT, PROMPT_OFF, TO_ME, one_rule, rule_set
 
     names = ["DocumentPropertyPair", "ElementOrder", "EmptyRule", "CreateRuleCategories"]

@@ -9,7 +9,7 @@ import struct
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "MAPI32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -64,7 +64,7 @@ def _set_paths(*paths):
 def _rules_section(emu, profile="Outlook"):
     """Make the rules' profile section, as Outlook makes it the first time it saves rules: without it Outlook 97
     doesn't read OUTLOOK.RWZ (test_realmapi.py)."""
-    from orgharness import realmapi as rm
+    from windowsharness import realmapi as rm
     from test_realmapi import MAPI_MODIFY, RULES_SECTION
 
     rm.initialize(emu)
@@ -90,9 +90,9 @@ def test_the_window_checks_each_folder_against_the_personal_folders_file_and_imp
     file, and Export Rules writes them all. Projects keeps its entry IDs with its own name; the top gets the store's
     name, "Personal Folders"; both stay turned on. The missing folder and the imported one have both entry IDs and
     FolderName emptied, Enabled 0 and RunError 1."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
     from test_realmapi import _with_internet_mail
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set, sample
 
     emu, server = _with_internet_mail()
@@ -176,7 +176,7 @@ def test_the_window_empties_a_public_folder_the_user_can_no_longer_change():
 def _click_last_value():
     """A step: click the middle of the last line of the current page's rule description (outlook97.click_value's
     way)."""
-    from orgharness import outlook97, user32
+    from windowsharness import outlook97, user32
 
     def step(emu):
         description = outlook97._page_control(emu, outlook97.DESCRIPTION)
@@ -189,7 +189,7 @@ def _click_last_value():
 def _address_dialog(seen, key):
     """A step: the address book dialog's title, its box's button and label, and the text of its box of names (a
     recipient in it is an object, which reads as one space)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -215,7 +215,7 @@ def test_each_people_value_opens_mapi_s_address_book_with_one_box(element, start
     own address book, "Rule Address", with one box: "To" for "sent to", "forward it to" and "Cc the message to",
     "From" for "except if from". "Bob" typed, the box's button and OK; the value clicked again opens the dialog with
     Bob in the box."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
     from test_realmapi import _click, _typed, _with_internet_mail
 
     emu, server = _with_internet_mail()
@@ -267,7 +267,7 @@ def test_a_person_picked_in_the_global_address_list_is_kept_as_emsabp32_gives_it
     PR_RECIPIENT_TYPE (MAPI_TO), PR_DISPLAY_NAME, PR_ENTRYID (EMSABP32's permanent entry ID, with Lee's DN),
     PR_ADDRTYPE "EX", PR_SEARCH_KEY "EX:" and the DN in capitals, PR_OBJECT_TYPE (MAPI_MAILUSER) and
     PR_DISPLAY_TYPE (DT_MAILUSER). There is no PR_EMAIL_ADDRESS. The rule is named after Lee."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_exchange import _exchange
     from test_realmapi import _typed
 
@@ -298,7 +298,7 @@ KINDS = (0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0x14, 0x1E, 0x1F, 0x40, 0x48, 0x102,
 def _types_form(emu):
     """Install "Zeta Types" (IPM.Note.Types), a form with one field of each type in KINDS, named T and the type in
     hexadecimal, each a named property in PS_PUBLIC_STRINGS, as Vacation Request's Days is (test_realmapi.py)."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
     from test_realmapi import VACATION_CFG
 
     properties = "".join(f"Property{n + 1}=T{k:04X}\r\n" for n, k in enumerate(KINDS))
@@ -323,7 +323,7 @@ def test_the_field_menu_offers_a_form_s_fields_of_eight_types_and_mishandles_two
     Application Forms). Its submenu offers the fields of eight types: PT_I2, PT_LONG, PT_BOOLEAN, PT_STRING8,
     PT_UNICODE, PT_SYSTIME, PT_MV_LONG and PT_MV_STRING8. The PT_MV_LONG field offers no test, and its record has
     StringMatch -1. The PT_UNICODE field, "contains" "uni", keeps an empty StringValue."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import _click, _controls, _field, _typed
     from test_ruleswiz import doc_properties
 
@@ -368,7 +368,7 @@ PS_PUBLIC_STRINGS = bytes.fromhex("2903020000000000c000000000000046")  # {000203
 def _string_ids(emu, names):
     """IMAPIProp::GetIDsFromNames on the default store's Inbox for string names (MNID_STRING) in
     PS_PUBLIC_STRINGS, without MAPI_CREATE: each name's property ID (0 for one the store doesn't have)."""
-    from orgharness import realmapi as rm
+    from windowsharness import realmapi as rm
 
     inbox = rm.folders_by_name(emu, rm.default_store(emu, rm.shared_session(emu)))["Inbox"]
     p_guid = emu.alloc_bytes(PS_PUBLIC_STRINGS)
@@ -392,7 +392,7 @@ def test_an_office_document_property_is_written_twice_and_the_copy_s_tag_shifts_
     of 52 as the criterion's place in the list (from 0): Bytes, the first, keeps ByteCount's tag; Author's copy has
     ByteCount's (PT_LONG); Words' copy has the display name Bytes' (PT_LONG); Creation Time's has HiddenCount's
     (PT_LONG). A number goes in NumberValue2 with NumberMatch 3; a date at midnight with DateMatch 1."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
     from test_realmapi import _click, _field, _typed
     from test_ruleswiz import doc_properties
 
@@ -433,7 +433,7 @@ def test_a_document_property_pair_needs_the_property_on_mail_delivered_by_exchan
     Author) and "delete it". Three messages delivered while Outlook runs, one without Author (a named property in
     PS_PUBLIC_STRINGS, with the ID the mailbox gave the name), one by Smith and one by Jones. Only Smith's is
     deleted: a message without the property doesn't match."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
     from test_exchange import MAIL, _exchange
     from test_realmapi import _click
 
@@ -461,7 +461,7 @@ def test_a_document_property_pair_needs_the_property_on_mail_delivered_by_exchan
 
 def _sent_to_address():
     """The display name, address type and address of Outlook97_SentTo.rwz's one-off entry."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID, parse_one_off
     from test_ruleswiz import sample
 
     g0 = sample("SentTo")
@@ -498,8 +498,8 @@ def test_sent_to_and_the_tests_outside_the_table_on_mail_delivered_by_exchange(l
     PR_SEARCH_KEY (MS-OXCDATA 2.8.3); the client finds it itself. "sent to" deletes the To and Cc messages, never Bcc.
     0x00DA, 0x00DB, 0x0206 and 0x0207 aren't in the definition table, so they are run by changing the ID where the
     evaluator switches on it: 0x00DA matches only Cc, 0x00DB To or Cc, and the exceptions invert them."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_exchange import MAIL, _exchange
     from test_realmapi import _with_delete
     from test_ruleswiz import sample
@@ -536,8 +536,8 @@ def test_a_recipient_with_no_address_type_ends_outlook_97(search_key, matched_fi
     Outlook 97 ends, with exit code 0xC0000005, and the message stays in the Inbox. In one run the sample's own
     address comes first, as a MAPI_TO recipient the condition matches: Outlook still reads the next recipient's
     type, and ends."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_exchange import MAIL, _exchange
     from test_realmapi import _with_delete
     from test_ruleswiz import sample
@@ -568,8 +568,8 @@ def test_sender_address_contains_tests_only_an_smtp_sender_s_search_key():
     """Outlook97_SenderAddressContains.rwz ("word") with "delete it", on the CD's Exchange client. Two messages
     delivered while Outlook runs: one from an SMTP sender whose search key has WORD, one from an Exchange sender
     (PR_SENDER_ADDRTYPE "EX") whose search key, the DN, has it too. Only the SMTP sender's is deleted."""
-    from orgharness import exstore, outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
     from test_exchange import _exchange
     from test_realmapi import _with_delete
     from test_ruleswiz import sample
@@ -602,7 +602,7 @@ def test_the_copy_of_a_second_document_property_tests_another_property_on_mail_d
     with no word count or 7 words are deleted. The one with 7 words and no Author isn't: Author's own pair needs
     Author. The one by Smith with no word count is: Words' first record has MatchIfMissing 1, and its copy finds
     Author. The one by Smith with 3 words isn't: Words' first record still tests a word count that is there."""
-    from orgharness import exstore, outlook97
+    from windowsharness import exstore, outlook97
     from test_exchange import MAIL, _exchange
     from test_realmapi import _click
     from test_ruleswiz import doc_properties
@@ -643,7 +643,7 @@ def _callers_of_message_boxes(monkeypatch, seen):
     """Record, for each MessageBoxA, the message and the RULESWIZ.DLL return addresses on the stack (at its
     linked base), innermost first."""
     from unicorn.x86_const import UC_X86_REG_ESP
-    from orgharness import winapi
+    from windowsharness import winapi
 
     show, count = winapi.HANDLERS["MessageBoxA"]
 
@@ -662,7 +662,7 @@ def test_next_on_an_empty_conditions_page_asks_about_a_rule_for_every_message(mo
     ticked, tick "delete it", Next, Next and Finish. The question comes once, at the second Next (the conditions
     page's PSN_WIZNEXT in RULESWIZ.DLL's 0x10014B1E, shown by its call at 0x10014C51), with Yes and No (MB_YESNO |
     MB_ICONEXCLAMATION), and not at Finish."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     seen, counts = [], []
     _callers_of_message_boxes(monkeypatch, seen)
@@ -682,7 +682,7 @@ def test_next_on_an_empty_conditions_page_asks_about_a_rule_for_every_message(mo
 def test_next_on_an_empty_conditions_page_of_a_rule_for_sent_mail_asks_about_every_message_you_send(monkeypatch):
     """The same with "When I send a message" (which first asks about changing the event type): the question, with
     "send", comes at Next from the conditions page."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     seen, counts = [], []
     _callers_of_message_boxes(monkeypatch, seen)
@@ -702,7 +702,7 @@ def test_next_on_an_empty_conditions_page_of_a_rule_for_sent_mail_asks_about_eve
 @pytest.mark.timeout(900)
 def test_no_to_the_every_message_question_stays_on_the_conditions_page(monkeypatch):
     """Answered No, the question keeps the wizard on the conditions page: Next there asks again."""
-    from orgharness import outlook97
+    from windowsharness import outlook97
 
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
@@ -721,7 +721,7 @@ def test_rulewiz_ini_s_dontresolve_skips_the_every_message_question(value, asked
     """rulewiz.ini in Outlook's current directory, with [RulesWizard] DontResolve: the conditions page's Next with
     none ticked asks about a rule for every message only when the value is 0. With it skipped, the wizard goes on
     to the actions page at once."""
-    from orgharness import filesystem, outlook97
+    from windowsharness import filesystem, outlook97
 
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
@@ -747,9 +747,9 @@ def test_modify_with_neither_event_bit_shows_whatever_was_left_in_memory(leftove
     with neither, asks to change the event type and refuses the rule."""
     from unicorn.x86_const import UC_X86_REG_ESP
 
-    from orgharness import outlook97, user32
-    from orgharness.o97corpus import IDOK, MODIFY, RULES_FILE, click, select_rule
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import outlook97, user32
+    from windowsharness.o97corpus import IDOK, MODIFY, RULES_FILE, click, select_rule
+    from windowsharness.ruleswiz import profile_stream
     from test_exchange import _exchange
     from test_ruleswiz import event_flags, sample
 

@@ -1,7 +1,10 @@
 """Find the programs the harness runs, extracting them the first time.
 
-ORGCHART.EXE is not committed separately. `msoc2.exe` is a cabinet holding
-OFFICE1.CAB, which holds ORGCHART.EXE_1033 and TEMPLATE.MSO_1033.
+Files are cached in `.cache` at the top of this repository, or wherever WINDOWSHARNESS_CACHE points.
+
+ORGCHART.EXE, Microsoft Organization Chart 2.0's program, comes from `msoc2.exe`, a cabinet holding OFFICE1.CAB, which
+holds ORGCHART.EXE_1033 and TEMPLATE.MSO_1033. It is looked for in the OrgPlusChartReader repository next to this one
+(`Samples/msoc2.exe`), or wherever the ORGCHART_INSTALLER environment variable points.
 
 RULESWIZ.DLL is Outlook 97's Rules Wizard (version 97.04.30). It comes from
 the Rules Wizard installer `RulesWiz.exe`, a cabinet, which is looked for in
@@ -25,10 +28,11 @@ import shutil
 import subprocess
 import tempfile
 
-HARNESS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPO_DIR = os.path.dirname(HARNESS_DIR)
-CACHE_DIR = os.path.join(HARNESS_DIR, ".cache")
-INSTALLER = os.path.join(REPO_DIR, "Samples", "msoc2.exe")
+HARNESS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this repository
+REPO_DIR = HARNESS_DIR  # other repositories are looked for next to it
+CACHE_DIR = os.environ.get("WINDOWSHARNESS_CACHE", os.path.join(HARNESS_DIR, ".cache"))
+INSTALLER = os.environ.get(
+    "ORGCHART_INSTALLER", os.path.join(os.path.dirname(REPO_DIR), "OrgPlusChartReader", "Samples", "msoc2.exe"))
 
 FILES = {"ORGCHART.EXE": "ORGCHART.EXE_1033", "TEMPLATE.MSO": "TEMPLATE.MSO_1033"}
 
@@ -46,6 +50,8 @@ def _need_cabextract() -> None:
 
 def _extract() -> None:
     _need_cabextract()
+    if not os.path.exists(INSTALLER):
+        raise RuntimeError(f"msoc2.exe not found at {INSTALLER}: set ORGCHART_INSTALLER")
     os.makedirs(CACHE_DIR, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["cabextract", "-q", "-d", tmp, "-F", "OFFICE1.CAB", INSTALLER], check=True)

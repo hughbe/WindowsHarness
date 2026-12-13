@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import mailserver, network
-from orgharness.emu import Emulator
+from windowsharness import mailserver, network
+from windowsharness.emu import Emulator
 
 
 @pytest.fixture
@@ -142,7 +142,7 @@ def test_smtp_takes_a_message_and_delivers_it_here(emu, server):
 
 
 def test_time_and_ctime_read_the_machine_s_clock(emu):
-    from orgharness import clock, msvcrt
+    from windowsharness import clock, msvcrt
 
     p = emu.alloc(4)
     first = msvcrt.time(emu, p)
@@ -156,7 +156,7 @@ def test_time_and_ctime_read_the_machine_s_clock(emu):
 
 
 def test_memicmp_and_get_file_title(emu):
-    from orgharness import msvcrt, other
+    from windowsharness import msvcrt, other
 
     assert msvcrt._memicmp(emu, _text(emu, "ABCx"), _text(emu, "abcy"), 3) == 0
     assert msvcrt._memicmp(emu, _text(emu, "abd"), _text(emu, "ABC"), 3) == 1
@@ -169,7 +169,7 @@ def test_memicmp_and_get_file_title(emu):
 def test_a_thread_s_call_back_into_the_program_keeps_its_registers(emu):
     """A thread run from the driver (or in another process) calls a stub that calls back into the program, as
     DispatchMessage calls a window procedure: the thread's EBP is as it was when the stub returns."""
-    from orgharness import threads
+    from windowsharness import threads
 
     callback = emu.alloc_bytes(b"\x31\xED\xC3")  # xor ebp, ebp; ret
     stub = emu.add_stub("TEST", "CallBack", lambda e: e.call(callback), 0)

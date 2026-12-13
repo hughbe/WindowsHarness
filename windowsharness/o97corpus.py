@@ -15,10 +15,10 @@ list worked down section by section, so that everything Outlook 97 can write is 
 Everything Outlook reaches through MAPI is real: Windows Messaging's MAPI32, Personal Folders (MSPST32) and the
 Outlook Address Book (CONTAB32), the CD's Exchange client (EMSMDB32, EMSABP32), and AdContac.dll as the custom
 action. The forms are installed in the local forms registry by EMSUIX32's own InstallForm, from .cfg files. Only
-the Exchange server the client talks to is the harness's model (orgharness.exchange), built from MS-OXCRPC and the
+the Exchange server the client talks to is the harness's model (windowsharness.exchange), built from MS-OXCRPC and the
 other Exchange protocol documents.
 
-    python -m orgharness.o97corpus --out DIR [--only NAME...] [--coverage FILE]
+    python -m windowsharness.o97corpus --out DIR [--only NAME...] [--coverage FILE]
 
 writes DIR/<section>/Outlook97_<name>.rwz (the export) and Outlook97_<name>_Own.rwz (Outlook's own copy) for each
 case, DIR/corpus.json (what each case typed in, for the reader's tests) and DIR/README.md (the list).
@@ -40,7 +40,7 @@ from .ruleswiz import CHOICES, DESCRIPTION, IDCANCEL, IDOK, NAME, TURN_ON
 
 # ----- the world the cases run in: real Outlook 97 on real MAPI ---------------------------------------------------
 # Outlook 97 (OUTLOOK.EXE, OUTLLIB, RULESWIZ) runs on Windows Messaging's own MAPI (MAPI32, MSPST32, CONTAB32) and
-# Exchange's client (EMSMDB32, EMSABP32, EMSUI32) against the Exchange server model (orgharness.exchange). The profile
+# Exchange's client (EMSMDB32, EMSABP32, EMSUI32) against the Exchange server model (windowsharness.exchange). The profile
 # has Kim's mailbox (the default store), a Personal Folders file and the Outlook Address Book.
 
 ESC, TAB, ENTER, SHIFT, CTRL, ALT, SPACE, END, HOME, DOWN = 0x1B, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x20, 0x23, 0x24, 0x28
@@ -828,7 +828,7 @@ def case_steps(case: Case) -> List[Callable]:
 
 
 def _ruleswiz_coverage(emu, module):
-    """Branch coverage of RULESWIZ.DLL's code (orgharness.coverage), from now on."""
+    """Branch coverage of RULESWIZ.DLL's code (windowsharness.coverage), from now on."""
     from . import coverage as branch_coverage
 
     text = next(s for s in module.pe.sections if s.Name.rstrip(b"\0") == b".text")
@@ -885,7 +885,7 @@ def _started_with(case: Case, coverage: Optional[dict]):
 
 def build(case: Case, coverage: Optional[dict] = None) -> Built:
     """Run the case's steps in Outlook, put back as world() made it. With `coverage` (a dict), the blocks of
-    RULESWIZ.DLL's code that ran are added to it (orgharness.coverage)."""
+    RULESWIZ.DLL's code that ran are added to it (windowsharness.coverage)."""
     from . import outlook97
 
     cov = None
@@ -1540,7 +1540,7 @@ def listing(todo: Sequence[Case], manifest: dict) -> str:
     """The list of cases, for the corpus's folder."""
     out = ["# Outlook 97 corpus", "",
            "Rules files made by Outlook 97's own Rules Wizard (`RULESWIZ.DLL` 97.04.30), run in the emulator harness "
-           "(`orgharness/o97corpus.py`). Each case is a user's steps in the wizard and its window. "
+           "(`windowsharness/o97corpus.py`). Each case is a user's steps in the wizard and its window. "
            "`Outlook97_<section>_<case>.rwz` is what Export Rules wrote, and `_Own.rwz` is Outlook 97's own copy, "
            "which OK writes. `Outlook97Corpus.json` says what was typed in for each case.", "",
            "Outlook 97 ran on real MAPI: Windows Messaging's MAPI32, Personal Folders and the Outlook Address Book, "
@@ -1632,8 +1632,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    # Run as the package's module, not as __main__: the extra case modules import orgharness.o97corpus, and a second
+    # Run as the package's module, not as __main__: the extra case modules import windowsharness.o97corpus, and a second
     # copy of this module would build a second world (and --jobs's workers would load this file twice).
-    from orgharness import o97corpus
+    from windowsharness import o97corpus
 
     sys.exit(o97corpus.main())

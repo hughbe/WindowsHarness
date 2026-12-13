@@ -61,7 +61,7 @@ def _foldered(g0, folder_eid, store_eid, name="Projects"):
 
 def _unknown_one_off(g0):
     """From with its one-off entry ID's provider UID changed to one nobody in the profile handles."""
-    from orgharness.mapisys import MAPI_ONE_OFF_UID
+    from windowsharness.mapisys import MAPI_ONE_OFF_UID
 
     assert g0.count(MAPI_ONE_OFF_UID) == 1
     return g0.replace(MAPI_ONE_OFF_UID, UNKNOWN_UID)
@@ -93,7 +93,7 @@ def _rule_set(g0s):
 
 def _projects(server):
     """Kim's mailbox with a folder "Projects" in its Top of Information Store, made the same way each time."""
-    from orgharness import exstore
+    from windowsharness import exstore
 
     store = server.store(server.mailboxes[0])
     top = store.special[exstore.SPECIAL.index("Top of Information Store")]
@@ -104,7 +104,7 @@ def _projects(server):
 def _store_entry_id(emu):
     """The mailbox's long-term store entry ID, PR_STORE_ENTRYID of the store real MAPI opens (MAPI's wrapper
     around EMSMDB32's own ID), as a folder chosen in it would give."""
-    from orgharness import realmapi as rm
+    from windowsharness import realmapi as rm
 
     rm.initialize(emu)
     session = rm.logon(emu, "Outlook")
@@ -119,7 +119,7 @@ _UPLOADED = []
 
 
 def _placeholder():
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     return profile_stream(sample("Delete"))
@@ -128,8 +128,8 @@ def _placeholder():
 def _uploaded():
     """Outlook 97 with every rule of _rules() in its rules file, the Rules Wizard opened, the first rule moved down
     and up, and OK, which uploads them. Returns (the rules uploaded, the server's rows, the rules file written)."""
-    from orgharness import outlook97
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import outlook97
+    from windowsharness.ruleswiz import profile_stream
 
     if not _UPLOADED:
         emu, server = _exchange(rules=_placeholder())
@@ -144,7 +144,7 @@ def _uploaded():
 
 
 def _restriction(raw):
-    from orgharness import exstore
+    from windowsharness import exstore
 
     return exstore.Encoded(raw, exstore.read_restriction(exstore.In(raw)))
 
@@ -153,8 +153,8 @@ def _read_back(server_rules, local=b"\0\0", keys=("look", (ALT, ord("S")), ENTER
     """A second Outlook 97 whose rules file holds `local` (none uploaded, a footer Timestamp the server's doesn't
     match) and whose Inbox has `server_rules`: the Rules Wizard opened, then `keys` (by default Server and OK).
     Returns the rules file, the server's rules after, Outlook's messages and what each "look" step saw."""
-    from orgharness import outlook97, user32
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import outlook97, user32
+    from windowsharness.ruleswiz import profile_stream
 
     emu, server = _exchange(rules=_placeholder(), others=others)
     store, _ = _projects(server)
@@ -321,8 +321,8 @@ def test_an_uploaded_rule_and_an_empty_server_ask_which_to_keep(answer, rules, u
     Server asks, removes the rule, and OK writes a file with no rules and an invalid Timestamp (status 1). Either
     way, opening the window again in the same Outlook doesn't ask: after Client both sides have the rule with the
     same Timestamp, after Server neither has a rule."""
-    from orgharness import user32
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import user32
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     g0 = _renamed(sample("Delete"), "Local")
@@ -354,7 +354,7 @@ MUIDEMSAB = bytes.fromhex("dca740c8c042101ab4b908002b2fe182")  # Exchange's dire
 def _people_rule(element, name, button):
     """Steps in the Rules Wizard window: New, "Build as I go", `element` ticked and its value clicked, `name` typed
     in the address book dialog and added with `button`, OK, then "delete it" and Finish."""
-    from orgharness import outlook97, user32
+    from windowsharness import outlook97, user32
 
     N = ord("N")
     return [(ALT, N), (ALT, ord("T")), HOME, 0x28, (ALT, N), outlook97.tick(element), outlook97.click_value(1),
@@ -371,7 +371,7 @@ def test_exchange_people_picked_in_the_address_book_are_uploaded_and_read_back()
     display name and PR_DISPLAY_TYPE; for the list in "from", a RES_OR adds PR_SENDER_ENTRYID RELOP_MEMBER_OF_DL.
     Read back with Server, each rule has its address again, from the comment: the entry ID, the display name (also
     as PR_ADDRTYPE), the search key, MAPI_TO and the display type."""
-    from orgharness import exchange, exstore, outlook97
+    from windowsharness import exchange, exstore, outlook97
 
     emu, server = _exchange(others=(LEE,))
     lee = next(m for m in server.mailboxes if m.alias == "lee")

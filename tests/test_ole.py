@@ -5,10 +5,10 @@ import struct
 
 import pytest
 
-from orgharness import gdi32, mapi, ole32, user32
-from orgharness.emu import Emulator
-from orgharness.mapi import MapiObject, call_method, objects
-from orgharness.winapi import HANDLERS
+from windowsharness import gdi32, mapi, ole32, user32
+from windowsharness.emu import Emulator
+from windowsharness.mapi import MapiObject, call_method, objects
+from windowsharness.winapi import HANDLERS
 
 IDI_APPLICATION = 32512
 CF_METAFILEPICT, TYMED_MFPICT, DVASPECT_ICON = 3, 0x20, 4
@@ -157,7 +157,7 @@ def test_the_embedding_helper_has_its_own_cache_and_the_server_s_other_interface
 def test_the_embedding_helper_s_in_process_server_is_running_once_made(emu):
     """IRunnableObject on the helper: with EMBDHLP_DELAYCREATE the server object isn't made, so IsRunning is FALSE
     until Run makes it through the factory; GetRunningClass is the helper's class."""
-    from orgharness import mapi, ole32
+    from windowsharness import mapi, ole32
 
     made = []
 
@@ -199,7 +199,7 @@ def test_a_class_s_user_type_comes_from_the_registry(emu):
     """OleRegGetUserType: the full name (1) is HKEY_CLASSES_ROOT\\CLSID\\{clsid}'s default value and the short name
     (2) AuxUserType\\2's. A form the class doesn't register gives the lowest-numbered one there is, the full name; a
     class that isn't registered gives REGDB_E_CLASSNOTREG and NULL."""
-    from orgharness import registry
+    from windowsharness import registry
 
     clsid = bytes.fromhex("f011060000000000c000000000000046")
     key = "CLSID\\{000611F0-0000-0000-C000-000000000046}"

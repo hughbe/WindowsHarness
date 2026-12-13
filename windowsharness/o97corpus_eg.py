@@ -1,8 +1,8 @@
-"""More Outlook 97 corpus cases (orgharness.o97corpus): Export Rules and the Windows file dialogs (Save As for the
+"""More Outlook 97 corpus cases (windowsharness.o97corpus): Export Rules and the Windows file dialogs (Save As for the
 export, Open for a reply template and a sound), and the "Document or Form Properties" dialog of `0x00DF` ("with
 selected properties of documents or forms").
 
-The file dialog is the harness's model of COMDLG32's Explorer-style dialog (orgharness.comdlg32), worked by the steps
+The file dialog is the harness's model of COMDLG32's Explorer-style dialog (windowsharness.comdlg32), worked by the steps
 as a user works it: File name typed and Enter, "Files of type", a file clicked in the list, Cancel or Escape. Each
 case where Outlook refuses what was typed goes on to give a value it takes, so that the case still makes both files;
 the messages Outlook showed are kept with the case.
@@ -27,7 +27,7 @@ from .o97corpus import (ADD_TO_LIST, CONDITION, DELETE_IT, DOWN, ENTER, ESC, EXP
 
 IDNO = 7
 
-# ----- the file dialog (orgharness.comdlg32, Windows' control ids from dlgs.h) -------------------------------------
+# ----- the file dialog (windowsharness.comdlg32, Windows' control ids from dlgs.h) -------------------------------------
 
 FILE_NAME, FILE_TYPES, FILE_LIST = 0x480, 0x470, 0x461  # edt1, cmb1, lst2
 

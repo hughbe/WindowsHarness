@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import mapi, mapiutil, ole32, rtfcomp
-from orgharness.emu import Emulator
+from windowsharness import mapi, mapiutil, ole32, rtfcomp
+from windowsharness.emu import Emulator
 
 PR_DISPLAY_NAME, PR_ADDRTYPE, PR_EMAIL_ADDRESS, PR_ENTRYID = 0x3001001E, 0x3002001E, 0x3003001E, 0x0FFF0102
 PR_RECIPIENT_TYPE = 0x0C150003
@@ -131,7 +131,7 @@ def test_fpropcompareprop_never_relates_values_of_different_types(emu):
 def test_rtfsync_brings_the_plain_text_and_the_rtf_into_step(emu):
     """RTF_SYNC_RTF_CHANGED sets PR_BODY from the RTF; RTF_SYNC_BODY_CHANGED sets PR_RTF_COMPRESSED from PR_BODY.
     Both set PR_RTF_IN_SYNC and say the message was updated; a body already in step isn't set again."""
-    from orgharness import rtf
+    from windowsharness import rtf
 
     message = mapi.Message(emu, {mapiutil.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"One\rTwo"))})
     updated = emu.alloc(4)
@@ -186,7 +186,7 @@ def test_the_root_of_a_profile_with_no_address_book_provider_has_no_containers(e
 
 
 def test_the_address_book_opens_a_one_off_entry_id_as_a_mail_user(emu):
-    from orgharness import mapisys
+    from windowsharness import mapisys
 
     hr, kind, user = open_ab_entry(emu, mapisys.one_off_entry_id("Kim Ellis", "SMTP", "kim@example.com"))
     assert (hr, kind) == (0, 6) and user.props[PR_DISPLAY_NAME] == "Kim Ellis"
@@ -260,8 +260,8 @@ def test_property_helpers_match_windows_messaging():
     """mapi.py's ScCountProps, ScCopyProps, ScDupPropset and ScRelocProps do what Windows Messaging's MAPI32.DLL does
     with a property of each type: the same result, size and copy, the same MAPI_E_INVALID_PARAMETER for a type MAPI
     doesn't take or a NULL pointer."""
-    from orgharness import binary
-    from orgharness.ruleswiz import RulesWizard
+    from windowsharness import binary
+    from windowsharness.ruleswiz import RulesWizard
 
     if not os.path.exists(binary.RULESWIZ_INSTALLER):
         pytest.skip("needs Outlook 97's CD")

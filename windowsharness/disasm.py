@@ -1,8 +1,8 @@
 """Disassemble a program with imports and exports annotated.
 
-    python -m orgharness.disasm 0x4B4568 [0x48C2BD ...] [-n 200] [--no-stop]
-    python -m orgharness.disasm --callers 0x4C0880
-    python -m orgharness.disasm --binary RULESWIZ.DLL 0x1000C713
+    python -m windowsharness.disasm 0x4B4568 [0x48C2BD ...] [-n 200] [--no-stop]
+    python -m windowsharness.disasm --callers 0x4C0880
+    python -m windowsharness.disasm --binary RULESWIZ.DLL 0x1000C713
 
 The program is ORGCHART.EXE unless `use()` or `--binary` names another of
 the programs `binary.path` knows.
@@ -115,7 +115,7 @@ def function_start(address: int) -> int:
     return starts[i]
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="orgharness.disasm")
+    ap = argparse.ArgumentParser(prog="windowsharness.disasm")
     ap.add_argument("addresses", nargs="+", type=lambda t: int(t, 16))
     ap.add_argument("-n", type=int, default=200)
     ap.add_argument("--no-stop", action="store_true", help="don't stop at the first ret")

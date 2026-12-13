@@ -1,5 +1,5 @@
 """Run a 16-bit Windows program (an NE executable) headless, as `emu` runs a 32-bit one: Org Plus for Windows 3.0's
-`OPW.EXE` (`orgharness.orgplus3`), with the DLLs on its disc.
+`OPW.EXE` (OrgPlusChartReader's `orgharness.orgplus3`), with the DLLs on its disc.
 
 Unicorn runs the program's own code in 16-bit protected mode at ring 3, with selectors in an LDT as Windows 3.1
 enhanced mode gives them: every segment of the program and every global memory block has one (`…7`), a moveable
@@ -184,8 +184,8 @@ class Idle:
 class Win16:
     def __init__(self, exe: bytes, files: Optional[Dict[str, bytes]] = None, command_line: bytes = b"",
                  module_path: bytes = b"C:\\OPW\\OPW.EXE"):
-        # They register their handlers. A program's own stand-ins, such as OPW.EXE's (orgharness.opw16), register
-        # themselves when imported.
+        # They register their handlers. A program's own stand-ins, such as OPW.EXE's (OrgPlusChartReader's
+        # orgharness.opw16), register themselves when imported.
         from . import gdi16, kernel16, user16  # noqa: F401
 
         self.module_path = module_path

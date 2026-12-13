@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import filesystem, other, ole32, security
-from orgharness.emu import Emulator
+from windowsharness import filesystem, other, ole32, security
+from windowsharness.emu import Emulator
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ def test_uuid_create_gives_the_same_series_as_co_create_guid(emu):
 
 
 def test_set_end_of_file_cuts_or_grows_the_file(emu):
-    from orgharness import winapi
+    from windowsharness import winapi
 
     emu.files["C:\\F.DAT"] = bytearray(b"abcdef")
     handle = winapi._open(emu, "C:\\F.DAT")
@@ -126,7 +126,7 @@ def test_set_end_of_file_cuts_or_grows_the_file(emu):
 
 
 def test_setlocale_starts_at_c_and_gives_the_user_s_locale_for_empty(emu):
-    from orgharness import msvcrt
+    from windowsharness import msvcrt
 
     assert emu.cstr(msvcrt.setlocale(emu, 0, 0)) == b"C"
     assert emu.cstr(msvcrt.setlocale(emu, 0, emu.alloc_bytes(b"\0"))) == b"English_United States.1252"
@@ -135,7 +135,7 @@ def test_setlocale_starts_at_c_and_gives_the_user_s_locale_for_empty(emu):
 
 
 def test_c_runtime_copies_fills_and_joins(emu):
-    from orgharness import msvcrt
+    from windowsharness import msvcrt
 
     a = emu.alloc_bytes(b"abc\0" + bytes(12))
     b = emu.alloc(16)
@@ -146,7 +146,7 @@ def test_c_runtime_copies_fills_and_joins(emu):
 
 
 def test_pointer_checks_look_at_memory(emu):
-    from orgharness import winapi
+    from windowsharness import winapi
 
     bad_read, bad_string = winapi.HANDLERS["IsBadReadPtr"][0], winapi.HANDLERS["IsBadStringPtrA"][0]
     good = emu.alloc_bytes(b"text\0")
@@ -158,7 +158,7 @@ def test_pointer_checks_look_at_memory(emu):
 def test_files_tokens_and_events_never_share_a_handle_number(emu):
     """Windows has one handle table per process for every kind of kernel object, so however many tokens and files a
     program opens and closes, none gets an open event's number, and closing them leaves the event alone."""
-    from orgharness import system, winapi
+    from windowsharness import system, winapi
 
     event = system.CreateEventA(emu, 0, 1, 0, 0)
     close, out = winapi.HANDLERS["CloseHandle"][0], emu.alloc(4)
@@ -174,7 +174,7 @@ def test_files_tokens_and_events_never_share_a_handle_number(emu):
 def test_code_page_conversions_use_the_code_page_asked_for(emu):
     """MultiByteToWideChar and WideCharToMultiByte convert with the code page they are given: CP_ACP is 1252,
     CP_OEMCP 437, CP_MACCP 10000 (Mac Roman), and another single-byte code page is itself."""
-    from orgharness import winapi
+    from windowsharness import winapi
 
     src, wide, out = emu.alloc(8), emu.alloc(16), emu.alloc(8)
     for cp, encoded in ((0, b"\xe9"), (1252, b"\xe9"), (1, b"\x82"), (437, b"\x82"), (2, b"\x8e"), (10000, b"\x8e"),

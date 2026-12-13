@@ -11,7 +11,7 @@ the bits 1 and 2 of a superscript (case weight 14) or of ª and º stay: ² is n
 
 WEIGHTS holds each byte's weights, (script member, alphabetic, diacritic, case), or the two bytes it expands to, from
 Microsoft's "Windows NT 4.0 through Windows Server 2003 Sorting Weight Table.txt" (Microsoft Download Center, id
-10921). `python -m orgharness.collation TABLE` prints this list from that file. The algorithm, the levels and the
+10921). `python -m windowsharness.collation TABLE` prints this list from that file. The algorithm, the levels and the
 special level's encoding follow Wine (dlls/kernelbase/locale.c), whose tests run against Windows.
 """
 import re

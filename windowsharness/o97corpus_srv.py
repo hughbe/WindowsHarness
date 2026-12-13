@@ -1,8 +1,8 @@
-"""More Outlook 97 corpus cases (orgharness.o97corpus): the Exchange server's side of the rules. Create Rule and the
+"""More Outlook 97 corpus cases (windowsharness.o97corpus): the Exchange server's side of the rules. Create Rule and the
 window's OK when the server refuses the upload, the conflict between the profile's rules and the server's, rules
 another Outlook left on the server read back, and Inbox Assistant rules converted.
 
-The server is the harness's model (orgharness.exchange). It refuses a write to a folder's rules table that would
+The server is the harness's model (windowsharness.exchange). It refuses a write to a folder's rules table that would
 take the folder's rules over its limit (`ExchangeServer.rules_size_limit`) with ecNotEnoughMemory, as MS-OXORULE
 3.2.5.2 has a server do, and keeps none of the request's changes (its note 21).
 

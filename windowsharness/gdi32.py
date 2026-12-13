@@ -6,7 +6,7 @@ coordinates in the logical units the program passed. A later probe can
 replay the log as SVG.
 
 Fonts are measured with the real metrics of the TrueType core fonts (see
-orgharness.fonts), so text layout matches Windows to within rounding.
+windowsharness.fonts), so text layout matches Windows to within rounding.
 """
 
 from __future__ import annotations
@@ -757,7 +757,7 @@ const("RealizePalette", 1, 0)
 
 
 # ----- regions and clipping ------------------------------------------------
-# A region's pixels are kept as rectangles (orgharness.regions); data["rect"] is their bounding box.
+# A region's pixels are kept as rectangles (windowsharness.regions); data["rect"] is their bounding box.
 
 
 def _region(emu, rects) -> int:

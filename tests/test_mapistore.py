@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from orgharness import mapi, mapistore as ms, user32
-from orgharness.emu import Emulator
+from windowsharness import mapi, mapistore as ms, user32
+from windowsharness.emu import Emulator
 
 
 class Recorder(mapi.MapiObject):
@@ -127,7 +127,7 @@ def test_copying_a_message_copies_its_recipients_unless_excluded(emu, store):
 
 def test_saving_new_rtf_gives_the_message_its_plain_text(emu, store):
     """The store says STORE_RTF_OK, so it keeps PR_BODY in step with PR_RTF_COMPRESSED."""
-    from orgharness import rtf, rtfcomp
+    from windowsharness import rtf, rtfcomp
 
     out = emu.alloc(4)
     ms.open_node(emu, store, folder_named(store, "Inbox"), True).CreateMessage(emu, 0, 0, out)
@@ -142,7 +142,7 @@ def test_saving_new_rtf_gives_the_message_its_plain_text(emu, store):
 def test_a_message_saved_or_delivered_with_only_plain_text_gets_rtf_and_its_display_lines(emu, store):
     """PR_BODY alone becomes PR_RTF_COMPRESSED too (STORE_RTF_OK), and PR_DISPLAY_TO / _CC / _BCC are the recipients'
     display names of each PR_RECIPIENT_TYPE, joined with "; ", whether the message is saved or delivered."""
-    from orgharness import rtf, rtfcomp
+    from windowsharness import rtf, rtfcomp
 
     recipients = [{0x3001001E: "Kim Ellis", 0x0C150003: 1}, {0x3001001E: "Sam Lee", 0x0C150003: 1},
                   {0x3001001E: "Pat Kay", 0x0C150003: 2}]

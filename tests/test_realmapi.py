@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from orgharness import binary
+from windowsharness import binary
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(os.path.join(binary.CACHE_DIR, "MAPI32.DLL")) and not os.path.exists(binary.OUTLOOK97_ISO),
@@ -19,7 +19,7 @@ PST = "C:\\WINDOWS\\OUTLOOK.PST"
 
 @pytest.fixture(scope="module")
 def mapi():
-    from orgharness import outlook97, realmapi
+    from windowsharness import outlook97, realmapi
 
     emu = outlook97.emulator()
     outlook97.install_mapi(emu)
@@ -43,7 +43,7 @@ def test_the_personal_folders_file_is_mspst32_s_own(mapi):
 
 
 def test_the_store_opens_with_its_default_folders(mapi):
-    from orgharness import realmapi
+    from windowsharness import realmapi
 
     emu, _, session = mapi
     (store_row,) = realmapi.stores(emu, session)
@@ -58,7 +58,7 @@ def test_outlook_starts_on_it_with_mapi_s_spooler():
     """Outlook 97 logs on with MAPI_LOGON_UI | MAPI_ALLOW_OTHERS | MAPI_EXTENDED | MAPI_USE_DEFAULT |
     MAPI_FORCE_DOWNLOAD and no profile name. MAPI starts its spooler, MAPISP32.EXE, as a second process, and Outlook
     comes up at the Inbox once the Welcome dialog is closed."""
-    from orgharness import outlook97, processes, user32
+    from windowsharness import outlook97, processes, user32
 
     emu = outlook97.emulator(real_mapi=True)
     outlook97.drive(emu, [0x1B])  # Esc: the Welcome dialog
@@ -74,7 +74,7 @@ def test_create_rule_in_outlook_on_a_message_in_the_personal_folders_file():
     file by another client, opened from the Inbox (Home, Enter): the read note shows the sender, the To line and
     the body. Tools, Create Rule lists "from", "sent to", the two subject conditions and importance first. "from" and
     "delete it" ticked, Next twice and Finish save a rule named after the sender, with no template."""
-    from orgharness import mapisys, outlook97, realmapi as rm, user32
+    from windowsharness import mapisys, outlook97, realmapi as rm, user32
 
     sender = mapisys.one_off_entry_id("Kim Ellis", "SMTP", "kim@example.com")
     me = mapisys.one_off_entry_id("Outlook", "SMTP", "outlook@example.com")
@@ -120,7 +120,7 @@ EVERY_MESSAGE = "This rule will be applied to every message you receive. Is this
 def _with_internet_mail():
     """_new_with_internet_mail()'s Outlook and server, made once per test process and put back as made for each
     later test (checkpoint.reuse; outlook97.start then starts from a checkpoint when nothing else has changed)."""
-    from orgharness import checkpoint
+    from windowsharness import checkpoint
 
     return checkpoint.reuse(("internet mail",), _new_with_internet_mail)
 
@@ -128,7 +128,7 @@ def _with_internet_mail():
 def _new_with_internet_mail():
     """Outlook 97 on real MAPI with the Rules Wizard, and Internet Mail (MINET32.DLL) in its profile, set up as its
     General page sets it up, for a mailbox on a POP3 and SMTP server on the machine's network."""
-    from orgharness import mailserver, outlook97, realmapi as rm
+    from windowsharness import mailserver, outlook97, realmapi as rm
 
     emu = outlook97.emulator(real_mapi=True)
     rm.initialize(emu)
@@ -141,13 +141,13 @@ def _new_with_internet_mail():
 
 
 def _messages(emu, folder):
-    from orgharness import realmapi as rm
+    from windowsharness import realmapi as rm
 
     return [(r[0x0037001E], r[0x001A001E]) for r in rm.contents(emu, folder)]  # PR_SUBJECT, PR_MESSAGE_CLASS
 
 
 def _typed(text):
-    from orgharness import user32
+    from windowsharness import user32
 
     return lambda emu: user32.type_text(emu, text)
 
@@ -157,7 +157,7 @@ def test_a_rule_moves_internet_mail_to_a_folder_made_in_the_chooser():
     under the Inbox, and once the shortcut question is answered Outlook selects it (on a 250 ms timer), so Enter
     chooses it. Mail waiting on the POP3 server is collected by MAPI's spooler on Internet Mail's next check, 15
     minutes on. It arrives as IPM.Note.RFC822, and the rule moves it to Projects."""
-    from orgharness import clock, mailserver, outlook97, realmapi as rm, treeview, user32
+    from windowsharness import clock, mailserver, outlook97, realmapi as rm, treeview, user32
 
     emu, server = _with_internet_mail()
     seen = {}
@@ -198,7 +198,7 @@ def test_a_sent_mail_rule_copies_a_message_sent_by_internet_mail():
     """"When I send a message" with "move a copy to the specified folder" and Projects. A message to
     kim@example.com from Outlook's form goes out through MAPI's spooler by SMTP, from the profile's name and
     address. The Rules Wizard's copy is in Projects, and the message in Sent Items."""
-    from orgharness import clock, outlook97, realmapi as rm
+    from windowsharness import clock, outlook97, realmapi as rm
 
     emu, server = _with_internet_mail()
 
@@ -242,7 +242,7 @@ def test_the_folder_chooser_follows_the_ecf_flag(flag):
     instead: Help and New Folder... buttons, and a tree whose top is "Microsoft Exchange", with the stores under it.
     Either way the Inbox chosen there is the rule's folder. (WMSUI32.DLL is loaded either way, by Exchange's
     extension, so the dialogs are told apart by their controls.)"""
-    from orgharness import outlook97, treeview, user32
+    from windowsharness import outlook97, treeview, user32
 
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
@@ -298,8 +298,8 @@ def _with_rules(name, section=True, g0=None):
     """Outlook 97 with Internet Mail and OUTLOOK.RWZ holding one sample's rules (or the G0 stream `g0`). Outlook keeps
     a profile section for its rules and makes it (opening it with MAPI_MODIFY) the first time it saves them; with
     `section`, it exists, as it does once Outlook has saved rules in this profile."""
-    from orgharness import realmapi as rm
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import realmapi as rm
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     emu, server = _with_internet_mail()
@@ -318,7 +318,7 @@ def _with_rules(name, section=True, g0=None):
 def _arrives(emu, server, *before, messages=None):
     """Outlook starts, runs `before`, and mail from Kim Ellis (or `messages`, RFC 822 texts) arrives by POP3 on
     Internet Mail's next check."""
-    from orgharness import clock, mailserver, outlook97
+    from windowsharness import clock, mailserver, outlook97
 
     def mail(emu):
         for text in messages or [mailserver.message("Kim Ellis <kim@example.com>", ["Pat Doe <outlook@example.com>"],
@@ -332,7 +332,7 @@ def _arrives(emu, server, *before, messages=None):
 
 def _all_props(emu, folder):
     """Every message in the folder, with all its properties."""
-    from orgharness import realmapi as rm
+    from windowsharness import realmapi as rm
 
     store = rm.default_store(emu, rm.shared_session(emu))
     found = []
@@ -382,7 +382,7 @@ ME, KIM, LEE, WORDS = ("Pat Doe <outlook@example.com>", "Kim Ellis <kim@example.
 
 
 def _mail(subject, body="Hi there", sender=KIM, to=(ME,), cc=(), headers=()):
-    from orgharness import mailserver
+    from windowsharness import mailserver
 
     return mailserver.message(sender, list(to), subject, body, cc=list(cc), headers=list(headers))
 
@@ -457,7 +457,7 @@ def test_a_condition_tests_mail_collected_by_internet_mail(name, mail, deleted):
 
 def _sends(emu, *before):
     """Outlook starts, runs `before`, and a message to kim@example.com is written in Outlook's form and sent."""
-    from orgharness import clock, outlook97
+    from windowsharness import clock, outlook97
 
     steps = outlook97.drive(emu, [ESC, *before, (CTRL, ord("N")), _typed("kim@example.com"), TAB, TAB,
                                   _typed("Hello"), TAB, _typed("Hi there"), (ALT, ord("S")),
@@ -530,7 +530,7 @@ def _sent_rule(g0, action=0x013A):
 
 
 def _click_control(ident):
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         (hwnd,) = [h for h, w in user32.windows(emu).items() if w.menu == ident and w.visible]
@@ -551,7 +551,7 @@ def test_a_send_rule_tests_what_outlook_s_form_marks(name, keys, prop, value, ma
     tab (Ctrl+PgDn from the To box; in the body, Rich Edit takes the key) has Importance (Alt+P), Sensitivity (Alt+Y)
     and Categories. A marked message matches and goes with Return-Receipt-To; an unmarked one doesn't. Internet Mail
     writes no header for the importance, sensitivity or categories."""
-    from orgharness import clock, outlook97
+    from windowsharness import clock, outlook97
     from test_ruleswiz import sample
 
     emu, server = _with_rules(name, g0=_sent_rule(sample(name)))
@@ -608,7 +608,7 @@ def test_a_date_span_tests_when_internet_mail_collected_the_message(bias, after,
     UTC. "After" a day starts once that day is over, and "before" a day ends as it starts, so after 1 January and
     before 1 January both miss it. With the machine on UTC-5 (bias 300) the message came on 31 December, local time:
     after 30 December and before 1 January takes it, and after 31 December misses it."""
-    from orgharness import winapi
+    from windowsharness import winapi
     from test_ruleswiz import sample
 
     g0 = sample("ReceivedInSpecificDateSpan")
@@ -650,7 +650,7 @@ def test_a_failing_action_puts_the_rule_in_rules_in_error_and_turns_it_off():
     'Personal Folders' folder.". Close empties its list. A second message doesn't run the rule: no row, and the window
     stays hidden. The Rules Wizard empties the folder it can't find, so its OK says a value isn't set; Escape cancels it.
     Outlook keeps the rule's state in memory only: on exit OUTLOOK.RWZ still has Enabled 1 and RunError 0."""
-    from orgharness import clock, listview, mailserver, outlook97, user32
+    from windowsharness import clock, listview, mailserver, outlook97, user32
 
     emu, server = _with_rules("MoveToFolder")
     seen = []
@@ -720,7 +720,7 @@ def test_reply_using_a_template_runs_through_outlook_s_object_model(subject, rep
     running Outlook, hands it its command line with WM_COPYDATA and exits; the running Outlook registers its class
     objects, and RULESWIZ gets its own Outlook's object model. The reply goes to the sender by SMTP, with "RE: " and
     the message's subject when the template's subject is empty, and the template's body; no copy is kept."""
-    from orgharness import com, filesystem
+    from windowsharness import com, filesystem
 
     emu, server = _with_rules("ReplyUsingTemplate")
 
@@ -751,7 +751,7 @@ def test_reply_using_a_template_runs_through_outlook_s_object_model(subject, rep
 
 def _address_book_dialog(seen):
     """A step: record the active dialog's title and its controls (class, ID, text)."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -768,7 +768,7 @@ def test_from_people_picked_in_mapi_s_address_book_runs_on_arriving_mail():
     (WMSUI32), titled "Rule Address", with one "From" box. "Bob" typed, From -> and OK, then "delete it". Outlook
     keeps the recipient as the address book gives it: eight properties, in this order, with the Outlook Address
     Book's entry ID. Mail from Bob is deleted when it arrives; mail from Kim stays."""
-    from orgharness import clock, mailserver, outlook97, realmapi as rm, user32
+    from windowsharness import clock, mailserver, outlook97, realmapi as rm, user32
 
     emu, server = _with_internet_mail()
     rm.initialize(emu)
@@ -822,7 +822,7 @@ def test_from_people_picked_in_mapi_s_address_book_runs_on_arriving_mail():
 def _form_chooser(seen, key):
     """A step: record the active dialog's title, the texts of its controls by ID and the texts drawn since the
     last such step."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -840,7 +840,7 @@ def test_uses_the_form_picked_in_mapi_s_form_chooser_needs_the_same_class():
     "Application Forms" library, with the forms that aren't hidden in alphabetical order, and the selected form's
     description. Down three times picks Message. The rule is named after the form and keeps its name and class.
     Mail from Internet Mail arrives as IPM.Note.RFC822, which isn't IPM.Note, so "delete it" leaves it alone."""
-    from orgharness import clock, mailserver, outlook97
+    from windowsharness import clock, mailserver, outlook97
 
     emu, server = _with_internet_mail()
     assert [r for _, r in next(e for e in emu.events if e[0] == "register_forms")[1]] == [0] * 30
@@ -927,7 +927,7 @@ Attribs=2
 def _field(path, menus):
     """A step: click the Document or Form Properties dialog's Field button and pick `path` ("menu/item") from its
     menu, recording each menu shown: [(text, [sub-item texts] or None)]."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -948,7 +948,7 @@ def _field(path, menus):
 
 def _click(ident):
     """A step: click the active dialog's control `ident`."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -990,7 +990,7 @@ def test_installing_a_form_keeps_its_description_keys():
     compose command (0x682F001E), message behavior (0x68070003, 1), designer's name (0x682D001E) and GUID
     (0x682E0048) and runtime GUID (0x68090048). The flags (0x68060003) are 0, Hidden=0 is false (0x6803000B), and
     with no conflict property among the form's properties the conflict flag (0x6808000B) is false."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
 
     cfg = VACATION_CFG.replace(b"ComposeInFolder=0", b"ComposeInFolder=1\r\nNumber=EX-42\r\n"
                                b"ComposeCommand=&Vacation Request\r\nDesignerTool=Example Designer\r\n"
@@ -1017,7 +1017,7 @@ def test_a_form_s_conflict_extension_sets_its_conflict_flag(value, flag):
     """Vacation Request installed with an [Extensions] entry (MAPI's form configuration file format) for the named
     property {77F69534-6B7D-101B-9F0D-00AA003BA905}, ID 0, a PT_LONG. The installer looks it up among the form's
     extensions: with Value=1 the description's conflict flag (0x6808000B) is true, with Value=0 false."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
 
     cfg = VACATION_CFG.replace(b"[Verbs]", b"[Extensions]\r\nExtension.A=Conflict\r\n\r\n[Extension.Conflict]\r\n"
                                b"Type=3\r\nNmidPropset={77F69534-6B7D-101B-9F0D-00AA003BA905}\r\nNmidInteger=0\r\n"
@@ -1042,7 +1042,7 @@ def test_form_fields_come_from_mapi_s_select_forms_dialog():
     lists hidden forms too. Add -> moves the form to Selected Forms, and Close returns it. The Field menu then has
     a Vacation Request submenu with Days, which offers the number conditions. The rule, named "selected properties",
     keeps the field as a named property of its type, and the form's name and class."""
-    from orgharness import outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
 
     emu = outlook97.emulator(real_mapi=True)
     folder = "C:\\FORMS\\VACATION\\"
@@ -1090,7 +1090,7 @@ def test_form_fields_come_from_mapi_s_select_forms_dialog():
 def _controls(seen, key):
     """A step: record the active dialog's title and, for each control by ID, its text, enabled state, list items and
     selection."""
-    from orgharness import user32
+    from windowsharness import user32
 
     def step(emu):
         ws = user32.windows(emu)
@@ -1114,7 +1114,7 @@ def test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97():
     puts it in the default Contacts folder. It then moves it to the folder picked, which is the same folder. Outlook 97
     moves nothing when an item is already in the folder, so Move raises "Can't move the items." (DISP_E_EXCEPTION).
     The sample catches nothing, and Outlook ends with the C++ run-time's "abnormal program termination"."""
-    from orgharness import clock, mailserver, outlook97, realmapi as rm
+    from windowsharness import clock, mailserver, outlook97, realmapi as rm
 
     emu, server = _with_internet_mail()
     rm.initialize(emu)
@@ -1179,9 +1179,9 @@ def test_the_custom_action_s_export_number_after_the_nul_is_not_read(separator, 
     it doesn't have, and the action is skipped without a message. With the NUL, Outlook reads Location only as far
     as the NUL, so it asks for export 1, and AdContac's action runs (and ends Outlook, as in
     test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97)."""
-    from orgharness import clock, mailserver, outlook97, realmapi as rm
-    from orgharness.o97corpus import RULES_FILE
-    from orgharness.ruleswiz import profile_stream
+    from windowsharness import clock, mailserver, outlook97, realmapi as rm
+    from windowsharness.o97corpus import RULES_FILE
+    from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
 
     emu, server = _with_rules("PerformCustomAction")
@@ -1228,7 +1228,7 @@ def test_the_alert_s_open_shows_the_message_in_outlook_s_own_window():
     message's form in the forms registry and asks COM for Outlook's form class object. COM starts OUTLOOK.EXE
     -Embedding, which hands over to the running Outlook; that registers its class objects, and Outlook shows the
     message in its own Message window."""
-    from orgharness import clock, listview, mailserver, outlook97, user32
+    from windowsharness import clock, listview, mailserver, outlook97, user32
 
     emu, server = _with_rules("NotifyMe")
     seen = {}
@@ -1282,7 +1282,7 @@ def test_mapi_s_spooler_reports_a_message_no_transport_takes():
     * one recipient row, FAX:123, with PR_REPORT_TEXT string 37, PR_NDR_REASON_CODE 0, PR_NDR_DIAG_CODE -1 and
       PR_REPORT_TIME;
     * the message as an embedded attachment (ATTACH_EMBEDDED_MSG)."""
-    from orgharness import clock, exchange, outlook97, realmapi as rm
+    from windowsharness import clock, exchange, outlook97, realmapi as rm
 
     emu, _server = _with_internet_mail()
     steps = outlook97.drive(emu, [ESC, (CTRL, ord("N")), _typed("[FAX:123]"), TAB, TAB, _typed("Hello"), TAB,
