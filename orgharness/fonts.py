@@ -97,6 +97,36 @@ def face(name: str, bold: bool = False, italic: bool = False) -> Face:
                 os2.xAvgCharWidth, hhea.advanceWidthMax, 700 if bold else 400, widths, default)
 
 
+@lru_cache(maxsize=None)
+def outline(name: str, bold: bool = False, italic: bool = False) -> dict:
+    """What GDI's GetOutlineTextMetrics reports for the face `face()` picks, in font units, from its tables: OS/2's
+    selection, embedding, typographic, cap, x-height, subscript, superscript and strikeout values; post's italic
+    angle and underline; head's units, box and smallest size; hhea's caret slope and Macintosh metrics; and the name
+    table's family (1), style (2), unique (3) and full (4) names."""
+    f = face(name, bold, italic)
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(_path(f.family, bold, italic) or _path("Arial", bold, italic), lazy=True)
+    os2, post, head, hhea, names = font["OS/2"], font["post"], font["head"], font["hhea"], font["name"]
+
+    def text(ident):
+        record = names.getName(ident, 3, 1, 0x409) or names.getName(ident, 1, 0, 0)
+        return record.toUnicode() if record else ""
+
+    return {"selection": os2.fsSelection, "type": os2.fsType, "slope_rise": hhea.caretSlopeRise,
+            "slope_run": hhea.caretSlopeRun, "italic_angle": round(post.italicAngle * 10),
+            "ascent": os2.sTypoAscender, "descent": os2.sTypoDescender, "line_gap": os2.sTypoLineGap,
+            "cap_height": getattr(os2, "sCapHeight", 0), "x_height": getattr(os2, "sxHeight", 0),
+            "box": (head.xMin, head.yMax, head.xMax, head.yMin), "mac_ascent": hhea.ascent,
+            "mac_descent": hhea.descent, "mac_line_gap": hhea.lineGap, "min_ppem": head.lowestRecPPEM,
+            "subscript": (os2.ySubscriptXSize, os2.ySubscriptYSize, os2.ySubscriptXOffset, os2.ySubscriptYOffset),
+            "superscript": (os2.ySuperscriptXSize, os2.ySuperscriptYSize, os2.ySuperscriptXOffset,
+                            os2.ySuperscriptYOffset),
+            "strikeout": (os2.yStrikeoutSize, os2.yStrikeoutPosition),
+            "underscore": (post.underlineThickness, post.underlinePosition),
+            "names": (text(1), text(4), text(2), text(3))}
+
+
 @dataclass
 class Metrics:
     height: int

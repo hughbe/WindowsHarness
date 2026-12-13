@@ -104,7 +104,8 @@ def test_metafile_and_save_phases(chart):
     assert again.accepted and again.saved == verdict.saved  # saving a saved chart changes nothing
 
 
-@pytest.mark.parametrize("path", sample_files()[::9], ids=os.path.basename)
+@pytest.mark.parametrize("path", [p for p in sample_files() if os.path.basename(p) not in REFUSED][::9],
+                         ids=os.path.basename)
 def test_samples_save_and_reopen(chart, path):
     verdict = chart.open(read(path), save=True)
     assert verdict.accepted and verdict.saved

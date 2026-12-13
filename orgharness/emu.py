@@ -17,7 +17,10 @@ stubs can be added one at a time as new code paths are reached.
 from __future__ import annotations
 
 import copy
+import os
 import struct
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -53,18 +56,153 @@ STACK_BASE = 0x10000000
 STACK_BASE_LOW = 0x01000000  # for a program mapped over STACK_BASE (DLLs prefer 0x10000000)
 STACK_SIZE = 0x100000
 HEAP_BASE = 0x20000000
-HEAP_SIZE = 0x4000000
+HEAP_SIZE = 0x4000000  # mapped at start-up; the heap grows past it on demand (Emulator.alloc)
+HEAP_LIMIT = 0x60000000  # how far it may grow: 1 GB, well inside a Windows process's 2 GB of address space
 TEB_BASE = 0x7FFD0000
 GDT_BASE = 0x7FFC0000
 COM_BASE = 0x7F100000  # vtables and objects of the fake COM objects
 COM_SIZE = 0x1000
 STUB_BASE = 0x7F000000
-STUB_SIZE = 0x2000
+STUB_SIZE = 0x10000  # 16,384 slots: every import, and every COM method of every interface
 RETURN_ADDR = STUB_BASE + STUB_SIZE - 0x10  # a call returning here ends the run
 DEFAULT_BUDGET = 200_000_000  # instructions per call
-RETURN_FLOOR = RETURN_ADDR - 0x100  # nested calls return a little lower
+MAX_DEPTH = 48  # nested calls (stubs calling back into the program) before giving up
+RETURN_FLOOR = RETURN_ADDR - 0x400  # nested calls return a little lower; threads lower still (threads.py)
+THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4 * k when it ends
 
 RT_STRING = 6
+
+
+_BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
+
+
+def _parse_pe(data: bytes) -> pefile.PE:
+    """Parse a PE without its base relocation table, which is only needed to move the image and is most of what
+    pefile's full parse spends its time on. `_relocate` reads it when the image is moved."""
+    pe = pefile.PE(data=data, fast_load=True)
+    pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY)) if i != _BASERELOC])
+    return pe
+
+
+def _relocate(pe: pefile.PE, base: int) -> None:
+    pe.parse_data_directories(directories=[_BASERELOC])
+    pe.relocate_image(base)
+
+
+# Parsed images, shared by every emulator in this process: {(SHA-1 of the file, base or None): (pe, image, strings)}.
+# Parsing a DLL, and moving one whose base is taken, costs a large part of starting Outlook (pefile's relocation
+# runs Python's garbage collector each time), and each test starts it again with the same files. The objects are
+# only read once loaded; a relocated image is kept apart from the image at its own base.
+_IMAGES: Dict[Tuple[bytes, Optional[int]], Tuple[pefile.PE, bytes, Dict[int, str]]] = {}
+
+
+def _image(data: bytes, base: Optional[int] = None):
+    """(pe, memory-mapped image, its string table) for a file's bytes, moved to `base` if one is given."""
+    import hashlib
+
+    key = (hashlib.sha1(data).digest(), base)
+    found = _IMAGES.get(key)
+    if found is None:
+        if len(_IMAGES) >= 128:  # programs made on the fly (a test's own bytes) don't pile up
+            _IMAGES.clear()
+        pe = _parse_pe(data)
+        if base is not None:
+            _relocate(pe, base)  # pefile moves the parsed import table's addresses with it
+        image = pe.get_memory_mapped_image()  # at its own base, or already moved: no relocation is applied here
+        found = _IMAGES[key] = (pe, image, Emulator._load_strings(None, pe, image))
+    return found
+
+
+def _fast_unicorn(uc: Uc) -> None:
+    """Give this Uc quicker reg_read, reg_write, mem_read, mem_write and ctl_remove_cache. They do what Unicorn's own
+    methods do, but call its C library directly. The binding's methods pick a ctypes class for the register and
+    wrap each call in several Python layers, which cost several times the work itself. The stubs make millions of
+    these calls in one Outlook run. A register with a class of its own (an MSR, GDTR, an x87 or vector register)
+    still goes through the binding."""
+    import ctypes
+
+    from unicorn import unicorn_const
+    from unicorn.unicorn_py3.arch.intel import UcIntel
+    from unicorn.unicorn_py3.unicorn import uclib
+
+    handle = uc._uch
+    special = frozenset(r for rng in (UcIntel.REG_RANGE_MSR, UcIntel.REG_RANGE_MMR, UcIntel.REG_RANGE_FP,
+                                      UcIntel.REG_RANGE_XMM, UcIntel.REG_RANGE_YMM, UcIntel.REG_RANGE_ZMM) for r in rng)
+    c_u64, byref, char_array = ctypes.c_uint64, ctypes.byref, ctypes.c_char
+    c_reg_read, c_reg_write = uclib.uc_reg_read, uclib.uc_reg_write
+    c_mem_read, c_mem_write, c_ctl = uclib.uc_mem_read, uclib.uc_mem_write, uclib.uc_ctl
+    slow_reg_read, slow_reg_write = uc.reg_read, uc.reg_write
+    arrays: Dict[int, type] = {}
+    remove_cache = ((unicorn_const.UC_CTL_IO_WRITE << 30) | (2 << 26) | unicorn_const.UC_CTL_TB_REMOVE_CACHE)
+
+    def reg_read(reg_id: int, aux=None):
+        if aux is not None or reg_id in special:
+            return slow_reg_read(reg_id, aux)
+        value = c_u64()
+        status = c_reg_read(handle, reg_id, byref(value))
+        if status:
+            raise UcError(status, reg_id)
+        return value.value
+
+    def reg_write(reg_id: int, value) -> None:
+        if reg_id in special or not isinstance(value, int):
+            return slow_reg_write(reg_id, value)
+        status = c_reg_write(handle, reg_id, byref(c_u64(value)))
+        if status:
+            raise UcError(status, reg_id)
+
+    def mem_read(address: int, size: int) -> bytearray:
+        return bytearray(read_bytes(address, size))
+
+    def read_bytes(address: int, size: int) -> bytes:
+        kind = arrays.get(size)
+        if kind is None:
+            kind = arrays[size] = char_array * size
+        data = kind()
+        status = c_mem_read(handle, address, data, size)
+        if status:
+            raise UcError(status, address, size)
+        return data.raw
+
+    def mem_write(address: int, data: bytes) -> None:
+        size = len(data)
+        status = c_mem_write(handle, address, data, size)
+        if status:
+            raise UcError(status, address, size)
+
+    def ctl_remove_cache(lbound: int, ubound: int) -> None:
+        status = c_ctl(handle, remove_cache, c_u64(lbound), c_u64(ubound))
+        if status:
+            raise UcError(status)
+
+    uc.reg_read, uc.reg_write, uc.mem_read, uc.mem_write = reg_read, reg_write, mem_read, mem_write
+    uc.ctl_remove_cache, uc.read_bytes = ctl_remove_cache, read_bytes
+
+
+def _add_code_hook(uc: Uc, fn: Callable, begin: int, end: int) -> int:
+    """uc.hook_add(UC_HOOK_CODE, fn, begin=begin, end=end), with Unicorn calling fn(uc, address, size, None) straight
+    from its C callback rather than through the binding's two Python wrappers. As the binding does, an exception fn
+    raises stops the run and is raised again by emu_start."""
+    import ctypes
+
+    from unicorn.unicorn_py3.unicorn import HOOK_CODE_CFUNC, uc_hook_h, uclib
+
+    def callback(_handle, address, size, _key):
+        try:
+            fn(uc, address, size, None)
+        except BaseException as exc:
+            if uc._hook_exception is None:
+                uc._hook_exception = exc
+            uc.emu_stop()
+
+    pointer = HOOK_CODE_CFUNC(callback)
+    handle = uc_hook_h()
+    status = uclib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_CODE, pointer, ctypes.c_void_p(0),
+                               ctypes.c_uint64(begin), ctypes.c_uint64(end))
+    if status:
+        raise UcError(status)
+    uc._callbacks[handle.value] = pointer  # kept alive as long as the hook
+    return handle.value
 
 
 def _align(n: int) -> int:
@@ -75,6 +213,60 @@ def ordinal_name(dll: str, ordinal: int) -> str:
     """The handler name of an import by ordinal: the DLL's name and the number, "COMCTL32#17",
     since the same number means different calls in different DLLs."""
     return f"{dll.upper().rsplit('.', 1)[0]}#{ordinal}"
+
+
+# A stub's stack frame, its return address and then `n` arguments, by n.
+_FRAMES = {n: struct.Struct(f"<{n + 1}I") for n in range(1, 64)}
+
+# Uncounted runs (Emulator.uncounted_over). Unicorn counts instructions with a hook on every instruction, which
+# costs about a third of an Outlook test, so a large budget runs uncounted and two cheaper guards stand in for it:
+# a call may make at most budget // INSTRUCTIONS_PER_STUB_CALL calls to Windows (a runaway that keeps calling
+# Windows), and a run that executes the program's code for WATCHDOG_SECONDS without calling Windows is stopped (a
+# runaway that doesn't). Either ends the call with EmuError "budget", as running out of instructions does.
+INSTRUCTIONS_PER_STUB_CALL = 40
+WATCHDOG_SECONDS = 20.0
+
+_watched: Dict[int, "Emulator"] = {}  # emulators in an uncounted run, by id
+_watchdog_lock = threading.Lock()
+_watchdog_thread: Optional[threading.Thread] = None
+
+
+def _watchdog() -> None:
+    """Stop an uncounted run that has run the program's code, calling no stub and starting no run, for
+    WATCHDOG_SECONDS. Unicorn's uc_emu_stop may be called from another thread (its own timeout does so)."""
+    seen: Dict[int, Tuple[Tuple[int, int, int], float]] = {}
+    while True:
+        time.sleep(1.0)
+        now = time.monotonic()
+        with _watchdog_lock:
+            emus = list(_watched.items())
+        for key, emu in emus:
+            activity = (emu.stub_calls, emu.runs, emu.in_handler)
+            last = seen.get(key)
+            if last is None or last[0] != activity or emu.in_handler or emu.extra_hooks:
+                # Python is running (a stub, or a probe's hook on every instruction): only native code counts.
+                seen[key] = (activity, now)
+            elif now - last[1] >= WATCHDOG_SECONDS and not emu.watchdog_fired:
+                emu.watchdog_fired = True
+                try:
+                    emu.uc.emu_stop()
+                except Exception:
+                    pass
+        running = {key for key, _ in emus}
+        for key in [key for key in seen if key not in running]:
+            del seen[key]
+
+
+def _watch(emu: "Emulator", on: bool) -> None:
+    global _watchdog_thread
+    with _watchdog_lock:
+        if on:
+            _watched[id(emu)] = emu
+        else:
+            _watched.pop(id(emu), None)
+        if on and _watchdog_thread is None:
+            _watchdog_thread = threading.Thread(target=_watchdog, name="emu-watchdog", daemon=True)
+            _watchdog_thread.start()
 
 
 class EmuError(RuntimeError):
@@ -104,20 +296,31 @@ class ApiCall:
     caller: int
 
 
-class Emulator:
-    def __init__(self, exe_path: Optional[str] = None):
-        # imported here because these modules import this one
-        from . import gdi32, other, propsheet, seh, user32, winapi  # noqa: F401
+class Suspend(Exception):
+    """Raised by a stub to suspend the thread calling it until the scheduler resumes it (threads.py)."""
 
-        with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
-            self.pe = pefile.PE(data=f.read())
+
+class Emulator:
+    def __init__(self, exe_path: Optional[str] = None, data: Optional[bytes] = None):
+        # imported here because these modules import this one
+        from . import gdi32, msvcrt, other, propsheet, registry, seh, system, user32, winapi  # noqa: F401
+        from . import filesystem  # noqa: F401  (after winapi: it replaces winapi's simpler file calls)
+        from . import oleaut, typelib, ole32, comctl32, shell32, richedit, vbscript  # noqa: F401  (after other: OLE Automation, storage, common controls, the shell, stand-ins for Office's own DLLs)
+        from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (after winapi, other and system: threads, waits, INI files, locale, NT security, processes, sockets, RPC)
+        from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
+
+        if data is None:
+            with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
+                data = f.read()
+        # At its own base: get_memory_mapped_image(ImageBase=...) would apply every relocation to move it nowhere.
+        self.pe, self.image, strings = _image(data)
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
-        self.image = self.pe.get_memory_mapped_image(ImageBase=self.base)
         self.is_dll = bool(self.pe.FILE_HEADER.Characteristics & 0x2000)
         image_end = self.base + _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
         overlaps = self.base < STACK_BASE + STACK_SIZE and STACK_BASE < image_end
         self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
         self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        _fast_unicorn(self.uc)
         self._map_image()
         self.uc.mem_map(self.stack_base, STACK_SIZE, UC_PROT_ALL)
         self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
@@ -125,14 +328,14 @@ class Emulator:
         self._init_teb()
 
         self.heap_top = HEAP_BASE
+        self.heap_end = HEAP_BASE + HEAP_SIZE
         self.heap_sizes: Dict[int, int] = {}
-        self.strings = self._load_strings()
+        self.strings = dict(strings)
         self.api_log: List[ApiCall] = []
         self.log_apis = True
         self.messages: List[str] = []  # text of every MessageBoxA
         self.files: Dict[str, bytearray] = {}  # virtual file system, keyed by upper-case path
         self.handles: Dict[int, List] = {}  # handle -> [path, position]
-        self.next_handle = 0x100
         self.last_error = 0
         self.command_line = winapi.EXE_PATH
         # What GetModuleFileNameA reports for the program, and the names GetModuleHandleA knows it by.
@@ -152,8 +355,17 @@ class Emulator:
         # Told of every call to a stub before it runs: fn(name, args, caller, esp).
         self.call_observers: List[Callable] = []
         self.handlers = dict(winapi.HANDLERS)
+        # {DLL name: the imports (names or ordinals) that may link to the real DLL once it is loaded}: a DLL named here
+        # supplies only those, and the program's other imports from it keep their stand-ins (_may_link).
+        self.link_only: Dict[str, set] = {}
+        self.slot_pops: Dict[int, int] = {}  # what each stub slot's RET pops (_write_slot)
 
         self.imports: Dict[int, Tuple[str, str]] = {}
+        # Other DLLs mapped beside the program (load_module), by base: the program's own resources and
+        # exports are emu.pe's, and a handle that is one of these bases picks that DLL's instead.
+        self.modules: Dict[int, "Module"] = {}
+        # For probing a program: an unknown C runtime call returns 0 and is recorded, instead of ending the run.
+        self.lenient_cdecl = False
         self._bind_imports()
         self.uc.mem_map(COM_BASE, COM_SIZE, UC_PROT_ALL)
         self.com_top = COM_BASE
@@ -169,9 +381,37 @@ class Emulator:
         self.hardware_exceptions = False
         self._fault = None
         self.depth = 0
+        self.resumed_thread = None
+        self.stop_leaked = False  # a thread run inside a stub has stopped Unicorn (see run)
         self._budget = DEFAULT_BUDGET
-        self.uc.hook_add(UC_HOOK_CODE, self._on_stub, begin=STUB_BASE, end=STUB_BASE + STUB_SIZE - 1)
+        self.runs = 0  # emulator runs started, so _on_stub can tell whether code ran inside a stub
+        # A run whose budget is at least this runs uncounted (see INSTRUCTIONS_PER_STUB_CALL); None counts every run.
+        self.uncounted_over: Optional[int] = None
+        self.stub_calls = 0
+        self.stub_limit = 1 << 62  # stub_calls at which the current uncounted call has used up its budget
+        self.in_handler = 0  # a stub's Python is running (not the program's code), for the watchdog
+        self.watchdog_fired = False
+        self.extra_hooks = False  # someone else hooked Unicorn (a probe): Python runs between stubs
+        self._watching = 0
+        _add_code_hook(self.uc, self._on_stub, STUB_BASE, STUB_BASE + STUB_SIZE - 1)
         self.uc.hook_add(UC_HOOK_MEM_INVALID, self._on_bad_memory)
+        hook_add, hook_del = self.uc.hook_add, self.uc.hook_del
+        # Each hook's callback and data, by handle: Unicorn holds them only in C, where a checkpoint (checkpoint.py)
+        # can't see the Python state they keep.
+        self.hook_callbacks: Dict[int, tuple] = {}
+
+        def counted_hook_add(htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs):
+            if begin > end or end - begin > 0x1000:
+                self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
+            handle = hook_add(htype, callback, user_data, begin, end, *rest, **kwargs)
+            self.hook_callbacks[handle] = (callback, user_data)
+            return handle
+
+        def recorded_hook_del(handle):
+            hook_del(handle)
+            self.hook_callbacks.pop(handle, None)
+
+        self.uc.hook_add, self.uc.hook_del = counted_hook_add, recorded_hook_del
 
     # ----- setup -------------------------------------------------------
 
@@ -225,26 +465,174 @@ class Emulator:
         self.next_slot += 4
         self.imports[slot] = (dll, name)
         self.handlers[name] = (fn, nargs)
+        self._write_slot(slot, nargs)
         return slot
 
-    def _bind_imports(self) -> None:
-        slot = STUB_BASE
-        for dll in self.pe.DIRECTORY_ENTRY_IMPORT:
+    def import_slot(self, dll: str, name: str) -> int:
+        """A stub address for a function the DLL exports but the emulator doesn't stand in for, as an import slot
+        is: calling it stops with unhandled-import, naming it, unless a handler for it has been added since."""
+        slot = self.next_slot
+        if slot >= RETURN_FLOOR:
+            raise MemoryError("no stub slots left")
+        self.next_slot += 4
+        self.imports[slot] = (dll, name)
+        return slot
+
+    def _bind_imports(self, pe: Optional[pefile.PE] = None) -> None:
+        from . import winapi
+
+        slot = getattr(self, "next_slot", STUB_BASE)
+        for dll in getattr(pe or self.pe, "DIRECTORY_ENTRY_IMPORT", []):
             dll_name = dll.dll.decode()
+            loaded = self.module_named(dll_name) if hasattr(self, "modules") else None
             for imp in dll.imports:
+                address = imp.address
+                # A DLL already mapped beside the program (load_module) is linked to as Windows' loader does: its
+                # export's address goes in the import slot. Anything it doesn't export stays a stub.
+                key = imp.name.decode() if imp.name else imp.ordinal
+                target = loaded and self._may_link(dll_name, key) and loaded.exports.get(key)
+                if target:
+                    self.uc.mem_write(address, struct.pack("<I", target))
+                    continue
                 name = imp.name.decode() if imp.name else ordinal_name(dll_name, imp.ordinal)
+                if name in winapi.DATA:
+                    self.uc.mem_write(address, struct.pack("<I", self.data_import(name)))
+                    continue
                 self.imports[slot] = (dll_name, name)
-                self.uc.mem_write(imp.address, struct.pack("<I", slot))
+                self.uc.mem_write(address, struct.pack("<I", slot))
+                if name in self.handlers:
+                    self._write_slot(slot, self.handlers[name][1])
+                # Remembered, so a DLL loaded later can still be linked to (_link_to).
+                self.__dict__.setdefault("stub_imports", []).append(
+                    (address, dll_name, imp.name.decode() if imp.name else imp.ordinal))
                 slot += 4
         assert slot < RETURN_FLOOR
         self.next_slot = slot
 
-    def _load_strings(self) -> Dict[int, str]:
+    def _write_slot(self, slot: int, nargs: Optional[int]) -> None:
+        """Put the return a stub makes in its slot: RET n, popping the arguments of a stdcall stub (`nargs` of them),
+        or RET for a cdecl one (None), which leaves them to the caller. _on_stub sets EAX and lets it run, rather than
+        setting ESP and EIP from Python, which costs Unicorn a restart of its run loop. slot_pops says what each
+        slot pops, so a handler replaced by one with a different count goes back to setting them."""
+        pop = 4 * nargs if nargs else 0
+        self.slot_pops[slot] = pop
+        self.uc.mem_write(slot, b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90")
+        self.uc.ctl_remove_cache(slot, slot + 4)
+
+    def _rewrite_slots(self) -> None:
+        """Write every slot's return again, after memory is restored from a snapshot taken before some existed."""
+        page = bytearray(self.uc.read_bytes(STUB_BASE, STUB_SIZE))
+        for slot, pop in self.slot_pops.items():
+            at = slot - STUB_BASE
+            page[at:at + 4] = b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90"
+        self.uc.mem_write(STUB_BASE, bytes(page))
+        self.uc.ctl_remove_cache(STUB_BASE, STUB_BASE + STUB_SIZE)
+
+    def native(self, key: str, code: bytes) -> int:
+        """The address of a piece of x86 machine code, written once per emulator. For library functions whose
+        work is the processor's own (the C runtime's _ftol, a double returned on the x87 stack), so they run as
+        they do on Windows rather than being imitated in Python."""
+        table = self.__dict__.setdefault("native_code", {})
+        if key not in table:
+            table[key] = self.alloc_bytes(code)
+        return table[key]
+
+    def data_import(self, name: str) -> int:
+        """The address of an exported variable (winapi.DATA), made the first time a module imports it."""
+        from . import winapi
+
+        table = self.__dict__.setdefault("data_imports", {})
+        if name not in table:
+            table[name] = self.alloc_bytes(winapi.DATA[name](self))
+        return table[name]
+
+    def _may_link(self, dll_name: str, key) -> bool:
+        only = self.link_only.get(dll_name.upper())
+        return only is None or key in only
+
+    def _link_to(self, module: "Module") -> None:
+        """Point every import slot already mapped that names this DLL at its export, as if the DLL had been loaded
+        first. Imports it doesn't export keep their stubs."""
+        kept = []
+        named: Dict[str, bool] = {}  # whether each DLL name is this module, found once per name
+        for address, dll_name, key in self.__dict__.get("stub_imports", []):
+            mine = named.get(dll_name)
+            if mine is None:
+                mine = named[dll_name] = self.module_named(dll_name) is module
+            target = module.exports.get(key) if mine and self._may_link(dll_name, key) else None
+            if target:
+                self.uc.mem_write(address, struct.pack("<I", target))
+            else:
+                kept.append((address, dll_name, key))
+        self.stub_imports = kept
+
+    def _free_base(self, preferred: int, size: int) -> int:
+        """`preferred` if [preferred, preferred + size) is unmapped, else the next free 64 KB boundary above it."""
+        base = preferred
+        while True:
+            clash = next((end for begin, end, _ in self.uc.mem_regions() if begin < base + size and base <= end), None)
+            if clash is None:
+                return base
+            base = (clash + 0x10000) & ~0xFFFF
+
+    def load_module(self, path: str, names: Tuple[str, ...], data_only: bool = False) -> int:
+        """Map another DLL at its own base, beside the program, as Windows' loader would for LoadLibrary, and
+        bind its imports to the same stubs. `names` are the module names it answers to (LoadLibraryA,
+        GetModuleHandleA). Its DllMain isn't run: call dll_main(base). Returns its base.
+
+        With `data_only` it is mapped as LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE maps one: for its resources,
+        wherever there is room, with nothing linked and no code to run."""
+        with open(path, "rb") as f:
+            data = f.read()
+        pe, image, strings = _image(data)
+        size = _align(pe.OPTIONAL_HEADER.SizeOfImage)
+        base = pe.OPTIONAL_HEADER.ImageBase
+        if data_only:
+            base = self._free_base(base, size)
+        elif self._free_base(base, size) != base and not pe.FILE_HEADER.Characteristics & 0x1:
+            # Its own base is taken: Windows' loader puts it elsewhere and applies its base relocations
+            # (IMAGE_FILE_RELOCS_STRIPPED is not set).
+            base = self._free_base(base, size)
+            pe, image, strings = _image(data, base)
+            self.events.append(("Relocated", os.path.basename(path).upper(), f"0x{base:08X}"))
+        for begin, end, _ in self.uc.mem_regions():
+            if begin < base + size and base <= end:
+                raise ValueError(f"{path} at 0x{base:08X} overlaps memory already mapped at 0x{begin:08X}")
+        self.uc.mem_map(base, size, UC_PROT_ALL)
+        self.uc.mem_write(base, image[:size])
+        if data_only:
+            self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
+                                        dict(strings), {}, os.path.basename(path).upper())
+            return base
+        self._bind_imports(pe)
+        exports: Dict[object, int] = {}
+        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):
+            if sym.forwarder:  # "OTHER.Name": not code in this DLL, so callers keep a stub
+                continue
+            exports[sym.ordinal] = base + sym.address
+            if sym.name:
+                exports[sym.name.decode()] = base + sym.address
+        self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
+                                    dict(strings), exports, os.path.basename(path).upper())
+        self._link_to(self.modules[base])
+        return base
+
+    def module(self, handle: int) -> Optional["Module"]:
+        """The loaded DLL whose handle (base) this is, or None for the program itself."""
+        return self.modules.get(handle)
+
+    def module_named(self, name: str) -> Optional["Module"]:
+        key = name.replace("/", "\\").rsplit("\\", 1)[-1].upper()
+        stem = key[:-4] if key.endswith(".DLL") else key
+        return next((m for m in self.modules.values() if stem in m.names or key in m.names), None)
+
+    def _load_strings(self, pe: Optional[pefile.PE] = None, image: Optional[bytes] = None) -> Dict[int, str]:
         strings: Dict[int, str] = {}
-        if not hasattr(self.pe, "DIRECTORY_ENTRY_RESOURCE"):
+        pe = pe or self.pe
+        if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
             return strings
-        image = self.image
-        for kind in self.pe.DIRECTORY_ENTRY_RESOURCE.entries:
+        image = image if image is not None else self.image
+        for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
             if kind.id != RT_STRING:
                 continue
             for block in kind.directory.entries:
@@ -266,7 +654,7 @@ class Emulator:
         if self.stub_readers and self.in_stub is not None:
             for fn in self.stub_readers:
                 fn(self.in_stub, addr, size)
-        return bytes(self.uc.mem_read(addr, size))
+        return self.uc.read_bytes(addr, size)
 
     def write(self, addr: int, data: bytes) -> None:
         if self.stub_writers and self.in_stub is not None:
@@ -282,7 +670,7 @@ class Emulator:
         return struct.unpack("<H", self.read(addr, 2))[0]
 
     def u32(self, addr: int) -> int:
-        return struct.unpack("<I", self.read(addr, 4))[0]
+        return int.from_bytes(self.read(addr, 4), "little")
 
     def put_u32(self, addr: int, value: int) -> None:
         self.write(addr, struct.pack("<I", value & 0xFFFFFFFF))
@@ -290,7 +678,9 @@ class Emulator:
     def cstr(self, addr: int, limit: int = 0x10000) -> bytes:
         out = bytearray()
         while len(out) < limit:
-            chunk = bytes(self.uc.mem_read(addr + len(out), 64))
+            at = addr + len(out)
+            # Not past the page's end: a string whose NUL comes just before unmapped memory is still read.
+            chunk = self.uc.read_bytes(at, min(64, 0x1000 - (at & 0xFFF)))
             nul = chunk.find(b"\0")
             if nul >= 0:
                 out += chunk[:nul]
@@ -302,18 +692,35 @@ class Emulator:
 
     def copy(self, src: int, dst: int, size: int) -> None:
         """Copy memory on behalf of a stub, so probes can follow the bytes."""
-        data = bytes(self.uc.mem_read(src, size))  # a move, not a read: stub_readers aren't told
+        data = self.uc.read_bytes(src, size)  # a move, not a read: stub_readers aren't told
         self.write(dst, data)
         for fn in self.copy_observers:
             fn(self.in_stub, src, dst, size)
+
+    def _grow_heap(self, end: int) -> bool:
+        """Map more heap after the end, 64 MB at a time, as a Windows heap grows while the process has address space
+        left. It stops at HEAP_LIMIT or at anything already mapped there. Runs that stay inside the first 64 MB keep
+        the same mappings."""
+        new_end = (end + HEAP_SIZE - 1) & ~(HEAP_SIZE - 1)
+        if new_end > HEAP_LIMIT:
+            return False
+        if any(begin < new_end and self.heap_end <= last for begin, last, _ in self.uc.mem_regions()
+               if begin >= self.heap_end):
+            return False
+        self.uc.mem_map(self.heap_end, new_end - self.heap_end, UC_PROT_ALL)
+        self.heap_end = new_end
+        return True
 
     def alloc(self, size: int, zero: bool = True) -> int:
         """A bump allocator: blocks are never reused, which keeps runs reproducible."""
         size = max(size, 1)
         addr = self.heap_top
-        self.heap_top = (addr + size + 15) & ~15
-        if self.heap_top > HEAP_BASE + HEAP_SIZE:
+        end = (addr + size + 15) & ~15
+        if end > self.heap_end and not self._grow_heap(end):
+            # Nothing is taken, so a smaller request after this one can still succeed, as on Windows. The Windows
+            # allocators (winapi.heap_block) turn this into the NULL that Windows returns.
             raise MemoryError("emulated heap exhausted")
+        self.heap_top = end
         self.heap_sizes[addr] = size
         if zero:
             self.write(addr, bytes(size))
@@ -327,8 +734,10 @@ class Emulator:
     # ----- hooks ---------------------------------------------------------
 
     def watch(self, address: int, fn: Callable[["Emulator"], None]) -> None:
-        """Call fn(emu) each time execution reaches address."""
+        """Call fn(emu) each time execution reaches address. Unicorn keeps the code it has translated, and a hook
+        added later isn't in it, so the translation of the code there is dropped and made again with the hook."""
         self.uc.hook_add(UC_HOOK_CODE, lambda uc, a, size, _: fn(self), begin=address, end=address)
+        self.uc.ctl_remove_cache(address, address + 1)
 
     def watch_writes(self, begin: int, end: int, fn: Callable[[int, int, bytes, Optional[str]], None]) -> Callable[[], None]:
         """Call fn(pc, address, data, stub) for every write to [begin, end): the program's own stores, with the
@@ -364,10 +773,25 @@ class Emulator:
     def _on_stub(self, uc: Uc, address: int, size: int, _user) -> None:
         if address >= RETURN_FLOOR:
             return
-        dll, name = self.imports.get(address, ("?", f"stub 0x{address:08X}"))
+        self.stub_calls += 1
+        imported = self.imports.get(address)
+        dll, name = imported if imported is not None else ("?", f"stub 0x{address:08X}")
+        if self.stub_calls > self.stub_limit:
+            self._fail("budget", f"stopped after {self.stub_calls} calls to Windows ({dll}!{name})", address)
+            return
         esp = uc.reg_read(UC_X86_REG_ESP)
-        caller = self.u32(esp)
         handler = self.handlers.get(name)
+        if handler is not None and handler[1] in _FRAMES and not (self.stub_readers and self.in_stub is not None):
+            # The return address and the arguments in one read, when no stub_readers would see the reads.
+            frame = _FRAMES[handler[1]].unpack(uc.read_bytes(esp, 4 + 4 * handler[1]))
+            caller = frame[0]
+        else:
+            frame = None
+            caller = self.u32(esp)
+        if handler is None and self.lenient_cdecl and dll.upper().startswith("MSVCRT"):
+            # Probing only: an unknown C runtime call (cdecl, so its caller pops the arguments) returns 0.
+            self.events.append(("UnhandledCdecl", dll, name, caller))
+            handler = ((lambda emu, argp: 0), None)
         if handler is None:
             self._fail("unhandled-import", f"{dll}!{name} called from 0x{caller:08X}", caller)
             return
@@ -378,23 +802,45 @@ class Emulator:
             args: Tuple[int, ...] = (esp + 4,)
             pop = 0
         else:
-            args = struct.unpack(f"<{nargs}I", self.read(esp + 4, 4 * nargs)) if nargs else ()
+            if frame is not None:
+                args = frame[1:]
+            else:
+                args = struct.unpack(f"<{nargs}I", self.read(esp + 4, 4 * nargs)) if nargs else ()
             pop = 4 * nargs
         for observer in self.call_observers:
             observer(name, args if nargs is not None else (), caller, esp)
         outer, self.in_stub = self.in_stub, (name, caller)
+        runs = self.runs
+        self.in_handler += 1
         try:
             ret = fn(self, *args)
+        except Suspend:
+            # The thread waits: it stops here, at the stub, with its registers as they were, and runs the stub
+            # again when it is resumed (threads.py).
+            self._yielded = True
+            uc.emu_stop()
+            return
         except EmuError as exc:
             self._error = exc
             uc.emu_stop()
             return
         except Exception as exc:  # a stub that can't handle what the program passed it
-            self._error = EmuError("stub-error", f"{dll}!{name}: {type(exc).__name__}: {exc}", caller)
+            import traceback
+
+            self.stub_traceback = traceback.format_exc()  # where in the stub, for whoever looks into it
+            # The innermost Python frame goes in the message too, so a report shows where the stub failed even when
+            # the emulator that ran it (another thread's or process's) isn't the one the caller holds.
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno} in {frame.name}"
+            self._error = EmuError("stub-error", f"{dll}!{name}: {type(exc).__name__}: {exc} ({where})", caller)
             uc.emu_stop()
             return
         finally:
             self.in_stub = outer
+            self.in_handler -= 1
+        if self.resumed_thread is not None:  # the stub a resumed thread stopped at has now returned
+            self.resumed_thread.retried = False
+            self.resumed_thread = None
         if isinstance(ret, Redirect):
             if self.log_apis:
                 self.api_log.append(ApiCall(name, args, ret.eip, caller))
@@ -409,6 +855,12 @@ class Emulator:
         if self.log_apis:
             self.api_log.append(ApiCall(name, args, ret, caller))
         uc.reg_write(UC_X86_REG_EAX, ret)
+        if (runs == self.runs and self._error is None and not self.call_observers
+                and self.slot_pops.get(address) == pop):
+            # The slot's own RET returns to the caller. Only when no code ran inside the stub (a nested call, another
+            # thread), which leaves Unicorn's registers to be put back, nothing stopped the run, and no probe watches
+            # (a probe's read hook would see RET read the stack).
+            return
         uc.reg_write(UC_X86_REG_ESP, esp + 4 + pop)
         uc.reg_write(UC_X86_REG_EIP, caller)
 
@@ -436,11 +888,86 @@ class Emulator:
 
         self.uc.reg_write(UC_X86_REG_FPCW, 0x027F)
 
-    def dll_main(self, reason: int = 1) -> int:
+    def dll_main(self, reason: int = 1, base: Optional[int] = None) -> int:
         """Run a DLL's entry point, DllMain(hinstance, reason, NULL): 1 is DLL_PROCESS_ATTACH. This runs the
         C runtime's start-up and the program's static constructors (MFC's application object, for one)."""
+        if base is not None and base in self.modules:
+            module = self.modules[base]
+            if not module.pe.OPTIONAL_HEADER.AddressOfEntryPoint:
+                return 1  # a DLL with no entry point: Windows' loader has nothing to call
+            return self.call(base + module.pe.OPTIONAL_HEADER.AddressOfEntryPoint, base, reason, 0)
         entry = self.base + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
         return self.call(entry, self.base, reason, 0)
+
+    def run(self, start: int, stop: int, budget: int) -> None:
+        """Run from `start` until `stop` is reached, an error, or `budget` instructions. An access violation goes to
+        the program's exception handlers, and the run carries on where they say. Errors are left in self._error;
+        a stub that suspends its thread (Suspend) leaves self._yielded set."""
+        self._yielded = False
+        self.runs += 1
+        uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
+        count = 0 if uncounted else budget
+        # Code runs below this run, not in the stub that started it: the watchdog may count its time.
+        in_handler, self.in_handler = self.in_handler, 0
+        if uncounted:
+            self._watching += 1
+            if self._watching == 1:
+                self.watchdog_fired = False
+                _watch(self, True)
+        try:
+            self._run(start, stop, count)
+        finally:
+            self.in_handler = in_handler
+            if uncounted:
+                self._watching -= 1
+                if self._watching == 0:
+                    _watch(self, False)
+
+    def _run(self, start: int, stop: int, count: int) -> None:
+        while True:
+            self._fault = None
+            try:
+                self.uc.emu_start(start, stop, count=count)
+            except UcError as exc:
+                if self._error is None and self._fault is None:
+                    self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
+            if self.watchdog_fired:
+                self.watchdog_fired = False
+                if self._error is None and self._fault is None:
+                    self._error = EmuError("budget", f"ran the program's code for {WATCHDOG_SECONDS:g} s without "
+                                           "calling Windows", self.uc.reg_read(UC_X86_REG_EIP))
+            if self._error is None and self._fault is None and self.stop_leaked:
+                # Another thread ran inside a stub (threads.py) and stopped its own run; Unicorn's stop reaches
+                # this run too. Carry on where it stopped.
+                self.stop_leaked = False
+                eip = self.uc.reg_read(UC_X86_REG_EIP)
+                if eip != stop and not self._yielded:
+                    start = eip
+                    continue
+            if self._fault is None or self._error is not None:
+                break
+            from . import seh
+
+            eip, address, access = self._fault
+            self._fault = None
+            try:
+                redirect = seh.raise_fault(self, eip, address, access)
+            except EmuError as exc:
+                self._error = exc
+                break
+            except UcError:
+                # The stack pointer is wild, so there is nowhere to put the exception record: Windows can't dispatch
+                # the exception either, and ends the process.
+                esp = self.uc.reg_read(UC_X86_REG_ESP)
+                self._error = EmuError("exception", f"access violation (0xC0000005) at 0x{eip:08X} with no stack for "
+                                       f"its handlers (ESP 0x{esp:08X})", eip)
+                break
+            for reg, value in (redirect.regs or {}).items():
+                from unicorn import x86_const
+
+                self.uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
+            self.uc.reg_write(UC_X86_REG_ESP, redirect.esp)
+            start = redirect.eip
 
     def call(self, addr: int, *args: int, budget: Optional[int] = None, this: Optional[int] = None) -> int:
         """Call a cdecl or stdcall function and return EAX. `this` goes in ECX, for a C++ method (thiscall).
@@ -465,8 +992,10 @@ class Emulator:
         else:
             esp = self.stack_base + STACK_SIZE - 0x100
         stop = RETURN_ADDR - 4 * self.depth
-        if stop < RETURN_FLOOR:
-            raise EmuError("nesting", "too many nested calls", addr)
+        if stop < RETURN_FLOOR or self.depth >= MAX_DEPTH:
+            # Each nesting is a unicorn run inside a hook, on the host's own stack, which runs out long before a
+            # Windows thread's stack would: stop cleanly rather than let the host process crash.
+            raise EmuError("nesting", f"too many nested calls (calling 0x{addr:08X})", addr)
         frame = struct.pack(f"<I{len(args)}I", stop, *[a & 0xFFFFFFFF for a in args])
         esp -= len(frame)
         self.write(esp, frame)
@@ -477,34 +1006,14 @@ class Emulator:
             self.uc.reg_write(UC_X86_REG_ECX, this & 0xFFFFFFFF)
         self._error = None
         self.depth += 1
+        limit = self.stub_limit
+        if self.uncounted_over is not None and budget >= self.uncounted_over:
+            self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
         try:
-            start = addr
-            while True:
-                self._fault = None
-                try:
-                    self.uc.emu_start(start, stop, count=budget)
-                except UcError as exc:
-                    if self._error is None and self._fault is None:
-                        self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
-                if self._fault is None or self._error is not None:
-                    break
-                from . import seh
-
-                eip, address, access = self._fault
-                self._fault = None
-                try:
-                    redirect = seh.raise_fault(self, eip, address, access)
-                except EmuError as exc:
-                    self._error = exc
-                    break
-                for reg, value in (redirect.regs or {}).items():
-                    from unicorn import x86_const
-
-                    self.uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
-                self.uc.reg_write(UC_X86_REG_ESP, redirect.esp)
-                start = redirect.eip
+            self.run(addr, stop, budget)
         finally:
             self.depth -= 1
+            self.stub_limit = limit
         if self._error is not None:
             raise self._error
         eip = self.uc.reg_read(UC_X86_REG_EIP)
@@ -515,6 +1024,39 @@ class Emulator:
             self.uc.context_restore(saved)
         return result
 
+    def at_outermost(self) -> bool:
+        """Whether the code running is the main thread's, in the outermost call (no stub has called back into the
+        program): a stop here can be resumed."""
+        st = self.__dict__.get("_threads")
+        return self.depth == 1 and (st is None or st["current"] == min(st["threads"]))
+
+    def resume(self, budget: Optional[int] = None) -> None:
+        """Carry on the outermost run where an EmuError stopped it inside a stub (a program waiting for input, say):
+        the stub runs again with the same registers and stack, as a resumed thread's stub does (threads.py), and the
+        run goes on until the program returns to the original call's end or stops again (raising, as call() does).
+        Only for a run stopped at depth 0, at a stub's slot."""
+        eip = self.uc.reg_read(UC_X86_REG_EIP)
+        if self.depth or not STUB_BASE <= eip < RETURN_FLOOR or not self.__dict__.get("resumable_stop"):
+            raise ValueError(f"nothing to resume at 0x{eip:08X}: the run didn't stop in the main thread's outermost "
+                             "call")
+        self.resumable_stop = False
+        budget = DEFAULT_BUDGET if budget is None else budget
+        self._budget = budget
+        self._error = None
+        self.depth += 1
+        limit = self.stub_limit
+        if self.uncounted_over is not None and budget >= self.uncounted_over:
+            self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
+        try:
+            self.run(eip, RETURN_ADDR, budget)
+        finally:
+            self.depth -= 1
+            self.stub_limit = limit
+        if self._error is not None:
+            raise self._error
+        if self.uc.reg_read(UC_X86_REG_EIP) != RETURN_ADDR:
+            raise EmuError("budget", f"stopped after {budget} instructions", self.uc.reg_read(UC_X86_REG_EIP))
+
     # ----- snapshots -----------------------------------------------------
 
     def snapshot(self) -> "Snapshot":
@@ -522,25 +1064,38 @@ class Emulator:
         # when they are allocated, so whatever a later run left there is harmless.
         regions = []
         for begin, end, _ in self.uc.mem_regions():
-            if begin == HEAP_BASE:
-                end = self.heap_top - 1
+            if HEAP_BASE <= begin < self.heap_end:  # the first 64 MB, and any the heap grew by
+                end = min(end, self.heap_top - 1)
             if end >= begin:
                 regions.append((begin, self.read(begin, end - begin + 1)))
         py_state = copy.deepcopy({name: getattr(self, name) for name in self._SAVED})
         return Snapshot(self.uc.context_save(), regions, py_state)
 
-    _SAVED = ("heap_top", "heap_sizes", "files", "handles", "next_handle", "last_error", "state")
+    _SAVED = ("heap_top", "heap_sizes", "files", "handles", "last_error", "state")
 
     def restore(self, snap: "Snapshot") -> None:
         self.uc.context_restore(snap.context)
         for begin, data in snap.regions:
             self.write(begin, data)
+        self._rewrite_slots()
         for name, value in copy.deepcopy(snap.py_state).items():
             setattr(self, name, value)
         self.api_log = []
         self.messages = []
         self.events = []
         self.gdi_log = []
+
+
+@dataclass
+class Module:
+    """A DLL mapped beside the program (Emulator.load_module)."""
+    names: Tuple[str, ...]
+    base: int
+    pe: object
+    image: bytes
+    strings: Dict[int, str]
+    exports: Dict[object, int]
+    file_name: str = ""  # the DLL's own file name, upper case: GetModuleFileName gives it in the program's folder
 
 
 @dataclass

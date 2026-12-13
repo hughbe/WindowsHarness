@@ -1,0 +1,152 @@
+"""Other processes on the emulated machine (processes.py): a program started with CreateProcess runs in its own
+emulator, sharing named kernel objects, shared memory, windows and the clock, and its threads take turns with the
+first process's. The child here is a small program made for the test (make_program)."""
+
+import struct
+
+import pytest
+
+from orgharness import kernel, processes, system, threads, user32, winapi
+from orgharness.emu import Emulator
+
+BASE, TEXT, IMPORTS, DATA = 0x400000, 0x1000, 0x1100, 0x1300
+
+
+def make_program(code: bytes, imports, data: bytes) -> bytes:
+    """A PE32 program with one section: `code` at its entry point, `data` after the import tables. `imports` lists
+    KERNEL32.DLL's functions the code calls; IAT(name) gives each one's slot for `call [slot]`."""
+    section = bytearray(0x1000)
+    section[0:len(code)] = code
+    names = b""
+    name_rvas = []
+    for name in imports:
+        name_rvas.append(TEXT + 0x200 + len(names))
+        names += b"\0\0" + name.encode() + b"\0" + (b"\0" if len(name) % 2 == 0 else b"")
+    dll_rva = TEXT + 0x200 + len(names)
+    names += b"KERNEL32.DLL\0"
+    lookup = struct.pack(f"<{len(imports) + 1}I", *name_rvas, 0)
+    ilt, iat = IMPORTS + 0x40, IMPORTS + 0x40 + len(lookup)
+    descriptors = struct.pack("<5I", ilt, 0, 0, dll_rva, iat) + bytes(20)
+    for offset, blob in ((IMPORTS, descriptors), (ilt, lookup), (iat, lookup), (TEXT + 0x200, names), (DATA, data)):
+        section[offset - TEXT:offset - TEXT + len(blob)] = blob
+    file_header = struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 0xE0, 0x0102)
+    optional = struct.pack("<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII", 0x10B, 5, 0, 0x1000, 0, 0, TEXT, TEXT, TEXT, BASE,
+                           0x1000, 0x200, 4, 0, 0, 0, 4, 0, 0, 0x2000, 0x200, 0, 2, 0, 0x100000, 0x1000,
+                           0x100000, 0x1000, 0, 16)
+    directories = bytearray(16 * 8)
+    struct.pack_into("<II", directories, 8, IMPORTS, len(descriptors))
+    header = struct.pack("<8sIIIIHHI", b".text", 0x1000, TEXT, 0x1000, 0x200, 0, 0, 0) + struct.pack("<I", 0xE0000060)
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    head = bytes(dos) + b"PE\0\0" + file_header + optional + bytes(directories) + header
+    return head + bytes(0x200 - len(head)) + bytes(section)
+
+
+IMPORTS_USED = ["OpenEventA", "SetEvent", "OpenFileMappingA", "MapViewOfFile", "GetCurrentProcessId", "ExitProcess"]
+
+
+def iat(name: str) -> int:
+    lookup = 4 * (len(IMPORTS_USED) + 1)
+    return BASE + IMPORTS + 0x40 + lookup + 4 * IMPORTS_USED.index(name)
+
+
+def call(name: str) -> bytes:
+    return b"\xFF\x15" + struct.pack("<I", iat(name))
+
+
+def push(value: int) -> bytes:
+    return b"\x68" + struct.pack("<I", value)
+
+
+# The child: SetEvent(OpenEventA(EVENT_MODIFY_STATE, FALSE, "Child ran")); then in the view of the "Shared" mapping,
+# its process ID; then ExitProcess(7).
+CHILD = (push(BASE + DATA) + push(0) + push(2) + call("OpenEventA") + b"\x50" + call("SetEvent")
+         + push(BASE + DATA + 0x10) + push(0) + push(2) + call("OpenFileMappingA")
+         + push(0) + push(0) + push(0) + push(2) + b"\x50" + call("MapViewOfFile") + b"\x89\xC3"  # mov ebx, eax
+         + call("GetCurrentProcessId") + b"\x89\x03"  # mov [ebx], eax
+         + push(7) + call("ExitProcess"))
+CHILD_DATA = b"Child ran\0".ljust(0x10, b"\0") + b"Shared\0"
+
+
+@pytest.fixture
+def emu():
+    emu = Emulator()
+    emu.files["C:\\WINDOWS\\CHILD.EXE"] = bytearray(make_program(CHILD, IMPORTS_USED, CHILD_DATA))
+    emu.programs = {"CHILD.EXE"}
+    return emu
+
+
+def _text(emu, text: str) -> int:
+    return emu.alloc_bytes(text.encode() + b"\0")
+
+
+def test_a_started_program_runs_as_its_own_process(emu):
+    event = system.CreateEventA(emu, 0, 1, 0, _text(emu, "Child ran"))
+    mapping = winapi.CreateFileMappingA(emu, 0xFFFFFFFF, 0, 4, 0, 0x1000, _text(emu, "Shared"))
+    view = winapi.MapViewOfFile(emu, mapping, 2, 0, 0, 0)
+    info = emu.alloc(16)
+    assert kernel.CreateProcessA(emu, 0, _text(emu, "C:\\WINDOWS\\CHILD.EXE /x"), 0, 0, 0, 0, 0, 0, emu.alloc(68), info)
+    process, thread, pid, tid = struct.unpack("<4I", emu.read(info, 16))
+    assert pid == 2 and tid >= threads.MAIN_THREAD_ID + processes.THREAD_ID_RANGE
+    assert not system.signalled(emu, event)  # it hasn't run yet: it runs when this thread waits
+    assert system.WaitForSingleObject(emu, process, system.INFINITE) == system.WAIT_OBJECT_0
+    assert system.signalled(emu, event)  # its SetEvent on the event it opened by name
+    assert emu.u32(view) == 2  # what it wrote in its own view of the shared memory
+    code = emu.alloc(4)
+    assert kernel.GetExitCodeProcess(emu, process, code) and emu.u32(code) == 7
+    assert ("ProcessExit", 2, 7, None) in emu.events and pid not in processes.processes(emu)
+
+
+def test_a_program_not_allowed_to_run_is_only_recorded(emu):
+    emu.programs = set()
+    info = emu.alloc(16)
+    assert kernel.CreateProcessA(emu, 0, _text(emu, "C:\\WINDOWS\\CHILD.EXE"), 0, 0, 0, 0, 0, 0, emu.alloc(68), info)
+    process = emu.u32(info)
+    assert system.signalled(emu, process) and processes.processes(emu) == {1: emu}
+
+
+def test_open_process_gives_the_process_s_own_handle(emu):
+    assert processes.OpenProcess(emu, 0x1F0FFF, 0, 1) and processes.GetCurrentProcessId(emu) == 1
+    assert processes.OpenProcess(emu, 0x1F0FFF, 0, 99) == 0
+
+
+# ----- waits and timers, per thread ---------------------------------------------------------------------------
+
+
+def test_a_wait_that_does_not_wait_still_takes_what_it_finds(emu):
+    """MsgWaitForMultipleObjects with no timeout: a signalled auto-reset event is reset by the wait, as any wait's."""
+    event = system.CreateEventA(emu, 0, 0, 1, 0)
+    handles = emu.alloc_bytes(struct.pack("<I", event))
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 0
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 0x102  # WAIT_TIMEOUT
+
+
+def test_a_timer_wakes_only_its_window_s_thread(emu):
+    from orgharness import clock
+
+    hwnd = user32.CreateWindowExA(emu, 0, _text(emu, "STATIC"), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
+    user32.SetTimer(emu, hwnd, 1, 10, 0)
+    clock.advance(emu, 20_000)
+    assert user32.GetQueueStatus(emu, user32.QS_TIMER)  # this thread's window
+    user32.windows(emu)[hwnd].thread = 0x999  # as if another thread had made it
+    assert not user32.GetQueueStatus(emu, user32.QS_TIMER)
+
+
+def test_a_message_s_data_is_copied_to_the_other_process(emu):
+    """As Windows copies them: WM_COPYDATA's block and the text of WM_SETTEXT go into the receiving process, and
+    WM_GETTEXT's text comes back to the sender's buffer."""
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    data = emu.alloc_bytes(b"-Embedding\0")
+    copy = emu.alloc_bytes(struct.pack("<III", 0x1234, 11, data))
+    there, back = processes._marshal_message(emu, child, processes.WM_COPYDATA, 0, copy)
+    tag, size, block = struct.unpack("<III", child.read(there, 12))
+    assert back is None and (tag, size) == (0x1234, 11) and child.read(block, 11) == b"-Embedding\0"
+    there, _ = processes._marshal_message(emu, child, processes.WM_SETTEXT, 0, _text(emu, "Title"))
+    assert child.cstr(there) == b"Title"
+    buffer = emu.alloc(16)
+    there, back = processes._marshal_message(emu, child, processes.WM_GETTEXT, 16, buffer)
+    child.write(there, b"Hello\0")
+    back(5)
+    assert emu.cstr(buffer) == b"Hello"

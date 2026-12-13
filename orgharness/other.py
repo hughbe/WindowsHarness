@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .emu import EmuError
 import struct
+from typing import Optional
 
 from .winapi import HANDLERS, api, const
 
@@ -23,35 +24,24 @@ def _event(name, nargs, value):
     HANDLERS[name] = (fn, nargs)
 
 
-# common dialogs: cancelled, except a font choice with a script (ui.UI.choose_font) and file dialogs
-# given a path to answer with (emu.state["file_dialog_paths"], used in order)
+# common dialogs: Open and Save As are COMDLG32's (comdlg32.py); the rest are cancelled, except a font choice with a
+# script (ui.UI.choose_font)
 _event("PrintDlgA", 1, 0)
+from . import comdlg32  # noqa: E402,F401  (registers GetOpenFileNameA, GetSaveFileNameA, CommDlgExtendedError)
 
 
-def _file_dialog(name):
-    def fn(emu, p):
-        """OPENFILENAMEA: lpstrFile at 0x1C, nMaxFile at 0x20, nFileOffset and nFileExtension at 0x38."""
-        import struct
-
-        emu.events.append((name, (p,)))
-        paths = emu.state.get("file_dialog_paths") or []
-        if not paths:
-            return 0
-        path = paths.pop(0).encode("cp1252")
-        buf, size = emu.u32(p + 0x1C), emu.u32(p + 0x20)
-        if len(path) + 1 > size:
-            return 0
-        emu.write(buf, path + b"\0")
-        name_at = path.rfind(b"\\") + 1
-        dot = path.rfind(b".")
-        emu.write(p + 0x38, struct.pack("<HH", name_at, dot + 1 if dot >= name_at else len(path)))
-        return 1
-
-    HANDLERS[name] = (fn, 1)
-
-
-_file_dialog("GetOpenFileNameA")
-_file_dialog("GetSaveFileNameA")
+@api("GetFileTitleA", 3)
+def GetFileTitleA(emu, p_file, buf, size):
+    """The file's name without its folders. 0 when it fits in `buf`, else the size it needs with its NUL; -1 for an
+    empty name or a folder. [Inferred: Windows also drops the extension when Explorer hides known ones.]"""
+    path = emu.cstr(p_file)
+    title = path[max(path.rfind(b"\\"), path.rfind(b"/"), path.rfind(b":")) + 1:]
+    if not title:
+        return 0xFFFFFFFF
+    if len(title) + 1 > size:
+        return len(title) + 1
+    emu.write(buf, title + b"\0")
+    return 0
 
 
 @api("ChooseFontA", 1)
@@ -80,116 +70,12 @@ def ChooseFontA(emu, p):
     if "colour" in choice:
         emu.write(p + 24, struct.pack("<I", choice["colour"]))
     return 1
-const("CommDlgExtendedError", 0, 0)
-
-# registry: nothing is there, and writes are dropped
-const("RegOpenKeyA", 3, ERROR_FILE_NOT_FOUND)
-const("RegQueryValueA", 4, ERROR_FILE_NOT_FOUND)
-# The registry is empty unless a test fills emu.state["registry"]: {(root key, subkey path): {value name:
-# (type, bytes)}}, with the path compared ignoring case. Opening such a key gives a handle to it.
-REG_HANDLE_BASE = 0x80002000
-
-
-def _registry(emu) -> dict:
-    return emu.state.setdefault("registry", {})
-
-
-def _reg_key(emu, handle):
-    return emu.state.get("registry_handles", {}).get(handle)
-
-
-@api("RegOpenKeyExA", 5)
-def RegOpenKeyExA(emu, root, p_subkey, options, access, p_out):
-    path = emu.cstr(p_subkey).decode("cp1252").lower() if p_subkey else ""
-    key = next((k for k in _registry(emu) if k[0] == root and k[1].lower() == path), None)
-    if key is None:
-        return ERROR_FILE_NOT_FOUND
-    handles = emu.state.setdefault("registry_handles", {})
-    handle = REG_HANDLE_BASE + 4 * (len(handles) + 1)
-    handles[handle] = key
-    emu.put_u32(p_out, handle)
-    return 0
-
-
-@api("RegQueryInfoKeyA", 12)
-def RegQueryInfoKeyA(emu, key, p_class, p_class_size, reserved, p_subkeys, p_max_subkey, p_max_class, p_values,
-                     p_max_name, p_max_value, p_security, p_time):
-    k = _reg_key(emu, key)
-    if k is None:
-        return ERROR_FILE_NOT_FOUND
-    values = _registry(emu)[k]
-    for p, v in ((p_subkeys, 0), (p_max_subkey, 0), (p_max_class, 0), (p_values, len(values)),
-                 (p_max_name, max((len(n) for n in values), default=0)),
-                 (p_max_value, max((len(d) for _, d in values.values()), default=0)), (p_security, 0)):
-        if p:
-            emu.put_u32(p, v)
-    if p_class_size:
-        emu.put_u32(p_class_size, 0)
-    return 0
-
-
-@api("RegEnumValueA", 8)
-def RegEnumValueA(emu, key, index, p_name, p_name_size, reserved, p_type, p_data, p_data_size):
-    k = _reg_key(emu, key)
-    if k is None:
-        return ERROR_FILE_NOT_FOUND
-    items = list(_registry(emu)[k].items())
-    if index >= len(items):
-        return 259  # ERROR_NO_MORE_ITEMS
-    name, (kind, data) = items[index]
-    raw = name.encode("cp1252")
-    if len(raw) + 1 > emu.u32(p_name_size):
-        return 234  # ERROR_MORE_DATA
-    emu.write(p_name, raw + b"\0")
-    emu.put_u32(p_name_size, len(raw))
-    if p_type:
-        emu.put_u32(p_type, kind)
-    if p_data_size:
-        if p_data and len(data) > emu.u32(p_data_size):
-            return 234
-        if p_data:
-            emu.write(p_data, data)
-        emu.put_u32(p_data_size, len(data))
-    return 0
-
-
-@api("RegQueryValueExA", 6)
-def RegQueryValueExA(emu, key, p_name, reserved, p_type, p_data, p_data_size):
-    k = _reg_key(emu, key)
-    name = emu.cstr(p_name).decode("cp1252") if p_name else ""
-    found = _registry(emu).get(k, {}).get(name) if k is not None else None
-    if found is None:
-        return ERROR_FILE_NOT_FOUND
-    kind, data = found
-    if p_type:
-        emu.put_u32(p_type, kind)
-    if p_data_size:
-        if p_data and len(data) > emu.u32(p_data_size):
-            emu.put_u32(p_data_size, len(data))
-            return 234
-        if p_data:
-            emu.write(p_data, data)
-        emu.put_u32(p_data_size, len(data))
-    return 0
-
-
-const("RegCloseKey", 1, 0)
-const("RegDeleteKeyA", 2, 0)
-const("RegSetValueA", 5, 0)
-
-
-@api("RegCreateKeyA", 3)
-def RegCreateKeyA(emu, key, name, p_key):
-    emu.put_u32(p_key, 0x80001000)
-    return 0
-
 
 # OLE: initialises, but every object it would create fails
 const("OleBuildVersion", 0, 0x00170000)
 const("OleInitialize", 1, 0)
 const("OleUninitialize", 0, 0)
 const("OleFlushClipboard", 0, 0)
-const("CoRevokeClassObject", 1, 0)
 const("CoDisconnectObject", 2, 0)
 const("ReleaseStgMedium", 1, 0)
 def _fail_create(name, nargs, out):
@@ -283,7 +169,6 @@ for _name, _nargs, _out, _iface in (
     ("CreateFileMoniker", 2, 1, "IMoniker"),
     ("CreateItemMoniker", 3, 2, "IMoniker"),
     ("CreateGenericComposite", 3, 2, "IMoniker"),
-    ("GetRunningObjectTable", 2, 1, "IRunningObjectTable"),
     ("CoGetMalloc", 2, 1, "IMalloc"),
 ):
     _create(_name, _nargs, _out, _iface)
@@ -292,14 +177,8 @@ for _name, _nargs, _out, _iface in (
 for _name, _nargs, _out in (
     ("CreateDataAdviseHolder", 1, 0),
     ("CreateOleAdviseHolder", 1, 0),
-    ("CreateILockBytesOnHGlobal", 3, 2),
-    ("CreateStreamOnHGlobal", 3, 2),
-    ("StgCreateDocfileOnILockBytes", 4, 3),
     ("OleSaveToStream", 2, None),
     ("OleRegEnumFormatEtc", 3, 2),
-    ("WriteClassStg", 2, None),
-    ("WriteClassStm", 2, None),
-    ("WriteFmtUserTypeStg", 3, None),
 ):
     _fail_create(_name, _nargs, _out)
 
@@ -313,10 +192,19 @@ def OleSetClipboard(emu, data_object):
 
 
 @api("CoRegisterClassObject", 5)
-def CoRegisterClassObject(emu, clsid, unknown, context, flags, p_cookie):
-    emu.events.append(("CoRegisterClassObject", clsid))
-    emu.put_u32(p_cookie, 1)
-    return 0  # S_OK: nothing will ever ask for the object
+def CoRegisterClassObject(emu, p_clsid, unknown, context, flags, p_cookie):
+    """The registration is the machine's (com.py): CoGetClassObject and CoCreateInstance in any process find it."""
+    from . import com
+
+    emu.put_u32(p_cookie, com.register(emu, emu.read(p_clsid, 16), unknown, context, flags))
+    return S_OK
+
+
+@api("CoRevokeClassObject", 1)
+def CoRevokeClassObject(emu, cookie):
+    from . import com
+
+    return com.revoke(emu, cookie)
 
 
 @api("CoCreateGuid", 1)
@@ -328,7 +216,12 @@ def CoCreateGuid(emu, p_guid):
     return 0
 
 
-const("COMCTL32#17", 0, 0)  # InitCommonControls
+@api("UuidCreate", 1)
+def UuidCreate(emu, p_uuid):
+    """RPCRT4's UuidCreate: the same GUIDs as CoCreateGuid, which on Windows calls it. RPC_S_OK."""
+    return CoCreateGuid(emu, p_uuid)
+
+
 
 
 @api("MoveFileA", 2)
@@ -342,12 +235,40 @@ def MoveFileA(emu, src, dst):
 
 @api("ExitProcess", 1)
 def ExitProcess(emu, code):
+    emu.exit_code = code
     raise EmuError("exit", f"ExitProcess({code})", 0)
 
 
+@api("SetUnhandledExceptionFilter", 1)
+def SetUnhandledExceptionFilter(emu, filter_):
+    """The program's top-level exception filter, which UnhandledExceptionFilter calls first. Returns the one before."""
+    previous = emu.state.get("top_level_filter", 0)
+    emu.state["top_level_filter"] = filter_
+    return previous
+
+
+EXCEPTION_EXECUTE_HANDLER, EXCEPTION_CONTINUE_SEARCH = 1, 0
+SEM_NOGPFAULTERRORBOX = 0x2
+
+
 @api("UnhandledExceptionFilter", 1)
-def UnhandledExceptionFilter(emu, p):
-    raise EmuError("exception", "unhandled exception", 0)
+def UnhandledExceptionFilter(emu, pointers):
+    """What a start-up code's last exception handler asks Windows: the program's top-level filter decides if it
+    set one; otherwise, with no debugger, Windows reports the error to the user, unless the process's error mode
+    has SEM_NOGPFAULTERRORBOX, and says to run the handler (which ends the process with the exception code).
+    Recorded as ("UnhandledExceptionFilter", code, address), then ("ApplicationErrorBox", code, address) when
+    Windows reports it."""
+    record = emu.u32(pointers)
+    code, address = emu.u32(record), emu.u32(record + 12)
+    emu.events.append(("UnhandledExceptionFilter", code, address))
+    top = emu.state.get("top_level_filter", 0)
+    if top:
+        verdict = emu.call(top, pointers)
+        if verdict != EXCEPTION_CONTINUE_SEARCH:
+            return verdict
+    if not emu.state.get("error_mode", 0) & SEM_NOGPFAULTERRORBOX:
+        emu.events.append(("ApplicationErrorBox", code, address))
+    return EXCEPTION_EXECUTE_HANDLER
 
 
 REGDB_E_CLASSNOTREG = 0x80040154
@@ -359,8 +280,9 @@ CLSID_OUTLOOK_APPLICATION = bytes.fromhex("33f006000000000000c0000000000046")
 
 @api("CLSIDFromProgID", 2)
 def CLSIDFromProgID(emu, progid, p_clsid):
-    """No COM classes are registered, except Outlook's object model (Outlook.Application) when
+    """The class HKEY_CLASSES_ROOT\\<ProgID>\\CLSID names; Outlook.Application is the stand-in object model's when
     emu.state["outlook_application"] is set (mapi.Automation)."""
+    from . import com
     from .winapi import lstrlenW
 
     name = emu.read(progid, 2 * lstrlenW(emu, progid)).decode("utf-16-le")
@@ -368,22 +290,32 @@ def CLSIDFromProgID(emu, progid, p_clsid):
     if name == "Outlook.Application" and emu.state.get("outlook_application") is not None:
         emu.write(p_clsid, CLSID_OUTLOOK_APPLICATION)
         return S_OK
-    return REGDB_E_CLASSNOTREG
+    clsid = com.clsid_from_progid(emu, name)
+    if clsid is None:
+        return 0x800401F3  # CO_E_CLASSSTRING: no such ProgID
+    emu.write(p_clsid, clsid)
+    return S_OK
 
 
 @api("CoCreateInstance", 5)
 def CoCreateInstance(emu, p_clsid, outer, context, p_iid, p_out):
-    """Fails with E_FAIL and a NULL object, except for Outlook.Application when emu.state["outlook_application"]
-    is set: then an Automation object named "Application"."""
+    """Outlook.Application is the stand-in Automation object ("Application") when emu.state["outlook_application"]
+    is set. Otherwise a class some process has registered, or whose local server the run may start (com.py). A class
+    only an in-process server would give fails with E_FAIL and a NULL object, as no in-process COM server is run."""
+    from . import com
     from .mapi import Automation
 
     emu.events.append(("CoCreateInstance", (p_clsid, outer, context, p_iid, p_out)))
-    if emu.read(p_clsid, 16) == CLSID_OUTLOOK_APPLICATION and emu.state.get("outlook_application") is not None:
+    clsid = emu.read(p_clsid, 16)
+    if clsid == CLSID_OUTLOOK_APPLICATION and emu.state.get("outlook_application") is not None:
         emu.put_u32(p_out, Automation(emu, "Application").address)
         return S_OK
+    hr, obj = com.create_instance(emu, clsid, outer, context, emu.read(p_iid, 16))
     if p_out:
-        emu.put_u32(p_out, 0)
-    return E_FAIL
+        emu.put_u32(p_out, obj)
+    if hr == com.REGDB_E_CLASSNOTREG:
+        return E_FAIL
+    return hr
 
 
 
@@ -522,6 +454,20 @@ def VarDateFromStr(emu, p_text, lcid, flags, p_out):
     return 0
 
 
+def _round_half_even(text: str) -> int:
+    from decimal import Decimal, ROUND_HALF_EVEN
+    return int(Decimal(text).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+
+
+_FROM_TEXT = {  # VT_I2, VT_I4, VT_R4, VT_R8, VT_CY: whole numbers are rounded half to even
+    2: lambda t: struct.pack("<h", _round_half_even(t)),
+    3: lambda t: struct.pack("<i", _round_half_even(t)),
+    4: lambda t: struct.pack("<f", float(t)),
+    5: lambda t: struct.pack("<d", float(t)),
+    6: lambda t: struct.pack("<q", _round_half_even(str(__import__("decimal").Decimal(t) * 10000))),
+}
+
+
 @api("VariantChangeType", 4)
 def VariantChangeType(emu, dst, src, flags, vt):
     data = emu.read(src, 16)
@@ -532,8 +478,281 @@ def VariantChangeType(emu, dst, src, flags, vt):
         text = format_ole_date(struct.unpack_from("<d", data, 8)[0])
     elif vt == VT_BSTR and kind == VT_I4:
         text = str(struct.unpack_from("<i", data, 8)[0])
+    elif vt == VT_BSTR and kind == 2:  # VT_I2
+        text = str(struct.unpack_from("<h", data, 8)[0])
+    elif vt == VT_BSTR and kind in (4, 5):  # VT_R4 with 7 significant digits, VT_R8 with 15
+        value = struct.unpack_from("<f" if kind == 4 else "<d", data, 8)[0]
+        text = format(value, ".7G" if kind == 4 else ".15G")
+    elif vt == VT_BSTR and kind == 6:  # VT_CY: up to four decimals, with no trailing zeros
+        from decimal import Decimal
+        text = format(Decimal(struct.unpack_from("<q", data, 8)[0]) / 10000, "f")
+        text = text.rstrip("0").rstrip(".") if "." in text else text
+    elif kind == VT_BSTR and vt in _FROM_TEXT:
+        # Text to a number, as OLE Automation reads it in English (United States): a "," groups digits
+        text = read_bstr(emu, struct.unpack_from("<I", data, 8)[0]).strip().replace(",", "")
+        try:
+            value = _FROM_TEXT[vt](text)
+        except (ValueError, ArithmeticError, struct.error):
+            return 0x80020005  # DISP_E_TYPEMISMATCH
+        emu.write(dst, struct.pack("<HHHH", vt, 0, 0, 0) + value.ljust(8, b"\0"))
+        return 0
     else:
         emu.events.append(("VariantChangeType", kind, vt))
         return 0x80020005  # DISP_E_TYPEMISMATCH
     emu.write(dst, struct.pack("<HHHHI", VT_BSTR, 0, 0, 0, alloc_bstr(emu, text)) + bytes(4))
     return 0
+
+
+# ----- for WMSUI32.DLL (the Exchange client's user interface) ------------------------------------------------
+@api("DisableThreadLibraryCalls", 1)
+def DisableThreadLibraryCalls(emu, module):
+    """The DLL's DllMain gets no DLL_THREAD_ATTACH or DLL_THREAD_DETACH from now on (threads.py)."""
+    emu.__dict__.setdefault("no_thread_calls", set()).add(module)
+    return 1
+
+
+const("CoRegisterMessageFilter", 2, 0)
+
+
+# English (United States), as Windows 95 gives it
+LOCALE_INFO = {
+    0x0001: "0409", 0x0002: "English (United States)", 0x0003: "ENU", 0x0004: "English", 0x0005: "1",
+    0x0006: "United States", 0x0007: "USA", 0x000C: ",", 0x000D: "1", 0x000E: ".", 0x000F: ",", 0x0010: "3;0",
+    0x0011: "2", 0x0014: "$", 0x0015: "$", 0x0016: ".", 0x0017: ",", 0x0018: "3;0", 0x0019: "2", 0x001A: "2",
+    0x001B: "0", 0x001C: "0", 0x001D: "/", 0x001E: ":", 0x001F: "M/d/yy", 0x0020: "dddd, MMMM dd, yyyy",
+    0x0021: "0", 0x0022: "0", 0x0023: "0", 0x0024: "1", 0x0025: "0", 0x0026: "0", 0x0027: "0", 0x0028: "AM",
+    0x0029: "PM", 0x1003: "h:mm:ss tt", 0x1004: "1252", 0x100B: "437",
+    **{0x002A + i: d for i, d in enumerate(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"])},
+    **{0x0031 + i: d for i, d in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])},
+    **{0x0038 + i: m for i, m in enumerate(["January", "February", "March", "April", "May", "June", "July", "August",
+                                            "September", "October", "November", "December"])},
+    **{0x0044 + i: m for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                            "Nov", "Dec"])},
+}
+
+
+@api("GetLocaleInfoA", 4)
+def GetLocaleInfoA(emu, lcid, kind, buf, size):
+    value = LOCALE_INFO.get(kind & 0xFFFF)
+    if value is None:
+        return 0
+    data = value.encode("cp1252") + b"\0"
+    if size == 0:
+        return len(data)
+    if size < len(data):
+        return 0
+    emu.write(buf, data)
+    return len(data)
+
+
+const("DestroyIcon", 1, 1)
+const("DestroyCursor", 1, 1)
+const("CopyIcon", 1, 0x7F00)
+const("Sleep", 1, 0)
+const("GetDialogBaseUnits", 0, (16 << 16) | 8)
+
+
+from .winapi import FAKE_MODULES  # noqa: E402
+
+# Rich Edit 1.0, which EMSUIX32 loads (and only loads) before it reports a rule in error
+FAKE_MODULES["RICHED32.DLL"] = {}
+const("HeapCompact", 2, 0x100000)
+
+
+# ----- OLE32: task memory, GUID strings, initialisation ----------------------------------------------------------
+CO_E_CLASSSTRING, E_INVALIDARG, E_OUTOFMEMORY, CO_E_NOTINITIALIZED = 0x800401F3, 0x80070057, 0x8007000E, 0x800401F0
+RPC_E_CHANGED_MODE = 0x80010106
+
+
+@api("CoSetState", 1)
+def CoSetState(emu, p_unknown):
+    """OLE keeps one object per thread for OLE Automation (its error and thread state): the new one is AddRef'd, the
+    one it replaces Released. S_OK."""
+    from . import threads
+
+    states = emu.state.setdefault("ole_thread_state", {})
+    key = threads.current_id(emu)
+    old = states.get(key, 0)
+    if p_unknown:
+        emu.call(emu.u32(emu.u32(p_unknown) + 4), p_unknown)  # AddRef
+    states[key] = p_unknown
+    if old:
+        emu.call(emu.u32(emu.u32(old) + 8), old)  # Release
+    return 0
+
+
+@api("CoGetState", 1)
+def CoGetState(emu, p_out):
+    """The thread's object from CoSetState, AddRef'd; S_FALSE and NULL when it has none."""
+    from . import threads
+
+    obj = emu.state.get("ole_thread_state", {}).get(threads.current_id(emu), 0)
+    emu.write(p_out, struct.pack("<I", obj))
+    if not obj:
+        return 1  # S_FALSE
+    emu.call(emu.u32(emu.u32(obj) + 4), obj)
+    return 0
+
+
+@api("CoFreeUnusedLibraries", 0)
+def CoFreeUnusedLibraries(emu):
+    """Windows asks each in-process server's DllCanUnloadNow and frees those that answer S_OK. Here every library
+    stays loaded, as one that answered S_FALSE would."""
+    emu.events.append(("CoFreeUnusedLibraries",))
+    return 0
+
+
+@api("CoTaskMemAlloc", 1)
+def CoTaskMemAlloc(emu, size):
+    return emu.alloc(size, zero=False)
+
+
+@api("CoTaskMemRealloc", 2)
+def CoTaskMemRealloc(emu, block, size):
+    if not block:
+        return emu.alloc(size, zero=False)
+    if not size:
+        return 0
+    new = emu.alloc(size, zero=False)
+    emu.copy(block, new, min(emu.heap_sizes.get(block, 0), size))
+    return new
+
+
+const("CoTaskMemFree", 1, 0)
+
+
+@api("CoInitialize", 1)
+def CoInitialize(emu, reserved):
+    """S_OK the first time, S_FALSE when COM is already initialised on the thread; each call needs its own
+    CoUninitialize."""
+    count = emu.state.get("com_inits", 0)
+    emu.state["com_inits"] = count + 1
+    return S_OK if count == 0 else S_FALSE
+
+
+HANDLERS["CoInitializeEx"] = ((lambda emu, reserved, flags: CoInitialize(emu, reserved)), 2)
+
+
+@api("CoUninitialize", 0)
+def CoUninitialize(emu):
+    emu.state["com_inits"] = max(0, emu.state.get("com_inits", 0) - 1)
+    return 0
+
+
+def guid_text(data: bytes) -> str:
+    a, b, c = struct.unpack_from("<IHH", data)
+    return "{%08X-%04X-%04X-%s-%s}" % (a, b, c, data[8:10].hex().upper(), data[10:16].hex().upper())
+
+
+def guid_bytes(text: str) -> Optional[bytes]:
+    import re
+
+    m = re.fullmatch(r"\{([0-9A-Fa-f]{8})-([0-9A-Fa-f]{4})-([0-9A-Fa-f]{4})-([0-9A-Fa-f]{4})-([0-9A-Fa-f]{12})\}", text)
+    if not m:
+        return None
+    return struct.pack("<IHH", int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)) + \
+        bytes.fromhex(m.group(4) + m.group(5))
+
+
+def _wide(emu, p) -> str:
+    from .winapi import lstrlenW
+
+    return emu.read(p, 2 * lstrlenW(emu, p)).decode("utf-16-le", "replace")
+
+
+@api("StringFromGUID2", 3)
+def StringFromGUID2(emu, p_guid, buf, size):
+    text = guid_text(emu.read(p_guid, 16))
+    if size < len(text) + 1:
+        return 0
+    emu.write(buf, text.encode("utf-16-le") + b"\0\0")
+    return len(text) + 1
+
+
+@api("StringFromCLSID", 2)
+def StringFromCLSID(emu, p_clsid, p_out):
+    text = guid_text(emu.read(p_clsid, 16))
+    block = CoTaskMemAlloc(emu, 2 * len(text) + 2)
+    emu.write(block, text.encode("utf-16-le") + b"\0\0")
+    emu.put_u32(p_out, block)
+    return S_OK
+
+
+HANDLERS["StringFromIID"] = HANDLERS["StringFromCLSID"]
+
+
+@api("CLSIDFromString", 2)
+def CLSIDFromString(emu, p_text, p_clsid):
+    text = _wide(emu, p_text) if p_text else ""
+    data = guid_bytes(text) if text else bytes(16)
+    if data is None:
+        # Not a GUID: Windows looks the text up as a ProgID.
+        if CLSIDFromProgID(emu, p_text, p_clsid) == S_OK:
+            return S_OK
+        return CO_E_CLASSSTRING
+    emu.write(p_clsid, data)
+    return S_OK
+
+
+@api("IIDFromString", 2)
+def IIDFromString(emu, p_text, p_iid):
+    data = guid_bytes(_wide(emu, p_text)) if p_text else bytes(16)
+    if data is None:
+        return E_INVALIDARG
+    emu.write(p_iid, data)
+    return S_OK
+
+
+@api("ProgIDFromCLSID", 2)
+def ProgIDFromCLSID(emu, p_clsid, p_out):
+    if emu.read(p_clsid, 16) == CLSID_OUTLOOK_APPLICATION and emu.state.get("outlook_application") is not None:
+        text = "Outlook.Application.8"
+        block = CoTaskMemAlloc(emu, 2 * len(text) + 2)
+        emu.write(block, text.encode("utf-16-le") + b"\0\0")
+        emu.put_u32(p_out, block)
+        return S_OK
+    emu.put_u32(p_out, 0)
+    return REGDB_E_CLASSNOTREG
+
+
+@api("CoFileTimeNow", 1)
+def CoFileTimeNow(emu, p):
+    HANDLERS["GetSystemTimeAsFileTime"][0](emu, p)
+    return S_OK
+
+
+const("CoLockObjectExternal", 3, S_OK)
+
+
+@api("CoGetClassObject", 5)
+def CoGetClassObject(emu, p_clsid, context, server_info, p_iid, p_out):
+    """A class object some process has registered, or whose local server the run may start (com.py), asked for
+    the interface wanted."""
+    from . import com
+
+    emu.events.append(("CoGetClassObject", guid_text(emu.read(p_clsid, 16))))
+    hr, obj = com.get_class_object(emu, emu.read(p_clsid, 16), context)
+    if hr == S_OK:
+        out = emu.alloc(4)
+        hr = com._vcall(emu, obj, 0, p_iid, out)
+        com._vcall(emu, obj, 2)
+        obj = emu.u32(out) if hr == S_OK else 0
+    if p_out:
+        emu.put_u32(p_out, obj)
+    return hr
+
+
+@api("GetClassFile", 2)
+def GetClassFile(emu, p_name, p_clsid):
+    emu.write(p_clsid, bytes(16))
+    return 0x800401EA  # MK_E_INVALIDEXTENSION: no class is registered for any file
+
+
+const("RegisterDragDrop", 2, S_OK)
+const("RevokeDragDrop", 1, S_OK)
+const("OleSetMenuDescriptor", 5, S_OK)
+
+
+@api("OleIsCurrentClipboard", 1)
+def OleIsCurrentClipboard(emu, data_object):
+    return S_OK if data_object and emu.state.get("ole_clipboard") == data_object else S_FALSE

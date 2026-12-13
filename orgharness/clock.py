@@ -1,0 +1,79 @@
+"""Time on the emulated machine: one clock, in microseconds since the machine started, so runs repeat.
+
+The clock starts 65.536 seconds after boot (GetTickCount's first answer is 0x10000) and the wall clock then reads
+1 January 1996, 00:00 UTC. Running code takes no time; time passes only when a program asks it to:
+- a thread sleeps, or a wait with a timeout runs out;
+- every thread waits, so the machine jumps to the first moment something is due: a timer, the end of a sleep or
+  of a timed wait. A driver says how far it may jump (`allow_idle`); by default it may not, so a program with
+  nothing to do is idle at once, as the drivers expect;
+- a program reads the tick count, which moves it on by READ_COST, so a loop that waits for the tick count to
+  reach some value ends [Inferred: a real machine's time would pass while the loop ran].
+Waits and timers are kept by threads.py and user32.py; each registers a function giving its next due time."""
+
+from __future__ import annotations
+
+from typing import Callable, List, Optional
+
+START_US = 0x10000 * 1000
+READ_COST = 1000  # µs a read of the tick count or performance counter moves the clock on
+PERFORMANCE_FREQUENCY = 1_193_182  # the PC's timer chip, as Windows 95 reports it
+
+DUE_SOURCES: List[Callable[[object], Optional[int]]] = []
+
+
+def _machine(emu):
+    """The emulator that keeps the machine's clock: the first process's (processes.py)."""
+    return emu.__dict__.get("clock_root") or emu
+
+
+def now(emu) -> int:
+    return _machine(emu).__dict__.setdefault("clock_us", START_US)
+
+
+def ticks(emu) -> int:
+    return (now(emu) // 1000) & 0xFFFFFFFF
+
+
+def elapsed(emu) -> int:
+    """µs since the machine's wall clock last read its starting time."""
+    return now(emu) - START_US
+
+
+def advance(emu, us: int) -> None:
+    if us > 0:
+        _machine(emu).clock_us = now(emu) + us
+
+
+def advance_to(emu, when: int) -> None:
+    if when > now(emu):
+        _machine(emu).clock_us = when
+
+
+def next_due(emu) -> Optional[int]:
+    """The first moment something is due: a timer, a sleep or timed wait ending."""
+    found = [d for d in (source(emu) for source in DUE_SOURCES) if d is not None]
+    return min(found) if found else None
+
+
+def allow_idle(emu, seconds: float) -> None:
+    """For a driver: let the machine jump ahead, while every thread waits, until `seconds` from now. A later time
+    already allowed stays."""
+    m = _machine(emu)
+    m.idle_horizon = max(m.__dict__.get("idle_horizon", 0), now(emu) + int(seconds * 1_000_000))
+
+
+def jump(emu, limit: Optional[int] = None) -> bool:
+    """Every thread waits: move the clock on to the next due time. True when something is due now, or the clock
+    moved to it. The clock moves no further than the driver's horizon, except to `limit`: the end of a wait or
+    sleep the program itself asked for, which comes whatever the driver allows."""
+    due = next_due(emu)
+    if limit is not None:
+        due = limit if due is None else min(due, limit)
+    if due is None:
+        return False
+    if due <= now(emu):
+        return True
+    if due > max(_machine(emu).__dict__.get("idle_horizon", 0), limit or 0):
+        return False
+    _machine(emu).clock_us = due
+    return True

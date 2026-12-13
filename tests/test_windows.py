@@ -1,0 +1,599 @@
+"""Windows' activation, focus and dialog keyboard, as user32 models them: the messages each change sends, in
+Windows' order."""
+
+import struct
+
+import pytest
+
+from orgharness import user32
+from orgharness.emu import Emulator
+
+WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_SHOWWINDOW = 0x6, 0x7, 0x8, 0x18
+WM_ACTIVATEAPP, WM_NCACTIVATE, WM_COMMAND = 0x1C, 0x86, 0x111
+WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_POPUP = 0x40000000, 0x10000000, 0x10000, 0x80000000
+TRACKED = {WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_SHOWWINDOW, WM_ACTIVATEAPP, WM_NCACTIVATE, WM_COMMAND}
+
+
+@pytest.fixture
+def emu():
+    emu = Emulator()
+    emu.seen = []
+
+    def record(emu, win, msg, wparam, lparam):
+        if msg in TRACKED:
+            emu.seen.append((win.hwnd, msg, wparam, lparam))
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32._state(emu)["classes"]["REC"] = user32.WindowClass("REC", 0, 0, python_proc=record)
+    return emu
+
+
+def make(emu, style=0, parent=0, ident=0, cls=b"REC", text=b""):
+    return user32.create_window(emu, 0, emu.alloc_bytes(cls + b"\0"), emu.alloc_bytes(text + b"\0"), style,
+                                0, 0, 100, 20, parent, ident, 0, 0)
+
+
+def test_a_visible_top_level_window_is_shown_after_create_and_activated(emu):
+    hwnd = make(emu, WS_VISIBLE)
+    assert emu.seen == [
+        (hwnd, WM_SHOWWINDOW, 1, 0),
+        (hwnd, WM_ACTIVATEAPP, 1, 0),
+        (hwnd, WM_NCACTIVATE, 1, 0),
+        (hwnd, WM_ACTIVATE, 1, 0),
+        (hwnd, WM_SETFOCUS, 0, 0),  # DefWindowProc gives the window activated the focus
+    ]
+    assert user32.GetActiveWindow(emu) == hwnd == user32.GetFocus(emu)
+
+
+def test_activation_moves_with_messages_to_both_windows(emu):
+    one = make(emu, WS_VISIBLE)
+    two = make(emu, WS_VISIBLE | WS_POPUP)
+    emu.seen.clear()
+    assert user32.SetActiveWindow(emu, one) == two
+    assert emu.seen == [
+        (two, WM_NCACTIVATE, 0, one),
+        (two, WM_ACTIVATE, 0, one),
+        (one, WM_NCACTIVATE, 1, 0),
+        (one, WM_ACTIVATE, 1, two),
+        (two, WM_KILLFOCUS, one, 0),
+        (one, WM_SETFOCUS, two, 0),
+    ]
+
+
+def test_show_na_does_not_activate(emu):
+    one = make(emu, WS_VISIBLE)
+    two = make(emu)
+    user32.ShowWindow(emu, two, 8)  # SW_SHOWNA
+    assert user32.GetActiveWindow(emu) == one
+    assert user32.IsWindowVisible(emu, two)
+
+
+def test_set_focus_on_a_child_activates_its_window(emu):
+    one = make(emu, WS_VISIBLE)
+    two = make(emu, WS_VISIBLE)
+    child = make(emu, WS_CHILD | WS_VISIBLE, parent=one)
+    assert user32.GetActiveWindow(emu) == two
+    user32.SetFocus(emu, child)
+    assert user32.GetActiveWindow(emu) == one
+    assert user32.GetFocus(emu) == child
+
+
+def test_hiding_the_active_window_activates_its_owner(emu):
+    owner = make(emu, WS_VISIBLE)
+    popup = make(emu, WS_VISIBLE | WS_POPUP, parent=owner)
+    assert user32.GetActiveWindow(emu) == popup
+    user32.ShowWindow(emu, popup, 0)
+    assert user32.GetActiveWindow(emu) == owner
+
+
+def test_destroying_the_focus_window_leaves_no_stale_focus(emu):
+    top = make(emu, WS_VISIBLE)
+    child = make(emu, WS_CHILD | WS_VISIBLE, parent=top)
+    user32.SetFocus(emu, child)
+    user32.DestroyWindow(emu, child)
+    assert user32.GetFocus(emu) == top
+
+
+def test_style_and_visibility_agree(emu):
+    hwnd = make(emu)
+    user32.ShowWindow(emu, hwnd, 5)
+    assert user32.GetWindowLongA(emu, hwnd, user32.GWL_STYLE & 0xFFFFFFFF) & WS_VISIBLE
+    user32.EnableWindow(emu, hwnd, 0)
+    assert user32.GetWindowLongA(emu, hwnd, user32.GWL_STYLE & 0xFFFFFFFF) & 0x08000000  # WS_DISABLED
+    assert not user32.IsWindowEnabled(emu, hwnd)
+
+
+def test_an_activation_that_activates_another_window_does_not_loop(emu):
+    """A window that hides itself when it is deactivated: Windows records the new active window before telling the
+    old one, so the hide does not activate anything again."""
+    first = make(emu, WS_VISIBLE)
+    second = make(emu, WS_VISIBLE | WS_POPUP)
+
+    def hide_on_deactivate(emu, win, msg, wparam, lparam):
+        if msg == WM_ACTIVATE and wparam & 0xFFFF == 0:
+            user32.ShowWindow(emu, win.hwnd, 0)
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32.windows(emu)[second].cls = user32.WindowClass("HIDER", 0, 0, python_proc=hide_on_deactivate)
+    user32.SetActiveWindow(emu, first)
+    assert user32.GetActiveWindow(emu) == first
+    assert not user32.IsWindowVisible(emu, second)
+
+
+# ----- the dialog keyboard ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def dialog(emu):
+    """A dialog window with an edit box, an OK button and a Cancel button, each a tab stop."""
+    dlg = make(emu, WS_VISIBLE | WS_POPUP)
+    commands = []
+
+    def dlg_proc(emu, win, msg, wparam, lparam):
+        if msg == WM_COMMAND:
+            commands.append(wparam)
+            return 0
+        return user32.dialog_default(emu, win.hwnd, msg, wparam, lparam)
+
+    user32.windows(emu)[dlg].cls = user32.WindowClass("DLG", 0, 0, python_proc=dlg_proc)
+    label = make(emu, WS_CHILD | WS_VISIBLE, dlg, 100, b"STATIC", b"&Name:")
+    edit = make(emu, WS_CHILD | WS_VISIBLE | WS_TABSTOP, dlg, 101, b"EDIT")
+    ok = make(emu, WS_CHILD | WS_VISIBLE | WS_TABSTOP | 1, dlg, 1, b"BUTTON", b"OK")  # BS_DEFPUSHBUTTON
+    cancel = make(emu, WS_CHILD | WS_VISIBLE | WS_TABSTOP, dlg, 2, b"BUTTON", b"Cancel")
+    box = make(emu, WS_CHILD | WS_VISIBLE | WS_TABSTOP | 3, dlg, 3, b"BUTTON", b"&Match case")  # BS_AUTOCHECKBOX
+    user32.SetFocus(emu, edit)
+    return {"dlg": dlg, "label": label, "edit": edit, "ok": ok, "cancel": cancel, "box": box, "commands": commands}
+
+
+def key(emu, d, vk, msg=0x100):
+    p = emu.alloc(28)
+    emu.write(p, struct.pack("<4I", user32.GetFocus(emu), msg, vk, 0))
+    return user32.IsDialogMessageA(emu, d["dlg"], p)
+
+
+def test_tab_moves_between_tab_stops(emu, dialog):
+    key(emu, dialog, 0x09)
+    assert user32.GetFocus(emu) == dialog["ok"]
+    emu.state.setdefault("keys_down", set()).add(0x10)  # Shift
+    key(emu, dialog, 0x09)
+    assert user32.GetFocus(emu) == dialog["edit"]
+
+
+def test_enter_presses_the_default_button_and_escape_cancel(emu, dialog):
+    key(emu, dialog, 0x0D)
+    key(emu, dialog, 0x1B)
+    assert dialog["commands"] == [1, 2]
+
+
+def test_enter_on_a_focused_push_button_presses_it(emu, dialog):
+    user32.SetFocus(emu, dialog["cancel"])
+    key(emu, dialog, 0x0D)
+    assert dialog["commands"] == [2]
+
+
+def test_typing_goes_into_the_edit_box(emu, dialog):
+    for ch in b"Bob":
+        key(emu, dialog, ch, 0x102)  # WM_CHAR
+    assert user32.windows(emu)[dialog["edit"]].text == b"Bob"
+    assert dialog["commands"] == [0x03000065] * 3  # EN_CHANGE from 101
+
+
+def test_home_and_shift_end_select_the_edit_box_s_text_and_typing_replaces_it(emu, dialog):
+    for ch in b"Bob Jones":
+        key(emu, dialog, ch, 0x102)  # WM_CHAR
+    edit = dialog["edit"]
+    key(emu, dialog, 0x24)  # Home: the caret to the start, nothing selected
+    assert user32.send(emu, edit, 0x00B0) == 0  # EM_GETSEL
+    emu.state.setdefault("keys_down", set()).add(0x10)  # Shift
+    key(emu, dialog, 0x23)  # Shift+End: selected from the start to the end
+    emu.state["keys_down"].discard(0x10)
+    assert user32.send(emu, edit, 0x00B0) == (9 << 16)
+    for ch in b"Kim":
+        key(emu, dialog, ch, 0x102)
+    assert user32.windows(emu)[edit].text == b"Kim"
+
+
+def test_left_shift_right_and_delete_in_the_edit_box(emu, dialog):
+    for ch in b"abcd":
+        key(emu, dialog, ch, 0x102)
+    edit = dialog["edit"]
+    key(emu, dialog, 0x25)  # Left: before d
+    key(emu, dialog, 0x25)  # before c
+    key(emu, dialog, 0x2E)  # Delete: c goes
+    assert user32.windows(emu)[edit].text == b"abd"
+    emu.state.setdefault("keys_down", set()).add(0x10)
+    key(emu, dialog, 0x27)  # Shift+Right: d selected
+    emu.state["keys_down"].discard(0x10)
+    key(emu, dialog, 0x2E)  # Delete: the selection goes
+    assert user32.windows(emu)[edit].text == b"ab"
+    assert dialog["commands"][-1] == 0x03000065  # EN_CHANGE
+
+
+def test_a_mnemonic_clicks_a_check_box_and_a_label_focuses_what_follows(emu, dialog):
+    user32.SetFocus(emu, dialog["ok"])
+    key(emu, dialog, ord("m"), 0x106)  # WM_SYSCHAR: Alt+M
+    assert user32.windows(emu)[dialog["box"]].control["check"] == 1
+    assert dialog["commands"] == [3]
+    key(emu, dialog, ord("n"), 0x106)  # Alt+N: the label, so the edit box after it
+    assert user32.GetFocus(emu) == dialog["edit"]
+
+
+# ----- the frame and the client area --------------------------------------------------------------------------------
+
+
+def test_an_overlapped_window_with_a_menu_has_a_smaller_client_area(emu):
+    menu = user32.CreateMenu(emu)
+    hwnd = user32.create_window(emu, 0, emu.alloc_bytes(b"REC\0"), 0, 0x00CF0000, 10, 20, 400, 300, 0, menu, 0, 0)
+    p = emu.alloc(16)
+    user32.GetClientRect(emu, hwnd, p)
+    # a thick frame of 4 on each side, a caption of 19 and a menu bar of 19
+    assert struct.unpack("<4i", emu.read(p, 16)) == (0, 0, 400 - 8, 300 - 8 - 19 - 19)
+    emu.write(p, struct.pack("<2i", 0, 0))
+    user32.ClientToScreen(emu, hwnd, p)
+    assert struct.unpack("<2i", emu.read(p, 8)) == (10 + 4, 20 + 4 + 19 + 19)
+
+
+def test_adjust_window_rect_is_the_inverse(emu):
+    p = emu.alloc(16)
+    emu.write(p, struct.pack("<4i", 0, 0, 200, 100))
+    user32.AdjustWindowRectEx(emu, p, 0x00C80000 | 0x80000000, 0, 0x1)  # a popup dialog frame with WS_EX_DLGMODALFRAME
+    assert struct.unpack("<4i", emu.read(p, 16)) == (-3, -3 - 19, 203, 103)
+
+
+def test_a_child_with_a_client_edge_is_placed_in_its_parent_client_area(emu):
+    top = user32.create_window(emu, 0, emu.alloc_bytes(b"REC\0"), 0, 0x00C00000, 0, 0, 300, 200, 0, 0, 0, 0)
+    child = user32.create_window(emu, 0x200, emu.alloc_bytes(b"REC\0"), 0, WS_CHILD, 5, 6, 50, 40, top, 1, 0, 0)
+    p = emu.alloc(16)
+    user32.GetWindowRect(emu, child, p)
+    assert struct.unpack("<4i", emu.read(p, 16)) == (3 + 5, 3 + 19 + 6, 3 + 5 + 50, 3 + 19 + 6 + 40)
+    user32.GetClientRect(emu, child, p)
+    assert struct.unpack("<4i", emu.read(p, 16)) == (0, 0, 46, 36)
+
+
+def test_move_window_sends_the_position_messages_and_only_the_size_that_changed(emu):
+    hwnd = make(emu, WS_VISIBLE)
+    seen = []
+    cls = user32.windows(emu)[hwnd].cls
+
+    def record(emu, win, msg, wparam, lparam):
+        if msg in (0x46, 0x47, 0x3, 0x5):  # WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_MOVE, WM_SIZE
+            seen.append(msg)
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    cls.python_proc = record
+    user32.MoveWindow(emu, hwnd, 10, 10, 100, 20, 1)  # moved, the same size
+    assert seen == [0x46, 0x47, 0x3]
+    seen.clear()
+    user32.MoveWindow(emu, hwnd, 10, 10, 120, 20, 1)  # resized, in the same place
+    assert seen == [0x46, 0x47, 0x5]
+
+
+# ----- list boxes: the keyboard and owner drawing -------------------------------------------------------------------
+
+
+def list_box(emu, style, items=3):
+    """A list box in a REC parent that records what the list asks it; returns (parent, list box, asked)."""
+    parent = make(emu, WS_VISIBLE)
+    asked = []
+
+    def owner(emu, win, msg, wparam, lparam):
+        if msg in (0x2E, 0x2F):  # WM_VKEYTOITEM, WM_CHARTOITEM
+            asked.append((msg, wparam & 0xFFFF, wparam >> 16))
+            return emu.answer
+        if msg == 0x2B:  # WM_DRAWITEM
+            asked.append((msg,) + struct.unpack("<5I", emu.read(lparam, 20)) + struct.unpack("<4i", emu.read(lparam + 28, 16)))
+            return 1
+        if msg == 0x2C:  # WM_MEASUREITEM
+            emu.write(lparam + 16, struct.pack("<I", 20))
+            return 1
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32.windows(emu)[parent].cls = user32.WindowClass("OWNER", 0, 0, python_proc=owner)
+    box = user32.create_window(emu, 0, emu.alloc_bytes(b"LISTBOX\0"), 0, WS_CHILD | WS_VISIBLE | style, 0, 0, 100, 50,
+                               parent, 7, 0, 0)
+    for i in range(items):
+        user32.send(emu, box, 0x0180, 0, emu.alloc_bytes(b"item %d\0" % i) if not style & 0x30 else 0x100 + i)
+    emu.answer = 0xFFFFFFFF
+    return parent, box, asked
+
+
+def test_a_list_box_that_wants_the_keyboard_asks_its_owner_first(emu):
+    _, box, asked = list_box(emu, 0x400 | 0x1)  # LBS_WANTKEYBOARDINPUT, LBS_NOTIFY
+    user32.send(emu, box, 0x0100, 0x28)  # Down: the owner answers -1, so the list box moves
+    assert asked == [(0x2E, 0x28, 0)] and user32.send(emu, box, 0x0188) == 0
+    emu.answer = 0xFFFFFFFE  # -2: the owner handled it
+    user32.send(emu, box, 0x0100, 0x28)
+    assert user32.send(emu, box, 0x0188) == 0
+    emu.answer = 2  # an index: the selection goes there
+    user32.send(emu, box, 0x0100, 0x20)
+    assert user32.send(emu, box, 0x0188) == 2
+    asked.clear()
+    user32.send(emu, box, 0x0102, ord("i"))  # WM_CHAR in a box with strings: no WM_CHARTOITEM
+    assert asked == []
+
+
+def test_an_owner_drawn_list_box_is_measured_and_drawn_by_its_owner(emu):
+    _, box, asked = list_box(emu, 0x10, items=4)  # LBS_OWNERDRAWFIXED, without LBS_HASSTRINGS
+    user32.send(emu, box, 0x0186, 1)  # LB_SETCURSEL
+    assert user32.send(emu, box, 0x01A1, 0) == 20  # LB_GETITEMHEIGHT: what WM_MEASUREITEM answered
+    asked.clear()
+    user32.send(emu, box, 0x000F)  # WM_PAINT: the items that fit, 20 pixels each in a 50-pixel box
+    assert [a[3] for a in asked] == [0, 1, 2]
+    assert asked[1][:6] == (0x2B, 2, 7, 1, 1, 1)  # ODT_LISTBOX, ID 7, item 1, ODA_DRAWENTIRE, ODS_SELECTED
+    assert asked[1][6:] == (0, 20, 100, 40)
+
+
+def test_set_window_pos_restacks_a_child_and_with_it_the_tab_order(emu, dialog):
+    assert user32.GetNextDlgTabItem(emu, dialog["dlg"], 0, 0) == dialog["edit"]
+    user32.set_window_pos(emu, dialog["box"], dialog["label"], 0, 0, 0, 0, 0x3)  # just below the label
+    assert user32.GetNextDlgTabItem(emu, dialog["dlg"], 0, 0) == dialog["box"]
+    user32.set_window_pos(emu, dialog["box"], 1, 0, 0, 0, 0, 0x3)  # HWND_BOTTOM
+    assert user32.windows(emu)[dialog["dlg"]].children[-1] == dialog["box"]
+    user32.set_window_pos(emu, dialog["box"], 0, 0, 0, 0, 0, 0x7)  # SWP_NOZORDER: stays
+    assert user32.windows(emu)[dialog["dlg"]].children[-1] == dialog["box"]
+
+
+@pytest.mark.parametrize("style, focused", [(WS_POPUP, "cancel"), (WS_CHILD | 0x400, None)])  # DS_CONTROL, hidden
+def test_the_first_focus_is_looked_for_after_wm_initdialog(emu, dialog, style, focused):
+    """WM_INITDIALOG may change the tab order; returning TRUE then gives the focus to the first tab stop as it is
+    now (not for a hidden DS_CONTROL dialog)."""
+    d = dialog
+
+    def dlg_proc(emu, win, msg, wparam, lparam):
+        if msg == 0x0110:
+            user32.set_window_pos(emu, d["cancel"], 0, 0, 0, 0, 0, 0x3)  # HWND_TOP
+            return 1
+        return user32.dialog_default(emu, win.hwnd, msg, wparam, lparam)
+
+    user32.windows(emu)[d["dlg"]].cls = user32.WindowClass("DLG2", 0, 0, python_proc=dlg_proc)
+    user32.SetFocus(emu, 0)
+    user32.init_dialog(emu, d["dlg"], style, 0)
+    assert user32.GetFocus(emu) == (d[focused] if focused else 0)
+
+
+def test_the_program_sees_shift_as_it_takes_each_key(emu, dialog):
+    """Shift+B typed and let go before the program looks: GetAsyncKeyState knows at once, GetKeyState only as the
+    program takes the messages, so TranslateMessage still makes "B"."""
+    user32.press(emu, 0x10, ord("B"))
+    assert not user32.GetAsyncKeyState(emu, 0x10) and not user32.GetKeyState(emu, 0x10)
+    msg = emu.alloc(28)
+    taken = []
+    while user32.PeekMessageA(emu, msg, 0, 0, 0, 1):
+        taken.append((emu.u32(msg + 4), emu.u32(msg + 8), bool(user32.GetKeyState(emu, 0x10) & 0x8000)))
+        user32.TranslateMessage(emu, msg)
+        user32.DispatchMessageA(emu, msg)
+    assert taken[:2] == [(0x100, 0x10, True), (0x100, ord("B"), True)]
+    assert user32.windows(emu)[dialog["edit"]].text == b"B"
+
+
+FVIRTKEY, FSHIFT, FCONTROL, FALT = 0x01, 0x04, 0x08, 0x10
+
+
+def accelerators(emu, *entries):
+    raw = b"".join(struct.pack("<BxHH", flags, key, cmd) for flags, key, cmd in entries)
+    return user32.CreateAcceleratorTableA(emu, emu.alloc_bytes(raw), len(entries))
+
+
+def translate(emu, hwnd, table, msg, wparam, lparam=0):
+    return user32.TranslateAcceleratorA(emu, hwnd, table, emu.alloc_bytes(struct.pack("<4I", hwnd, msg, wparam,
+                                                                                      lparam) + bytes(12)))
+
+
+def test_an_accelerator_needs_exactly_its_shift_keys(emu):
+    """Ctrl+N (a virtual-key entry with FCONTROL) becomes WM_COMMAND with 1 in the high word; N alone, or with Ctrl
+    and Shift, does not."""
+    hwnd = make(emu, WS_VISIBLE)
+    table = accelerators(emu, (FVIRTKEY | FCONTROL, ord("N"), 0x123))
+    emu.seen.clear()
+    assert translate(emu, hwnd, table, 0x0100, ord("N")) == 0
+    emu.state["keys_down"] = {0x11}
+    assert translate(emu, hwnd, table, 0x0100, ord("N")) == 1
+    emu.state["keys_down"] = {0x11, 0x10}
+    assert translate(emu, hwnd, table, 0x0100, ord("N")) == 0
+    assert [(m, w) for _, m, w, _ in emu.seen] == [(WM_COMMAND, 0x10123)]
+
+
+def test_a_character_accelerator_matches_the_character_and_a_bad_table_nothing(emu):
+    hwnd = make(emu, WS_VISIBLE)
+    table = accelerators(emu, (0, ord("?"), 7))
+    emu.seen.clear()
+    assert translate(emu, hwnd, table, 0x0102, ord("?")) == 1  # WM_CHAR
+    assert translate(emu, hwnd, table, 0x0100, ord("?")) == 0  # the key, not the character
+    assert translate(emu, hwnd, 0xBAD, 0x0102, ord("?")) == 0 and emu.last_error == 1401
+    assert [(m, w) for _, m, w, _ in emu.seen] == [(WM_COMMAND, 0x10007)]
+    assert user32.DestroyAcceleratorTable(emu, table) and translate(emu, hwnd, table, 0x0102, ord("?")) == 0
+
+
+def test_get_update_rgn_copies_the_update_region_and_gives_its_type(emu):
+    from orgharness import gdi32
+
+    hwnd = make(emu, WS_VISIBLE)
+    user32.windows(emu)[hwnd].update = None
+    rgn = gdi32.CreateRectRgn(emu, 0, 0, 0, 0)
+    assert user32.GetUpdateRgn(emu, hwnd, rgn, 0) == 1  # NULLREGION: nothing to paint
+    user32.invalidate(emu, hwnd, [10, 2, 30, 8], False)
+    assert user32.GetUpdateRgn(emu, hwnd, rgn, 0) == 2  # SIMPLEREGION
+    assert gdi32.region_rects(emu, rgn) == [(10, 2, 30, 8)]
+    assert user32.GetUpdateRgn(emu, 0xDEAD, rgn, 0) == 0  # ERROR: no such window
+
+
+def test_ending_a_modal_dialog_enables_the_top_level_window_its_owner_is_in(emu):
+    """A modal dialog given a child window (a property sheet's page) disables the page's top-level window, as
+    Windows makes that the dialog's owner; EndDialog enables it again."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    page = make(emu, WS_CHILD | WS_VISIBLE, parent=top)
+    dialog = make(emu, WS_POPUP | WS_VISIBLE, parent=page)
+    user32.EnableWindow(emu, top, 0)
+    user32.windows(emu)[dialog].modal = {"ended": False, "result": 0, "owner": top}
+    user32.EndDialog(emu, dialog, 1)
+    assert user32.windows(emu)[top].enabled
+
+
+def test_lb_settopindex_scrolls_as_far_as_the_list_scrolls(emu):
+    """LB_SETTOPINDEX puts the item at the top, or scrolls as far as the list goes: its last full page of items.
+    An index past the end is LB_ERR."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    box = user32.create_window(emu, 0, emu.alloc_bytes(b"LISTBOX\0"), 0, WS_CHILD | WS_VISIBLE, 0, 0, 100, 40, top,
+                               7, 0, 0)
+    for k in range(8):
+        user32.send(emu, box, 0x0180, 0, emu.alloc_bytes(b"item %d\0" % k))  # LB_ADDSTRING
+    rows = user32.windows(emu)[box].client_size[1] // user32.send(emu, box, 0x01A1, 0)  # LB_GETITEMHEIGHT
+    user32.send(emu, box, 0x0197, 2)  # LB_SETTOPINDEX
+    assert user32.send(emu, box, 0x018E) == 2  # LB_GETTOPINDEX
+    user32.send(emu, box, 0x0197, 7)
+    assert user32.send(emu, box, 0x018E) == 8 - rows
+    assert user32.send(emu, box, 0x0197, 8) == 0xFFFFFFFF
+
+
+def _drop_list(emu):
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    combo = user32.create_window(emu, 0, emu.alloc_bytes(b"COMBOBOX\0"), 0, WS_CHILD | WS_VISIBLE | 0x3, 0, 0, 100,
+                                 80, top, 9, 0, 0)  # CBS_DROPDOWNLIST
+    for text in (b"a\0", b"b\0", b"c\0"):
+        user32.send(emu, combo, 0x0143, 0, emu.alloc_bytes(text))  # CB_ADDSTRING
+    emu.seen.clear()
+    return combo
+
+
+def _notifications(emu):
+    return [w >> 16 for _, msg, w, _ in emu.seen if msg == WM_COMMAND]
+
+
+def _run_input(emu):
+    p = emu.alloc(28)
+    while user32._take_message(emu, p):
+        user32.TranslateMessage(emu, p)
+        user32.DispatchMessageA(emu, p)
+
+
+def test_picking_from_a_combo_box_tells_its_parent_as_windows_does(emu):
+    """A click opens the list (CBN_DROPDOWN), Home and Down move the selection (CBN_SELCHANGE each time it
+    changes), Enter picks the item and closes the list (CBN_SELENDOK, CBN_CLOSEUP)."""
+    combo = _drop_list(emu)
+    user32.pick_from_combo(emu, combo, 2)
+    _run_input(emu)
+    assert _notifications(emu) == [7, 1, 1, 1, 9, 8]
+    assert user32.send(emu, combo, 0x0147) == 2  # CB_GETCURSEL
+    assert user32.send(emu, combo, 0x0157) == 0  # CB_GETDROPPEDSTATE: closed
+
+
+def test_escape_closes_a_combo_box_s_list_with_selendcancel(emu):
+    combo = _drop_list(emu)
+    user32.send(emu, combo, 0x014F, 1)  # CB_SHOWDROPDOWN
+    assert user32.send(emu, combo, 0x0157) == 1
+    user32.SetFocus(emu, combo)
+    emu.seen.clear()
+    user32.press(emu, 0x1B)
+    _run_input(emu)
+    assert _notifications(emu) == [10, 8]  # CBN_SELENDCANCEL, CBN_CLOSEUP
+
+
+def test_keys_pressed_after_a_click_go_to_what_the_click_focused(emu):
+    """Windows gives keyboard input to the window with the focus when the program takes it, so a key pressed right
+    after a click goes to the control the click focused."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    edit = user32.create_window(emu, 0, emu.alloc_bytes(b"EDIT\0"), 0, WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, top, 5,
+                                0, 0)
+    other = make(emu, WS_CHILD | WS_VISIBLE, parent=top, ident=6)
+    user32.SetFocus(emu, other)
+    user32.press(emu, ord("K"))  # queued while `other` has the focus
+    user32.SetFocus(emu, edit)
+    _run_input(emu)
+    assert user32.windows(emu)[edit].text == b"k"
+
+
+def test_an_editable_combo_box_types_into_its_edit_field(emu):
+    """A CBS_DROPDOWN combo box makes an edit field (ID 1001) and passes the focus to it. What is typed there is the
+    combo box's text, told to the parent as CBN_EDITCHANGE; a selection from the list fills the edit field."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    combo = user32.create_window(emu, 0, emu.alloc_bytes(b"COMBOBOX\0"), 0, WS_CHILD | WS_VISIBLE | 0x2, 0, 0, 100,
+                                 80, top, 9, 0, 0)  # CBS_DROPDOWN
+    user32.send(emu, combo, 0x0143, 0, emu.alloc_bytes(b"Call\0"))  # CB_ADDSTRING
+    edit = user32.GetDlgItem(emu, combo, 1001)
+    assert edit and user32.windows(emu)[edit].cls.name == "EDIT"
+    user32.SetFocus(emu, combo)
+    assert user32.GetFocus(emu) == edit
+    emu.seen.clear()
+    user32.type_text(emu, "Ring")
+    _run_input(emu)
+    assert user32.windows(emu)[combo].text == b"Ring"
+    assert _notifications(emu) == [5] * 4  # CBN_EDITCHANGE
+    user32.press(emu, 0x28)  # Down, in the edit field: the combo box selects its first item
+    _run_input(emu)
+    assert user32.windows(emu)[edit].text == b"Call"
+
+
+def test_a_click_gives_an_edit_control_or_a_button_the_focus(emu):
+    """Windows' controls: a click in an edit control gives it the focus and puts the insertion point at the
+    character clicked; a click on a push button gives it the focus (Microsoft's Edit Control and Button Types
+    pages)."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    edit = user32.create_window(emu, 0, emu.alloc_bytes(b"EDIT\0"), emu.alloc_bytes(b"abc\0"), WS_CHILD | WS_VISIBLE,
+                                0, 0, 100, 20, top, 5, 0, 0)
+    button = user32.create_window(emu, 0, emu.alloc_bytes(b"BUTTON\0"), emu.alloc_bytes(b"OK\0"),
+                                  WS_CHILD | WS_VISIBLE, 0, 30, 60, 20, top, 1, 0, 0)
+    user32.click(emu, edit, 0, 5)
+    _run_input(emu)
+    assert user32.GetFocus(emu) == edit
+    assert user32.send(emu, edit, 0x00B0) == 0  # EM_GETSEL: an empty selection at the start
+    user32.click(emu, edit, 99, 5)
+    _run_input(emu)
+    assert user32.send(emu, edit, 0x00B0) == (3 << 16) | 3  # past the last character: the end
+    user32.click(emu, button, 5, 5)
+    _run_input(emu)
+    assert user32.GetFocus(emu) == button
+
+
+def _run_dialog_input(emu, dlg):
+    p = emu.alloc(28)
+    while user32._take_message(emu, p):
+        user32.IsDialogMessageA(emu, dlg, p)
+
+
+def test_enter_in_a_multiline_edit_is_the_default_button_unless_it_wants_return_or_ctrl_is_held(emu):
+    """Microsoft's "About Edit Controls": in a dialog box, Enter in a multiline edit control without ES_WANTRETURN
+    has the effect of the default push button, and Ctrl+Enter starts a line; with ES_WANTRETURN, Enter starts a
+    line. Outside a dialog box Enter starts a line. A line break is "\\r\\n"."""
+    for style, enter_is_ok in ((0x4, True), (0x4 | 0x1000, False)):  # ES_MULTILINE, ES_WANTRETURN
+        top = make(emu, WS_POPUP | WS_VISIBLE)
+        edit = user32.create_window(emu, 0, emu.alloc_bytes(b"EDIT\0"), 0, WS_CHILD | WS_VISIBLE | style, 0, 0, 100,
+                                    40, top, 5, 0, 0)
+        user32.SetFocus(emu, edit)
+        emu.seen.clear()
+        user32.type_text(emu, "a")
+        user32.press(emu, 0x0D)
+        _run_dialog_input(emu, top)
+        assert [w & 0xFFFF for h, msg, w, _ in emu.seen if h == top and msg == WM_COMMAND and w >> 16 == 0] == (
+            [1] if enter_is_ok else [])  # IDOK, as DM_GETDEFID gives none
+        user32.press(emu, 0x11, 0x0D)  # Ctrl+Enter
+        user32.type_text(emu, "b")
+        _run_dialog_input(emu, top)
+        assert user32.windows(emu)[edit].text == (b"a\r\nb" if enter_is_ok else b"a\r\n\r\nb")
+
+
+def test_tab_from_inside_a_control_moves_on_from_that_control(emu):
+    """The dialog manager starts from the dialog's control that holds the focus: Tab from an editable combo box's
+    edit field goes to the control after the combo box, not back to the first."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    first = user32.create_window(emu, 0, emu.alloc_bytes(b"BUTTON\0"), emu.alloc_bytes(b"A\0"),
+                                 WS_CHILD | WS_VISIBLE | 0x10000, 0, 0, 60, 20, top, 3, 0, 0)
+    combo = user32.create_window(emu, 0, emu.alloc_bytes(b"COMBOBOX\0"), 0, WS_CHILD | WS_VISIBLE | 0x10000 | 0x2,
+                                 0, 30, 100, 80, top, 9, 0, 0)  # CBS_DROPDOWN, WS_TABSTOP
+    last = user32.create_window(emu, 0, emu.alloc_bytes(b"BUTTON\0"), emu.alloc_bytes(b"B\0"),
+                                WS_CHILD | WS_VISIBLE | 0x10000, 0, 120, 60, 20, top, 4, 0, 0)
+    inside = user32.GetDlgItem(emu, combo, 1001)
+    assert user32.GetNextDlgTabItem(emu, top, first, 0) == combo
+    assert user32.GetNextDlgTabItem(emu, top, inside, 0) == last
+    assert user32.GetNextDlgTabItem(emu, top, inside, 1) == first
+
+
+def test_enter_starts_a_line_in_a_multiline_edit_outside_a_dialog(emu):
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    edit = user32.create_window(emu, 0, emu.alloc_bytes(b"EDIT\0"), 0, WS_CHILD | WS_VISIBLE | 0x4, 0, 0, 100, 40,
+                                top, 5, 0, 0)
+    user32.SetFocus(emu, edit)
+    user32.type_text(emu, "a")
+    user32.press(emu, 0x0D)
+    user32.type_text(emu, "b")
+    _run_input(emu)
+    assert user32.windows(emu)[edit].text == b"a\r\nb"

@@ -9,7 +9,7 @@ The parts:
 - **`orgharness.run`** is the command line for opening files, sweeping a field's values and tracing what the program reads.
 - **`orgharness.probes`** watches an open: `ReadTrace` records which bytes of the file the program's code reads, and which functions read them.
 - **`orgharness.effects`** changes bytes one at a time and reports what the program then does differently.
-- **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE).
+- **`orgharness.emu`** is the x86-32 emulator underneath (Unicorn). Every Win32 import is a Python stub: `winapi` (kernel), `user32` (a small window system), `gdi32` (device contexts that log every drawing call) and `other` (common dialogs, registry, OLE). `CompareStringA`, `lstrcmpA` and `lstrcmpiA` compare as Windows NT does, from Microsoft's sorting weights for code page 1252 (`orgharness.collation`). Dialogs are laid out in pixels from their dialog units and font, windows keep their scroll bars' range and position, and the mouse goes to the window that captured it or the one under it (`user32.drag`).
 - **`orgharness.disasm`** disassembles the program with imports and exports named, and finds callers and function starts.
 - **`orgharness.ui`** drives the program through its menus, and **`orgharness.dialogs`** runs its dialogs with scripted answers.
 - **`orgharness.svg`** draws the program's drawing calls as SVG.
@@ -317,6 +317,8 @@ total, rotxor = routines.checksum(emu, data)  # the program's routine at 0x4C088
 
 - `emu.call(address, *args, budget=…)` calls a cdecl or stdcall function and returns EAX. A run fails with `EmuError` when it hits an import with no stub, makes a bad memory access, runs past its instruction budget, or (at the message loop) has nothing left to do. The error's `kind` says which.
 - `emu.snapshot()` and `emu.restore()` save and roll back memory, registers and the stubs' state.
+- `checkpoint.Checkpoint(emu, server, …)` saves a whole running setup: every emulator it reaches (memory, registers, hooks, file-mapping views) and the contents of every Python object reachable from it, including closures and the Exchange server. `restore()` puts those contents back into the same objects, as often as needed, so a started Outlook comes back in about 0.01 s. `unchanged()` says whether anything differs.
+- `checkpoint.reuse(key, make)` makes a setup once per process and puts it back as made for each later caller. `outlook97.start()` on such an emulator, with nothing changed but the steps `drive()` queued, starts from a checkpoint at Outlook's first idle in its main message loop, made the first time; `outlook97.resume()` carries on a run that stopped idle there. `HARNESS_NO_REUSE=1` turns reuse off, for comparison.
 - `emu.watch(address, fn)` runs `fn(emu)` whenever execution reaches an address.
 - `emu.watch_writes(begin, end, fn)` calls `fn(pc, address, data, stub)` for every write to a range, both the program's own stores and the writes stubs such as `SetRect` make for it (with the stub's name and caller), which Unicorn's own hooks miss; it returns a function that stops watching. It finds which code sets a field: the stack frame's rectangle ([stacks](../docs/rendering/lists-and-stacks.md#stack-style-6)) was traced to `0x436D89` this way.
 - `emu.files` is the virtual disk, keyed by upper-case path.
