@@ -627,6 +627,60 @@ def test_embedding_save_writes_the_host_size(chart):
     assert [bytes(r.payload) for r in opx.parse(block[4:]).find(0x0091)] == [struct.pack("<3H", 6, 1234, 567)]
 
 
+def _com_object(emu, name, methods):
+    """An object whose methods are Python: each (fn(emu, this, *args) -> HRESULT, stdcall arguments with this)."""
+    slots = [emu.add_stub("test", f"{name}.{i}", fn, n) for i, (fn, n) in enumerate(methods)]
+    vtable = emu.alloc_bytes(struct.pack(f"<{len(slots)}I", *slots))
+    return emu.alloc_bytes(struct.pack("<I", vtable))
+
+
+def _wide(emu, address):
+    text = b""
+    while (unit := emu.read(address + len(text), 2)) != b"\0\0":
+        text += unit
+    return text.decode("utf-16le")
+
+
+def test_an_embedded_chart_is_a_contents_stream_holding_the_clipboard_block(chart):
+    # docs/format/embedding.md: the save into a host's storage (0x51D02E, Embed Source) creates one stream, CONTENTS,
+    # writes the ORGPLUS.4 block into it, and marks the storage with the program's class and user type
+    ui = _copy(chart, 1101)
+    emu = chart.emu
+    streams, calls = {}, []
+
+    def ok(emu, *args):
+        return 0
+
+    def make_stream(name):
+        def write(emu, this, buffer, size, written):
+            streams[name] += emu.read(buffer, size)
+            if written:
+                emu.put_u32(written, size)
+            return 0
+
+        return _com_object(emu, "IStream", [(ok, 3), (ok, 1), (ok, 1), (ok, 5), (write, 4)] + [(ok, 3)] * 9)
+
+    def create_stream(emu, this, name, mode, reserved1, reserved2, out):
+        name = _wide(emu, name)
+        calls.append(("CreateStream", name, mode))
+        streams[name] = b""
+        emu.put_u32(out, make_stream(name))
+        return 0
+
+    storage = _com_object(emu, "IStorage", [(ok, 3), (ok, 1), (ok, 1), (create_stream, 6)] + [(ok, 7)] * 14)
+    emu.watch(0x51D153, lambda e: calls.append(("WriteClassStg", emu.read(emu.u32(e.reg("esp") + 4), 16))))
+    emu.watch(0x51D169, lambda e: calls.append(("WriteFmtUserTypeStg", emu.u32(e.reg("esp") + 4) & 0xFFFF,
+                                                _wide(emu, emu.u32(e.reg("esp") + 8)))))
+    assert emu.call(0x51D02E, storage) == 0
+    assert calls == [("CreateStream", "CONTENTS", 0x1011),  # STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_WRITE
+                     ("WriteClassStg", bytes.fromhex("408dc1e4d51c1c10b32500aa001f3168")),  # {E4C18D40-1CD5-...}
+                     ("WriteFmtUserTypeStg", ORGPLUS, "OrgPlus.4")]
+    contents = streams["CONTENTS"]
+    (length,) = struct.unpack_from("<I", contents)
+    assert len(contents) == 4 + length and contents[4:8] == b"UOCF"
+    assert contents == ui.clipboard_object_data(ORGPLUS)[:4 + length]
+
+
 # docs/rendering: line heights, wrapping, the title, co-managers
 
 
