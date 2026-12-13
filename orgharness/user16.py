@@ -1150,28 +1150,28 @@ def _template(w: Win16, inst: int, name: int):
 
 def _parse_template(data: bytes):
     """A Windows 3.x dialog template: (style, title, rect, font, [(id, class, text, style, rect)])."""
-    from . import orgplus3
+    from . import ne
 
     style, count = struct.unpack_from("<IB", data, 0)
     rect = list(struct.unpack_from("<4h", data, 5))
-    _menu, pos = orgplus3._string(data, 13)
-    _cls, pos = orgplus3._string(data, pos)
-    title, pos = orgplus3._string(data, pos)
+    _menu, pos = ne._string(data, 13)
+    _cls, pos = ne._string(data, pos)
+    title, pos = ne._string(data, pos)
     font = None
     if style & 0x40:
         points = struct.unpack_from("<H", data, pos)[0]
-        face, pos = orgplus3._string(data, pos + 2)
+        face, pos = ne._string(data, pos + 2)
         font = (points, face)
     controls = []
     for _ in range(count):
         x, y, cx, cy, ident, cstyle = struct.unpack_from("<5HI", data, pos)
         pos += 14
         if data[pos] & 0x80:
-            kind, pos = orgplus3._CLASSES.get(data[pos], hex(data[pos])).upper(), pos + 1
+            kind, pos = ne._CLASSES.get(data[pos], hex(data[pos])).upper(), pos + 1
         else:
-            kind, pos = orgplus3._string(data, pos)
+            kind, pos = ne._string(data, pos)
             kind = kind.upper()
-        text, pos = orgplus3._string(data, pos)
+        text, pos = ne._string(data, pos)
         pos += 1 + data[pos]
         controls.append((ident, kind, text, cstyle, [_signed16(v) for v in (x, y, cx, cy)]))
     return style, title, rect, font, controls

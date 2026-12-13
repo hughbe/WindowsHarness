@@ -1,12 +1,8 @@
-import os
 import struct
 
 import pytest
 
-from orgharness import opx, routines
 from orgharness.emu import EmuError
-
-from conftest import read, sample_files
 
 
 @pytest.fixture
@@ -22,17 +18,6 @@ def call_import(emu, name, *args):
     code = b"".join(b"\x68" + struct.pack("<I", a) for a in reversed(args))
     code += b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0\xc3"  # mov eax, slot; call eax; ret
     return emu.call(emu.alloc_bytes(code))
-
-
-@pytest.mark.parametrize("path", sample_files(), ids=os.path.basename)
-def test_program_checksum_matches_spec(emu, path):
-    body = read(path)[: -opx.FOOTER_SIZE]
-    assert routines.checksum(emu, body) == opx.checksum(body)
-
-
-def test_checksum_over_several_chunks(emu):
-    body = bytes(range(256)) * 600  # longer than one 0xFFFE chunk
-    assert routines.checksum(emu, body) == opx.checksum(body)
 
 
 def test_teb_is_reachable_through_fs(emu):

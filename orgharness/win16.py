@@ -184,7 +184,9 @@ class Idle:
 class Win16:
     def __init__(self, exe: bytes, files: Optional[Dict[str, bytes]] = None, command_line: bytes = b"",
                  module_path: bytes = b"C:\\OPW\\OPW.EXE"):
-        from . import gdi16, kernel16, opw16, user16  # noqa: F401  (they register their handlers)
+        # They register their handlers. A program's own stand-ins, such as OPW.EXE's (orgharness.opw16), register
+        # themselves when imported.
+        from . import gdi16, kernel16, user16  # noqa: F401
 
         self.module_path = module_path
         self.command_line = command_line
@@ -515,7 +517,7 @@ class Win16:
         """Load an NE module, as LoadModule does: its segments, its automatic data segment, the modules it imports
         from (real ones first, when their files are on the disk), its relocations, and, for a library, its
         initialisation. Loading a module already loaded counts another use of it."""
-        from .orgplus3 import NE
+        from .ne import NE
 
         if data is None:
             data = bytes(self.files[path])
@@ -645,7 +647,7 @@ class Win16:
     IMPORT_CONSTANTS = {"KERNEL.__AHINCR": AHINCR, "KERNEL.__AHSHIFT": AHSHIFT, "KERNEL.__WINFLAGS": WINFLAGS}
 
     def import_name(self, module: "Module", module_index: int, ordinal: int, by_name: bool = False) -> str:
-        from .orgplus3 import _ORDINALS
+        from .ne import _ORDINALS
 
         imported = module.ne.modules[module_index - 1]
         if by_name:
@@ -716,7 +718,7 @@ class Win16:
     def resource(self, instance: int, kind, name: int) -> Optional[bytes]:
         """A resource of the module `instance` names (the program's for 0), by type and by name: `name` an integer
         id or a far pointer to a name (`#n` is id n), as the resource calls take them."""
-        from . import orgplus3
+        from . import ne
 
         module = self.module_of(instance) if instance else self.main
         module = module or self.main
@@ -729,17 +731,17 @@ class Win16:
         if cache is None:
             cache = self._resources[module.name] = {
                 (k.upper() if isinstance(k, str) else k, i.upper() if isinstance(i, str) else i): data
-                for k, i, data in orgplus3.resources(module.data)}
+                for k, i, data in ne.resources(module.data)}
         return cache.get((kind, key))
 
     def strings(self, instance: int) -> Dict[int, str]:
         """The string table of the module `instance` names (the program's for 0)."""
-        from . import orgplus3
+        from . import ne
 
         module = (self.module_of(instance) if instance else None) or self.main
         table = self._strings.get(module.name)
         if table is None:
-            table = self._strings[module.name] = orgplus3.strings(module.data)
+            table = self._strings[module.name] = ne.strings(module.data)
         return table
 
     def module_of(self, handle: int) -> Optional["Module"]:
