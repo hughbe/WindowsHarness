@@ -62,6 +62,12 @@ def allow_idle(emu, seconds: float) -> None:
     m.idle_horizon = max(m.__dict__.get("idle_horizon", 0), now(emu) + int(seconds * 1_000_000))
 
 
+def hold(emu) -> None:
+    """For a driver: take back what allow_idle allowed, so the machine jumps no further than now until a driver
+    allows it again (to act before a program's timer, say, as a user who moves the mouse at once)."""
+    _machine(emu).idle_horizon = now(emu)
+
+
 def jump(emu, limit: Optional[int] = None) -> bool:
     """Every thread waits: move the clock on to the next due time. True when something is due now, or the clock
     moved to it. The clock moves no further than the driver's horizon, except to `limit`: the end of a wait or

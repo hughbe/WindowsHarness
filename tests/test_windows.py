@@ -597,3 +597,52 @@ def test_enter_starts_a_line_in_a_multiline_edit_outside_a_dialog(emu):
     user32.type_text(emu, "b")
     _run_input(emu)
     assert user32.windows(emu)[edit].text == b"a\r\nb"
+
+
+def test_get_window_owner_and_last_active_popup(emu):
+    main = make(emu, WS_POPUP | WS_VISIBLE)
+    dialog = make(emu, WS_POPUP | WS_VISIBLE, parent=main)
+    nested = make(emu, WS_POPUP | WS_VISIBLE, parent=dialog)
+    child = make(emu, WS_CHILD | WS_VISIBLE, parent=nested)
+    assert user32.GetWindow(emu, dialog, 4) == main and user32.GetWindow(emu, main, 4) == 0  # GW_OWNER
+    assert user32.GetWindow(emu, child, 4) == 0  # a child window has a parent, not an owner
+    user32.activate(emu, nested)
+    # the root owner keeps the pop-up last active among those it owns, directly or not
+    assert user32.GetLastActivePopup(emu, main) == nested
+    assert user32.GetLastActivePopup(emu, dialog) == dialog  # owned by another window: itself
+    assert user32.GetLastActivePopup(emu, child) == child
+    user32.activate(emu, main)
+    assert user32.GetLastActivePopup(emu, main) == main
+
+
+def test_a_topmost_window_takes_the_mouse_over_the_active_one(emu):
+    under = make(emu, WS_POPUP | WS_VISIBLE)
+    over = make(emu, WS_POPUP)
+    user32.activate(emu, under)
+    user32.set_window_pos(emu, over, 0xFFFFFFFF, 10, 5, 30, 10, 0x40 | 0x10)  # HWND_TOPMOST, SHOW, NOACTIVATE
+    assert user32.windows(emu)[over].exstyle & user32.WS_EX_TOPMOST and user32._state(emu)["active"] == under
+    assert user32.window_at(emu, 15, 8) == over and user32.window_at(emu, 50, 8) == under
+    user32.set_window_pos(emu, over, 0xFFFFFFFE, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)  # HWND_NOTOPMOST
+    assert user32.window_at(emu, 15, 8) == under
+
+
+def test_move_mouse_queues_a_mouse_move_for_the_window_under_it(emu):
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    user32.move_mouse(emu, 12, 7)
+    assert emu.state["cursor"] == (12, 7)
+    assert user32._state(emu)["queue"][-1] == (top, 0x0200, 0, (7 << 16) | 12)
+    user32._state(emu)["queue"].clear()
+    user32.move_mouse(emu, 500, 500)  # over no window of the program's
+    assert user32._state(emu)["queue"] == []
+
+
+def test_an_observer_sees_messages_before_the_window(emu):
+    hwnd = make(emu, WS_POPUP)
+    seen = []
+    user32.add_observer(emu, hwnd, "watch", lambda emu, h, m, w, l: seen.append((h, m, w, l, len(emu.seen))))
+    emu.seen.clear()
+    user32.send(emu, hwnd, WM_COMMAND, 1, 2)
+    assert seen == [(hwnd, WM_COMMAND, 1, 2, 0)] and emu.seen == [(hwnd, WM_COMMAND, 1, 2)]
+    user32.remove_observer(emu, hwnd, "watch")
+    user32.send(emu, hwnd, WM_COMMAND, 1, 2)
+    assert len(seen) == 1

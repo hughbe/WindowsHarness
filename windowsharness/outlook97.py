@@ -69,7 +69,7 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False) -> Emu
     Messaging's own MAPI is installed and run (install_mapi, realmapi.py) in place of the Python stand-ins, and the
     profile is made with it, as the profile wizard would make it before Outlook starts."""
     emu = Emulator(binary.path("OUTLOOK.EXE"))
-    # Outlook's runs, with budgets of hundreds of millions, run uncounted (emu.INSTRUCTIONS_PER_STUB_CALL): counting
+    # Outlook's runs, with budgets of hundreds of millions, run uncounted (emu.BLOCKS_PER_STUB_CALL): counting
     # costs a third of the time. A small budget a test gives is still counted exactly.
     emu.uncounted_over = 20_000_000
     emu.module_path = (OFFICE + "\\OUTLOOK.EXE").encode()
@@ -390,8 +390,9 @@ def drive(emu: Emulator, steps, pause: float = PAUSE) -> list:
     """Act as the user: each time Outlook waits for input, take the next step. A step is a key (a virtual-key
     code), keys pressed together (a tuple, as (Alt, T)), or a function called with the emulator. After each step
     the machine runs on for `pause` seconds before the next, as a user pauses between actions, so timers due in
-    that time fire first (Outlook selects a folder made in its folder chooser on a 250 ms timer). Returns the list
-    of steps still to come, which empties as they are taken."""
+    that time fire first (Outlook selects a folder made in its folder chooser on a 250 ms timer). A function step
+    with a `pause` attribute is followed by that pause instead (a user acting at once). Returns the list of steps
+    still to come, which empties as they are taken."""
     from . import user32
 
     steps = list(steps)
@@ -404,7 +405,10 @@ def drive(emu: Emulator, steps, pause: float = PAUSE) -> list:
             step(emu)
         else:
             user32.press(emu, *(step if isinstance(step, tuple) else (step,)))
-        clock.allow_idle(emu, pause)
+        own = getattr(step, "pause", None)
+        if own is not None:
+            clock.hold(emu)  # a quick step: the next comes after its own pause, whatever came before allowed
+        clock.allow_idle(emu, pause if own is None else own)
         return True
 
     on_idle.steps = steps

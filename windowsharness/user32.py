@@ -44,6 +44,7 @@ GWL_EXSTYLE = -20
 GWL_USERDATA = -21
 
 WS_CHILD = 0x40000000
+WS_EX_TOPMOST = 0x00000008
 WS_VISIBLE = 0x10000000
 WS_DISABLED = 0x08000000
 WS_MINIMIZE = 0x20000000
@@ -126,12 +127,14 @@ def _state(emu):
         for name in ("BUTTON", "EDIT", "STATIC", "LISTBOX", "COMBOBOX"):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_standard_control_proc)
         for name in ("SCROLLBAR", "#32770",
-                     "TOOLTIPS_CLASS32", "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32", "MSCTLS_UPDOWN32",
+                     "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32", "MSCTLS_UPDOWN32",
                      "MSCTLS_PROGRESS32", "MSCTLS_TRACKBAR32", "MSCTLS_HOTKEY32",
                      "SYSHEADER32", "SYSTABCONTROL32", "SYSANIMATE32", "RICHEDIT"):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_control_proc)
-        from . import listview, treeview
+        from . import listview, tooltips, treeview
 
+        st["classes"][tooltips.CLASS] = WindowClass(tooltips.CLASS, 0, 64, python_proc=tooltips.tooltip_proc,
+                                                    paints=True)
         st["classes"][treeview.CLASS] = WindowClass(treeview.CLASS, 0, 64, python_proc=treeview.tree_proc,
                                                     paints=True)
         st["classes"][listview.CLASS] = WindowClass(listview.CLASS, 0, 64, python_proc=listview.list_proc,
@@ -181,9 +184,30 @@ def send(emu, hwnd: int, msg: int, wparam: int = 0, lparam: int = 0) -> int:
         from . import processes
 
         return processes.send(emu, win, msg, wparam, lparam)
+    observers = win.__dict__.get("observers")
+    if observers:
+        for observe in list(observers.values()):
+            observe(emu, hwnd, msg, wparam, lparam)
+        if hwnd not in windows(emu):
+            return 0
     if win.cls.python_proc is not None and win.wndproc in (0, emu.__dict__.get("_python_wndproc")):
         return win.cls.python_proc(emu, win, msg, wparam, lparam)
     return emu.call(win.wndproc, hwnd, msg, wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF)
+
+
+def add_observer(emu, hwnd: int, key, observe: Callable) -> None:
+    """A Python subclass that sees each message sent or dispatched to a window before its procedure does, and passes
+    it on unchanged, as a control's subclass procedure does when it only watches (a tooltip's TTF_SUBCLASS relaying
+    the tool window's mouse messages). `key` names it, for remove_observer."""
+    win = windows(emu).get(hwnd)
+    if win is not None:
+        win.__dict__.setdefault("observers", {})[key] = observe
+
+
+def remove_observer(emu, hwnd: int, key) -> None:
+    win = windows(emu).get(hwnd)
+    if win is not None:
+        win.__dict__.get("observers", {}).pop(key, None)
 
 
 SC_KEYMENU, SC_CLOSE = 0xF100, 0xF060
@@ -309,6 +333,8 @@ def activate(emu, hwnd: int) -> int:
         if _cbt(emu, HCBT_ACTIVATE, hwnd, cbt):
             return 0
     st["active"] = hwnd  # recorded first, as Windows does, so the windows told see the new state
+    if hwnd:
+        st.setdefault("last_active_popup", {})[_root_owner(emu, hwnd)] = hwnd  # for GetLastActivePopup
     if old in ws:
         send(emu, old, WM_NCACTIVATE, 0, hwnd)
         send(emu, old, WM_ACTIVATE, WA_INACTIVE | (0x10000 if ws.get(old) and ws[old].style & WS_MINIMIZE else 0), hwnd)
@@ -988,8 +1014,8 @@ def GetWindow(emu, hwnd, cmd):
         return 0
     if cmd == 5:  # GW_CHILD
         return win.children[0] if win.children else 0
-    if cmd == 4:  # GW_OWNER
-        return 0
+    if cmd == 4:  # GW_OWNER: "the specified window's owner window, if any" (a top-level window's)
+        return _owner(emu, hwnd)
     siblings = ws[win.parent].children if win.parent in ws else []
     if hwnd in siblings:
         i = siblings.index(hwnd)
@@ -1180,6 +1206,10 @@ def set_window_pos(emu, hwnd, after, x, y, w, h, flags) -> int:
     win.rect = [x, y, w, h]
     if not flags & SWP_NOZORDER:
         _restack(emu, win, after)
+        if not win.style & WS_CHILD and after in (HWND_TOPMOST, HWND_NOTOPMOST):
+            # "HWND_TOPMOST: Places the window above all non-topmost windows. The window maintains its topmost
+            # position even when it is deactivated" (SetWindowPos); its extended style says so (WS_EX_TOPMOST)
+            win.exstyle = win.exstyle | WS_EX_TOPMOST if after == HWND_TOPMOST else win.exstyle & ~WS_EX_TOPMOST
     if not flags & SWP_NOSIZE or not flags & SWP_NOMOVE or flags & SWP_FRAMECHANGED:
         calc_client(emu, hwnd, moved=True)
         if hwnd not in ws:
@@ -2943,6 +2973,31 @@ def GetDesktopWindow(emu):
 
 @api("GetLastActivePopup", 1)
 def GetLastActivePopup(emu, hwnd):
+    """"Determines which pop-up window owned by the specified window was most recently active": the window last
+    activated among those the owner owns, directly or through other owned windows, as Windows keeps it for the
+    owner at the top of the chain. The window itself when it was the last active one, owns no pop-up window that
+    was, is not a top-level window, or is owned by another window."""
+    ws = windows(emu)
+    if hwnd not in ws or ws[hwnd].style & WS_CHILD or _owner(emu, hwnd):
+        return hwnd
+    last = _state(emu).get("last_active_popup", {}).get(hwnd, hwnd)
+    return last if last in ws else hwnd
+
+
+def _owner(emu, hwnd: int) -> int:
+    """A top-level window's owner (the parent CreateWindowEx was given for a pop-up window), else 0."""
+    ws = windows(emu)
+    win = ws.get(hwnd)
+    if win is None or win.style & WS_CHILD or win.parent not in ws:
+        return 0
+    return win.parent
+
+
+def _root_owner(emu, hwnd: int) -> int:
+    seen = set()
+    while _owner(emu, hwnd) and hwnd not in seen:
+        seen.add(hwnd)
+        hwnd = _owner(emu, hwnd)
     return hwnd
 
 
@@ -4227,6 +4282,16 @@ def pick_from_combo(emu, combo: int, index: int, now: bool = False) -> None:
         send(emu, combo, WM_KEYUP, key, 0xC0000001)
 
 
+def move_mouse(emu, x: int, y: int) -> None:
+    """For a driver: the mouse moved to (x, y) on the screen with no button down, as the mouse driver reports it:
+    the cursor moves, and the window that has the mouse there (the captor, else the window under it) gets
+    WM_MOUSEMOVE through its thread's queue. Over no window of the program's, the program hears nothing."""
+    emu.state["cursor"] = (x, y)
+    message = _mouse_message(emu, x, y, 0x0200, 0)  # WM_MOUSEMOVE
+    if message is not None:
+        _state(emu)["queue"].append(message)
+
+
 def click(emu, hwnd: int, x: int, y: int, double: bool = False) -> None:
     """For a driver: the mouse moved to (x, y) in a window's client area and its left button clicked there (twice,
     with `double`), as the mouse driver reports it: the cursor moves, and the window gets WM_MOUSEMOVE,
@@ -4946,6 +5011,7 @@ def window_at(emu, x: int, y: int) -> int:
 
     active = _state(emu).get("active", 0)
     tops = ([active] if active in ws else []) + [h for h in reversed(_top_level(emu)) if h != active]
+    tops = [h for h in tops if ws[h].exstyle & WS_EX_TOPMOST] + [h for h in tops if not ws[h].exstyle & WS_EX_TOPMOST]
     hwnd = next((h for h in tops if ws[h].visible and contains(h)), 0)
     if not hwnd or not ws[hwnd].enabled:
         return 0
