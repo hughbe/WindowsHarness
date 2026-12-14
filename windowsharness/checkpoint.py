@@ -31,9 +31,10 @@ def _opaque(o) -> bool:
     module = type(o).__module__ or ""
     if module.split(".")[0] in _OPAQUE_MODULES:
         return True
+    from .budget import Budget
     from .emu import ApiCall, Snapshot
 
-    return isinstance(o, (ApiCall, Snapshot))
+    return isinstance(o, (ApiCall, Snapshot, Budget))  # a Budget's count is set by each call
 
 
 def _views(emu) -> Dict[int, Tuple[int, int, Any]]:
@@ -52,17 +53,13 @@ class _Memory:
     """One emulator's memory, registers and hooks."""
 
     def __init__(self, emu):
-        from .emu import HEAP_BASE
-
         self.emu = emu
         uc = emu.uc
         self.views = _views(emu)
         self.context = uc.context_save()
         self.regions: List[Tuple[int, int, int, bytes]] = []
         for begin, end, perms in uc.mem_regions():
-            last = end
-            if HEAP_BASE <= begin < emu.heap_end:
-                last = min(end, emu.heap_top - 1)
+            last = emu.saved_end(begin, end)  # the heap up to its top, and so on
             data = uc.read_bytes(begin, last - begin + 1) if last >= begin else b""
             self.regions.append((begin, end, perms, data))
         self.hooks = set(uc._callbacks)

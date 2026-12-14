@@ -9,6 +9,13 @@ returns to the caller (Win32 APIs are stdcall, so the handler pops its own
 arguments). An import without a handler stops the run with its name, so
 stubs can be added one at a time as new code paths are reached.
 
+Each stub's slot holds the `ret` that pops its arguments, so a handler only sets
+EAX. A few calls programs make thousands of times (GlobalLock and its kin) are
+answered by x86 routines instead, while nothing observes the stubs
+(add_routine). A snapshot is restored page by page, leaving the pages that
+didn't change, and Unicorn's translations of their code, as they are. The
+budget that stops a runaway call counts blocks of code (`budget`).
+
     emu = Emulator()
     buf = emu.alloc(len(data)); emu.write(buf, data)
     emu.call(0x4C0880, buf, len(data), p_sum, p_rotxor)
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import os
+import pickle
 import struct
 import threading
 import time
@@ -50,6 +58,7 @@ from unicorn.x86_const import (
 )
 
 from . import binary
+from .budget import Budget
 
 PAGE = 0x1000
 STACK_BASE = 0x10000000
@@ -65,10 +74,13 @@ COM_SIZE = 0x1000
 STUB_BASE = 0x7F000000
 STUB_SIZE = 0x10000  # 16,384 slots: every import, and every COM method of every interface
 RETURN_ADDR = STUB_BASE + STUB_SIZE - 0x10  # a call returning here ends the run
-DEFAULT_BUDGET = 200_000_000  # instructions per call
+DEFAULT_BUDGET = 40_000_000  # blocks of code per call (budget.py), about 200 million instructions
+NO_LIMIT = (1 << 64) - 1  # the block limit of an uncounted run
 MAX_DEPTH = 48  # nested calls (stubs calling back into the program) before giving up
 RETURN_FLOOR = RETURN_ADDR - 0x400  # nested calls return a little lower; threads lower still (threads.py)
 THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4 * k when it ends
+ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
+ROUTINE_SIZE = 0x10000
 
 RT_STRING = 6
 
@@ -218,11 +230,12 @@ def ordinal_name(dll: str, ordinal: int) -> str:
 # A stub's stack frame, its return address and then `n` arguments, by n.
 _FRAMES = {n: struct.Struct(f"<{n + 1}I") for n in range(1, 64)}
 
-# Uncounted runs (Emulator.uncounted_over). Unicorn counts instructions with a hook on every instruction, which
-# costs about a third of an Outlook test, so a large budget runs uncounted and two cheaper guards stand in for it:
+# Uncounted runs (Emulator.uncounted_over). A large budget runs uncounted, with no block limit, and two other guards
+# stand in for it (made when the budget counted instructions, with a hook on every instruction, which cost about a
+# third of an Outlook test):
 # a call may make at most budget // INSTRUCTIONS_PER_STUB_CALL calls to Windows (a runaway that keeps calling
 # Windows), and a run that executes the program's code for WATCHDOG_SECONDS without calling Windows is stopped (a
-# runaway that doesn't). Either ends the call with EmuError "budget", as running out of instructions does.
+# runaway that doesn't). Either ends the call with EmuError "budget", as running out of blocks does.
 INSTRUCTIONS_PER_STUB_CALL = 40
 WATCHDOG_SECONDS = 20.0
 
@@ -321,10 +334,17 @@ class Emulator:
         self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
         self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
         _fast_unicorn(self.uc)
+        # Added before any code is translated, so every block counts. The stub page and the routines are left out:
+        # a call runs a stub's `ret` or an x86 routine (add_routine) depending on what observes the run, and the
+        # budget must not depend on that.
+        self._counter = Budget(self.uc, ((0, STUB_BASE - 1), (STUB_BASE + STUB_SIZE, ROUTINE_BASE - 1),
+                                         (ROUTINE_BASE + ROUTINE_SIZE, 0xFFFFFFFF)))
+        self._calls = 0  # call() and resume() running, outermost first
         self._map_image()
         self.uc.mem_map(self.stack_base, STACK_SIZE, UC_PROT_ALL)
         self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
         self.uc.mem_map(STUB_BASE, STUB_SIZE, UC_PROT_ALL)
+        self.uc.mem_map(ROUTINE_BASE, ROUTINE_SIZE, UC_PROT_ALL)
         self._init_teb()
 
         self.heap_top = HEAP_BASE
@@ -359,6 +379,19 @@ class Emulator:
         # supplies only those, and the program's other imports from it keep their stand-ins (_may_link).
         self.link_only: Dict[str, set] = {}
         self.slot_pops: Dict[int, int] = {}  # what each stub slot's RET pops (_write_slot)
+        # Each import bound to a stub: [(address of its pointer, slot)] by name, for route_fast.
+        self.iat: Dict[str, List[Tuple[int, int]]] = {}
+        # Imports answered by x86 code while nothing observes the stubs (add_routine, route_fast): the handler the
+        # routine stands in for and what builds it, by import name; the routine of each slot; and the target each
+        # import's pointer was given. `fast_routines` off sends every call to its Python handler.
+        self.fast_routes: Dict[str, Tuple[Callable, Callable[[int, int], bytes]]] = {}
+        self.fast_routines = True
+        self._routines: Dict[int, int] = {}
+        self._routine_top = ROUTINE_BASE
+        self._routed: Optional[Dict[int, int]] = None
+        # How much of a region a snapshot or checkpoint saves, by the region's start: the end of what it holds
+        # (saved_end). Nothing of the routines, which no program writes.
+        self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: ROUTINE_BASE}
 
         self.imports: Dict[int, Tuple[str, str]] = {}
         # Other DLLs mapped beside the program (load_module), by base: the program's own resources and
@@ -374,6 +407,7 @@ class Emulator:
 
         other.make_com_objects(self)
         seh.install(self)
+        winapi.install(self)
 
         self._error: Optional[EmuError] = None
         # Off: a bad memory access ends the run (EmuError "bad-memory"). On: it raises an access violation
@@ -399,17 +433,23 @@ class Emulator:
         # Each hook's callback and data, by handle: Unicorn holds them only in C, where a checkpoint (checkpoint.py)
         # can't see the Python state they keep.
         self.hook_callbacks: Dict[int, tuple] = {}
+        # A hook was added or removed since translations were last dropped (restore). Unicorn decides which hooks an
+        # instruction calls when it translates it, and translations outlive a restore, which leaves pages that
+        # didn't change as they are.
+        self.hooks_changed = True
 
         def counted_hook_add(htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs):
             if begin > end or end - begin > 0x1000:
                 self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
             handle = hook_add(htype, callback, user_data, begin, end, *rest, **kwargs)
             self.hook_callbacks[handle] = (callback, user_data)
+            self.hooks_changed = True
             return handle
 
         def recorded_hook_del(handle):
             hook_del(handle)
             self.hook_callbacks.pop(handle, None)
+            self.hooks_changed = True
 
         self.uc.hook_add, self.uc.hook_del = counted_hook_add, recorded_hook_del
 
@@ -500,6 +540,7 @@ class Emulator:
                     continue
                 self.imports[slot] = (dll_name, name)
                 self.uc.mem_write(address, struct.pack("<I", slot))
+                self.iat.setdefault(name, []).append((address, slot))
                 if name in self.handlers:
                     self._write_slot(slot, self.handlers[name][1])
                 # Remembered, so a DLL loaded later can still be linked to (_link_to).
@@ -525,8 +566,7 @@ class Emulator:
         for slot, pop in self.slot_pops.items():
             at = slot - STUB_BASE
             page[at:at + 4] = b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90"
-        self.uc.mem_write(STUB_BASE, bytes(page))
-        self.uc.ctl_remove_cache(STUB_BASE, STUB_BASE + STUB_SIZE)
+        self._restore_region(STUB_BASE, bytes(page))
 
     def native(self, key: str, code: bytes) -> int:
         """The address of a piece of x86 machine code, written once per emulator. For library functions whose
@@ -536,6 +576,47 @@ class Emulator:
         if key not in table:
             table[key] = self.alloc_bytes(code)
         return table[key]
+
+    def add_routine(self, name: str, handler: Callable, build: Callable[[int, int], bytes]) -> None:
+        """Answer calls to the import `name` with x86 code instead of a Python callback, for calls frequent enough
+        that the callback is most of their cost. `build(address, slot)` gives the routine's code at `address` for
+        the import bound to `slot`; it must return exactly what `handler` would, leave every other register, the
+        flags and the stack as they were, and jump to `slot` (the Python handler) for any call it doesn't answer.
+        An import's pointer leads to its routine only while its handler is `handler`, nothing observes the stubs and
+        no second thread exists (route_fast): the routine's calls reach neither the observers nor api_log, and a
+        thread's slice counts instructions."""
+        self.fast_routes[name] = (handler, build)
+
+    def route_fast(self) -> None:
+        """Point each import with an x86 routine (add_routine) at the routine, or at its slot while anything observes
+        the stubs, a thread other than the first exists, its handler was replaced, or `fast_routines` is off. Done as
+        each outermost call starts, and when a thread is made."""
+        threads = self.__dict__.get("_threads")
+        fast = (self.fast_routines and not (self.call_observers or self.stub_readers or self.stub_writers
+                                            or self.copy_observers)
+                and (threads is None or len(threads["threads"]) <= 1))
+        routed = self._routed if self._routed is not None else {}
+        for name, (handler, build) in self.fast_routes.items():
+            on = fast and self.handlers.get(name, (None,))[0] is handler
+            for pointer, slot in self.iat.get(name, ()):
+                target = slot
+                if on:
+                    target = self._routines.get(slot) or self._build_routine(slot, build)
+                if routed.get(pointer) != target:
+                    self.uc.mem_write(pointer, struct.pack("<I", target))  # data, so no translation to drop
+                    routed[pointer] = target
+        self._routed = routed
+
+    def _build_routine(self, slot: int, build: Callable[[int, int], bytes]) -> int:
+        address = self._routine_top
+        code = build(address, slot)
+        if address + len(code) > ROUTINE_BASE + ROUTINE_SIZE:
+            raise MemoryError("no room for x86 routines")
+        self.uc.mem_write(address, code)
+        self.uc.ctl_remove_cache(address, address + len(code))
+        self._routine_top = (address + len(code) + 15) & ~15
+        self._routines[slot] = address
+        return address
 
     def data_import(self, name: str) -> int:
         """The address of an exported variable (winapi.DATA), made the first time a module imports it."""
@@ -562,6 +643,9 @@ class Emulator:
             target = module.exports.get(key) if mine and self._may_link(dll_name, key) else None
             if target:
                 self.uc.mem_write(address, struct.pack("<I", target))
+                name = key if isinstance(key, str) else ordinal_name(dll_name, key)
+                if name in self.iat:  # no longer a stub's, so route_fast leaves it alone
+                    self.iat[name] = [entry for entry in self.iat[name] if entry[0] != address]
             else:
                 kept.append((address, dll_name, key))
         self.stub_imports = kept
@@ -899,14 +983,19 @@ class Emulator:
         entry = self.base + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
         return self.call(entry, self.base, reason, 0)
 
-    def run(self, start: int, stop: int, budget: int) -> None:
-        """Run from `start` until `stop` is reached, an error, or `budget` instructions. An access violation goes to
+    def run(self, start: int, stop: int, budget: int, blocks: bool = False) -> None:
+        """Run from `start` until `stop` is reached, an error, or `budget` instructions (a thread's slice). With
+        `blocks`, the block budget call() and resume() set stops it instead (budget.py). An access violation goes to
         the program's exception handlers, and the run carries on where they say. Errors are left in self._error;
         a stub that suspends its thread (Suspend) leaves self._yielded set."""
         self._yielded = False
         self.runs += 1
         uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
-        count = 0 if uncounted else budget
+        count = 0 if uncounted or blocks else budget
+        counter, limit = self._counter, None
+        if not blocks and not self._calls:
+            # A thread run with no call running (from the driver): only its slice counts, not what the last call left.
+            limit, counter.limit = counter.limit, NO_LIMIT
         # Code runs below this run, not in the stub that started it: the watchdog may count its time.
         in_handler, self.in_handler = self.in_handler, 0
         if uncounted:
@@ -917,6 +1006,8 @@ class Emulator:
         try:
             self._run(start, stop, count)
         finally:
+            if limit is not None:
+                counter.limit = limit
             self.in_handler = in_handler
             if uncounted:
                 self._watching -= 1
@@ -972,16 +1063,18 @@ class Emulator:
     def call(self, addr: int, *args: int, budget: Optional[int] = None, this: Optional[int] = None) -> int:
         """Call a cdecl or stdcall function and return EAX. `this` goes in ECX, for a C++ method (thiscall).
 
-        `budget` caps the number of instructions, so a mutant that sends the
-        program into a loop ends with an EmuError rather than hanging. A
-        nested call gets the outermost call's budget unless it names its own,
-        so a loop inside a window procedure is caught just as soon.
+        `budget` caps the number of blocks of code the call runs (budget.py),
+        so a mutant that sends the program into a loop ends with an EmuError
+        rather than hanging. A nested call spends the outermost call's budget
+        unless it names its own, so a loop inside a window procedure is caught
+        just as soon.
 
         A stub may call back into the program (a window procedure, say): the
         nested call runs on the stack below the current one, and the
         interrupted call's registers are put back afterwards.
         """
         nested = self.depth > 0
+        own = budget is not None
         if budget is None:
             budget = self._budget if nested else DEFAULT_BUDGET
         if not nested:
@@ -1007,18 +1100,29 @@ class Emulator:
         self._error = None
         self.depth += 1
         limit = self.stub_limit
-        if self.uncounted_over is not None and budget >= self.uncounted_over:
+        uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
+        if uncounted:
             self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
+        counter = self._counter
+        blocks = counter.limit
+        if not nested:
+            counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
+            self.route_fast()
+        elif own:
+            counter.limit = NO_LIMIT if uncounted else counter.used + budget
+        self._calls += 1
         try:
-            self.run(addr, stop, budget)
+            self.run(addr, stop, budget, blocks=True)
         finally:
+            self._calls -= 1
             self.depth -= 1
             self.stub_limit = limit
+            counter.limit = blocks
         if self._error is not None:
             raise self._error
         eip = self.uc.reg_read(UC_X86_REG_EIP)
         if eip != stop:
-            raise EmuError("budget", f"stopped after {budget} instructions", eip)
+            raise EmuError("budget", f"stopped after {budget} blocks", eip)
         result = self.uc.reg_read(UC_X86_REG_EAX)
         if nested:
             self.uc.context_restore(saved)
@@ -1045,40 +1149,83 @@ class Emulator:
         self._error = None
         self.depth += 1
         limit = self.stub_limit
-        if self.uncounted_over is not None and budget >= self.uncounted_over:
+        uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
+        if uncounted:
             self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
+        counter = self._counter
+        counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
+        self.route_fast()
+        self._calls += 1
         try:
-            self.run(eip, RETURN_ADDR, budget)
+            self.run(eip, RETURN_ADDR, budget, blocks=True)
         finally:
+            self._calls -= 1
             self.depth -= 1
             self.stub_limit = limit
         if self._error is not None:
             raise self._error
         if self.uc.reg_read(UC_X86_REG_EIP) != RETURN_ADDR:
-            raise EmuError("budget", f"stopped after {budget} instructions", self.uc.reg_read(UC_X86_REG_EIP))
+            raise EmuError("budget", f"stopped after {budget} blocks", self.uc.reg_read(UC_X86_REG_EIP))
 
     # ----- snapshots -----------------------------------------------------
 
+    def saved_end(self, begin: int, end: int) -> int:
+        """The last address of the region [begin, end] that a snapshot or checkpoint keeps. The heap is kept only
+        up to its top: blocks above it are zeroed when they are allocated, so whatever a later run left there is
+        harmless. A region in region_ends likewise (the handle table up to its last handle)."""
+        if HEAP_BASE <= begin < self.heap_end:  # the first 64 MB, and any the heap grew by
+            return min(end, self.heap_top - 1)
+        upto = self.region_ends.get(begin)
+        return end if upto is None else min(end, upto() - 1)
+
     def snapshot(self) -> "Snapshot":
-        # The heap is saved only up to its top: blocks above it are zeroed
-        # when they are allocated, so whatever a later run left there is harmless.
         regions = []
         for begin, end, _ in self.uc.mem_regions():
-            if HEAP_BASE <= begin < self.heap_end:  # the first 64 MB, and any the heap grew by
-                end = min(end, self.heap_top - 1)
+            end = self.saved_end(begin, end)
             if end >= begin:
                 regions.append((begin, self.read(begin, end - begin + 1)))
-        py_state = copy.deepcopy({name: getattr(self, name) for name in self._SAVED})
+        py_state = {name: getattr(self, name) for name in self._SAVED}
+        try:
+            # loading a pickle is many times faster than a deep copy, and restore makes one each time
+            py_state = pickle.dumps(py_state, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:  # state a pickle can't hold, such as a lambda
+            py_state = copy.deepcopy(py_state)
         return Snapshot(self.uc.context_save(), regions, py_state)
 
     _SAVED = ("heap_top", "heap_sizes", "files", "handles", "last_error", "state")
 
+    def _restore_region(self, begin: int, data: bytes) -> None:
+        """Put back the pages of a region that differ from `data`. Pages left alone keep Unicorn's translations of
+        their code, which writing them would drop (write): otherwise every restore would have the whole program
+        translated again, which costs more than running it."""
+        current = self.uc.read_bytes(begin, len(data))
+        if current == data:
+            return
+        end = len(data)
+        offset = 0
+        while offset < end:
+            if current[offset:offset + PAGE] == data[offset:offset + PAGE]:
+                offset += PAGE
+                continue
+            start = offset
+            while offset < end and current[offset:offset + PAGE] != data[offset:offset + PAGE]:
+                offset += PAGE
+            self.write(begin + start, data[start:offset])
+
     def restore(self, snap: "Snapshot") -> None:
         self.uc.context_restore(snap.context)
+        if self.hooks_changed:
+            # Code translated before a hook was added doesn't call it: drop every translation, as rewriting all of
+            # memory used to.
+            self.uc.ctl_flush_tb()
+            self.hooks_changed = False
         for begin, data in snap.regions:
-            self.write(begin, data)
+            self._restore_region(begin, data)
         self._rewrite_slots()
-        for name, value in copy.deepcopy(snap.py_state).items():
+        self._routed = None  # the import pointers are as the snapshot had them
+        state = snap.py_state
+        state = pickle.loads(state) if isinstance(state, bytes) else copy.deepcopy(state)
+        for name, value in state.items():
             setattr(self, name, value)
         self.api_log = []
         self.messages = []
@@ -1102,4 +1249,4 @@ class Module:
 class Snapshot:
     context: object
     regions: List[Tuple[int, bytes]]
-    py_state: tuple
+    py_state: object  # the Python state, pickled, or deep-copied if it can't be

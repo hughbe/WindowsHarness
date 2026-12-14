@@ -364,6 +364,7 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
     struct.pack_into("<I", teb, 0x24, tid)  # ClientId.UniqueThread
     t.teb = bytes(teb)
     st["threads"][tid] = t
+    emu.route_fast()  # x86 routines run outside the slices' instruction count: Python handlers from now on
     emu.events.append(("CreateThread", tid, hex(start), hex(param)))
     return t
 

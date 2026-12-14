@@ -1,8 +1,9 @@
+import random
 import struct
 
 import pytest
 
-from windowsharness.emu import EmuError
+from windowsharness.emu import HEAP_BASE, STACK_SIZE, EmuError
 
 
 @pytest.fixture
@@ -92,7 +93,7 @@ def test_an_uncounted_runaway_calling_windows_uses_up_its_stub_calls(emu):
 
 def test_a_small_budget_is_still_counted_when_large_ones_are_not(emu):
     emu.uncounted_over = 1_000_000
-    with pytest.raises(EmuError, match="stopped after 10000 instructions"):
+    with pytest.raises(EmuError, match="stopped after 10000 blocks"):
         emu.call(emu.alloc_bytes(b"\xeb\xfe"), budget=10_000)
 
 
@@ -156,6 +157,107 @@ def test_discarded_block_reports_it(emu):
     call_import(emu, "GlobalReAlloc", handle, 0, 2)
     assert call_import(emu, "GlobalFlags", handle) & 0x4000
     assert call_import(emu, "GlobalLock", handle) == 0
+
+
+def _program_calls(emu, calls):
+    """Make each (name, args) call as the program does, through the import's pointer, with ECX and the flags
+    set; return what each returned, with ECX and the status flags after it."""
+    out = emu.alloc(12 * len(calls))
+    code = bytearray()
+    for k, (name, args) in enumerate(calls):
+        pointer = emu.iat[name][0][0]
+        code += b"\xb9" + struct.pack("<I", 0x1234567 + k)  # mov ecx, ...
+        code += [b"\xb0\x7f\x04\x01", b"\x31\xc0", b"\xf9"][k % 3]  # OF, SF and AF; or ZF and PF; or CF
+        for a in reversed(args):
+            code += b"\x68" + struct.pack("<I", a)  # push
+        code += b"\xff\x15" + struct.pack("<I", pointer)  # call [pointer]
+        code += b"\x9c\x5a"  # pushfd; pop edx
+        for i, reg in enumerate((b"\xa3", b"\x89\x0d", b"\x89\x15")):  # mov [out], eax / ecx / edx
+            code += reg + struct.pack("<I", out + 12 * k + 4 * i)
+    emu.call(emu.alloc_bytes(bytes(code) + b"\xc3"))
+    results = struct.unpack(f"<{3 * len(calls)}I", emu.read(out, 12 * len(calls)))
+    return [(eax, ecx, flags & 0x8D5) for eax, ecx, flags in zip(results[::3], results[1::3], results[2::3])]
+
+
+def test_memory_routines_answer_as_the_handlers_do(emu):
+    """GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize are x86 routines while nothing observes the stubs
+    (winapi.install). Random calls get the same answers, registers and flags from them as from the Python
+    handlers, and leave the same handle table, heap and stack: a program may read stack it never wrote (ORGCHART.EXE
+    does), so a routine mustn't write even below ESP."""
+    from windowsharness import winapi
+
+    rng = random.Random(7)
+    start = emu.snapshot()
+    runs = {}
+    for fast in (True, False):
+        emu.restore(start)
+        emu.fast_routines = fast
+        rng.seed(7)
+        handles, answers = [], []
+        try:
+            for _ in range(40):
+                calls = []
+                for _ in range(rng.randrange(1, 12)):
+                    pick = rng.random()
+                    count = winapi._handle_count(emu)
+                    junk = [0, winapi.HANDLE_BASE, winapi.HANDLE_BASE + 4, winapi.HANDLE_BASE + 8 * (count + 1),
+                            0xFFFFFFF8, emu.heap_top - 16]
+                    handle = rng.choice(handles + junk) if handles and rng.random() < 0.8 else rng.choice(junk)
+                    if pick < 0.08:
+                        calls.append(("GlobalAlloc", (rng.choice([0, 2, 0x42, 0x102]), rng.randrange(1, 64))))
+                    elif pick < 0.14:
+                        calls.append(("GlobalReAlloc", (handle, rng.choice([0, 8, 128]), rng.choice([2, 0x80, 0x182]))))
+                    elif pick < 0.17:
+                        calls.append(("GlobalFree", (handle,)))
+                    else:
+                        calls.append((rng.choice(["GlobalLock", "GlobalUnlock", "GlobalFlags", "GlobalSize"]), (handle,)))
+                got = _program_calls(emu, calls)
+                for (name, _), (eax, _, _) in zip(calls, got):
+                    if name == "GlobalAlloc":
+                        handles.append(eax)
+                answers.append(got)
+            routed = sum(call.name in winapi.ROUTINES for call in emu.api_log)
+            table = emu.read(winapi.HANDLE_TABLE, 32 * (winapi._handle_count(emu) + 1))
+            table = table[:4] + table[32:]  # not the words where a routine keeps registers
+            memory = emu.read(HEAP_BASE, emu.heap_top - HEAP_BASE) + emu.read(emu.stack_base, STACK_SIZE)
+            runs[fast] = (answers, table, memory, routed)
+        finally:
+            emu.fast_routines = True
+    assert runs[True][:3] == runs[False][:3]  # the flags too: a Python handler leaves them as they were
+    assert runs[False][3] > 0 and runs[True][3] < runs[False][3]  # the routines answered most calls
+    assert all(ecx == 0x1234567 + k for got in runs[True][0] for k, (_, ecx, _) in enumerate(got))
+
+
+def test_a_second_thread_sends_the_memory_calls_to_python(emu):
+    """A thread's slice counts instructions, which an x86 routine would change, so once a second thread exists the
+    routines stand aside (Emulator.route_fast)."""
+    from windowsharness import threads
+
+    handle = call_import(emu, "GlobalAlloc", 2, 16)
+    before = len(emu.api_log)
+    call_import(emu, "GlobalLock", handle)
+    assert len(emu.api_log) == before + 1  # call_import goes through the slot, so the handler logs it
+    pointer, slot = emu.iat["GlobalLock"][0]
+    assert emu.u32(pointer) != slot
+    saved = emu.__dict__.get("_threads")
+    try:
+        threads.create(emu, emu.alloc_bytes(b"\xc3"), 0, threads.CREATE_SUSPENDED)
+        assert emu.u32(pointer) == slot
+    finally:  # the emulator is shared with other tests
+        emu.__dict__.pop("_threads", None)
+        if saved is not None:
+            emu._threads = saved
+        emu.route_fast()
+
+
+def test_a_runaway_spends_the_same_blocks_every_time(emu):
+    loop = emu.alloc_bytes(b"\x49\x75\xfd\xeb\xfb")  # dec ecx; jnz back; jmp back
+    stops = []
+    for _ in range(2):
+        with pytest.raises(EmuError, match="stopped after 5000 blocks") as info:
+            emu.call(loop, budget=5000, this=1000)
+        stops.append((info.value.eip, emu.reg("ecx"), emu._counter.used))
+    assert stops[0] == stops[1]
 
 
 def test_temp_file_name_creates_the_file(emu):
