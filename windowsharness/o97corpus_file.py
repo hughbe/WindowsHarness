@@ -1,6 +1,6 @@
 """Outlook 97 corpus cases for loading and saving rules files: Outlook started with its rules file missing, with a
 template folder in it, or with no rule that runs on arriving mail; Import and Export of long strings, large files,
-files another program has open and files with no rules; Outlook's own copy read-only; File > Exit; and a profile
+files another program has open and Outlook's own copy; Outlook's own copy read-only; File > Exit; and a profile
 whose name is a device name.
 
 Each case is a user's steps in Outlook 97's own Rules Wizard, as o97corpus's cases are; see that module for the world
@@ -11,13 +11,11 @@ files (winapi.file_opens) with an entry for a process that isn't Outlook's.
 from __future__ import annotations
 
 import struct
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Tuple
 
-from . import user32
-from .o97corpus import (ALT, DELETE, ESC, DELETE_IT, EXPORT_RULES, FIRST_EXPORT, IDCANCEL, IDOK, MAILBOX_PATH, OPTIONS,
-                        IDYES, RULES_FILE, RULES_WIZARD, SENT_DIRECTLY, WINDOW_DESCRIPTION, Built, Case, RuleSpec,
-                        answer_file_dialog, click, click_text, expected, export_to, folder, import_from, keys, press,
-                        rename, replace_text, same_as_first_export, toggle, words)
+from .o97corpus import (ALT, DELETE, DELETE_IT, FIRST_EXPORT, IDOK, IDYES, MAILBOX_PATH, RULES_FILE, RULES_WIZARD,
+                        SENT_DIRECTLY, WINDOW_DESCRIPTION, Built, Case, RuleSpec, click, click_text, expected,
+                        export_to, folder, import_from, keys, press, rename, same_as_first_export, toggle, words)
 from .o97corpus_eg import export_dialog, file_is, save_as
 
 OTHER_PROGRAM = 0x7777  # the process id of a program other than Outlook, for the files it holds open
@@ -209,12 +207,11 @@ def _import_cases() -> List[Case]:
         Case("Import_PropertyForms", "Options", "Property_TwoForms's rule (two forms chosen) exported, deleted and "
              "imported: the form parameter's message classes are read back", list(forms), round_trip(list(forms)),
              check=same_as_first_export),
-        Case("Import_Locked", "Options", "Import Rules from a file another program has open for writing, letting "
-             "others only read it: the Open dialog takes it (its own check only reads), but Outlook's open, which "
-             "denies writing to others, fails with a sharing violation, and Outlook says \"The file you are trying "
-             "to import has an improper format. No rules were added.\"; the rules are as they were", [A],
+        Case("Import_Locked", "Options", "Import Rules from a file another program has open for writing (sharing "
+             "only reading): Outlook opens an import for reading and shares reading and writing, so the import "
+             "works and the rule is added again, with no message", [A],
              export_to(LOCKED) + [holds_open(LOCKED, access=3, share=1)] + import_from(LOCKED) + [closes(LOCKED)],
-             check=shown(IMPROPER)),
+             [expected(A), expected(A)], check=not_shown(IMPROPER)),
         Case("Import_OwnCopy", "Options", "a rule, deleted and OK, so that Outlook's own copy (version 970102) has "
              "no rules; that copy imported into a window with a rule: \"The file you are trying to import has an "
              "improper format. No rules were added.\", and the rule is kept", [A],
