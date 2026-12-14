@@ -2,17 +2,17 @@
 
 Run old Windows programs headless, to find out what they do. The programs' own code runs in [Unicorn](https://www.unicorn-engine.org) (x86, 32-bit and 16-bit protected mode), and every call into Windows goes to a Python stand-in: kernel, window system, GDI with real font metrics, common controls and dialogs, the registry, COM and OLE, MAPI, RPC and a network. A program is driven through its own menus, dialogs, mouse and keyboard, and what it shows, draws and saves is recorded.
 
-It started in [OrgPlusChartReader](../OrgPlusChartReader) as the harness that runs Microsoft Organization Chart 2.0 (`ORGCHART.EXE`) to settle its file format, and grew to run:
+It started in [OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader) as the harness that runs Microsoft Organization Chart 2.0 (`ORGCHART.EXE`) to settle its file format, and grew to run:
 
 - Microsoft Organization Chart 2.0's `ORGCHART.EXE` (1995);
 - Outlook 97: `OUTLOOK.EXE` itself, its Rules Wizard (`RULESWIZ.DLL`), Exchange's Inbox and Out of Office Assistants (`EMSUIX32.DLL`), and Windows Messaging's own MAPI (`MAPI32.DLL`, `MSPST32.DLL`, `CONTAB32.DLL`), talking to an Exchange server modelled in Python (`exchange`, `exstore`);
 - Org Plus for Windows 3.0's 16-bit `OPW.EXE` and the DLLs on its disc (`win16`).
 
-It is used by:
+It is used by these repositories, cloned beside it:
 
-- **OrgPlusChartReader** (`Harness/`, the `orgharness` package): Org Chart's driver (`orgharness.app`), the sample generator, the layout probes and the findings tests;
-- **OutlookRulesReader**: Outlook 97 rules files made by Outlook 97 itself (`ruleswiz`, `o97corpus`, `rwzparity`);
-- **PstReader**: PST files made by Outlook 97's own Personal Folders provider (`realmapi`).
+- **[OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)** (`Harness/`, the `orgharness` package): Org Chart's driver (`orgharness.app`), the sample generator, the layout probes and the findings tests;
+- **[OutlookRulesReader](https://github.com/hughbe/OutlookRulesReader)**: Outlook 97 rules files made by Outlook 97 itself (`ruleswiz`, `o97corpus`, `rwzparity`);
+- **[PstReader](https://github.com/hughbe/PstReader)**: PST files made by Outlook 97's own Personal Folders provider (`realmapi`).
 
 ## Setup
 
