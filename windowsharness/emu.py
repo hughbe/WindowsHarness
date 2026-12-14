@@ -233,10 +233,13 @@ _FRAMES = {n: struct.Struct(f"<{n + 1}I") for n in range(1, 64)}
 # Uncounted runs (Emulator.uncounted_over). A large budget runs uncounted, with no block limit, and two other guards
 # stand in for it (made when the budget counted instructions, with a hook on every instruction, which cost about a
 # third of an Outlook test):
-# a call may make at most budget // INSTRUCTIONS_PER_STUB_CALL calls to Windows (a runaway that keeps calling
+# a call may make at most budget // BLOCKS_PER_STUB_CALL calls to Windows (a runaway that keeps calling
 # Windows), and a run that executes the program's code for WATCHDOG_SECONDS without calling Windows is stopped (a
 # runaway that doesn't). Either ends the call with EmuError "budget", as running out of blocks does.
-INSTRUCTIONS_PER_STUB_CALL = 40
+# One call to Windows for every 40 instructions of budget, as when the budget counted instructions: a block is about
+# five instructions, so 8 blocks. DEFAULT_BUDGET allows 5 million calls, which Outlook 97 needs to refuse a rules
+# file whose string count runs past its end (test_a_string_count_from_past_the_end_reads_almost_a_million_strings).
+BLOCKS_PER_STUB_CALL = 8
 WATCHDOG_SECONDS = 20.0
 
 _watched: Dict[int, "Emulator"] = {}  # emulators in an uncounted run, by id
@@ -419,7 +422,7 @@ class Emulator:
         self.stop_leaked = False  # a thread run inside a stub has stopped Unicorn (see run)
         self._budget = DEFAULT_BUDGET
         self.runs = 0  # emulator runs started, so _on_stub can tell whether code ran inside a stub
-        # A run whose budget is at least this runs uncounted (see INSTRUCTIONS_PER_STUB_CALL); None counts every run.
+        # A run whose budget is at least this runs uncounted (see BLOCKS_PER_STUB_CALL); None counts every run.
         self.uncounted_over: Optional[int] = None
         self.stub_calls = 0
         self.stub_limit = 1 << 62  # stub_calls at which the current uncounted call has used up its budget
@@ -1106,7 +1109,7 @@ class Emulator:
         limit = self.stub_limit
         uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
         if uncounted:
-            self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
+            self.stub_limit = min(limit, self.stub_calls + budget // BLOCKS_PER_STUB_CALL)
         counter = self._counter
         blocks = counter.limit
         if not nested:
@@ -1156,7 +1159,7 @@ class Emulator:
         limit = self.stub_limit
         uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
         if uncounted:
-            self.stub_limit = min(limit, self.stub_calls + budget // INSTRUCTIONS_PER_STUB_CALL)
+            self.stub_limit = min(limit, self.stub_calls + budget // BLOCKS_PER_STUB_CALL)
         counter = self._counter
         counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
         self.route_fast()

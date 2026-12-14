@@ -88,7 +88,7 @@ def test_an_uncounted_runaway_calling_windows_uses_up_its_stub_calls(emu):
     with pytest.raises(EmuError, match="calls to Windows") as info:
         emu.call(loop, budget=4_000_000)
     assert info.value.kind == "budget"
-    assert emu.stub_calls - before == 4_000_000 // emu_module_constant("INSTRUCTIONS_PER_STUB_CALL") + 1
+    assert emu.stub_calls - before == 4_000_000 // emu_module_constant("BLOCKS_PER_STUB_CALL") + 1
 
 
 def test_a_small_budget_is_still_counted_when_large_ones_are_not(emu):
