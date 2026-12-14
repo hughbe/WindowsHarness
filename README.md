@@ -25,6 +25,8 @@ python3 -m venv .venv
 
 Another project uses it with `pip install -e ../WindowsHarness`.
 
+The emulator's budget (`windowsharness.budget`) is a few lines of C, compiled into `.cache` with the system's C compiler (`cc`, from Xcode's command-line tools) the first time; without one a slower Python hook counts the same blocks.
+
 Text is measured with the TrueType fonts in macOS's `/System/Library/Fonts/Supplemental`, so faithful text layout needs macOS.
 
 ## The programs
@@ -126,14 +128,14 @@ emu = Emulator()                       # ORGCHART.EXE, unless a path to another 
 result = emu.call(0x4C0880, buf, size, p_sum, p_rotxor)   # one of the program's own routines
 ```
 
-- `emu.call(address, *args, budget=…)` calls a cdecl or stdcall function and returns EAX. A run fails with `EmuError` when it hits an import with no stub, makes a bad memory access, runs past its instruction budget, or (at the message loop) has nothing left to do. The error's `kind` says which.
+- `emu.call(address, *args, budget=…)` calls a cdecl or stdcall function and returns EAX. A run fails with `EmuError` when it hits an import with no stub, makes a bad memory access, runs past its budget (blocks of code, `budget.py`: 40 million by default, about 200 million instructions, shared by nested calls), or (at the message loop) has nothing left to do. The error's `kind` says which.
 - `emu.snapshot()` and `emu.restore()` save and roll back memory, registers and the stubs' state.
 - `checkpoint.Checkpoint(emu, server, …)` saves a whole running setup: every emulator it reaches (memory, registers, hooks, file-mapping views) and the contents of every Python object reachable from it, including closures and the Exchange server. `restore()` puts those contents back into the same objects, as often as needed, so a started Outlook comes back in about 0.01 s. `unchanged()` says whether anything differs.
 - `checkpoint.reuse(key, make)` makes a setup once per process and puts it back as made for each later caller. `outlook97.start()` on such an emulator, with nothing changed but the steps `drive()` queued, starts from a checkpoint at Outlook's first idle in its main message loop, made the first time; `outlook97.resume()` carries on a run that stopped idle there. `HARNESS_NO_REUSE=1` turns reuse off, for comparison.
 - `emu.watch(address, fn)` runs `fn(emu)` whenever execution reaches an address.
 - `emu.watch_writes(begin, end, fn)` calls `fn(pc, address, data, stub)` for every write to a range, both the program's own stores and the writes stubs such as `SetRect` make for it (with the stub's name and caller), which Unicorn's own hooks miss; it returns a function that stops watching. It finds which code sets a field: Org Chart's stack frame rectangle was traced to `0x436D89` this way.
 - `emu.files` is the virtual disk, keyed by upper-case path.
-- `emu.messages` holds the text of every message box. `emu.api_log` lists every Win32 call with its arguments. `emu.gdi_log` lists every drawing call.
+- `emu.messages` holds the text of every message box. `emu.api_log` lists every Win32 call with its arguments, except GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and their Local twins) while x86 routines answer them: they do while no probe observes the stubs and no second thread exists, and `emu.fast_routines = False` sends them to Python. `emu.gdi_log` lists every drawing call.
 - `emu.strings` holds the string resources.
 
 The executable is mapped at its preferred base (`0x400000`), so the addresses in OrgPlusChartReader's `docs/reverse-engineering/program.md` can be used as they are.

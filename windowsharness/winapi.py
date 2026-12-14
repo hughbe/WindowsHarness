@@ -4,8 +4,8 @@ Each handler is registered with its stdcall argument count. Handlers get
 the Emulator and the raw 32-bit arguments and return the value for EAX.
 
 Files live in `emu.files`, keyed by upper-case path, so a run never touches
-the real disk. Memory handles are plain pointers: GlobalAlloc returns the
-block's address and GlobalLock returns it unchanged.
+the real disk. A fixed memory block's handle is its address; a moveable block's is
+a handle in a table (see "memory" below).
 """
 
 from __future__ import annotations
@@ -62,20 +62,56 @@ def _signed(value: int) -> int:
 # as on Windows: the program relies on this. As on Windows, a block that shrinks
 # stays where it is and only a block that grows moves. Handles start at 0x00A00000,
 # which is unmapped, so using one as a pointer faults.
+#
+# The moveable blocks are kept in a table in emulated memory, so that x86 routines can answer GlobalLock,
+# GlobalUnlock, GlobalFlags and GlobalSize (two thirds of ORGCHART.EXE's Win32 calls) without a Python callback
+# (Emulator.add_routine). The Python handlers below read and write the same table, and are what runs while
+# anything observes the stubs. Handle k (HANDLE_BASE + 8k, from 1) has the 32-byte entry at HANDLE_TABLE + 32k:
+# pointer, size, flags, lock count, and 1 while the handle is live. The first entry's first word is how many
+# handles were made. A snapshot keeps the table up to its last handle.
 
 GMEM_MOVEABLE = 0x2
 GMEM_DISCARDABLE = 0x100
 GMEM_MODIFY = 0x80
 GMEM_DISCARDED = 0x4000
 HANDLE_BASE = 0x00A00000
+HANDLE_TABLE = 0x7F200000
+HANDLE_TABLE_SIZE = 0x400000
+_ENTRY = struct.Struct("<5I")  # ptr, size, flags, locks, live
 
 
-def _ghandles(emu) -> dict:
-    return emu.state.setdefault("ghandles", {})
+def _handle_count(emu) -> int:
+    return struct.unpack("<I", emu.uc.read_bytes(HANDLE_TABLE, 4))[0]
+
+
+def _entry(emu, handle):
+    """The table entry's address when handle is a live moveable block's, else None."""
+    k, rest = divmod(handle - HANDLE_BASE, 8)
+    if rest or not 1 <= k <= _handle_count(emu):
+        return None
+    address = HANDLE_TABLE + 32 * k
+    return address if _ENTRY.unpack(emu.uc.read_bytes(address, _ENTRY.size))[4] else None
 
 
 def _moveable(emu, handle):
-    return _ghandles(emu).get(handle)
+    """[ptr, size, flags, locks] of a live moveable block, else None."""
+    address = _entry(emu, handle)
+    return None if address is None else list(_ENTRY.unpack(emu.uc.read_bytes(address, _ENTRY.size))[:4])
+
+
+def _put(emu, handle, ptr, size, flags, locks, live=1):
+    # the table is the emulator's own: written directly, so neither probes nor the translated code are told
+    emu.uc.mem_write(HANDLE_TABLE + 32 * ((handle - HANDLE_BASE) // 8), _ENTRY.pack(ptr, size, flags, locks, live))
+
+
+def _live_handles(emu):
+    """(handle, [ptr, size, flags, locks]) for every live moveable block, oldest first."""
+    count = _handle_count(emu)
+    table = emu.uc.read_bytes(HANDLE_TABLE, 32 * (count + 1))
+    for k in range(1, count + 1):
+        ptr, size, flags, locks, live = _ENTRY.unpack_from(table, 32 * k)
+        if live:
+            yield HANDLE_BASE + 8 * k, [ptr, size, flags, locks]
 
 
 ERROR_NOT_ENOUGH_MEMORY = 8
@@ -98,10 +134,12 @@ def GlobalAlloc(emu, flags, size):
         return 0
     if not flags & GMEM_MOVEABLE:
         return ptr
-    table = _ghandles(emu)
-    handle = HANDLE_BASE + 8 * (emu.state.get("ghandle_count", 0) + 1)
-    emu.state["ghandle_count"] = emu.state.get("ghandle_count", 0) + 1
-    table[handle] = {"ptr": ptr, "size": size, "flags": flags, "locks": 0}
+    count = _handle_count(emu) + 1
+    if 32 * (count + 1) > HANDLE_TABLE_SIZE:
+        raise MemoryError("too many moveable blocks")
+    emu.uc.mem_write(HANDLE_TABLE, struct.pack("<I", count))
+    handle = HANDLE_BASE + 8 * count
+    _put(emu, handle, ptr, size, flags, 0)
     return handle
 
 
@@ -109,23 +147,24 @@ def GlobalAlloc(emu, flags, size):
 def GlobalReAlloc(emu, handle, size, flags):
     block = _moveable(emu, handle)
     if block is not None:
+        ptr, old, old_flags, locks = block
         if flags & GMEM_MODIFY:
-            block["flags"] = (block["flags"] & ~GMEM_DISCARDABLE) | (flags & GMEM_DISCARDABLE)
+            _put(emu, handle, ptr, old, (old_flags & ~GMEM_DISCARDABLE) | (flags & GMEM_DISCARDABLE), locks)
             return handle
         if size == 0:
-            block["ptr"], block["size"] = 0, 0  # discarded
+            _put(emu, handle, 0, 0, old_flags, locks)  # discarded
             return handle
-        if block["ptr"] and size <= block["size"]:
+        if ptr and size <= old:
             # Windows' heap shrinks a block where it is, and ORGCHART relies on it: its box delete (0x4294D2) keeps a
             # pointer to the group across a shrink and moves the group's line segments through it.
-            block["size"] = size
+            _put(emu, handle, ptr, size, old_flags, locks)
             return handle
         new = heap_block(emu, size)
         if not new:
             return 0
-        if block["ptr"]:
-            emu.copy(block["ptr"], new, min(block["size"], size))
-        block["ptr"], block["size"] = new, size
+        if ptr:
+            emu.copy(ptr, new, min(old, size))
+        _put(emu, handle, new, size, old_flags, locks)
         return handle
     old = emu.heap_sizes.get(handle, 0)
     if handle and old and 0 < size <= old:
@@ -142,10 +181,11 @@ def GlobalLock(emu, handle):
     block = _moveable(emu, handle)
     if block is None:
         return handle
-    if not block["ptr"]:
+    ptr, size, flags, locks = block
+    if not ptr:
         return 0
-    block["locks"] += 1
-    return block["ptr"]
+    _put(emu, handle, ptr, size, flags, locks + 1)
+    return ptr
 
 
 @api("GlobalUnlock", 1)
@@ -153,20 +193,24 @@ def GlobalUnlock(emu, handle):
     block = _moveable(emu, handle)
     if block is None:
         return 0
-    block["locks"] = max(0, block["locks"] - 1)
-    return 1 if block["locks"] else 0
+    ptr, size, flags, locks = block
+    locks = max(0, locks - 1)
+    _put(emu, handle, ptr, size, flags, locks)
+    return 1 if locks else 0
 
 
 @api("GlobalFree", 1)
 def GlobalFree(emu, handle):
-    _ghandles(emu).pop(handle, None)
+    block = _moveable(emu, handle)
+    if block is not None:
+        _put(emu, handle, *block, live=0)
     return 0
 
 
 @api("GlobalHandle", 1)
 def GlobalHandle(emu, ptr):
-    for handle, block in _ghandles(emu).items():
-        if block["ptr"] == ptr:
+    for handle, block in _live_handles(emu):
+        if block[0] == ptr:
             return handle
     return ptr
 
@@ -175,7 +219,7 @@ def GlobalHandle(emu, ptr):
 def GlobalSize(emu, handle):
     block = _moveable(emu, handle)
     if block is not None:
-        return block["size"]
+        return block[1]
     return emu.heap_sizes.get(handle, 0)
 
 
@@ -184,12 +228,140 @@ def GlobalFlags(emu, handle):
     block = _moveable(emu, handle)
     if block is None:
         return 0
-    flags = min(block["locks"], 0xFF)
-    if block["flags"] & GMEM_DISCARDABLE:
+    ptr, _, block_flags, locks = block
+    flags = min(locks, 0xFF)
+    if block_flags & GMEM_DISCARDABLE:
         flags |= GMEM_DISCARDABLE
-    if not block["ptr"]:
+    if not ptr:
         flags |= GMEM_DISCARDED
     return flags
+
+
+class _Asm:
+    """Just enough of an x86 assembler for the routines below: bytes, and jumps to labels (always rel32)."""
+
+    def __init__(self, address: int):
+        self.address = address
+        self.code = bytearray()
+        self.labels: Dict[str, int] = {}
+        self.fixups = []
+
+    def __call__(self, hexcode: str, *dwords: int) -> "_Asm":
+        self.code += bytes.fromhex(hexcode) + b"".join(struct.pack("<I", d & 0xFFFFFFFF) for d in dwords)
+        return self
+
+    def label(self, name: str) -> "_Asm":
+        self.labels[name] = len(self.code)
+        return self
+
+    def jump(self, opcode: str, target) -> "_Asm":
+        """A jmp (E9) or a jcc (0F 8x) to a label or an absolute address."""
+        self.code += bytes.fromhex(opcode) + bytes(4)
+        self.fixups.append((len(self.code), target))
+        return self
+
+    def bytes(self) -> bytes:
+        for end, target in self.fixups:
+            to = self.address + self.labels[target] if isinstance(target, str) else target
+            struct.pack_into("<i", self.code, end - 4, to - (self.address + end))
+        return bytes(self.code)
+
+
+JA, JBE, JE, JNE = "0f87", "0f86", "0f84", "0f85"
+
+
+# Where a routine keeps ECX, EAX and the flags while it runs: the handle table's first entry, after the count. A
+# routine writes nothing to the stack, not even below ESP, since the program reads stack it never wrote.
+SAVED_ECX, SAVED_EAX, SAVED_FLAGS, SAVED_RESULT = (HANDLE_TABLE + 4 * k for k in range(2, 6))
+
+
+def _routine(answer):
+    """The x86 routine for a one-argument call on a handle: it keeps ECX and the flags, finds the handle's table
+    entry as _entry does, and lets `answer(asm)` set EAX with the entry's address in ECX. A handle that isn't a
+    live moveable block's goes to the label "other", which `answer` also defines."""
+
+    def restore_flags(a):
+        a("a1", SAVED_FLAGS)  # mov eax, [SAVED_FLAGS]: AH from lahf, AL from seto
+        a("047f")  # add al, 0x7F: overflow just when OF was set
+        a("9e")  # sahf: SF, ZF, AF, PF and CF
+
+    def build(address: int, slot: int) -> bytes:
+        a = _Asm(address)
+        a("890d", SAVED_ECX)  # mov [SAVED_ECX], ecx
+        a("a3", SAVED_EAX)  # mov [SAVED_EAX], eax
+        a("9f0f90c0")  # lahf; seto al
+        a("a3", SAVED_FLAGS)  # mov [SAVED_FLAGS], eax
+        a("8b442404")  # mov eax, [esp+4]: the handle
+        a("89c1")  # mov ecx, eax
+        a("81e9", HANDLE_BASE).jump(JBE, "other")  # sub ecx, HANDLE_BASE; not above it
+        a("f7c1", 7).jump(JNE, "other")  # test ecx, 7: not a multiple of 8
+        a("c1e903")  # shr ecx, 3: k
+        a("3b0d", HANDLE_TABLE).jump(JA, "other")  # cmp ecx, [count]
+        a("c1e105")  # shl ecx, 5
+        a("81c1", HANDLE_TABLE)  # add ecx, HANDLE_TABLE: the entry
+        a("83791000").jump(JE, "other")  # cmp dword [ecx+16], 0: not live
+        answer(a)
+        a.label("return")("a3", SAVED_RESULT)  # mov [SAVED_RESULT], eax
+        restore_flags(a)
+        a("a1", SAVED_RESULT)  # mov eax, [SAVED_RESULT]
+        a("8b0d", SAVED_ECX)  # mov ecx, [SAVED_ECX]
+        a("c20400")  # ret 4
+        a.label("python")
+        restore_flags(a)
+        a("a1", SAVED_EAX)  # mov eax, [SAVED_EAX]
+        a("8b0d", SAVED_ECX)  # mov ecx, [SAVED_ECX]
+        a.jump("e9", slot)  # on to the Python handler, as if called there
+        return a.bytes()
+
+    return build
+
+
+def _lock(a):
+    a("8b01")  # mov eax, [ecx]: the pointer
+    a("85c0").jump(JE, "return")  # discarded: 0, and no lock
+    a("ff410c").jump("e9", "return")  # inc dword [ecx+12]
+    a.label("other").jump("e9", "return")  # the handle itself, already in EAX
+
+
+def _unlock(a):
+    a("8b410c")  # mov eax, [ecx+12]: the lock count
+    a("85c0").jump(JE, "return")  # stays 0
+    a("48")  # dec eax
+    a("89410c").jump(JE, "return")  # mov [ecx+12], eax; 0 when it reached 0
+    a("b8", 1).jump("e9", "return")  # mov eax, 1
+    a.label("other")("31c0").jump("e9", "return")  # xor eax, eax
+
+
+def _flags(a):
+    a("8b410c")  # mov eax, [ecx+12]: the lock count
+    a("3d", 0xFF).jump(JBE, "small")  # cmp eax, 0xFF
+    a("b8", 0xFF)
+    a.label("small")("f74108", GMEM_DISCARDABLE).jump(JE, "kept")  # test dword [ecx+8], GMEM_DISCARDABLE
+    a("0d", GMEM_DISCARDABLE)  # or eax
+    a.label("kept")("833900").jump(JNE, "return")  # cmp dword [ecx], 0
+    a("0d", GMEM_DISCARDED).jump("e9", "return")  # or eax
+    a.label("other")("31c0").jump("e9", "return")  # xor eax, eax
+
+
+def _size(a):
+    a("8b4104").jump("e9", "return")  # mov eax, [ecx+4]
+    a.label("other").jump("e9", "python")  # a fixed block's size is in emu.heap_sizes
+
+
+ROUTINES = {"GlobalLock": (GlobalLock, _lock), "GlobalUnlock": (GlobalUnlock, _unlock),
+            "GlobalFlags": (GlobalFlags, _flags), "GlobalSize": (GlobalSize, _size)}
+
+
+def install(emu) -> None:
+    """Map the handle table and give GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and the Local calls
+    that are the same) their x86 routines."""
+    from .emu import UC_PROT_ALL
+
+    emu.uc.mem_map(HANDLE_TABLE, HANDLE_TABLE_SIZE, UC_PROT_ALL)
+    emu.region_ends[HANDLE_TABLE] = lambda: HANDLE_TABLE + 32 * (_handle_count(emu) + 1)
+    for name, (handler, answer) in ROUTINES.items():
+        for alias in (name, "Local" + name[len("Global"):]):
+            emu.add_routine(alias, handler, _routine(answer))
 
 
 # ----- strings --------------------------------------------------------------
