@@ -388,6 +388,60 @@ def release_button(ident: int):
     return step
 
 
+def hover(ident: int, pause: Optional[float] = None):
+    """A step: the mouse moved onto the middle of a control of the active window, and left there; with `pause`,
+    the next step comes that many seconds later (the driver's usual pause otherwise)."""
+    def step(emu):
+        hwnd = _control(emu, ident)
+        w, h = user32.windows(emu)[hwnd].client_size
+        ox, oy = user32._screen_origin(emu, hwnd)
+        user32.move_mouse(emu, ox + w // 2, oy + h // 2)
+    if pause is not None:
+        step.pause = pause
+    return step
+
+
+def hover_bare_sheet(emu) -> None:
+    """A step: the mouse moved onto a part of the wizard's own window that no control covers (between its buttons),
+    so the point is in the sheet itself."""
+    sheet = user32.GetActiveWindow(emu)
+    ox, oy = user32._screen_origin(emu, sheet)
+    w, h = user32.windows(emu)[sheet].client_size
+    spot = next(((ox + x, oy + y) for y in range(h - 2, 0, -2) for x in range(2, w, 2)
+                 if user32.window_at(emu, ox + x, oy + y) == sheet), None)
+    if spot is None:
+        raise LookupError("no bare part of the wizard's window")
+    user32.move_mouse(emu, *spot)
+
+
+def mouse_off_wizard(emu) -> None:
+    """A step: the mouse moved off the wizard, onto the Rules Wizard window it disables: no window of Outlook's
+    hears of it (WindowFromPoint gives no disabled window)."""
+    sheet = user32.windows(emu)[user32.GetActiveWindow(emu)]
+    user32.move_mouse(emu, max(sheet.rect[0] - 5, 0), max(sheet.rect[1] - 5, 0))
+
+
+def note_tip(label: str):
+    """A step: the tip showing now and every tip shown so far, kept for the write-up."""
+    def step(emu):
+        from . import tooltips
+
+        tips = [h for h, w in user32.windows(emu).items() if w.cls.name == tooltips.CLASS]
+        _note("Wizard_Tooltips", label=label, showing=[tooltips.showing(emu, h) for h in tips],
+              shown=[t for _, t in tooltips.shown(emu)])
+    return step
+
+
+def tips_shown(*texts: bytes):
+    """A check: the tips shown, in order, were these."""
+    def check(emu, built: Built) -> List[str]:
+        from . import tooltips
+
+        got = [t for _, t in tooltips.shown(emu)]
+        return [] if got == list(texts) else [f"the tips shown were {got}, not {list(texts)}"]
+    return check
+
+
 def _keyboard_cases() -> List[Case]:
     plain = [rule([SENT_DIRECTLY], [DELETE_IT], name="Plain")]
     second = RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="Second")
@@ -427,6 +481,21 @@ def _keyboard_cases() -> List[Case]:
              hold_button(0x4001), note_controls("Wizard_OwnButton held"), release_button(0x4001),
              note_controls("Wizard_OwnButton released"), NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT, NEXT]
              + named("Plain") + [FINISH])], expect=plain, check=_note_messages("Wizard_OwnButton_Pressed")),
+        Case("Wizard_Tooltips", "Rules", "the mouse left on the wizard's controls (EnableToolTips): on its own "
+             "button (0x4001) but moved off the wizard before the tip's delay; on 0x4001 for a second; on Next, on "
+             "the first page's list and on a bare part of the wizard; on 0x4001 again and a key pressed; then left "
+             "there past the tip's autopop delay. The tip \"Office Assistant\" shows each time the mouse rests on "
+             "0x4001",
+             [RuleSpec(steps=new() + [
+                 hover(0x4001, pause=0.2), mouse_off_wizard, idle_(1), note_tip("left before the delay"),
+                 hover(0x4001), idle_(1), note_tip("own button"),
+                 hover(0x3024), idle_(1), note_tip("Next"),
+                 hover(1001), idle_(1), note_tip("list"),
+                 hover_bare_sheet, idle_(1), note_tip("bare sheet"),
+                 hover(0x4001), idle_(1), keys(0x10), note_tip("Shift pressed"),
+                 hover(0x3024), hover(0x4001), idle_(7), note_tip("autopop"),
+                 NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT, NEXT] + named("Plain") + [FINISH])],
+             expect=plain, check=tips_shown(*[b"Office Assistant"] * 3)),
     ]
 
 
