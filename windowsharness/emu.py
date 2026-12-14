@@ -433,9 +433,11 @@ class Emulator:
         # Each hook's callback and data, by handle: Unicorn holds them only in C, where a checkpoint (checkpoint.py)
         # can't see the Python state they keep.
         self.hook_callbacks: Dict[int, tuple] = {}
-        # A hook was added or removed since translations were last dropped (restore). Unicorn decides which hooks an
-        # instruction calls when it translates it, and translations outlive a restore, which leaves pages that
-        # didn't change as they are.
+        # Unicorn decides which hooks an instruction calls when it translates it, and its translations outlive a
+        # restore, which leaves the pages that didn't change as they are. So a hook added after the code it watches
+        # has run once would never be called: adding one drops the translations it covers (a small range, at once,
+        # when no call is running) or sets hooks_changed, and the next outermost call or restore drops them all
+        # (_drop_stale_code). A removed hook needs nothing: Unicorn skips it in code translated while it existed.
         self.hooks_changed = True
 
         def counted_hook_add(htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs):
@@ -443,13 +445,15 @@ class Emulator:
                 self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
             handle = hook_add(htype, callback, user_data, begin, end, *rest, **kwargs)
             self.hook_callbacks[handle] = (callback, user_data)
-            self.hooks_changed = True
+            if begin <= end and end - begin <= 0x100000 and not self._calls:
+                self.uc.ctl_remove_cache(begin, end + 1)
+            else:
+                self.hooks_changed = True
             return handle
 
         def recorded_hook_del(handle):
             hook_del(handle)
             self.hook_callbacks.pop(handle, None)
-            self.hooks_changed = True
 
         self.uc.hook_add, self.uc.hook_del = counted_hook_add, recorded_hook_del
 
@@ -1108,6 +1112,7 @@ class Emulator:
         if not nested:
             counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
             self.route_fast()
+            self._drop_stale_code()
         elif own:
             counter.limit = NO_LIMIT if uncounted else counter.used + budget
         self._calls += 1
@@ -1155,6 +1160,7 @@ class Emulator:
         counter = self._counter
         counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
         self.route_fast()
+        self._drop_stale_code()
         self._calls += 1
         try:
             self.run(eip, RETURN_ADDR, budget, blocks=True)
@@ -1212,13 +1218,16 @@ class Emulator:
                 offset += PAGE
             self.write(begin + start, data[start:offset])
 
-    def restore(self, snap: "Snapshot") -> None:
-        self.uc.context_restore(snap.context)
+    def _drop_stale_code(self) -> None:
+        """Drop every translation if a hook was added that the code translated before it doesn't call (see
+        hooks_changed), as rewriting all of memory on each restore used to."""
         if self.hooks_changed:
-            # Code translated before a hook was added doesn't call it: drop every translation, as rewriting all of
-            # memory used to.
             self.uc.ctl_flush_tb()
             self.hooks_changed = False
+
+    def restore(self, snap: "Snapshot") -> None:
+        self.uc.context_restore(snap.context)
+        self._drop_stale_code()
         for begin, data in snap.regions:
             self._restore_region(begin, data)
         self._rewrite_slots()

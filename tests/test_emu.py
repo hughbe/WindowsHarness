@@ -250,6 +250,27 @@ def test_a_second_thread_sends_the_memory_calls_to_python(emu):
         emu.route_fast()
 
 
+def test_a_hook_added_after_its_code_ran_is_called(emu):
+    """Translations outlive a restore, so a hook added after the code it watches has run must drop them: probes
+    add theirs between runs of the same emulator."""
+    from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
+
+    word = emu.alloc_bytes(struct.pack("<I", 5))
+    code = emu.alloc_bytes(b"\xa1" + struct.pack("<I", word) + b"\x40\xc3")  # mov eax, [word]; inc eax; ret
+    start = emu.snapshot()
+    assert emu.call(code) == 6
+    emu.restore(start)
+    ran, read = [], []
+    near = emu.uc.hook_add(UC_HOOK_CODE, lambda uc, address, size, _: ran.append(address), begin=code + 5, end=code + 5)
+    anywhere = emu.uc.hook_add(UC_HOOK_MEM_READ, lambda uc, access, address, size, value, _: read.append(address))
+    try:
+        assert emu.call(code) == 6
+    finally:
+        emu.uc.hook_del(near)
+        emu.uc.hook_del(anywhere)
+    assert ran == [code + 5] and word in read
+
+
 def test_a_runaway_spends_the_same_blocks_every_time(emu):
     loop = emu.alloc_bytes(b"\x49\x75\xfd\xeb\xfb")  # dec ecx; jnz back; jmp back
     stops = []
