@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-xdist"]
+test = ["pytest", "pytest-xdist", "pytest-timeout"]
 
 [tool.setuptools]
 packages = ["windowsharness"]
