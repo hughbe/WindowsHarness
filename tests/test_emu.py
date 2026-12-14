@@ -271,6 +271,31 @@ def test_a_hook_added_after_its_code_ran_is_called(emu):
     assert ran == [code + 5] and word in read
 
 
+def test_a_hook_added_while_code_runs_is_called_on_code_that_ran_before(emu):
+    """A probe may add a hook from inside another, as a call runs: on the return address a function was called from
+    (test_ruleswiz.py's ScDupPropset probe). Code translated by an earlier call must call it too, in the same run."""
+    from unicorn import UC_HOOK_CODE
+
+    inner = emu.alloc_bytes(b"\xb8\x07\x00\x00\x00\xc3")  # mov eax, 7; ret
+    outer = emu.alloc_bytes(b"\xb8" + struct.pack("<I", inner) + b"\xff\xd0\x40\xc3")  # call inner; inc eax; ret
+    back = outer + 7
+    assert emu.call(outer) == 8
+    ran, added = [], []
+
+    def on_inner(uc, address, size, _):
+        if not added:
+            added.append(emu.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, _: ran.append(a), begin=back, end=back))
+
+    first = emu.uc.hook_add(UC_HOOK_CODE, on_inner, begin=inner, end=inner)
+    try:
+        assert emu.call(outer) == 8
+    finally:
+        emu.uc.hook_del(first)
+        for handle in added:
+            emu.uc.hook_del(handle)
+    assert ran == [back]
+
+
 def test_a_runaway_spends_the_same_blocks_every_time(emu):
     loop = emu.alloc_bytes(b"\x49\x75\xfd\xeb\xfb")  # dec ecx; jnz back; jmp back
     stops = []

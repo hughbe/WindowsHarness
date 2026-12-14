@@ -439,8 +439,9 @@ class Emulator:
         # Unicorn decides which hooks an instruction calls when it translates it, and its translations outlive a
         # restore, which leaves the pages that didn't change as they are. So a hook added after the code it watches
         # has run once would never be called: adding one drops the translations it covers (a small range, at once,
-        # when no call is running) or sets hooks_changed, and the next outermost call or restore drops them all
-        # (_drop_stale_code). A removed hook needs nothing: Unicorn skips it in code translated while it existed.
+        # even inside a running call, where a probe adds one from another hook) or sets hooks_changed, and the next
+        # outermost call or restore drops them all (_drop_stale_code). A removed hook needs nothing: Unicorn skips it
+        # in code translated while it existed.
         self.hooks_changed = True
 
         def counted_hook_add(htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs):
@@ -448,7 +449,7 @@ class Emulator:
                 self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
             handle = hook_add(htype, callback, user_data, begin, end, *rest, **kwargs)
             self.hook_callbacks[handle] = (callback, user_data)
-            if begin <= end and end - begin <= 0x100000 and not self._calls:
+            if begin <= end and end - begin <= 0x100000:
                 self.uc.ctl_remove_cache(begin, end + 1)
             else:
                 self.hooks_changed = True
