@@ -88,7 +88,8 @@ def _wizard_cases() -> List[Case]:
         "No to \"Changing the event type...\"; then an action both events offer (\"mark it as high importance\")",
         new() + [click(SENT_EVENT), NEXT] + ticks(0xDE) + [BACK, click(RECEIVED_EVENT), NEXT, NEXT]
         + ticks((0x137, importance(2))) + [NEXT, NEXT] + named("Sent") + [FINISH],
-        [rule([(0xDE, None)], [(0x137, importance(2))], event="sent", name="Sent")],
+        # No keeps the rule for received messages: Outlook doesn't go back to the sent event
+        [rule([(0xDE, None)], [(0x137, importance(2))], event="received", name="Sent")],
         {EVENT_CHANGE: IDNO}, messages_shown(EVENT_CHANGE))
     add("Next_Unset_Exception", "\"except if from people\" ticked on the exceptions page and Next before it is set: "
         "refused, then set",
@@ -178,7 +179,8 @@ def _create_rule_cases() -> List[Case]:
              [(0xD0, {"action": "Call"})], [(0x12D, None)], "Call"),
         made("CreateRule_Categories", "Create Rule on a message with the categories Business and Personal (Keywords): "
              "\"assigned to the categories\" ticked, its value the message's, and \"delete it\"", keywords,
-             [(0xD7, {"rawCategories": "Business; Personal"})], [(0x12D, None)], "Business; Personal"),
+             # named after the condition's description, "assigned to Business and  Personal"
+             [(0xD7, {"rawCategories": "Business; Personal"})], [(0x12D, None)], "Business and  Personal"),
         made("CreateRule_NoRecipients", "Create Rule on a message with no recipients (sent with everyone on Bcc): "
              "\"sent to\" gets no value of the message's; \"from Bob Jones\" ticked and \"delete it\"", None,
              [(0xCB, {"displayNames": ["Bob Jones"]})], [(0x12D, None)], "Bob Jones", to_kim=0),
@@ -724,6 +726,12 @@ def _dam_cases() -> List[Case]:
     personal = [expected(made("Move_Personal").rules[0])]
     copy_personal = [expected(made("Copy_Personal").rules[0])]
     customers = [expected(made("Move_Customers").rules[0])]
+
+    def folder_gone_in_window(rules: List[dict]) -> List[dict]:
+        """The rules as the window saves them once it has found their move's folder gone: turned off, with the
+        folder emptied (RulesWizard §4)."""
+        return [r | {"enabled": False, "values": {k: v | ({"folderName": ""} if "folderName" in v else {})
+                                                  for k, v in r.get("values", {}).items()}} for r in rules]
     return [
         Case("DAM_OtherProvider", "Options", "DAM_Waiting with the deferred action message's provider the Inbox "
              "Assistant's (\"MSFT:TDX Rules\"): the Rules Wizard leaves it, and the mail gets no category; Exchange's "
@@ -747,7 +755,7 @@ def _dam_cases() -> List[Case]:
              "Outlook starts: the move fails, the mail stays in the Inbox, and Outlook opens Rules in Error with "
              "\"Server-Requested Client Action\", \"  MoveCopy, Unable to create dest msg.\"", [],
              starts_with="Move_Personal", server_setup=delivered(), profile_setup=pst_folder_gone("Archive"),
-             start=after_errors, expect=personal,
+             start=after_errors, expect=folder_gone_in_window(personal), expect_own=personal,
              check=every(mail_state("DAM_MoveFolderDeleted", 0, [("Inbox", "Hello", None)]),
                         remembered(RULES_IN_ERROR, rows=[["Server-Requested Client Action",
                                                           "  MoveCopy, Unable to create dest msg."]]))),
@@ -755,7 +763,7 @@ def _dam_cases() -> List[Case]:
              "to Customers), uploaded; Customers deleted by another client and mail delivered: the server's move "
              "fails and it leaves a deferred error message, which Outlook shows in Rules in Error (the rule's name, "
              "\"Folder to move/copy to doesn't exist\") and deletes", [], starts_with="Move_Customers",
-             server_setup=folder_gone("Customers"), start=after_errors, expect=customers,
+             server_setup=folder_gone("Customers"), start=after_errors, expect=folder_gone_in_window(customers), expect_own=customers,
              check=every(mail_state("DAM_DeferredError", 0, [("Inbox", "Hello", None)]),
                         remembered(RULES_IN_ERROR, rows=[["Value", "Folder to move/copy to doesn't exist"]]))),
         Case("DAM_RescanTwice", "Options", "Outlook started with 0x0133's rule and Personal Folders the default "

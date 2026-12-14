@@ -746,6 +746,8 @@ class Case:
     # profile_setup(emu): more made in the profile through MAPI (a service added, say) before Outlook starts, which
     # is then started afresh for the case
     profile_setup: Optional[Callable] = None
+    # The rules Outlook's own copy should hold, when they differ from the export's (`expect`)
+    expect_own: Optional[List[dict]] = None
 
 
 def _page_steps(elements: Sequence[Element]) -> List[Callable]:
@@ -1574,6 +1576,8 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
              "problems": problems}
     if case.own_header:
         entry["ownHeader"] = case.own_header
+    if case.expect_own is not None:
+        entry["ownRules"] = case.expect_own
     if built.descriptions is not None:
         entry["descriptions"] = built.descriptions
     print(f"{'FAIL' if problems else 'ok  '} {stem}" + (f"  {problems} messages {built.messages[-3:]}"

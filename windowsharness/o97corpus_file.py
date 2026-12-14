@@ -167,6 +167,7 @@ def _save_cases() -> List[Case]:
              "renamed and OK: Outlook can neither delete nor make the file, says nothing, and the file keeps the "
              "old name (the export has the new one)", [A],
              [click(IDOK), read_only(RULES_FILE)] + RULES_WIZARD + rename(0, "Renamed"), [renamed],
+             expect_own=[expected(A)],
              check=every(file_holds(RULES_FILE, b"First\t", absent=(b"Renamed",)), lambda emu, built: (
                  [] if built.export and b"Renamed\t" in built.export else ["the export lacks the new name"]))),
     ]
@@ -200,9 +201,11 @@ def _import_cases() -> List[Case]:
         return export_to(FIRST_EXPORT) + [s for _ in rules for s in press(0, DELETE)] + import_from(FIRST_EXPORT)
 
     return [
-        Case("Import_LongStrings", "Options", "a 255-character name and 300-character words exported, the rule "
-             "deleted, and the export imported: each string's length is read back from its 0xFF prefix and WORD; "
-             "the second export is the first, byte for byte", [long_rule], round_trip([long_rule]),
+        Case("Import_LongStrings", "Options", "a 255-character name and 300-character words (the words dialog keeps "
+             "255) exported, the rule deleted, and the export imported: each string's length is read back from its "
+             "0xFF prefix and WORD; the second export is the first, byte for byte", [long_rule],
+             round_trip([long_rule]),
+             expect=[expected(long_rule) | {"values": {"0x00CD": {"value": "w" * 255}}}],
              check=same_as_first_export),
         Case("Import_PropertyForms", "Options", "Property_TwoForms's rule (two forms chosen) exported, deleted and "
              "imported: the form parameter's message classes are read back", list(forms), round_trip(list(forms)),
