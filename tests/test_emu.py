@@ -281,6 +281,23 @@ def test_a_runaway_spends_the_same_blocks_every_time(emu):
     assert stops[0] == stops[1]
 
 
+def test_a_call_nested_with_no_call_running_counts_its_own_blocks(emu):
+    """Another process's window procedure is called nested (its thread's run left the depth set) while no call runs
+    in that process's emulator, so nothing has set the block count for it: it counts its own blocks from its start.
+    MAPISP32.EXE's spooler window stopped on its first block (test_exchange.py's back-patch test)."""
+    from unicorn.x86_const import UC_X86_REG_ESP
+
+    from windowsharness.emu import STACK_SIZE
+
+    seven = emu.alloc_bytes(b"\xb8\x07\x00\x00\x00\xc3")  # mov eax, 7; ret
+    emu.uc.reg_write(UC_X86_REG_ESP, emu.stack_base + STACK_SIZE - 0x100)
+    emu.depth = 1
+    try:
+        assert emu.call(seven) == 7
+    finally:
+        emu.depth = 0
+
+
 def test_temp_file_name_creates_the_file(emu):
     buf = emu.alloc(260)
     call_import(emu, "GetTempFileNameA", emu.alloc_bytes(b"C:\\TEMP\\\0"), emu.alloc_bytes(b"OPW\0"), 0, buf)

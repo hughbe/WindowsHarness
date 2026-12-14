@@ -1116,6 +1116,11 @@ class Emulator:
             counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
             self.route_fast()
             self._drop_stale_code()
+        elif not self._calls:
+            # Nested in a thread's run or a stub, with no call running in this emulator: another process's window
+            # procedure, say, or a callback from a thread that isn't the first. Nothing has set the count for it,
+            # and what earlier runs counted is no budget of its own, so its blocks are counted from here.
+            counter.used, counter.limit = 0, NO_LIMIT if uncounted else budget
         elif own:
             counter.limit = NO_LIMIT if uncounted else counter.used + budget
         self._calls += 1
