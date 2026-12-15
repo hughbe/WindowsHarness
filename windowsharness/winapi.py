@@ -455,20 +455,32 @@ def LoadStringW(emu, hinst, uid, buf, size):
 # ----- user interface -------------------------------------------------------
 
 
+# The buttons of each MB_ type (flags & 0xF), in order; MB_DEFBUTTONn ((flags >> 8) & 0xF) picks the default
+MESSAGE_BOX_BUTTONS = {0: (1,), 1: (1, 2), 2: (3, 4, 5), 3: (6, 7, 2), 4: (6, 7), 5: (4, 2), 6: (2, 10, 11)}
+
+
 @api("MessageBoxA", 4)
 def MessageBoxA(emu, hwnd, text, caption, flags):
-    """Record the message. The reply is IDOK unless emu.message_answers maps a piece of the message's
-    text to another reply (IDYES = 6, IDNO = 7, IDCANCEL = 2), as a driver's script would. A list of replies
-    is given in turn, one each time the message is shown, the last of them from then on. It is kept
-    outside emu.state, so it survives the restore at the start of each open."""
-    message = emu.cstr(text).decode("cp1252", "replace") if text else ""
+    """Record the message, and reply as winapi.answer_message says. With no reply given, the user presses Enter: the
+    default button's, the first unless MB_DEFBUTTON2/3/4 picks another (IDYES in a Yes/No box)."""
+    buttons = MESSAGE_BOX_BUTTONS.get(flags & 0xF, (IDOK,))
+    default = buttons[min((flags >> 8) & 0xF, len(buttons) - 1)]
+    return answer_message(emu, emu.cstr(text).decode("cp1252", "replace") if text else "", default)
+
+
+def answer_message(emu, message: str, default: Optional[int] = IDOK) -> Optional[int]:
+    """A message shown to the user: recorded in emu.messages, and answered with the reply emu.message_answers gives
+    it, as a driver's script would, or else `default`. emu.message_answers maps a piece of the message's text to a
+    reply (IDOK = 1, IDCANCEL = 2, IDYES = 6, IDNO = 7); a list of replies is given in turn, one each time the
+    message is shown, the last of them from then on. It is kept outside emu.state, so it survives the restore at
+    the start of each open. Used by MessageBoxA and for a program's own message boxes (outlook97.py)."""
     emu.messages.append(message)
     for fragment, answer in getattr(emu, "message_answers", {}).items():
         if fragment in message:
             if isinstance(answer, list):
                 return answer.pop(0) if len(answer) > 1 else answer[0]
             return answer
-    return IDOK
+    return default
 
 
 # ----- misc -----------------------------------------------------------------

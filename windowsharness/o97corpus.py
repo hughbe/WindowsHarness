@@ -132,7 +132,7 @@ def world():
     if not _WORLD:
         emu, server = _new_world()
         emu.message_answers = dict(ANSWERS)
-        outlook97.drive(emu, [ESC, _contact])
+        outlook97.drive(emu, [_contact])
         started: dict = {}
         if COUNT_STARTUP[0]:
             _count_from_load(emu, started)
@@ -878,7 +878,7 @@ def _started_with(case: Case, coverage: Optional[dict]):
     if coverage is not None:
         _count_from_load(emu, started)
     # a server a case left has Alice already; a profile without the mailbox has no Contacts on the server
-    outlook97.drive(emu, [ESC] if server is not None or not case.mailbox else [ESC, _contact])
+    outlook97.drive(emu, [] if server is not None or not case.mailbox else [_contact])
     stopped = outlook97.start(emu)
     if stopped.kind != "idle":
         raise RuntimeError(f"Outlook didn't start: {stopped}")

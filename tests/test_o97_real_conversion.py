@@ -205,7 +205,7 @@ def run(make_rows, rwz=None, keys=(ENTER, "look", ENTER), limit=False):
         active = windows[user32.GetActiveWindow(emu)]
         out.seen.append((active.text, [windows[c].text for c in active.children]))
 
-    outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), look] + [look if k == "look" else k for k in keys])
+    outlook97.drive(emu, [ALT, ord("T"), ord("Z"), look] + [look if k == "look" else k for k in keys])
     out.stopped = outlook97.start(emu)
     out.emu, out.server, out.box = emu, server, box
     out.messages = list(emu.messages)

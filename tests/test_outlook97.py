@@ -35,10 +35,10 @@ def active_title(emu):
 
 
 def test_outlook_starts_and_waits_for_the_user():
-    """Escape closes the Office Assistant's welcome; Outlook then waits with its Inbox active. On the way it opened
+    """The Office Assistant's welcome closed with its OK, Outlook waits with its Inbox active. On the way it opened
     the address book's root container and searched its top containers (for the Outlook Address Book's), which this
     profile, with Personal Folders only, has none of."""
-    emu, stopped = run([ESC])
+    emu, stopped = run([])
     assert stopped.kind == "idle" and active_title(emu) == b"Inbox - Microsoft Outlook"
     assert ("IAddrBook::OpenEntry", b"", 0x10) in emu.events  # MAPI_BEST_ACCESS
     assert ("IABContainer::GetHierarchyTable", b"", 0) in emu.events
@@ -46,7 +46,7 @@ def test_outlook_starts_and_waits_for_the_user():
 
 # Tools, Rules Wizard; New; the type "Build as I go"; Next; Next; tick "delete it" (the third action); Next; Next;
 # Enter for Finish; Enter for OK.
-MAKE_DELETE_RULE = [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+MAKE_DELETE_RULE = [ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
                     (ALT, ord("N")), DOWN, DOWN, SPACE, (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER]
 
 
@@ -146,7 +146,7 @@ def test_a_folder_made_from_the_folder_chooser_is_chosen():
         selected.append(treeview.text_of(emu, tree, treeview._tree(emu, tree)["caret"]))
         user32.press(emu, ENTER)
 
-    emu, stopped = run([ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+    emu, stopped = run([ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
                         (ALT, ord("N")), HOME, SPACE, TAB, ENTER, (ALT, ord("N")),
                         lambda emu: user32.type_text(emu, "Budget"), ENTER, shortcut_question, chooser,
                         (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER])
@@ -234,7 +234,7 @@ def test_create_rule_on_a_message_opened_from_the_inbox():
         items = ws[user32.GetFocus(emu)].control["items"]
         seen["conditions"] = [emu.u32(emu.u32(emu.u32(data + 8) + 12) + 4) for _, data in items]
 
-    emu, stopped = run([ESC, deliver, HOME, ENTER, note, ALT, ord("T"), ord("C"), conditions, HOME, SPACE,
+    emu, stopped = run([deliver, HOME, ENTER, note, ALT, ord("T"), ord("C"), conditions, HOME, SPACE,
                         (ALT, ord("N")), DOWN, DOWN, SPACE, (ALT, ord("N")), (ALT, ord("N")), ENTER])
     assert stopped.kind == "idle" and emu.messages == []
     assert active_title(emu) == b"Quarterly report - Message  "
@@ -279,7 +279,7 @@ def test_create_rule_on_a_flagged_message_with_categories():
         seen["conditions"] = [emu.u32(emu.u32(emu.u32(data + 8) + 12) + 4) for _, data in items]
         seen["texts"] = [t for t, _ in items][:8]
 
-    emu, stopped = run([ESC, deliver, HOME, ENTER, ALT, ord("T"), ord("C"), conditions, HOME, DOWN, DOWN, DOWN, SPACE,
+    emu, stopped = run([deliver, HOME, ENTER, ALT, ord("T"), ord("C"), conditions, HOME, DOWN, DOWN, DOWN, SPACE,
                         DOWN, SPACE, (ALT, ord("N")), DOWN, DOWN, SPACE, (ALT, ord("N")), (ALT, ord("N")), ENTER])
     assert stopped.kind == "idle" and emu.messages == [
         'This rule, "Follow up," is a client-only rule, and will process only when Outlook is running. There may be '
@@ -316,7 +316,7 @@ def test_outlook_s_own_callback_version():
 
     emu = outlook97.emulator()
     outlook97.install_rules_wizard(emu)
-    outlook97.drive(emu, [ESC, ask])
+    outlook97.drive(emu, [ask])
     dll_main = emu.dll_main
 
     def hook_install(reason, base):  # once RULESWIZ.DLL is mapped, note the callback each Install is given
@@ -376,7 +376,7 @@ def _start_on_exchange(rules):
         active = windows[user32.GetActiveWindow(emu)]
         seen.append((active.text, [windows[c].text for c in active.children]))
 
-    outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), look, ENTER])
+    outlook97.drive(emu, [ALT, ord("T"), ord("Z"), look, ENTER])
     return emu, mailbox, outlook97.start(emu), seen
 
 

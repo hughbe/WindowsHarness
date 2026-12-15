@@ -100,7 +100,7 @@ def test_create_rule_in_outlook_on_a_message_in_the_personal_folders_file():
     ESC, ENTER, ALT, SPACE, HOME, DOWN = 0x1B, 0x0D, 0x12, 0x20, 0x24, 0x28
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
-    steps = outlook97.drive(emu, [ESC, deliver, HOME, ENTER, note, ALT, ord("T"), ord("C"), conditions, HOME, SPACE,
+    steps = outlook97.drive(emu, [deliver, HOME, ENTER, note, ALT, ord("T"), ord("C"), conditions, HOME, SPACE,
                                   (ALT, ord("N")), DOWN, DOWN, SPACE, (ALT, ord("N")), (ALT, ord("N")), ENTER])
     assert outlook97.start(emu).kind == "idle" and emu.messages == [] and not steps
     assert seen["note"] == [b"Kim Ellis [kim@example.com]", seen["note"][1], b"Outlook", b"", b"Quarterly report",
@@ -176,7 +176,7 @@ def test_a_rule_moves_internet_mail_to_a_folder_made_in_the_chooser():
                                                      "Hello", "Hi there"))
         clock.allow_idle(emu, 20 * 60)
 
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN,
                                   (ALT, ord("N")), (ALT, ord("N")), HOME, SPACE, TAB, ENTER, (ALT, ord("N")),
                                   _typed("Projects"), ENTER, answer, chooser, (ALT, ord("N")), (ALT, ord("N")), ENTER,
                                   ENTER, mail])
@@ -266,7 +266,7 @@ def test_the_folder_chooser_follows_the_ecf_flag(flag):
         user32.press(emu, ENTER)
 
     pick = [] if flag else [RIGHT, DOWN, RIGHT, DOWN, DOWN, DOWN, DOWN]  # open the top and the store; the Inbox
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN,
                                   (ALT, ord("N")), (ALT, ord("N")), HOME, SPACE, TAB, ENTER, chooser, *pick, chosen,
                                   (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER])
     assert outlook97.start(emu).kind == "idle" and emu.messages == [EVERY_MESSAGE] and not steps
@@ -326,7 +326,7 @@ def _arrives(emu, server, *before, messages=None):
             server.deliver("outlook", text)
         clock.allow_idle(emu, 20 * 60)
 
-    steps = outlook97.drive(emu, [ESC, *before, mail])
+    steps = outlook97.drive(emu, [*before, mail])
     assert outlook97.start(emu).kind == "idle" and not steps
 
 
@@ -459,7 +459,7 @@ def _sends(emu, *before):
     """Outlook starts, runs `before`, and a message to kim@example.com is written in Outlook's form and sent."""
     from windowsharness import clock, outlook97
 
-    steps = outlook97.drive(emu, [ESC, *before, (CTRL, ord("N")), _typed("kim@example.com"), TAB, TAB,
+    steps = outlook97.drive(emu, [*before, (CTRL, ord("N")), _typed("kim@example.com"), TAB, TAB,
                                   _typed("Hello"), TAB, _typed("Hi there"), (ALT, ord("S")),
                                   lambda emu: clock.allow_idle(emu, 60)])
     assert outlook97.start(emu).kind == "idle" and not steps
@@ -555,7 +555,7 @@ def test_a_send_rule_tests_what_outlook_s_form_marks(name, keys, prop, value, ma
     from test_ruleswiz import sample
 
     emu, server = _with_rules(name, g0=_sent_rule(sample(name)))
-    steps = outlook97.drive(emu, [ESC, (CTRL, ord("N")), (CTRL, PGDN), *(keys if marked else []), (CTRL, PGUP),
+    steps = outlook97.drive(emu, [(CTRL, ord("N")), (CTRL, PGDN), *(keys if marked else []), (CTRL, PGUP),
                                   _typed("kim@example.com"), TAB, TAB, _typed("Hello"), TAB, _typed("Hi there"),
                                   (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 60)])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
@@ -668,10 +668,10 @@ def test_a_failing_action_puts_the_rule_in_rules_in_error_and_turns_it_off():
             clock.allow_idle(emu, 20 * 60)
         return arrives
 
-    steps = outlook97.drive(emu, [ESC, errors, mail("One"), errors, (ALT, ord("C")), errors, mail("Two"), errors,
+    steps = outlook97.drive(emu, [errors, mail("One"), errors, (ALT, ord("C")), errors, mail("Two"), errors,
                                   ALT, ord("T"), ord("Z"), ENTER, ESC, (ALT, ord("F")), ord("X")])
     assert outlook97.start(emu).kind == "exit" and not steps
-    assert emu.messages == ["A value in the Rule Description box has not been set.\nTo set a value, click underlined "
+    assert emu.messages == ["A value in the Rule Description box has not been set. To set a value, click underlined "
                             "words at the bottom of the Rules Wizard."]
     error = [b"Personal Folders", b"Cannot move to the 'Personal Folders' folder."]
     assert seen == [(False, [], []), (True, [error], ["One"]), (False, [], ["One"]), (False, [], ["One", "Two"])]
@@ -1210,7 +1210,7 @@ def test_the_custom_action_s_export_number_after_the_nul_is_not_read(separator, 
             exports.append(args[1])
 
     emu.call_observers.append(watch)
-    steps = outlook97.drive(emu, [ESC, mail])
+    steps = outlook97.drive(emu, [mail])
     stopped = outlook97.start(emu)
     assert not steps and exports == [asked]
     if asked == 2:
@@ -1250,7 +1250,7 @@ def test_the_alert_s_open_shows_the_message_in_outlook_s_own_window():
                                                      "Hello", "Hi there"))
         clock.allow_idle(emu, 20 * 60)
 
-    steps = outlook97.drive(emu, [ESC, mail, look])
+    steps = outlook97.drive(emu, [mail, look])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert seen["alert"] == (b"New Messages of Interest", b"Message", [[b"Kim Ellis", b"Hello"]], [0],
                              [(b"From", 130), (b"Subject", 216)], b"&Open", b"&Close")
@@ -1285,7 +1285,7 @@ def test_mapi_s_spooler_reports_a_message_no_transport_takes():
     from windowsharness import clock, exchange, outlook97, realmapi as rm
 
     emu, _server = _with_internet_mail()
-    steps = outlook97.drive(emu, [ESC, (CTRL, ord("N")), _typed("[FAX:123]"), TAB, TAB, _typed("Hello"), TAB,
+    steps = outlook97.drive(emu, [(CTRL, ord("N")), _typed("[FAX:123]"), TAB, TAB, _typed("Hello"), TAB,
                                   _typed("Hi there"), (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 90)])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     (sent,) = _all_props(emu, "Sent Items")

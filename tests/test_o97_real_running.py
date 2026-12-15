@@ -70,7 +70,7 @@ def _categories(message):
 def _start(emu, *steps):
     from windowsharness import outlook97
 
-    left = outlook97.drive(emu, [ESC, *steps])
+    left = outlook97.drive(emu, [*steps])
     assert outlook97.start(emu).kind == "idle" and not left
 
 

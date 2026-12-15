@@ -254,9 +254,10 @@ IMPROPER = "The file you are trying to import has an improper format. No rules w
 NO_EXPORT = "There are no rules defined for export."
 EVENT_CHANGE = ("Changing the event type will remove all conditions, actions and exceptions. Are you sure you wish this "
                 "to happen?")
-NOT_SET = ("A value in the Rule Description box has not been set.\nTo set a value, click underlined words at the "
+# The Office Assistant shows the message's line break as a space
+NOT_SET = ("A value in the Rule Description box has not been set. To set a value, click underlined words at the "
            "bottom of the Rules Wizard.")
-NO_SELECTION = "There are no rules in your current selection. Do you wish to proceed?\n"
+NO_SELECTION = "There are no rules in your current selection. Do you wish to proceed? "  # a line break, shown as a space
 ACCESS_VIOLATION = "ExitProcess(3221225477)"  # 0xC0000005: Outlook ends on an access violation nothing handles
 THREE = [[" Apply this rule after I send the message", " which has an attachment", " notify me when it is read"],
          [" Apply this rule after the message arrives", " with budget in the subject", " mark it as high importance"],

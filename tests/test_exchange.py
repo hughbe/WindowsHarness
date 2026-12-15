@@ -103,7 +103,7 @@ def test_outlook_97_starts_at_the_mailbox_s_inbox():
     from windowsharness import outlook97, user32
 
     emu, server = _exchange()
-    steps = outlook97.drive(emu, [ESC])
+    steps = outlook97.drive(emu, [])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert user32.windows(emu)[user32.GetActiveWindow(emu)].text == b"Inbox - Microsoft Outlook"
     bindings = [e[1:] for e in emu.events if e[0] in ("RpcBinding", "RpcBindingSetAuthInfo")]
@@ -125,7 +125,7 @@ def test_a_rule_made_in_the_rules_wizard_is_uploaded_as_a_server_rule():
 
     emu, server = _exchange()
     N = ord("N")
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
                                   (ALT, N), DOWN, DOWN, SPACE, (ALT, N), (ALT, N), ENTER, ENTER])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert emu.messages == ["This rule will be applied to every message you receive. Is this correct?"]
@@ -239,7 +239,7 @@ def test_a_message_in_the_inbox_opens_in_a_read_note():
     emu, server = _exchange()
     message = server.deliver("kim", MAIL, RECIPIENTS)
     seen = {}
-    steps = outlook97.drive(emu, [ESC, HOME, ENTER, lambda emu: seen.update(note=_note(emu))])
+    steps = outlook97.drive(emu, [HOME, ENTER, lambda emu: seen.update(note=_note(emu))])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen["note"] == [b"Lee Park", seen["note"][1], b"Kim Ellis", b"Pat Doe", b"Hello", b"Hi there"]
     assert seen["note"][1].endswith(b"/96 12:00 AM")  # PR_CLIENT_SUBMIT_TIME, the emulator's clock
@@ -259,7 +259,7 @@ def test_mail_delivered_while_outlook_runs_reaches_it_by_push_notification():
         seen["start"] = len(server.log)
         server.deliver("kim", MAIL)
 
-    steps = outlook97.drive(emu, [ESC, deliver, HOME, ENTER, lambda emu: seen.update(note=_note(emu))])
+    steps = outlook97.drive(emu, [deliver, HOME, ENTER, lambda emu: seen.update(note=_note(emu))])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     register = next(request for name, op, request, _ in server.log if (name, op) == ("EMSMDB", 4))
     assert struct.pack("<I", 8) in register  # cbContext
@@ -291,7 +291,7 @@ def test_a_client_only_rule_runs_on_mail_delivered_while_outlook_runs():
         (seen["dam"],) = deferred.messages
 
     N = ord("N")
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
                                   (ALT, N), DOWN, DOWN, SPACE, DOWN, DOWN, DOWN, DOWN, DOWN, SPACE, (ALT, N),
                                   (ALT, N), ENTER, ENTER, deliver])
     assert outlook97.start(emu).kind == "idle" and not steps
@@ -343,7 +343,7 @@ def test_mail_delivered_to_personal_folders_back_patches_the_deferred_action_mes
                        for name in ("Inbox", "Deleted Items")}
 
     N = ord("N")
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N),
                                   (ALT, N), DOWN, DOWN, SPACE, DOWN, DOWN, DOWN, DOWN, DOWN, SPACE, (ALT, N),
                                   (ALT, N), ENTER, ENTER, deliver, look])
     assert outlook97.start(emu).kind == "idle" and not steps
@@ -372,7 +372,7 @@ def _forward_and_category(rules):
     store.add_rules(store.special[SPECIAL_INBOX], uploaded)
     message = server.deliver("kim", MAIL)
     start = len(server.rops)
-    steps = outlook97.drive(emu, [ESC])
+    steps = outlook97.drive(emu, [])
     assert outlook97.start(emu).kind == "idle" and not steps
     return server, message, [rop for _, rop in server.rops[start:]]
 
@@ -391,7 +391,7 @@ def _uploaded_forward_and_category():
 
     if not _UPLOADED:
         emu, server = _exchange(rules=profile_stream(rule_set(one_rule("Forward"), one_rule("AssignToCategory"))))
-        steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
+        steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
         assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
         inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
         assert exstore.SPECIAL.index("Inbox") == SPECIAL_INBOX
@@ -445,7 +445,7 @@ def test_mail_arriving_while_outlook_97_runs_is_forwarded_again_unless_the_rule_
         seen["deferred"] = len(daf.messages)
         clock.allow_idle(emu, 120)
 
-    steps = outlook97.drive(emu, [ESC, deliver])
+    steps = outlook97.drive(emu, [deliver])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert seen["deferred"] == 1 and daf.messages == []
     assert ["category"] in seen["message"].props.values()
@@ -483,7 +483,7 @@ def test_a_forward_rule_not_marked_as_uploaded_forwards_the_message_again():
 
 
 # ----- the Inbox Assistant's rules, and the Rules Wizard converting them -------------------------------------------
-INBOX_ASSISTANT_KEYS = [ESC, ALT, ord("T")] + [DOWN] * 6 + [ENTER]  # Tools, the seventh item: "Inbox Assistant..."
+INBOX_ASSISTANT_KEYS = [ALT, ord("T")] + [DOWN] * 6 + [ENTER]  # Tools, the seventh item: "Inbox Assistant..."
 _ASSISTANT = []
 
 
@@ -555,7 +555,7 @@ def _convert(rules, missing_rule_name="", steps=None):
         seen.append((active.text, [windows[c].text for c in active.children]))
 
     steps = steps or [ALT, ord("T"), ord("Z"), "look", ENTER, "look", ENTER]
-    outlook97.drive(emu, [ESC] + [look if step == "look" else step for step in steps])
+    outlook97.drive(emu, [look if step == "look" else step for step in steps])
     stopped = outlook97.start(emu)
     return emu, server, stopped, seen, [rop for _, rop in server.rops]
 
@@ -680,7 +680,7 @@ def test_a_send_rule_acts_on_a_message_sent_through_exchange(name):
     def typed(text):
         return lambda emu: user32.type_text(emu, text)
 
-    steps = outlook97.drive(emu, [ESC, (CTRL, ord("N")), typed("lee@example.org"), TAB, TAB, typed("Hello"), TAB,
+    steps = outlook97.drive(emu, [(CTRL, ord("N")), typed("lee@example.org"), TAB, TAB, typed("Hello"), TAB,
                                   typed("Hi there"), (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 120)])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert [rop for _, rop in server.rops[start:]].count(0x32) == 1
@@ -725,7 +725,7 @@ def _conflict(rwz, server_rules, keys):
     def look(emu):
         windows = user32.windows(emu)
         seen.append([windows[c].text for c in windows[user32.GetActiveWindow(emu)].children])
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z")] + [look if k == "look" else k for k in keys])
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z")] + [look if k == "look" else k for k in keys])
     assert outlook97.start(emu).kind == "idle" and not steps
     return inbox.rules, bytes(emu.files["C:\\WINDOWS\\OUTLOOK.RWZ"]), emu.messages, seen
 
@@ -780,7 +780,8 @@ def test_picking_client_uploads_the_local_rules_but_asks_again_until_the_file_is
     uploaded, _ = _uploaded_forward_and_category()
     rules, rwz, messages, seen = _conflict(_samples(), uploaded, ["look", (ALT, ord("C")), ENTER, ALT, ord("T"),
                                                                  ord("Z"), "look"])
-    assert messages == ["There are no rules in your current selection. Do you wish to proceed?\n"]
+    # The Office Assistant shows a line break as a space
+    assert messages == ["There are no rules in your current selection. Do you wish to proceed? "]
     assert rwz == _samples()
     assert [rule[exstore.PR_RULE_NAME] for rule in rules] == ["category", "Display", "category"]
     assert CONFLICT in seen[0] and CONFLICT in seen[1]
@@ -820,7 +821,7 @@ def _public(rights, keys, rules_wizard=False, messages=(), folder=None, others=(
     if folder is not None:
         folder.append(projects)
     seen = {"server": server}
-    steps = outlook97.drive(emu, [ESC] + [step(seen) if getattr(step, "wants_seen", False) else step for step in keys])
+    steps = outlook97.drive(emu, [step(seen) if getattr(step, "wants_seen", False) else step for step in keys])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == list(messages)
     return projects, server, seen
 
@@ -1121,13 +1122,13 @@ def test_the_inbox_assistant_hides_other_profiles_rules_when_show_rules_for_all_
         seen.append((rules, option))
 
     steps = outlook97.drive(emu, INBOX_ASSISTANT_KEYS + [listed, (ALT, ord("P")), listed, _click_ok(b"Inbox Assistant"),
-                                                         *INBOX_ASSISTANT_KEYS[1:], listed])
+                                                         *INBOX_ASSISTANT_KEYS, listed])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen == [(2, 1), (1, 0), (1, 0)]
     assert [r[exstore.PR_RULE_PROVIDER] for r in inbox.rules] == ["MSFT:TDX Rules", other[exstore.PR_RULE_PROVIDER]]
 
 
-OUT_OF_OFFICE_KEYS = [ESC, ALT, ord("T")] + [DOWN] * 7 + [ENTER]  # Tools, Out of Office Assistant...
+OUT_OF_OFFICE_KEYS = [ALT, ord("T")] + [DOWN] * 7 + [ENTER]  # Tools, Out of Office Assistant...
 
 
 @pytest.mark.timeout(900)
@@ -1165,12 +1166,12 @@ def test_the_out_of_office_assistant_in_outlook_97_saves_the_oof_state_the_autor
                 templates.append(args[1])
         emu.call_observers.append(observe)
 
-    keys = OUT_OF_OFFICE_KEYS[1:] + [
+    keys = OUT_OF_OFFICE_KEYS + [
         (ALT, ord("O")), (ALT, ord("R")), lambda emu: user32.type_text(emu, "I am away"), edit_rule_template,
         (ALT, ord("A")), (ALT, ord("J")), lambda emu: user32.type_text(emu, "Hello"), (ALT, ord("D")),
-        _click_ok(b"Edit Rule"), _click_ok(b"Out of Office Assistant"), *OUT_OF_OFFICE_KEYS[1:], window,
-        (ALT, ord("I")), _click_ok(b"Out of Office Assistant"), *OUT_OF_OFFICE_KEYS[1:], window]
-    steps = outlook97.drive(emu, [ESC] + keys)
+        _click_ok(b"Edit Rule"), _click_ok(b"Out of Office Assistant"), *OUT_OF_OFFICE_KEYS, window,
+        (ALT, ord("I")), _click_ok(b"Out of Office Assistant"), *OUT_OF_OFFICE_KEYS, window]
+    steps = outlook97.drive(emu, keys)
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert templates[:1] == [201]
     assert seen == [(1, b"I am away", True), (0, b"I am away", False)]
@@ -1280,7 +1281,7 @@ def test_rules_in_error_lists_a_failed_client_action_and_the_server_s_deferred_e
         windows = user32.windows(emu)
         texts.append(next(windows[c].text for c in windows[user32.GetActiveWindow(emu)].children if windows[c].menu == 1011))
 
-    steps = outlook97.drive(emu, [ESC, deliver, window, first, error_text])
+    steps = outlook97.drive(emu, [deliver, window, first, error_text])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen == [(b"Rules in Error", [b"SUBJECT:Hello", b"SUBJECT:Hello"], 1, b"Folder to move/copy to does not exist")]
     assert texts == [b"Failed to perform client side action"]
@@ -1542,7 +1543,7 @@ def test_the_forms_manager_copies_a_form_with_flags_2_and_installs_one_hidden():
     for name in ("ipml.ico", "ipms.ico"):
         emu.files[(folder + name).upper()] = bytearray(open(binary.path(name), "rb").read())
     emu.files[folder + "VACATION.CFG"] = bytearray(VACATION_CFG)
-    keys = [ESC, ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
+    keys = [ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
         _click_id(4056), _forms_manager_list(0), _click_id(6030),
         _click_id(6014), _typed(folder + "VACATION.CFG"), ENTER, _click_id(6046), ENTER, _click_id(2), ESC]
     steps = outlook97.drive(emu, keys)
@@ -1598,7 +1599,7 @@ def test_the_forms_manager_s_update_copies_again_and_with_flag_1_keeps_one_host(
     def flags_3(emu):
         _personal_forms(server)["IPM.Note.Leave"].props[0x68060003] = 3
 
-    keys = [ESC, ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
+    keys = [ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
         _click_id(4056), _forms_manager_list(0), _click_id(6030), _forms_manager_list(1), note("copied"),
         _click_id(6035), note("updated"), _click_id(2), flags_3, _click_id(4056), _forms_manager_list(1),
         _click_id(6035), note("updated with 0x1"), _forms_manager_list(1), _click_id(6033), _click_id(2), ESC]
@@ -1640,7 +1641,7 @@ def test_opening_an_item_caches_its_form_with_flags_4():
     def deliver(emu):
         server.deliver("kim", {0x001A001E: "IPM.Note.Vacation", 0x0037001E: "Days off"})
 
-    keys = [ESC, ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
+    keys = [ALT, ord("T"), ord("O")] + [(CTRL, TAB)] * 10 + [
         _click_id(4056), _click_id(6014), _typed(folder + "VACATION.CFG"), ENTER, ENTER, _click_id(2), ESC,
         deliver, HOME, ENTER]
     steps = outlook97.drive(emu, keys)
@@ -1741,7 +1742,7 @@ def test_the_rules_wizard_leaves_another_user_s_deferred_action_messages_alone()
     def deliver(emu):
         seen["message"] = server.deliver("lee", MAIL)
 
-    steps = outlook97.drive(emu, [ESC] + OPEN_LEES_INBOX + [deliver, ESC])
+    steps = outlook97.drive(emu, OPEN_LEES_INBOX + [deliver, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     daf = lee.special[exstore.SPECIAL.index("Deferred Action")]
     assert [m.props[exstore.PR_MESSAGE_CLASS] for m in daf.messages] == ["IPC.Microsoft Exchange 4.0.Deferred Action"]
@@ -1789,7 +1790,7 @@ def test_outlook_97_deletes_a_deferred_error_for_its_own_rule_and_shows_nothing(
         seen.append([w.text for h, w in windows.items() if w.parent in (0, None) and user32.IsWindowVisible(emu, h)])
         seen.append(list(_deferred_action_folder(server).messages))
 
-    steps = outlook97.drive(emu, [ESC, deliver, look])
+    steps = outlook97.drive(emu, [deliver, look])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen == [["IPC.Microsoft Exchange 4.0.Deferred Action", "IPC.Microsoft Exchange 4.0.Deferred Error"],
                     [b"Inbox - Microsoft Outlook"], []]
@@ -1812,17 +1813,17 @@ def test_the_out_of_office_assistant_and_the_rules_wizard_leave_each_other_s_rul
     emu, server = _exchange(rules=profile_stream(rule_set(one_rule("Forward"), one_rule("AssignToCategory"))))
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
     upload = [ALT, ord("T"), ord("Z"), HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER]
-    out_of_office = OUT_OF_OFFICE_KEYS[1:] + [(ALT, ord("O")), (ALT, ord("R")),
+    out_of_office = OUT_OF_OFFICE_KEYS + [(ALT, ord("O")), (ALT, ord("R")),
                                               lambda emu: user32.type_text(emu, "I am away"),
                                               _click_ok(b"Out of Office Assistant")]
-    in_office = OUT_OF_OFFICE_KEYS[1:] + [(ALT, ord("I")), _click_ok(b"Out of Office Assistant")]
+    in_office = OUT_OF_OFFICE_KEYS + [(ALT, ord("I")), _click_ok(b"Out of Office Assistant")]
     seen = []
 
     def providers(emu):
         seen.append(sorted((r[exstore.PR_RULE_PROVIDER], r[exstore.PR_RULE_SEQUENCE]) for r in inbox.rules))
 
     keys = (upload + out_of_office) if rules_wizard_first else (out_of_office + upload)
-    steps = outlook97.drive(emu, [ESC] + keys + [providers] + in_office + [providers])
+    steps = outlook97.drive(emu, keys + [providers] + in_office + [providers])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     both = [("MSFT:TDX OOF Rules", 50), ("RuleOrganizer", 0), ("RuleOrganizer", 1)]
     assert seen == [both, both]
@@ -1915,7 +1916,7 @@ def _delegates(keys, others=(LEE,)):
 
     emu, server = _exchange(rules_wizard=False, others=others)
     kim = server.store(server.mailboxes[0])
-    steps = outlook97.drive(emu, [ESC] + keys(server))
+    steps = outlook97.drive(emu, keys(server))
     assert outlook97.start(emu).kind == "idle" and not steps
     assert [m for m in emu.messages if "etexch32" not in m] == []
     inbox = kim.special[exstore.SPECIAL.index("Inbox")]
@@ -2285,8 +2286,8 @@ def test_the_server_sends_the_out_of_office_assistant_s_autoreply_once_to_each_s
     seen = []
     steps = outlook97.drive(emu, OUT_OF_OFFICE_KEYS + [
         (ALT, ord("O")), (ALT, ord("R")), _typed("I am away"), _click_ok(b"Out of Office Assistant"), deliver,
-        *OUT_OF_OFFICE_KEYS[1:], (ALT, ord("I")), _click_ok(b"Out of Office Assistant"),
-        *OUT_OF_OFFICE_KEYS[1:], (ALT, ord("O")), _click_ok(b"Out of Office Assistant"), after])
+        *OUT_OF_OFFICE_KEYS, (ALT, ord("I")), _click_ok(b"Out of Office Assistant"),
+        *OUT_OF_OFFICE_KEYS, (ALT, ord("O")), _click_ok(b"Out of Office Assistant"), after])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert seen == [(1, 0)]
     lee, sam = _replies(server, "lee"), _replies(server, "sam")
@@ -2422,7 +2423,7 @@ def test_outlook_opens_the_server_s_non_delivery_report():
         walk(active)
         seen["texts"] = texts
 
-    steps = outlook97.drive(emu, [ESC, (CTRL, ord("N")), _typed("sam"), TAB, TAB, _typed("Hello"), TAB,
+    steps = outlook97.drive(emu, [(CTRL, ord("N")), _typed("sam"), TAB, TAB, _typed("Hello"), TAB,
                                   _typed("Hi there"), (ALT, ord("S")), lambda e: clock.allow_idle(e, 60), bounce,
                                   lambda e: clock.allow_idle(e, 60), HOME, ENTER, look])
     assert outlook97.start(emu).kind == "idle" and not steps and not emu.messages
@@ -2462,7 +2463,7 @@ def test_outlook_opens_a_message_with_an_embedded_message():
     def look(emu):
         seen["title"] = user32.windows(emu)[user32.GetActiveWindow(emu)].text
 
-    steps = outlook97.drive(emu, [ESC, deliver, HOME, ENTER, look])
+    steps = outlook97.drive(emu, [deliver, HOME, ENTER, look])
     assert outlook97.start(emu).kind == "idle" and not steps and not emu.messages
     assert seen["title"].startswith(b"With attachment - Message")
     rops = [rop for alias, rop in server.rops if alias == "kim"]
@@ -2581,11 +2582,11 @@ def test_outlook_sends_a_meeting_request_that_the_delegate_rule_copies_and_both_
     from windowsharness import clock, exchange, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
-    steps = outlook97.drive(emu, [ESC] + DELEGATES + _add_delegate("Lee") + [_ok_active])
+    steps = outlook97.drive(emu, DELEGATES + _add_delegate("Lee") + [_ok_active])
     assert outlook97.start(emu).kind == "idle" and not steps
 
     sam = _outlook_as(server, "sam")
-    steps = outlook97.drive(sam, [ESC, (CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
+    steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
                                   (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     kim_copy, lee_copy = _subjects(server, "kim")["Planning"], _subjects(server, "lee")["Planning"]
@@ -2596,7 +2597,7 @@ def test_outlook_sends_a_meeting_request_that_the_delegate_rule_copies_and_both_
     seen = {}
     for alias in ("kim", "lee"):
         reader = _outlook_as(server, alias)
-        steps = outlook97.drive(reader, [ESC, HOME, ENTER, _active_form(seen, alias)])
+        steps = outlook97.drive(reader, [HOME, ENTER, _active_form(seen, alias)])
         assert outlook97.start(reader).kind == "idle" and not steps and not reader.messages
         title, texts = seen[alias]
         assert title.startswith(b"Planning - Meeting")
@@ -2769,7 +2770,7 @@ def test_outlook_mails_the_delegates_in_the_recipient_s_free_busy_unless_told_no
         checked.append(uc.reg_read(UC_X86_REG_ECX))
         uc.reg_write(UC_X86_REG_ECX, 0)
     sam.uc.hook_add(UC_HOOK_CODE, not_ex, None, 0x6E073D3A, 0x6E073D3A)
-    steps = outlook97.drive(sam, [ESC, (CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
+    steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
                                   (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     assert checked == [1]  # Sam is EX
@@ -2800,10 +2801,10 @@ def delegated_meeting():
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     inbox_editor = [(ALT, ord("I")), DOWN, DOWN, DOWN]
-    steps = outlook97.drive(emu, [ESC] + DELEGATES + _add_delegate("Lee", *inbox_editor) + [_ok_active])
+    steps = outlook97.drive(emu, DELEGATES + _add_delegate("Lee", *inbox_editor) + [_ok_active])
     assert outlook97.start(emu).kind == "idle" and not steps
     sam = _outlook_as(server, "sam")
-    steps = outlook97.drive(sam, [ESC, (CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
+    steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
                                   (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     assert _rights(server.store(server.mailboxes[0]))["Inbox"] == {"lee": 0x7B, "": 0}
@@ -2835,7 +2836,7 @@ def test_a_delegate_answers_the_delegate_rule_s_copy_as_themself(delegated_meeti
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
-    steps = outlook97.drive(lee, [ESC, HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
+    steps = outlook97.drive(lee, [HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     (answer,) = [m for m in _subjects_all(server, "sam") if m.props[0x001A001E] == "IPM.Schedule.Meeting.Resp.Pos"]
     assert (answer.props[0x0042001E], answer.props[0x0C1A001E]) == ("Lee Park", "Lee Park")
@@ -2900,7 +2901,7 @@ def test_the_meeting_form_s_to_box_holds_the_recipient_as_an_object(delegated_me
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
     seen = {}
-    steps = outlook97.drive(lee, [ESC, HOME, ENTER, lambda e: seen.update(to=_recipient_objects(e, 4106))])
+    steps = outlook97.drive(lee, [HOME, ENTER, lambda e: seen.update(to=_recipient_objects(e, 4106))])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     assert seen["to"] == (b" ", [("Outlook Recipient", "Kim Ellis")])
 
@@ -2922,7 +2923,7 @@ def test_a_delegate_answers_in_kim_s_inbox_on_kim_s_behalf(delegated_meeting):
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
     seen = {}
-    steps = outlook97.drive(lee, [ESC] + OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _active_form(seen, "ask"),
+    steps = outlook97.drive(lee, OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _active_form(seen, "ask"),
                                                             ENTER, lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     assert seen["ask"][1][0].startswith(b"This meeting has been accepted and will be moved to your Cal")
@@ -2946,11 +2947,11 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
 
     server = exchange.restore(delegated_meeting)
     kim = _outlook_as(server, "kim")
-    steps = outlook97.drive(kim, [ESC, (CTRL, 0x10, ord("Q")), _typed("sam"), TAB, _typed("Review"),
+    steps = outlook97.drive(kim, [(CTRL, 0x10, ord("Q")), _typed("sam"), TAB, _typed("Review"),
                                   (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(kim).kind == "idle" and not steps and not kim.messages
     sam = _outlook_as(server, "sam")
-    steps = outlook97.drive(sam, [ESC, HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
+    steps = outlook97.drive(sam, [HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
 
     answers = {alias: [m for m in _subjects_all(server, alias, "Inbox")
@@ -2960,7 +2961,7 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
     seen = {}
     for alias in ("kim", "lee"):
         reader = _outlook_as(server, alias)
-        steps = outlook97.drive(reader, [ESC, END, ENTER, _active_form(seen, alias)])
+        steps = outlook97.drive(reader, [END, ENTER, _active_form(seen, alias)])
         assert outlook97.start(reader).kind == "idle" and not steps and not reader.messages
         title, texts = seen[alias]
         assert title.startswith(b"Accepted: Review - Meeting Response")
@@ -2981,7 +2982,7 @@ def test_the_delegate_rule_copies_a_cancellation_that_the_delegate_opens(delegat
     server = exchange.restore(delegated_meeting)
     sam = _outlook_as(server, "sam")
     seen = {}
-    steps = outlook97.drive(sam, [ESC, (CTRL, ord("Y")), TAB, TAB, _typed("Cal"), ENTER, TAB, ESC, DELETE,
+    steps = outlook97.drive(sam, [(CTRL, ord("Y")), TAB, TAB, _typed("Cal"), ENTER, TAB, ESC, DELETE,
                                   _active_form(seen, "ask"), ENTER, (ALT, ord("S")),
                                   lambda e: clock.allow_idle(e, 120)])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
@@ -2993,7 +2994,7 @@ def test_the_delegate_rule_copies_a_cancellation_that_the_delegate_opens(delegat
     assert [m.props.get(exchange.PR_RCVD_REPRESENTING_NAME) for m in cancellations["lee"]] == ["Kim Ellis"]
 
     lee = _outlook_as(server, "lee")
-    steps = outlook97.drive(lee, [ESC, END, ENTER, _active_form(seen, "lee")])
+    steps = outlook97.drive(lee, [END, ENTER, _active_form(seen, "lee")])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     title, texts = seen["lee"]
     assert title.startswith(b"Canceled: Planning - Meeting")
@@ -3038,7 +3039,7 @@ def test_outlook_opens_the_server_s_replies(kind):
 
     seen = {}
     opener = _outlook_as(server, reader)
-    steps = outlook97.drive(opener, [ESC, HOME, ENTER, _active_form(seen, "reply")])
+    steps = outlook97.drive(opener, [HOME, ENTER, _active_form(seen, "reply")])
     assert outlook97.start(opener).kind == "idle" and not steps and not opener.messages
     shown, texts = seen["reply"]
     assert shown.startswith(title)
@@ -3059,7 +3060,7 @@ def test_the_hidden_resource_box_shows_the_free_busy_message_s_resource_type(cli
     from windowsharness import outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE,))
-    steps = outlook97.drive(emu, [ESC] + DELEGATES + _add_delegate("Lee") + [_ok_active])
+    steps = outlook97.drive(emu, DELEGATES + _add_delegate("Lee") + [_ok_active])
     assert outlook97.start(emu).kind == "idle" and not steps
     kim = server.store(server.mailboxes[0])
     (free_busy,) = [m for f in kim.folders.values() for m in f.messages
@@ -3069,7 +3070,7 @@ def test_the_hidden_resource_box_shows_the_free_busy_message_s_resource_type(cli
 
     seen = {}
     again = _outlook_as(server, "kim")
-    steps = outlook97.drive(again, [ESC] + DELEGATES + [_controls(seen, "page", page=True)]
+    steps = outlook97.drive(again, DELEGATES + [_controls(seen, "page", page=True)]
                             + ([_click_id(1109), _controls(seen, "clicked", page=True)] if click else []) + [_ok_active])
     assert outlook97.start(again).kind == "idle" and not steps
     text, enabled, visible, check, _, _ = seen["page"][1][1109]

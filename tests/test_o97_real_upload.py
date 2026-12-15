@@ -81,7 +81,7 @@ def upload(rwz, keys=OK_AFTER_A_CHANGE, before=None, others=(), pst=False, messa
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
     if before:
         before(server, inbox)
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z")] + list(keys))
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z")] + list(keys))
     assert outlook97.start(emu).kind == "idle" and not steps
     if messages is not None:
         assert emu.messages == messages
@@ -639,7 +639,7 @@ def test_without_an_exchange_mailbox_nothing_is_uploaded_and_the_server_is_marke
     from test_ruleswiz import rule_set
 
     emu, _ = _with_rules(None, g0=rule_set(*_two()))
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z")] + OK_AFTER_A_CHANGE)
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z")] + OK_AFTER_A_CHANGE)
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     rwz = bytes(emu.files[RWZ])
     assert header_of(rwz)[4] == 1 and rule_fields(rwz, _two()) == [(1, 0, 0)] * 2
@@ -667,7 +667,7 @@ def test_a_rules_file_it_refuses_takes_its_rules_off_the_server(exchange):
                                 {**template, exstore.PR_RULE_PROVIDER: "MSFT:MR", exstore.PR_RULE_NAME: "other"}])
     else:
         emu, _ = _with_rules(None, g0=put(g0, first, "<I", 0x7777))
-    steps = outlook97.drive(emu, [ESC])
+    steps = outlook97.drive(emu, [])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert emu.messages == [BAD_FORMAT]
     if exchange:
@@ -688,7 +688,7 @@ def test_the_first_upload_goes_to_the_mailbox_and_gives_the_profile_a_guid():
     emu, server = _exchange(rules=profile_stream(rule_set(*_two()), header=PROMPT_OFF), pst=True)
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
     assert 0x00486002 not in _section(emu, RULES_SECTION.hex())  # the registry names a value type first
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z")] + OK_AFTER_A_CHANGE)
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z")] + OK_AFTER_A_CHANGE)
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert len(inbox.rules) == 2
     section = _section(emu, RULES_SECTION.hex())
@@ -719,7 +719,7 @@ def test_the_options_dialog(keys, expected):
     counts = []
     now = _rules_now(counts, lambda: inbox.rules)
     press = {"Automatically": [(ALT, ord("A"))], "Update Now": [(ALT, ord("U"))], "OK": []}[keys]
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("O")), *press, now, ENTER, ESC, now,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, ord("O")), *press, now, ENTER, ESC, now,
                                   ALT, ord("T"), ord("Z"), now, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert counts == expected
@@ -732,7 +732,7 @@ def test_ok_in_the_options_dialog_sets_server_rules_out_of_date():
     from test_ruleswiz import rule_set
 
     emu, server = _exchange(rules=profile_stream(rule_set(*_two()), header=(0, 0, 0, 0, 0, 1, 0, 1)))
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), (ALT, ord("O")), ENTER] + OK_AFTER_A_CHANGE)
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, ord("O")), ENTER] + OK_AFTER_A_CHANGE)
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert header_of(bytes(emu.files[RWZ]))[4:6] == (1, 1)
 
@@ -740,7 +740,7 @@ def test_ok_in_the_options_dialog_sets_server_rules_out_of_date():
 TOO_MANY = ("There is not enough space on the Microsoft Exchange Server to store your rules. To store more rules, "
             "unload the Rules Wizard and delete any inactive rules with the Inbox Assistant. Re-enable the Rules "
             "Wizard and activate the rules you wish to keep. The new rules will be added provided there is enough "
-            "space on the server.  For more information about deleting inactive rules, see Outlook Help.\n")
+            "space on the server.  For more information about deleting inactive rules, see Outlook Help. ")  # a line break, shown as a space
 
 
 @pytest.mark.timeout(900)
@@ -759,7 +759,7 @@ def test_create_rule_uploads_its_rule(refused):
     if refused:
         server.rules_size_limit = 0
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
-    steps = outlook97.drive(emu, [ESC, HOME, ENTER, ALT, ord("T"), ord("C"), HOME, DOWN, DOWN, SPACE, (ALT, ord("N")),
+    steps = outlook97.drive(emu, [HOME, ENTER, ALT, ord("T"), ord("C"), HOME, DOWN, DOWN, SPACE, (ALT, ord("N")),
                                   DOWN, DOWN, SPACE, (ALT, ord("N")), (ALT, ord("N")), ENTER])
     assert outlook97.start(emu).kind == "idle" and not steps
     rwz = bytes(emu.files[RWZ])

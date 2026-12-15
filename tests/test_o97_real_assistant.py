@@ -114,7 +114,7 @@ def drawn(emu, hwnd):
     return [args[1] for name, _, args, _ in emu.gdi_log if name == "Text" and args[1]]
 
 
-INBOX_ASSISTANT_KEYS = [ESC, ALT, ord("T")] + [DOWN] * 6 + [ENTER]  # Tools, the seventh item: "Inbox Assistant..."
+INBOX_ASSISTANT_KEYS = [ALT, ord("T")] + [DOWN] * 6 + [ENTER]  # Tools, the seventh item: "Inbox Assistant..."
 
 
 def assistant_rule(keys, setup=None, others=(), pst=False, messages=()):
@@ -700,7 +700,7 @@ def _daf(server):
 def run_outlook(emu, keys):
     from windowsharness import outlook97
 
-    steps = outlook97.drive(emu, [ESC] + keys)
+    steps = outlook97.drive(emu, keys)
     stopped = outlook97.start(emu)
     assert stopped.kind == "idle" and not steps, (stopped, steps, emu.messages)
 
@@ -1673,7 +1673,7 @@ def test_the_folder_assistant_s_advanced_dialog(choice, size):
     projects.permissions = {"kim": exstore.RIGHTS_OWNER, "": exstore.RIGHTS_FOLDER_VISIBLE | exstore.RIGHTS_READ_ANY}
     server.directory.add_public_folder(projects, "Projects")
     advanced = ([click(choice)] if choice else []) + ([typed(AT_LEAST, "5")] if size else [])
-    steps = outlook97.drive(emu, [ESC] + PROJECTS_PROPERTIES + [
+    steps = outlook97.drive(emu, PROJECTS_PROPERTIES + [
         _second_page, _page_button(FOLDER_ASSISTANT), (ALT, ord("A")), (ALT, ord("J")),
         lambda emu: user32.type_text(emu, "Hello"), click(ADVANCED), look, *advanced, ok(b"Advanced"),
         (ALT, ord("D")), ENTER, _click_ok(b"Folder Assistant")])

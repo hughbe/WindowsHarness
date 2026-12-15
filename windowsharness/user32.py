@@ -801,6 +801,12 @@ def wait_for_user(emu, resumable: bool = False) -> None:
     program called that can simply run again (GetMessageA, say), not a loop of the harness's own (a modal dialog's),
     so if this is the main thread's outermost call, Emulator.resume() can carry on from the stop."""
     emu.resumable_stop = resumable and emu.at_outermost()  # for a driver, and Emulator.resume()
+    # What any driver does first, whatever its steps: answer a program's own message box (emu.answer_first, a list
+    # of callables that each act and return True when they find one), as MessageBoxA answers Windows' own
+    for answer in getattr(emu, "answer_first", ()):
+        if answer(emu):
+            emu.resumable_stop = False
+            return
     handler = getattr(emu, "on_idle", None)
     if handler is not None and handler(emu):
         emu.resumable_stop = False

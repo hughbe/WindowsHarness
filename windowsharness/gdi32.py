@@ -77,8 +77,8 @@ def _new_dc(emu, **kw) -> int:
     st = _state(emu)
     st["next"] += 4
     dc = DC(**kw)
-    for kind in (OBJ_PEN, OBJ_BRUSH, OBJ_FONT):
-        dc.objects[kind] = _stock(emu, {OBJ_PEN: 7, OBJ_BRUSH: 0, OBJ_FONT: 13}[kind])
+    for kind in (OBJ_PEN, OBJ_BRUSH, OBJ_FONT, OBJ_PAL):
+        dc.objects[kind] = _stock(emu, {OBJ_PEN: 7, OBJ_BRUSH: 0, OBJ_FONT: 13, OBJ_PAL: 15}[kind])
     st["dcs"][st["next"]] = dc
     return st["next"]
 
@@ -161,6 +161,8 @@ STOCK = {
     15: (OBJ_PAL, {"entries": [(0, 0, 0, 0)] * 20}),
     16: (OBJ_FONT, {"height": -13, "face": b"System"}),
     17: (OBJ_FONT, {"height": -11, "face": b"MS Sans Serif"}),
+    # Not one GetStockObject gives: the 1-by-1 monochrome bitmap a memory DC starts with (Wine's DEFAULT_BITMAP)
+    "default bitmap": (OBJ_BITMAP, {"width": 1, "height": 1, "bpp": 1}),
 }
 
 
@@ -205,7 +207,11 @@ const("ReleaseDC", 2, 1)
 
 @api("CreateCompatibleDC", 1)
 def CreateCompatibleDC(emu, hdc):
-    return _new_dc(emu)
+    """A memory DC. As Windows makes one, it starts with a 1-by-1 monochrome bitmap selected, so the first
+    SelectObject of a bitmap returns that bitmap, not 0 (which callers take as failure)."""
+    new = _new_dc(emu)
+    dc(emu, new).objects[OBJ_BITMAP] = _stock(emu, "default bitmap")
+    return new
 
 
 @api("CreateICA", 4)
@@ -748,7 +754,7 @@ def SelectPalette(emu, hdc, pal, background):
     d = dc(emu, hdc)
     if d is None:
         return 0
-    old = d.objects.get(OBJ_PAL, _stock(emu, 15))
+    old = d.objects.get(OBJ_PAL, _stock(emu, 15))  # DEFAULT_PALETTE, which every DC starts with
     d.objects[OBJ_PAL] = pal
     return old
 

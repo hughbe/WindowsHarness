@@ -93,8 +93,12 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False) -> Emu
         path = (ADDINS + "\\" + name).upper()
         emu.files[path] = bytearray(_read(name.upper()))
         emu.state.setdefault("file_spelling", {})[path] = ADDINS + "\\" + name
-    for name in ("clippit.act", "logo.act"):
-        emu.files[ACTORS + "\\" + name] = bytearray(_read(name.upper()))
+    for name in ("clippit.act", "logo.act"):  # the same way: MSO97.DLL finds them with FindFirstFile(...\*.act)
+        path = (ACTORS + "\\" + name).upper()
+        emu.files[path] = bytearray(_read(name.upper()))
+        emu.state.setdefault("file_spelling", {})[path] = ACTORS + "\\" + name
+    # Office's own message boxes, answered as MessageBoxA answers, and the Assistant's welcome, closed
+    emu.answer_first = [answer_office_message, close_welcome]
     registry.import_registration(emu, SETUP_REGISTRY)
     install_exchange_extension(emu)
     install_gapi(emu)
@@ -414,6 +418,113 @@ def drive(emu: Emulator, steps, pause: float = PAUSE) -> list:
     on_idle.steps = steps
     emu.on_idle = on_idle
     return steps
+
+
+SS_TYPEMASK, SS_ICON, BUTTON_ANSWERS = 0x1F, 0x3, {"OK": 1, "Cancel": 2, "Abort": 3, "Retry": 4, "Ignore": 5,
+                                                   "Yes": 6, "No": 7}
+
+
+def balloon_text(emu, hwnd: int) -> Tuple[str, List[str]]:
+    """What an Office Assistant balloon (MSOBALLOON) shows, which MSO97.DLL draws rather than keeping in windows:
+    its heading (the bold lines) and its body (the rest, the lines it wrapped the text into, each a word apart),
+    read from the drawing the balloon does when painted."""
+    from . import user32
+
+    user32.invalidate(emu, hwnd)
+    start = len(emu.gdi_log)
+    user32.send(emu, hwnd, 0x000F)  # WM_PAINT
+    heading, body = [], []
+    for name, _hdc, args, _transform in emu.gdi_log[start:]:
+        if name == "Text" and args[1].strip():
+            (heading if args[2].get("weight", 400) >= 700 else body).append(args[1].decode("cp1252", "replace"))
+    return " ".join(heading), body
+
+
+def office_message(emu):
+    """Office's own message box, which MSO97.DLL shows in place of MessageBox, or None: the active window when it
+    is one. With the Office Assistant shown it is the Assistant's balloon (MSOBALLOON) with only answer buttons;
+    with the Assistant hidden, a dialog of push buttons and the message's text, in MSO97's own static
+    (MSOUNISTAT) or beside an icon (SS_ICON). Either way MSO97 shows a line break in the message as a space.
+    Returns (text, {answer: button}, default button), the answers as MessageBox's (IDYES, IDNO...) by the
+    buttons' text."""
+    from . import user32
+
+    ws = user32.windows(emu)
+    hwnd = user32.GetActiveWindow(emu)
+    if hwnd not in ws or not ws[hwnd].children:
+        return None
+    balloon = ws[hwnd].cls.name.upper() == "MSOBALLOON"
+    icon, own, texts, buttons, default = False, False, [], {}, 0
+    for c in ws[hwnd].children:
+        child = ws[c]
+        if not child.visible:
+            continue
+        name = child.cls.name.upper()
+        if name == "STATIC" and child.style & SS_TYPEMASK == SS_ICON:
+            icon = True
+        elif name == "BUTTON" and child.style & 0xF in (0, 1, 0xB):  # BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW
+            answer = BUTTON_ANSWERS.get(child.text.decode("cp1252", "replace").replace("&", ""))
+            if answer is None:
+                return None
+            buttons[answer] = c
+            if child.style & 0xF == 1 or not default:
+                default = c
+        elif name in ("STATIC", "MSOUNISTAT"):  # the text: a static, or MSO97's own (Unicode) static
+            own = own or name == "MSOUNISTAT"
+            texts.append(child.text.decode("cp1252", "replace"))
+        else:
+            return None
+    if balloon:
+        texts = balloon_text(emu, hwnd)[1]
+        if focus_within(emu, hwnd) in buttons.values():
+            default = focus_within(emu, hwnd)  # the button Enter presses
+    elif not (icon or own):
+        return None
+    if not buttons or not texts:
+        return None
+    return " ".join(t for t in texts if t), buttons, default
+
+
+def focus_within(emu, hwnd: int) -> int:
+    from . import user32
+
+    focus = user32._state(emu)["focus"]
+    return focus if focus in user32.windows(emu)[hwnd].children else 0
+
+
+def answer_office_message(emu) -> bool:
+    """Answer Office's own message box (office_message) as MessageBoxA answers one: the text is recorded in
+    emu.messages and the button for winapi.answer_message's reply is clicked; with no reply given, or one the box
+    has no button for, the default button, as the user pressing Enter. Returns whether there was one."""
+    from . import user32, winapi
+
+    box = office_message(emu)
+    if box is None:
+        return False
+    text, buttons, default = box
+    button = buttons.get(winapi.answer_message(emu, text, None), default)
+    w, h = user32.windows(emu)[button].client_size
+    user32.click(emu, button, w // 2, h // 2)
+    return True
+
+
+WELCOME = "Welcome to Microsoft Outlook!"
+
+
+def close_welcome(emu) -> bool:
+    """The Office Assistant's welcome, which Outlook 97 shows the first time it starts (while the profile's
+    First-Run value is missing or "True"): a balloon of choices that Outlook asks MSO97.DLL not to close on Esc.
+    The user clicks its OK, which ends it. Returns whether it was shown."""
+    from . import user32
+
+    ws = user32.windows(emu)
+    hwnd = user32.GetActiveWindow(emu)
+    if hwnd not in ws or ws[hwnd].cls.name.upper() != "MSOBALLOON" or balloon_text(emu, hwnd)[0] != WELCOME:
+        return False
+    ok = next(c for c in ws[hwnd].children if ws[c].text == b"OK")
+    w, h = ws[ok].client_size
+    user32.click(emu, ok, w // 2, h // 2)
+    return True
 
 
 def start(emu: Emulator, idle_seconds: float = 30, budget: int = 400_000_000) -> EmuError:

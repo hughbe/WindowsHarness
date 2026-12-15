@@ -114,7 +114,7 @@ def test_the_window_checks_each_folder_against_the_personal_folders_file_and_imp
     _rules_section(emu)
     imported = sample("MoveToFolder")
     emu.files["C:\\IMPORT.RWZ"] = bytearray(imported)
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), OPTIONS, _set_paths("C:\\IMPORT.RWZ"), IMPORT,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), OPTIONS, _set_paths("C:\\IMPORT.RWZ"), IMPORT,
                                   _set_paths("C:\\EXPORT.RWZ"), EXPORT, ENTER, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     out = bytes(emu.files["C:\\EXPORT.RWZ"])
@@ -128,7 +128,8 @@ def test_the_window_checks_each_folder_against_the_personal_folders_file_and_imp
 
 # ----- folders on Exchange: a public folder the user can't change ------------------------------------------------
 
-NOT_SET = ("A value in the Rule Description box has not been set.\nTo set a value, click underlined words at the "
+# The Office Assistant shows the message's line break as a space
+NOT_SET = ("A value in the Rule Description box has not been set. To set a value, click underlined words at the "
            "bottom of the Rules Wizard.")
 EVERY_MESSAGE = "This rule will be applied to every message you receive. Is this correct?"
 # Build as I go; Next to the actions; tick "move it to"; Tab and Enter open the folder chooser; in it, the last top
@@ -228,7 +229,7 @@ def test_each_people_value_opens_mapi_s_address_book_with_one_box(element, start
         store = rm.default_store(emu, rm.shared_session(emu))
         rm.create_contact(emu, rm.folders_by_name(emu, store)["Contacts"], "Bob Example", "bob@example.com")
 
-    steps = outlook97.drive(emu, [ESC, contact, ALT, ord("T"), ord("Z"), *start, *[(ALT, ord("N"))] * pages,
+    steps = outlook97.drive(emu, [contact, ALT, ord("T"), ord("Z"), *start, *[(ALT, ord("N"))] * pages,
                                   outlook97.tick(element), _click_last_value(),
                                   _address_dialog(seen, "first"), _typed("Bob"), _click(109), _click(100),
                                   _click_last_value(), _address_dialog(seen, "again"), ESC, ESC, ESC])
@@ -272,7 +273,7 @@ def test_a_person_picked_in_the_global_address_list_is_kept_as_emsabp32_gives_it
     from test_realmapi import _typed
 
     emu, server = _exchange(others=[("lee", "Lee Park", "lee@example.com")])
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xCB),
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xCB),
                                   _click_last_value(), _typed("Lee"), (ALT, ord("F")), ENTER,
                                   (ALT, ord("N")), outlook97.tick(0x12D), (ALT, ord("N")), (ALT, ord("N")), ENTER,
                                   ENTER])
@@ -518,7 +519,7 @@ def test_sent_to_and_the_tests_outside_the_table_on_mail_delivered_by_exchange(l
                             if kind else [])
             server.deliver("kim", {**MAIL, 0x0037001E: subject}, recipients=rows)
 
-    steps = outlook97.drive(emu, [ESC, _swap_on_the_evaluator_s_switch(loaded, evaluated), deliver])
+    steps = outlook97.drive(emu, [_swap_on_the_evaluator_s_switch(loaded, evaluated), deliver])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     subject = lambda m: exstore.with_subject(m.props)[0x0037001E]
     assert sorted(map(subject, deleted.messages)) == expected
@@ -555,7 +556,7 @@ def test_a_recipient_with_no_address_type_ends_outlook_97(search_key, matched_fi
     def deliver(emu):
         server.deliver("kim", {**MAIL, 0x0037001E: "x"}, recipients=first + [row])
 
-    steps = outlook97.drive(emu, [ESC, deliver])
+    steps = outlook97.drive(emu, [deliver])
     stopped = outlook97.start(emu)
     assert stopped.kind == "exit" and "ExitProcess(3221225477)" in str(stopped) and not steps
     (fault,) = [e for e in emu.events if e[0] == "UnhandledExceptionFilter"]
@@ -588,7 +589,7 @@ def test_a_one_off_recipient_with_no_address_ends_outlook_97(unicode):
     def deliver(emu):
         server.deliver("kim", {**MAIL, 0x0037001E: "x"}, recipients=[row])
 
-    steps = outlook97.drive(emu, [ESC, deliver])
+    steps = outlook97.drive(emu, [deliver])
     stopped = outlook97.start(emu)
     assert stopped.kind == "exit" and "ExitProcess(3221225477)" in str(stopped) and not steps
     (fault,) = [e for e in emu.events if e[0] == "UnhandledExceptionFilter"]
@@ -619,7 +620,7 @@ def test_sender_address_contains_tests_only_an_smtp_sender_s_search_key():
             server.deliver("kim", {0x0037001E: subject, 0x1000001E: "Hi", 0x0C1A001E: "Sword", 0x0C1E001E: kind,
                                    0x0C1F001E: address, 0x0C1D0102: key, 0x0042001E: "Sword", 0x0064001E: kind,
                                    0x0065001E: address, 0x003B0102: key})
-    steps = outlook97.drive(emu, [ESC, deliver])
+    steps = outlook97.drive(emu, [deliver])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     subject = lambda m: exstore.with_subject(m.props)[0x0037001E]
     assert [subject(m) for m in deleted.messages] == ["smtp"] and [subject(m) for m in inbox.messages] == ["ex"]
@@ -722,7 +723,7 @@ def test_next_on_an_empty_conditions_page_of_a_rule_for_sent_mail_asks_about_eve
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
     count = lambda emu: counts.append(len(emu.messages))
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), *SENT, (ALT, ord("N")), count, (ALT, ord("N")), count,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *SENT, (ALT, ord("N")), count, (ALT, ord("N")), count,
                                   ESC, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert counts == [1, 2] and emu.messages == [
@@ -742,7 +743,7 @@ def test_no_to_the_every_message_question_stays_on_the_conditions_page(monkeypat
     emu.message_answers = {EVERY_MESSAGE: 7}  # IDNO
     counts = []
     count = lambda emu: counts.append(len(emu.messages))
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), (ALT, ord("N")), count,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), (ALT, ord("N")), count,
                                   (ALT, ord("N")), count, ESC, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert counts == [1, 2] and emu.messages == [EVERY_MESSAGE, EVERY_MESSAGE]
@@ -762,7 +763,7 @@ def test_rulewiz_ini_s_dontresolve_skips_the_every_message_question(value, asked
         f"[RulesWizard]\r\nDontResolve={value}\r\n".encode())
     counts = []
     count = lambda emu: counts.append(len(emu.messages))
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), (ALT, ord("N")), count,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), (ALT, ord("N")), count,
                                   ESC, ESC])
     stopped = outlook97.start(emu)
     assert stopped.kind == "idle" and not steps, (stopped, steps, emu.messages)
@@ -812,7 +813,7 @@ def test_modify_with_neither_event_bit_shows_whatever_was_left_in_memory(leftove
         if read and read[0] in (0, 1):
             click(IDOK)(emu)
 
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), watch, select_rule(0), click(MODIFY), look,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), watch, select_rule(0), click(MODIFY), look,
                                   click(text=b"Finish"), ok_if_saved])
     assert outlook97.start(emu).kind == "idle" and not steps
     (index,) = read
@@ -826,5 +827,5 @@ def test_modify_with_neither_event_bit_shows_whatever_was_left_in_memory(leftove
     else:  # neither: it asks to change the event, then refuses, and the wizard stays open
         assert emu.messages == ["Changing the event type will remove all conditions, actions and exceptions. Are "
                                 "you sure you wish this to happen?", "A value in the Rule Description box has not "
-                                "been set.\nTo set a value, click underlined words at the bottom of the Rules Wizard."]
+                                "been set. To set a value, click underlined words at the bottom of the Rules Wizard."]
         assert user32.send(emu, user32.GetActiveWindow(emu), 0x0476, 0, 0)  # PSM_GETCURRENTPAGEHWND: still open

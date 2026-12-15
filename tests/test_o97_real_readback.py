@@ -14,7 +14,7 @@ DESCRIPTOR = b"\xff\xff\x00\x00\x0c\x00CRuleElement"
 PR_RULE_CONDITION, PR_RULE_NAME, PR_RULE_PROVIDER_DATA = 0x667900FD, 0x6682001E, 0x66840102
 PR_STORE_ENTRYID, PR_RULE_SEQUENCE = 0x0FFB0102, 0x66760003
 PR_MESSAGE_TO_ME, PR_MESSAGE_CLASS = 0x0057000B, 0x001A001E
-NO_RULES = "There are no rules in your current selection. Do you wish to proceed?\n"
+NO_RULES = "There are no rules in your current selection. Do you wish to proceed? "  # a line break, shown as a space
 
 # Each rule: (name, sample, what is done to it). "delete" adds "delete it", as the stand-in runs made their rules
 # with it, so that a rule the server can run whole is uploaded with version-1 provider data and read back from its
@@ -136,7 +136,7 @@ def _uploaded():
         store, projects = _projects(server)
         rules = _rules(store.folder_entry_id(projects), _store_entry_id(emu))
         emu.files[RWZ] = bytearray(profile_stream(_rule_set([g0 for _, g0 in rules])))
-        steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
+        steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
         assert outlook97.start(emu).kind == "idle" and not steps, emu.messages
         inbox = store.special[SPECIAL_INBOX]
         _UPLOADED.append((rules, [dict(r) for r in inbox.rules], bytes(emu.files[RWZ]), list(emu.messages)))
@@ -166,7 +166,7 @@ def _read_back(server_rules, local=b"\0\0", keys=("look", (ALT, ord("S")), ENTER
     def look(emu):
         windows = user32.windows(emu)
         seen.append([windows[c].text for c in windows[user32.GetActiveWindow(emu)].children])
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z")] + [look if k == "look" else k for k in keys])
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z")] + [look if k == "look" else k for k in keys])
     assert outlook97.start(emu).kind == "idle" and not steps
     return bytes(emu.files[RWZ]), [dict(r) for r in inbox.rules], list(emu.messages), seen
 
@@ -376,7 +376,7 @@ def test_exchange_people_picked_in_the_address_book_are_uploaded_and_read_back()
     emu, server = _exchange(others=(LEE,))
     lee = next(m for m in server.mailboxes if m.alias == "lee")
     moderators = server.directory.add_distribution_list("moderators", "Moderators", [lee])
-    steps = outlook97.drive(emu, [ESC, ALT, ord("T"), ord("Z"), *_people_rule(0xCB, "Lee", "F"),
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *_people_rule(0xCB, "Lee", "F"),
                                   *_people_rule(0xCB, "Moderators", "F"), *_people_rule(0xCC, "Lee", "O"), ENTER])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     uploaded = [dict(r) for r in server.store(server.mailboxes[0]).special[SPECIAL_INBOX].rules]
