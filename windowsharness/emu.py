@@ -353,6 +353,8 @@ class Emulator:
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
         self.heap_sizes: Dict[int, int] = {}
+        self.heap_capacity: Dict[int, int] = {}  # each live block's room, its size rounded up to 16 (alloc)
+        self.heap_free: Dict[int, List[int]] = {}  # freed blocks by their room, most recently freed last (free)
         self.strings = dict(strings)
         self.api_log: List[ApiCall] = []
         self.log_apis = True
@@ -804,19 +806,39 @@ class Emulator:
         return True
 
     def alloc(self, size: int, zero: bool = True) -> int:
-        """A bump allocator: blocks are never reused, which keeps runs reproducible."""
+        """A block of at least `size` bytes, 16-aligned. A block freed earlier with the same room (the size rounded
+        up to 16) is reused, the most recently freed first, as a Windows heap reuses freed blocks; otherwise the
+        block is taken from the top of the heap. Both choices depend only on the calls made, so runs stay
+        reproducible."""
         size = max(size, 1)
-        addr = self.heap_top
-        end = (addr + size + 15) & ~15
-        if end > self.heap_end and not self._grow_heap(end):
-            # Nothing is taken, so a smaller request after this one can still succeed, as on Windows. The Windows
-            # allocators (winapi.heap_block) turn this into the NULL that Windows returns.
-            raise MemoryError("emulated heap exhausted")
-        self.heap_top = end
+        room = (size + 15) & ~15
+        pool = self.heap_free.get(room)
+        if pool:
+            addr = pool.pop()
+        else:
+            addr = self.heap_top
+            end = addr + room
+            if end > self.heap_end and not self._grow_heap(end):
+                # Nothing is taken, so a smaller request after this one can still succeed, as on Windows. The
+                # Windows allocators (winapi.heap_block) turn this into the NULL that Windows returns.
+                raise MemoryError("emulated heap exhausted")
+            self.heap_top = end
+        self.heap_capacity[addr] = room
         self.heap_sizes[addr] = size
         if zero:
             self.write(addr, bytes(size))
         return addr
+
+    def free(self, addr: int) -> bool:
+        """Give back a block alloc made, for a later alloc of the same room to reuse (HeapFree, GlobalFree, free,
+        IMalloc::Free and the rest). Anything else, such as NULL, a block already freed or an address inside a
+        block, is left alone, and False returned."""
+        room = self.heap_capacity.pop(addr, None)
+        if room is None:
+            return False
+        self.heap_sizes.pop(addr, None)
+        self.heap_free.setdefault(room, []).append(addr)
+        return True
 
     def alloc_bytes(self, data: bytes) -> int:
         addr = self.alloc(len(data))
@@ -1207,7 +1229,7 @@ class Emulator:
             py_state = copy.deepcopy(py_state)
         return Snapshot(self.uc.context_save(), regions, py_state)
 
-    _SAVED = ("heap_top", "heap_sizes", "files", "handles", "last_error", "state")
+    _SAVED = ("heap_top", "heap_sizes", "heap_capacity", "heap_free", "files", "handles", "last_error", "state")
 
     def _restore_region(self, begin: int, data: bytes) -> None:
         """Put back the pages of a region that differ from `data`. Pages left alone keep Unicorn's translations of

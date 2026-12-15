@@ -390,6 +390,43 @@ def test_the_heap_grows_past_its_first_64_mb_and_snapshots_keep_it():
     assert emu.heap_top == top
 
 
+def test_freed_heap_blocks_are_reused_as_a_windows_heap_reuses_them(emu):
+    """A freed block is reused by a later request with the same room (its size rounded up to 16), the most recently
+    freed first, and comes back zeroed; a request with other room takes new memory. Freeing NULL, an address inside
+    a block or a block already freed does nothing. HeapFree, GlobalFree and LocalFree of a fixed block, a moveable
+    block's memory, free, CoTaskMemFree and a block moved by HeapReAlloc all give their block back. A snapshot keeps
+    which blocks are free."""
+    from windowsharness import msvcrt, other, winapi
+
+    a, b = emu.alloc(40), emu.alloc(40)
+    emu.write(a, b"old data")
+    top = emu.heap_top
+    assert emu.free(a) and emu.free(b)
+    assert not emu.free(a) and not emu.free(0) and not emu.free(b + 4)
+    snap = emu.snapshot()
+    assert emu.alloc(33) == b and emu.alloc(48) == a and emu.read(a, 8) == bytes(8)
+    assert emu.alloc(49) == top and emu.heap_top == top + 64
+    emu.restore(snap)
+    assert emu.heap_top == top and emu.alloc(40) == b
+
+    def reused(free):
+        block = emu.alloc(100)
+        free(block)
+        return emu.alloc(100) == block
+
+    assert reused(lambda p: winapi.HeapFree(emu, 0, 0, p))
+    assert reused(lambda p: winapi.GlobalFree(emu, p))
+    assert reused(lambda p: winapi.HANDLERS["LocalFree"][0](emu, p))
+    assert reused(lambda p: msvcrt.free(emu, p))
+    assert reused(lambda p: other.CoTaskMemFree(emu, p))
+    assert reused(lambda p: winapi.HeapReAlloc(emu, 0, 0, p, 200))
+    handle = winapi.GlobalAlloc(emu, winapi.GMEM_MOVEABLE, 100)
+    memory = winapi.GlobalLock(emu, handle)
+    winapi.GlobalUnlock(emu, handle)
+    winapi.GlobalFree(emu, handle)
+    assert emu.alloc(100) == memory
+
+
 def test_lstrlen_is_0_for_a_string_that_runs_into_missing_memory(emu):
     """lstrlenA and lstrlenW catch the access violation and return 0 (ReactOS's kernel32); a string whose NUL comes
     just before missing memory still has its length."""

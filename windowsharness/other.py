@@ -114,7 +114,7 @@ INTERFACES = {
     ],
     "IMalloc": [
         ("QueryInterface", 3, "self"), ("AddRef", 1, 1), ("Release", 1, 1),
-        ("Alloc", 2, "alloc"), ("Realloc", 3, "realloc"), ("Free", 2, 0), ("GetSize", 2, "size"),
+        ("Alloc", 2, "alloc"), ("Realloc", 3, "realloc"), ("Free", 2, "free"), ("GetSize", 2, "size"),
         ("DidAlloc", 2, 1), ("HeapMinimize", 1, 0),
     ],
 }
@@ -137,6 +137,9 @@ def _method(iface, name, nargs, result):
             return HANDLERS["GlobalReAlloc"][0](emu, args[0], args[1], 0) if args[0] else emu.alloc(args[1])
         if result == "size":
             return emu.heap_sizes.get(args[0], 0)
+        if result == "free":
+            emu.free(args[0])
+            return 0
         if result == E_NOTIMPL:
             emu.events.append((f"{iface}::{name}", args))
         return result
@@ -612,13 +615,18 @@ def CoTaskMemRealloc(emu, block, size):
     if not block:
         return emu.alloc(size, zero=False)
     if not size:
+        emu.free(block)  # CoTaskMemRealloc's documentation: a size of 0 frees the block and returns NULL
         return 0
     new = emu.alloc(size, zero=False)
     emu.copy(block, new, min(emu.heap_sizes.get(block, 0), size))
+    emu.free(block)
     return new
 
 
-const("CoTaskMemFree", 1, 0)
+@api("CoTaskMemFree", 1)
+def CoTaskMemFree(emu, block):
+    emu.free(block)
+    return 0
 
 
 @api("CoInitialize", 1)

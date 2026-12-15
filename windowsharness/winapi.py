@@ -152,6 +152,7 @@ def GlobalReAlloc(emu, handle, size, flags):
             _put(emu, handle, ptr, old, (old_flags & ~GMEM_DISCARDABLE) | (flags & GMEM_DISCARDABLE), locks)
             return handle
         if size == 0:
+            emu.free(ptr)
             _put(emu, handle, 0, 0, old_flags, locks)  # discarded
             return handle
         if ptr and size <= old:
@@ -164,6 +165,7 @@ def GlobalReAlloc(emu, handle, size, flags):
             return 0
         if ptr:
             emu.copy(ptr, new, min(old, size))
+            emu.free(ptr)
         _put(emu, handle, new, size, old_flags, locks)
         return handle
     old = emu.heap_sizes.get(handle, 0)
@@ -173,6 +175,7 @@ def GlobalReAlloc(emu, handle, size, flags):
     new = heap_block(emu, size)
     if new and handle and old:
         emu.copy(handle, new, min(old, size))
+        emu.free(handle)  # moved: the old block is freed, as GlobalReAlloc's documentation says of a moved block
     return new
 
 
@@ -201,9 +204,13 @@ def GlobalUnlock(emu, handle):
 
 @api("GlobalFree", 1)
 def GlobalFree(emu, handle):
+    """Frees a moveable block's memory and its handle, or a fixed block: NULL, for success."""
     block = _moveable(emu, handle)
     if block is not None:
+        emu.free(block[0])
         _put(emu, handle, *block, live=0)
+    else:
+        emu.free(handle)
     return 0
 
 
@@ -1443,7 +1450,10 @@ def HeapAlloc(emu, heap, flags, size):
     return heap_block(emu, size)
 
 
-const("HeapFree", 3, 1)
+@api("HeapFree", 3)
+def HeapFree(emu, heap, flags, block):
+    emu.free(block)
+    return 1
 
 
 @api("HeapSize", 3)
@@ -1464,6 +1474,7 @@ def HeapReAlloc(emu, heap, flags, block, size):
     new = heap_block(emu, size)
     if new:
         emu.copy(block, new, old)
+        emu.free(block)
     return new
 
 

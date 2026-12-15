@@ -64,6 +64,7 @@ def malloc(emu, size):
 
 @crt("free", "??3@YAXPAX@Z")
 def free(emu, block):
+    emu.free(block)
     return 0
 
 

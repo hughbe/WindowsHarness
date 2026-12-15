@@ -410,13 +410,22 @@ class Table(MapiObject):
         self.position = 0
 
     def Advise(self, emu, mask, p_sink, p_connection):
-        """Keep the advise sink, so notify_table can call it, as the store would when the table changes."""
+        """Keep the advise sink, so notify_table can call it, as the store would when the table changes. The table
+        holds a reference to it until Unadvise, as COM's rules for a kept interface pointer have it."""
         self.sinks = getattr(self, "sinks", []) + [(mask, p_sink)]
+        call_method(emu, p_sink, "IUnknown", "AddRef")
         emu.events.append(("IMAPITable::Advise", hex(mask)))
         emu.put_u32(p_connection, len(self.sinks))
         return S_OK
 
     def Unadvise(self, emu, connection):
+        """The sink gets no more notifications and is released."""
+        sinks = getattr(self, "sinks", [])
+        if not 1 <= connection <= len(sinks) or not sinks[connection - 1][0]:
+            return MAPI_E_NOT_FOUND
+        sink = sinks[connection - 1][1]
+        sinks[connection - 1] = (0, sink)
+        call_method(emu, sink, "IUnknown", "Release")
         return S_OK
 
     def notify_row_added(self, emu, row: Dict[int, object]) -> None:
@@ -952,15 +961,23 @@ class MessageStore(MapiObject):
         self.spec = spec
 
     def Advise(self, emu, size, p_entry_id, mask, p_sink, p_connection):
-        """Keep the advise sink in store_sinks(emu), so notify_new_mail can call it as the store would."""
+        """Keep the advise sink in store_sinks(emu), so notify_new_mail can call it as the store would. The store
+        holds a reference to it until Unadvise, as COM's rules for a kept interface pointer have it."""
         entry_id = emu.read(p_entry_id, size) if size and p_entry_id else None
         store_sinks(emu).append((self, mask, p_sink))
+        call_method(emu, p_sink, "IUnknown", "AddRef")
         emu.events.append(("IMsgStore::Advise", entry_id, hex(mask)))
         emu.put_u32(p_connection, len(store_sinks(emu)))
         return S_OK
 
     def Unadvise(self, emu, connection):
+        """The sink gets no more notifications and is released."""
         emu.events.append(("IMsgStore::Unadvise", connection))
+        sinks = store_sinks(emu)
+        if 1 <= connection <= len(sinks) and sinks[connection - 1][1]:
+            store, _, sink = sinks[connection - 1]
+            sinks[connection - 1] = (store, 0, sink)
+            call_method(emu, sink, "IUnknown", "Release")
         return S_OK
 
     def CompareEntryIDs(self, emu, size_a, p_a, size_b, p_b, flags, p_result):
@@ -2442,6 +2459,10 @@ class ExchExtCallback(MapiObject):
         messages. Recorded in events and in emu.state["modeless"]; the extension gets back a ModelessCallback."""
         emu.events.append(("IExchExtCallback::RegisterModeless", modeless))
         emu.state.setdefault("modeless", []).append(modeless)
+        # Outlook keeps the object, so it holds a reference to it: COM's rules for reference counts ("Rules for
+        # Managing Reference Counts") have a callee that stores an interface pointer it was given AddRef it.
+        # EMSUIX32 releases its own reference just after this call.
+        call_method(emu, modeless, "IUnknown", "AddRef")
         emu.put_u32(p_callback, ModelessCallback(emu).address)
         return S_OK
 
