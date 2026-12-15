@@ -2355,22 +2355,29 @@ def GetDlgItemTextA(emu, hwnd, item, buf, size):
 
 @api("SetDlgItemInt", 4)
 def SetDlgItemInt(emu, hwnd, item, value, signed):
-    win = windows(emu).get(GetDlgItem(emu, hwnd, item))
-    if win:
-        win.text = str(_signed(value) if signed else value).encode()
-    return 1
+    """The number as decimal text (with a minus sign if signed and negative), set by sending the control
+    WM_SETTEXT, as SetDlgItemInt's documentation says."""
+    text = str(_signed(value) if signed else value).encode()
+    return SetWindowTextA(emu, GetDlgItem(emu, hwnd, item), emu.alloc_bytes(text + b"\0"))
 
 
 @api("GetDlgItemInt", 4)
 def GetDlgItemInt(emu, hwnd, item, p_ok, signed):
-    win = windows(emu).get(GetDlgItem(emu, hwnd, item))
-    try:
-        value, ok = int(win.text or b"0"), 1
-    except (ValueError, AttributeError):
-        value, ok = 0, 0
+    """The control's text, read by sending it WM_GETTEXT, translated as GetDlgItemInt's documentation says:
+    leading spaces skipped, a minus sign only if signed, then decimal digits up to the first character that isn't
+    one. No digits, or a value above INT_MAX (signed) or UINT_MAX (unsigned), fails and gives 0."""
+    ctl = GetDlgItem(emu, hwnd, item)
+    buf = emu.alloc_bytes(b"\0" * 256)
+    text = emu.read(buf, GetWindowTextA(emu, ctl, buf, 256)) if ctl else b""
+    text = text.lstrip(b" ")
+    negative = signed and text[:1] == b"-"
+    digits = re.match(rb"\d*", text[1:] if negative else text).group()
+    value = int(digits) if digits else None
+    if value is not None and value > (0x80000000 if negative else 0x7FFFFFFF if signed else 0xFFFFFFFF):
+        value = None
     if p_ok:
-        emu.put_u32(p_ok, ok)
-    return value
+        emu.put_u32(p_ok, 0 if value is None else 1)
+    return 0 if value is None else (-value if negative else value) & 0xFFFFFFFF
 
 
 def _button_state(emu, hwnd, item):

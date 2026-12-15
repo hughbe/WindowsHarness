@@ -516,6 +516,36 @@ def test_text_set_in_a_single_line_edit_control_is_told_to_its_parent(emu, dialo
     assert dialog["commands"] == [0x03000065] * 3 and user32.windows(emu)[multiline].text == b"Kim"
 
 
+def test_a_number_set_and_read_in_a_dialog_item_goes_through_its_text_messages(emu, dialog):
+    """Microsoft's SetDlgItemInt "sends a WM_SETTEXT message to the specified control", so the edit control tells
+    its parent EN_CHANGE as for SetDlgItemText. GetDlgItemInt reads the text with WM_GETTEXT, skips leading spaces,
+    takes a minus sign only when signed, and stops at the first character that isn't a digit; no digits, or more than
+    INT_MAX (signed) or UINT_MAX (unsigned), fails and gives 0."""
+    dlg = dialog["dlg"]
+    ok = emu.alloc(4)
+    assert user32.SetDlgItemInt(emu, dlg, 101, 0xFFFFFFF9, 1) == 1
+    assert user32.windows(emu)[dialog["edit"]].text == b"-7" and dialog["commands"] == [0x03000065]
+    assert user32.SetDlgItemInt(emu, dlg, 101, 0xFFFFFFF9, 0) == 1
+    assert user32.windows(emu)[dialog["edit"]].text == b"4294967289"
+    assert user32.SetDlgItemInt(emu, dlg, 999, 5, 0) == 0  # no such control
+
+    def read(text, signed):
+        user32.SetDlgItemTextA(emu, dlg, 101, emu.alloc_bytes(text + b"\0"))
+        emu.put_u32(ok, 0xAA)
+        value = user32.GetDlgItemInt(emu, dlg, 101, ok, signed)
+        return value, emu.u32(ok)
+
+    assert read(b"  42", 0) == (42, 1)
+    assert read(b"12abc", 0) == (12, 1)
+    assert read(b"-7", 1) == (0xFFFFFFF9, 1)
+    assert read(b"-7", 0) == (0, 0)
+    assert read(b"", 0) == (0, 0)
+    assert read(b"abc", 1) == (0, 0)
+    assert read(b"2147483648", 1) == (0, 0)
+    assert read(b"2147483648", 0) == (0x80000000, 1)
+    assert read(b"4294967296", 0) == (0, 0)
+
+
 def test_an_editable_combo_box_types_into_its_edit_field(emu):
     """A CBS_DROPDOWN combo box makes an edit field (ID 1001) and passes the focus to it. What is typed there is the
     combo box's text, told to the parent as CBN_EDITCHANGE; a selection from the list fills the edit field."""
