@@ -6,8 +6,13 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 |---|---|---|---|
 | 97 | 5.0.1457.3 | `Office/WMS/WinNT` | OUTLOOK97_ISO, or `binary.py`'s default |
 | 98 | 5.5.2175.1 | `EN/OL98/MPINT.CAB`, `MPINT_2S.CAB` and `MPINT_3S.CAB`, which hold the cabinet set `mpint_1.cab` to `mpint_3.cab` | OUTLOOK98_ISO, or `OUTLOOK98.ISO` in the cache |
+| 2000 | 5.5.2817.0 | `PFILES/COMMON/SYSTEM/MAPI/1033` and its `NT` folder, uncompressed | OUTLOOK2000_ISO, or `OUTLOOK2000.ISO` in the cache |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
+
+Outlook 2000's MAPI is MSMAPI32.DLL 5.5.2814.0, which MSPST32.DLL imports. MAPI32.DLL is the MAPI stub, 1.0.2518.0,
+which loads the mail client's MAPI named in the registry. Its SCANPST.EXE is 5.5.2174.0, as Outlook 98's is.
+OUTLOOK2000_ISO may name an image of raw sectors, such as an MDF, as well as an ISO.
 
 `emulator(version)` is a machine with only that version's Windows Messaging installed, as its setup installs it,
 without Outlook: its MAPI and Personal Folders provider, the CD's run-time library, and the MAPISVC.INF its setup
@@ -26,7 +31,7 @@ from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98")
+VERSIONS = ("97", "98", "2000")
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -50,16 +55,52 @@ OUTLOOK98_FILES: Dict[str, Tuple[str, str]] = {
     "MPINT.STF": ("mpint.stf", "31683f164457726ac3ce828d50ca46c67f6eb5e8d87e941840612019ba6b26a4"),
 }
 
+OUTLOOK2000_ISO = os.environ.get("OUTLOOK2000_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2000.ISO"))
+_O2K = "PFILES/COMMON/SYSTEM/MAPI/1033/"
+OUTLOOK2000_FILES: Dict[str, Tuple[str, str]] = {
+    "MAPI32.DLL": (_O2K + "NT/MAPI32.DLL", "919f699618ebd74d8eb5836de150e0bfcbd363070532396fca64671bef845304"),
+    "MSMAPI32.DLL": (_O2K + "NT/MSMAPI32.DLL", "c4af75ac3b62da024b3cbde1588ea53bf7df8e214075aa91a51f7ae74c1e5102"),
+    "GAPI32.DLL": (_O2K + "NT/GAPI32.DLL", "c82ed0edaac66b5ba4bf1f49a49b99fd9a034ef4d3f4f374b8935b89f6f5c234"),
+    "MSPST32.DLL": (_O2K + "NT/MSPST32.DLL", "eebd26213cb944364ccb6a00b657ba584d6331260614c417ef32cc90a27b0482"),
+    "CONTAB32.DLL": (_O2K + "CONTAB32.DLL", "e83089528ed47fd5af8138f8833c2198e6c889f3bf35aac0e8f5a450279c0277"),
+    "MINET32.DLL": (_O2K + "MINET32.DLL", "14c3656612ec04525f4098e4f1453575b6a41a54efe8fd2e85ab606a3a71419f"),
+    "MAPISP32.EXE": (_O2K + "NT/MAPISP32.EXE", "4591949e77701a1c47be519d7b8c405c078e31a3ffc56ac8a463ef3ee87c4516"),
+    "SCANPST.EXE": (_O2K + "NT/SCANPST.EXE", "3e305d13367a3cd81d186963e7f005f3fb127f2af192d2c430418c10e4ad6909"),
+    "MSVCRT.DLL": ("SYSTEM/MSVCRT.DLL", "2d5670881a6d13a100e37da297f6eeb876f68b63073a28eb5d650625c60f9bf7"),
+    # Setup copies this file as it is.
+    "MAPISVC.INF": (_O2K + "MAPISVC.INF", "7723cef57d049fcc6e433fbaaed3edbe257457e6924488abac173a3feb22edb7"),
+}
+
+# Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
+# that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
+# Windows Installer, which the harness doesn't have. The stub's other way to it is DLLPathEx, which is set here.
+OUTLOOK2000_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MAPI\\1033\\NT"
+OUTLOOK2000_KEYS = """REGEDIT4
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\Mail]
+@="Microsoft Outlook"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\Mail\\Microsoft Outlook]
+@="Microsoft Outlook"
+"DLLPath"="<mapi folder>\\MSMAPI32.DLL"
+"DLLPathEx"="<mapi folder>\\MSMAPI32.DLL"
+"""
+
 # Outlook 97's Inbox Repair Tool, which binary.py doesn't list.
 OUTLOOK97_SCANPST = ("Office/WMS/WinNT/scanpst.exe", "292ee2b4bd46838ed4fc4e5e60acdcf24d4c558f021c65583626b010af9fd6e0")
 # Outlook 97's names in binary.py's cache: its CD has a Windows 95 and an NT copy of these two, and setup installs NT's.
 OUTLOOK97_CACHED = {"WMSUI32.DLL": "WMSUI32NT.DLL", "EMSUIX32.DLL": "EMSUIX32NT.DLL"}
 
-MAPI_FILES = ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL")
-SHARED_UI = ("WMSUI32.DLL", "EMSUIX32.DLL")
+# Each version's MAPI DLLs. Outlook 97's and 98's include the shared user interface, WMSUI32.DLL and EMSUIX32.DLL,
+# which holds MAPI's dialogs.
+MAPI_FILES = {
+    "97": ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL", "WMSUI32.DLL", "EMSUIX32.DLL"),
+    "98": ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL", "WMSUI32.DLL", "EMSUIX32.DLL"),
+    "2000": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"),
+}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
-RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",)}
-# The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF.
+RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",)}
+# The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Outlook 2000's CD has the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
 
@@ -97,6 +138,41 @@ def _extract_outlook98() -> None:
             shutil.move(extracted, os.path.join(target, name))
 
 
+def _plain_image(image: str) -> str:
+    """An ISO 9660 image of 2,048-byte sectors: `image` itself, or for an image of raw sectors (2,352 bytes, or 2,448
+    with subchannel data, as an MDF has), its data copied into the cache the first time."""
+    with open(image, "rb") as f:
+        head = f.read(12)
+    if head != b"\x00" + b"\xff" * 10 + b"\x00":  # a raw sector's sync pattern
+        return image
+    size = os.path.getsize(image)
+    sector = next(n for n in (2448, 2352) if size % n == 0)
+    target = os.path.join(binary.CACHE_DIR, "outlook2000", "image.iso")
+    if not os.path.exists(target):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(image, "rb") as f, open(target + ".part", "wb") as out:
+            while chunk := f.read(sector):
+                out.write(chunk[16:16 + 2048])  # mode 1: 12 sync bytes and a 4-byte header, then the data
+        os.replace(target + ".part", target)
+    return target
+
+
+def _extract_outlook2000() -> None:
+    """Every file of Outlook 2000's that OUTLOOK2000_FILES lists, into the cache."""
+    if not os.path.exists(OUTLOOK2000_ISO):
+        raise RuntimeError(f"The Outlook 2000 CD image wasn't found at {OUTLOOK2000_ISO}: set OUTLOOK2000_ISO")
+    image = _plain_image(OUTLOOK2000_ISO)
+    target = os.path.join(binary.CACHE_DIR, "outlook2000")
+    os.makedirs(target, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        members = [member for member, _ in OUTLOOK2000_FILES.values()]
+        subprocess.run(["bsdtar", "-xf", image, "-C", tmp, *members], check=True)
+        for name, (member, sha256) in OUTLOOK2000_FILES.items():
+            extracted = os.path.join(tmp, member)
+            _check(extracted, sha256, f"{member} from {OUTLOOK2000_ISO}")
+            shutil.move(extracted, os.path.join(target, name))
+
+
 def _extract_outlook97_scanpst(target: str) -> None:
     if not os.path.exists(binary.OUTLOOK97_ISO):
         raise RuntimeError(f"The Outlook 97 CD image wasn't found at {binary.OUTLOOK97_ISO}: set OUTLOOK97_ISO")
@@ -125,6 +201,13 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_outlook98()
         return target
+    if version == "2000":
+        if name not in OUTLOOK2000_FILES:
+            raise KeyError(f"Outlook 2000's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2000", name)
+        if not os.path.exists(target):
+            _extract_outlook2000()
+        return target
     raise ValueError(f"Outlook {version} isn't known: one of {', '.join(VERSIONS)}")
 
 
@@ -136,13 +219,14 @@ def read(version: str, name: str) -> bytes:
 def install_mapi(emu, version: str = "97") -> None:
     """A version's MAPI in the system folder, as its setup installs it: MAPI32.DLL with its helper GAPI32.DLL, the
     Personal Folders store MSPST32.DLL, the Outlook Address Book CONTAB32.DLL, the Internet Mail service MINET32.DLL,
-    MAPI's spooler MAPISP32.EXE, and the shared user interface WMSUI32.DLL with Exchange's client extension
-    EMSUIX32.DLL, which hold MAPI's dialogs. Once MAPI32.DLL is loaded, every module's imports from it link to it."""
+    MAPI's spooler MAPISP32.EXE, and for Outlook 97 and 98 the shared user interface WMSUI32.DLL with Exchange's
+    client extension EMSUIX32.DLL, which hold MAPI's dialogs. Outlook 2000's MAPI is MSMAPI32.DLL, which the stub
+    MAPI32.DLL loads. Once a DLL is loaded, every module's imports from it link to it."""
     from .filesystem import system_directory
 
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
-    for name in MAPI_FILES + SHARED_UI:
+    for name in MAPI_FILES[version]:
         data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
         for key in [key for key in emu.files if key.upper().endswith("\\" + name)]:
@@ -151,6 +235,12 @@ def install_mapi(emu, version: str = "97") -> None:
         libraries[name] = path(version, name)
     emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
     emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
+    if version == "2000":
+        from . import registry
+
+        for name in MAPI_FILES[version][1:]:
+            emu.files[OUTLOOK2000_MAPI_FOLDER + "\\" + name] = bytearray(read(version, name))
+        registry.import_registration(emu, OUTLOOK2000_KEYS, {"<mapi folder>": OUTLOOK2000_MAPI_FOLDER})
 
 
 def emulator(version: str = "97"):
@@ -175,7 +265,10 @@ def emulator(version: str = "97"):
     for name in RUNTIME[version]:
         emu.files[folder + "\\" + name] = bytearray(read(version, name))
         libraries[name] = path(version, name)
-    mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))
+    if version in SETUP_TABLE:
+        mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))
+    else:
+        emu.files[mapisvc.inf_path(emu)] = bytearray(read(version, "MAPISVC.INF"))
     install_mapi(emu, version)
     emu.windows_fpu()
     emu.hardware_exceptions = True
