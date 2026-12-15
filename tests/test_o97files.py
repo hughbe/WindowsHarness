@@ -442,3 +442,26 @@ def test_modify_on_a_rule_with_no_event_and_no_parameter_ends_outlook_97():
     base, faults = seen[0]
     at = 0x1001B3BA - 0x10000000 + base
     assert faults[:2] == [("AccessViolation", at, 0x1C, 0), ("UnhandledExceptionFilter", 0xC0000005, at)]
+
+
+@pytest.mark.timeout(1500)
+def test_outlook_97_s_export_of_rules_it_loaded_at_970101_imports_only_where_it_was_made():
+    """Outlook started with Property_Author's own copy stamped 970101, whose document properties have no
+    MatchIfMissing: Export Rules writes them without it. Imported back in the same run, the file is read as it was
+    written and its rule is added. Imported in a new profile, it is read with MatchIfMissing, and refused: "The file
+    you are trying to import has an improper format. No rules were added."."""
+    from windowsharness import o97corpus as oc
+    from windowsharness.o97corpus_file import IMPROPER
+    from windowsharness.o97corpus_r3a import before_970102, rules_file
+    from windowsharness.o97corpus_r3c import put_file
+
+    exported = []
+    same = oc.Case("Export970101_Import", "Window", "", [],
+                   oc.export_to(BASE) + [lambda emu: exported.append(bytes(emu.files[BASE]))] + oc.import_from(BASE),
+                   starts_with="Property_Author", profile_setup=rules_file(before_970102), expect=[])
+    built = oc.build(same)
+    assert IMPROPER not in built.messages and len(built.descriptions) == 2
+    fresh = oc.Case("Import970101Export", "Options", "", [], [put_file(HAND, exported[0])] + oc.import_from(HAND),
+                    expect=[])
+    built = oc.build(fresh)
+    assert IMPROPER in built.messages and built.descriptions == []

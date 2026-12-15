@@ -325,7 +325,7 @@ def _run_cases() -> List[Case]:
     from .o97corpus import BOB
 
     from_bob = (0xCB, people(BOB))
-    call = (0x131, flag_listed(1, "Call"))
+    call = (0x131, flag_listed(0, "Call"))
     follow_up = (0x131, flag_listed(2, "Follow up", 3))
     return [
         Case("Run_FlagTwice", "Options", "two rules for Budget mail, \"flag message for Follow up in 3 days\" and, "

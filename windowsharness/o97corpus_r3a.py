@@ -97,6 +97,21 @@ def _startup_cases() -> List[Case]:
 EVENT_ELEMENT = struct.pack("<3I", 0x0190, 1, 0)
 
 
+def _expected_of(cases: Callable[[], List[Case]], name: str, rule: int = 0, **changes) -> List[dict]:
+    """What the files of the case `name` (one of `cases()`) hold, with `changes` made to its `rule`th rule; a change
+    to None leaves that key out, so it isn't checked."""
+    from .o97corpus import expected
+
+    case = next(c for c in cases() if c.name == name)
+    rules = [dict(r) for r in (case.expect if case.expect is not None else [expected(r) for r in reversed(case.rules)])]
+    for key, value in changes.items():
+        if value is None:
+            rules[rule].pop(key, None)
+        else:
+            rules[rule][key] = value
+    return rules
+
+
 def event_flags(flags: int, rule: int = 0) -> Callable[[bytes], bytes]:
     """The file with the EventParameter Flags of its `rule`th rule set to `flags`."""
     def change(data: bytes) -> bytes:
@@ -183,6 +198,8 @@ def _file_cases() -> List[Case]:
         print(f"NOTE own copy stamped {version}, MatchIfMissing {values}", flush=True)
         return []
 
+    from .o97corpus import _element_cases, _value_cases, _window_cases
+
     walk = [NEXT, NEXT, NEXT, NEXT, FINISH]
     return [
         # Every bit of EventParameter's Flags (0x01 after the message arrives, 0x04 after I send the message, 0x08
@@ -192,6 +209,8 @@ def _file_cases() -> List[Case]:
              "event Flags are 0x0D (all three bits): the window describes it as \"after the message arrives or "
              "after I send the message or after the server receives the message\", and OK keeps the flags", [],
              starts_with="Three", profile_setup=rules_file(event_flags(0x0D)),
+             # The flags 0x0D are no "received" or "sent", so the first rule's event isn't checked by name
+             expect=_expected_of(_window_cases, "Three", event=None),
              check=every(described(0, " or "), own_copy(flags_kept(0x0D)))),
         # A rule for sent messages (Flags 0x04) with elements the wizard offers only for received ones: 0x00C8
         # ("sent directly to me"), 0x012D ("delete it") and 0x01F4 ("except if sent directly to me"). Modify lists
@@ -202,11 +221,13 @@ def _file_cases() -> List[Case]:
              "rule's elements beside the ones it offers) to Finish, with Yes to \"Changing the event type will remove "
              "all conditions, actions and exceptions.\"",
              [], press(0, MODIFY) + walk, starts_with="0x01F4",
+             expect=_expected_of(_element_cases, "0x01F4", event="sent"),
              profile_setup=rules_file(event_flags(0x04)), check=note("SentRuleReceivedElements")),
         # A file at 970101, whose DocumentProperty records have no MatchIfMissing: read as such, and saved again
         Case("R3a_Startup_DocumentProperty970101", "Window", "Outlook started with Property_Author's own copy as the "
              "Rules Wizard wrote it at version 970101 (that stamp, and its document properties without "
              "MatchIfMissing); the window opened and OK", [], starts_with="Property_Author",
+             expect=_expected_of(_value_cases, "Property_Author"),
              profile_setup=rules_file(before_970102), check=every(note("DocumentProperty970101"), own_copy(matches))),
     ]
 
@@ -397,7 +418,8 @@ def _wizard_cases() -> List[Case]:
              "applied to every message you receive. Is this correct?\" (Yes)",
              [RuleSpec(steps=new() + [NEXT, NEXT] + ticks(0x12D) + [NEXT, NEXT, FINISH])],
              start=[rulewiz_ini("[RulesWizard]\r\nDontResolve=1\r\n")] + RULES_WIZARD,
-             expect=[rule([], [DELETE_IT], name="after the message arrives")], check=messages_shown(EVERY_MESSAGE)),
+             # The rule is named after its first element, "delete it" (RulesWizard.md, the last page)
+             expect=[rule([], [DELETE_IT], name="delete it")], check=messages_shown(EVERY_MESSAGE)),
     ]
 
 
