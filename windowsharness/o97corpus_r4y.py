@@ -238,7 +238,7 @@ def _string_boundary_cases() -> List[Case]:
                           f"the end of Import's 0x1000-byte read buffer ({label}): it loads, and Export writes every "
                           "rule back", [], [put_file(HAND_MADE, data), *import_from(HAND_MADE), note_window(name)],
                           expect=[expected(RuleSpec([SENT_DIRECTLY], [DELETE_IT], name=n))
-                                  for n in reversed(names_of(data))],
+                                  for n in names_of(data)],
                           check=note_messages(name)))
     return cases
 
