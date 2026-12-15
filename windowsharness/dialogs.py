@@ -186,6 +186,13 @@ def control_proc(emu, win, msg, wparam, lparam):
         _redraw(emu, win)
     if msg == WM_SETTEXT:
         win.text = emu.cstr(lparam) if lparam else b""
+        if win.cls.name == "EDIT" and not win.style & 0x4 and not _in_combo(emu, win):  # not ES_MULTILINE
+            # A single-line edit control tells its parent of text set with WM_SETTEXT (SetWindowText,
+            # SetDlgItemText) as of text typed: Microsoft's EN_CHANGE "is not sent when the ES_MULTILINE style is
+            # used and the text is sent through WM_SETTEXT". (EN_UPDATE isn't modelled, for typing either. A combo
+            # box's own edit field is left as it was: the docs don't say that setting its text tells the combo
+            # box's parent.)
+            _notify_parent(emu, win, 0x0300)  # EN_CHANGE
         return 1
     if msg == WM_GETTEXT:
         text = win.text[: max(wparam, 1) - 1]

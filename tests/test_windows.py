@@ -502,6 +502,20 @@ def test_keys_pressed_after_a_click_go_to_what_the_click_focused(emu):
     assert user32.windows(emu)[edit].text == b"k"
 
 
+def test_text_set_in_a_single_line_edit_control_is_told_to_its_parent(emu, dialog):
+    """Microsoft's EN_CHANGE: it "is not sent when the ES_MULTILINE style is used and the text is sent through
+    WM_SETTEXT", so a single-line edit control does send it for WM_SETTEXT (SetWindowText, SetDlgItemText), the same
+    text or not. A multiline one doesn't."""
+    user32.SetDlgItemTextA(emu, dialog["dlg"], 101, emu.alloc_bytes(b"Kim\0"))
+    user32.SetWindowTextA(emu, dialog["edit"], emu.alloc_bytes(b"Kim\0"))
+    user32.send(emu, dialog["edit"], 0x000C, 0, 0)  # WM_SETTEXT with no text: empty
+    assert dialog["commands"] == [0x03000065] * 3  # EN_CHANGE from 101
+    assert user32.windows(emu)[dialog["edit"]].text == b""
+    multiline = make(emu, WS_CHILD | WS_VISIBLE | 0x4, dialog["dlg"], 102, b"EDIT")  # ES_MULTILINE
+    user32.SetWindowTextA(emu, multiline, emu.alloc_bytes(b"Kim\0"))
+    assert dialog["commands"] == [0x03000065] * 3 and user32.windows(emu)[multiline].text == b"Kim"
+
+
 def test_an_editable_combo_box_types_into_its_edit_field(emu):
     """A CBS_DROPDOWN combo box makes an edit field (ID 1001) and passes the focus to it. What is typed there is the
     combo box's text, told to the parent as CBN_EDITCHANGE; a selection from the list fills the edit field."""
