@@ -2539,6 +2539,12 @@ def IsClipboardFormatAvailable(emu, fmt):
     return 1 if fmt in _clipboard(emu) else 0
 
 
+@api("CountClipboardFormats", 0)
+def CountClipboardFormats(emu):
+    """How many formats the clipboard holds. Outlook 97's Inbox Repair Tool (SCANPST.EXE) asks."""
+    return len(_clipboard(emu))
+
+
 @api("GetClipboardData", 1)
 def GetClipboardData(emu, fmt):
     data = _clipboard(emu).get(fmt)

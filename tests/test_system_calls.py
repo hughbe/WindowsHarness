@@ -185,3 +185,15 @@ def test_code_page_conversions_use_the_code_page_asked_for(emu):
             emu.write(src, encoded)
             assert winapi.MultiByteToWideChar(emu, cp, 0, src, 1, wide, 8) == 1
             assert emu.read(wide, 2) == "é".encode("utf-16-le")
+
+
+# ----- clipboard ------------------------------------------------------------------------------------------------
+
+
+def test_count_clipboard_formats_counts_what_the_clipboard_holds(emu):
+    from windowsharness import user32
+
+    assert user32.CountClipboardFormats(emu) == 0
+    user32._clipboard(emu).update({1: b"text\0", user32.CF_DIB: b"\0" * 40})
+    assert user32.CountClipboardFormats(emu) == 2
+    assert user32.EmptyClipboard(emu) == 1 and user32.CountClipboardFormats(emu) == 0
