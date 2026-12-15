@@ -339,7 +339,7 @@ class MailboxStore:
         """**[Inferred]** The server's rules on a message delivered to the Inbox, as this model runs them: each rule
         that is on (ST_ENABLED), in PR_RULE_SEQUENCE order, whose condition the message passes. OP_MOVE and OP_COPY
         to a folder of this store move or copy it; OP_DEFER_ACTION leaves a deferred action message in the
-        Deferred Action Folder; OP_DELETE deletes it, after which only Out of Office rules run; OP_TAG sets its
+        Deferred Action Folder, one for each rule provider (3.2.5.1.2); OP_DELETE deletes it, after which only Out of Office rules run; OP_TAG sets its
         property; OP_MARK_AS_READ sets MSGFLAG_READ; OP_BOUNCE removes it; other actions are only recorded, and ExchangeServer.deliver does
         those that send. After ST_EXIT_LEVEL only Out of Office rules run (3.2.5.1.1.1). Returns what was done:
         (rule, action, message).
@@ -355,6 +355,7 @@ class MailboxStore:
         (PR_OOF_STATE). From 3.2.5.1.3: an action that fails, here a move or copy within this store to a folder
         that doesn't exist, makes a deferred error message (`deferred_error`), and the rule gets ST_ERROR."""
         done = []
+        dams = {}  # each rule provider's deferred action message for this message
         inbox = message.folder
         out_of_office = bool(self.__dict__.get("props", {}).get(PR_OOF_STATE))
         sender = sender_key(message.props)
@@ -421,20 +422,34 @@ class MailboxStore:
                 else:
                     done.append((rule, action, None))
             if deferred:
-                daf = self.special[SPECIAL.index("Deferred Action")]
                 blocks = b"".join(struct.pack("<HBII", 9 + len(a["data"]), a["type"], a["flavor"], a["flags"])
                                   + a["data"] for a in deferred)
-                dam = self.add_message(daf, {
-                    PR_MESSAGE_CLASS: "IPC.Microsoft Exchange 4.0.Deferred Action",
-                    PR_DAM_BACK_PATCHED: False, PR_DAM_ORIGINAL_ENTRYID: self.message_entry_id(message),
-                    PR_RULE_PROVIDER: rule.get(PR_RULE_PROVIDER, ""),
-                    PR_RULE_FOLDER_ENTRYID: self.folder_entry_id(inbox),
-                    PR_CLIENT_ACTIONS: struct.pack("<H", len(deferred)) + blocks,
-                    PR_RULE_IDS: struct.pack("<Q", rule[PR_RULE_ID])})
-                # The ServerId of the message it is about: EMSMDB32's transport names the message so in
-                # RopUpdateDeferredActionMessages, which finds deferred action messages by this property
-                dam.props[PR_DAM_ORIGINAL_SERVER_ID] = server_id(message.folder.fid, message.mid)
-                dam.props[PR_RULE_FOLDER_FID] = inbox.fid
+                actions = struct.pack("<H", len(deferred)) + blocks  # this rule's RuleAction structure (2.2.5)
+                provider = rule.get(PR_RULE_PROVIDER, "")
+                dam = dams.get(provider)
+                if dam is not None:
+                    # MS-OXORULE 3.2.5.1.2: the server SHOULD pack the deferred actions of rules of the same provider
+                    # for one message into one DAM. PidTagClientActions "MUST be packed according to the RuleAction
+                    # structure" (2.2.6.6), so it stays one RuleAction: the rules' action blocks one after the other,
+                    # with NoOfActions their total. PidTagRuleIds repeats the first contributing rule's PidTagRuleId
+                    # once for each rule (2.2.6.7).
+                    old = dam.props[PR_CLIENT_ACTIONS]
+                    count = struct.unpack_from("<H", old)[0] + len(deferred)
+                    dam.props[PR_CLIENT_ACTIONS] = struct.pack("<H", count) + old[2:] + blocks
+                    dam.props[PR_RULE_IDS] += dam.props[PR_RULE_IDS][:8]
+                else:
+                    daf = self.special[SPECIAL.index("Deferred Action")]
+                    dam = dams[provider] = self.add_message(daf, {
+                        PR_MESSAGE_CLASS: "IPC.Microsoft Exchange 4.0.Deferred Action",
+                        PR_DAM_BACK_PATCHED: False, PR_DAM_ORIGINAL_ENTRYID: self.message_entry_id(message),
+                        PR_RULE_PROVIDER: provider,
+                        PR_RULE_FOLDER_ENTRYID: self.folder_entry_id(inbox),
+                        PR_CLIENT_ACTIONS: actions,
+                        PR_RULE_IDS: struct.pack("<Q", rule[PR_RULE_ID])})
+                    # The ServerId of the message it is about: EMSMDB32's transport names the message so in
+                    # RopUpdateDeferredActionMessages, which finds deferred action messages by this property
+                    dam.props[PR_DAM_ORIGINAL_SERVER_ID] = server_id(message.folder.fid, message.mid)
+                    dam.props[PR_RULE_FOLDER_FID] = inbox.fid
                 message.props[PR_HAS_DAMS] = True
                 done.append((rule, deferred, dam))
             if state & 0x10:  # ST_EXIT_LEVEL: 3.2.5.1.1.1, Out of Office rules after it still run

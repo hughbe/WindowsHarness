@@ -765,8 +765,9 @@ def test_an_alert_found_at_start_up_makes_no_sound():
 
 @pytest.mark.timeout(900)
 def test_two_alerts_for_one_message_are_both_listed():
-    """Two alert rules match one message: two deferred action messages, and New Items of Interest lists the
-    message twice. The newest is selected, and the box shows its text."""
+    """Two alert rules match one message: the server packs both alerts into one deferred action message (MS-OXORULE
+    3.2.5.1.2, the rules having one provider), and New Items of Interest lists the message twice. The newest is
+    selected, and the box shows its text."""
     from windowsharness import user32
 
     from test_exchange import _exchange

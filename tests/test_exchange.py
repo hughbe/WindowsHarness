@@ -3099,3 +3099,35 @@ def test_large_values_follow_ms_oxcprpt_and_ms_oxctabl():
     assert message.props[0x0E030102] == b"1cde"
     reply = call(bytes([0x3A, 0, 2, 9]) + struct.pack("<Q", 3))
     assert reply == bytes([0x3A, 2]) + struct.pack("<IIQQ", 0x503, 9, 0, 0)
+
+
+def test_the_server_packs_one_provider_s_deferred_actions_for_a_message_into_one_deferred_action_message():
+    """MS-OXORULE 3.2.5.1.2: the server SHOULD pack the OP_DEFER_ACTION actions of rules of the same provider for one
+    message into one DAM, and MUST make separate DAMs for separate providers. The packed DAM's PidTagClientActions is
+    still one RuleAction (2.2.6.6): both rules' action blocks, NoOfActions 2. Its PidTagRuleIds is the first
+    contributing rule's PidTagRuleId once for each rule (2.2.6.7). No Outlook: the server model alone."""
+    import struct
+
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    server = exchange.install(emu, exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis", "kim@example.com")], connectors={"SMTP": []}))
+    store = server.store(server.mailboxes[0])
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+
+    def defer(data: bytes) -> exstore.Encoded:
+        raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_DEFER_ACTION, 0, 0) + data
+        return exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))
+
+    for rule_id, provider, data in ((11, "RuleOrganizer", b"one"), (12, "RuleOrganizer", b"two"),
+                                    (13, "MSFT:TDX Rules", b"three")):
+        inbox.rules.append({exstore.PR_RULE_ID: rule_id, exstore.PR_RULE_SEQUENCE: rule_id, exstore.PR_RULE_STATE: 1,
+                            exstore.PR_RULE_PROVIDER: provider, exstore.PR_RULE_ACTIONS: defer(data)})
+    server.deliver("kim", {exstore.PR_SUBJECT: "x"})
+    dams = store.special[exstore.SPECIAL.index("Deferred Action")].messages
+    assert sorted(d.props[exstore.PR_RULE_PROVIDER] for d in dams) == ["MSFT:TDX Rules", "RuleOrganizer"]
+    packed = next(d for d in dams if d.props[exstore.PR_RULE_PROVIDER] == "RuleOrganizer")
+    assert packed.props[exstore.PR_CLIENT_ACTIONS] == b"\x02\x00" + defer(b"one").raw[2:] + defer(b"two").raw[2:]
+    assert packed.props[exstore.PR_RULE_IDS] == struct.pack("<QQ", 11, 11)
