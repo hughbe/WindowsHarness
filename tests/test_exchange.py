@@ -529,9 +529,10 @@ def _convert(rules, missing_rule_name="", steps=None):
 @pytest.mark.timeout(900)
 def test_the_rules_wizard_converts_none_of_the_inbox_assistant_s_own_rules():
     """The Inbox Assistant's rule, as it saved it: the Rules Wizard asks to convert it, and on Yes reads the rule's
-    PR_RULE_PROVIDER_DATA first. The server has none (MS-OXORULE keeps it only when the client sets it), so the
-    column is PT_ERROR and its value, MAPI_E_NOT_FOUND, is taken as the data's size: MAPIAllocateBuffer fails, and
-    the conversion stops without a message. No rule is converted or turned off, and the rules file stays empty."""
+    PR_RULE_PROVIDER_DATA first. The server has none (MS-OXORULE keeps it only when the client sets it), and gives
+    an error for it (MS-OXORULE 3.1.4.1 lets a server give a default value or an error), so the column is PT_ERROR
+    and its value, MAPI_E_NOT_FOUND, is taken as the data's size: MAPIAllocateBuffer fails, and the conversion stops
+    without a message. No rule is converted or turned off, and the rules file stays empty."""
     from windowsharness import exstore
     from test_outlook97 import CONVERT_PROMPT, NO_RULES_PROMPT_ON
 
@@ -543,6 +544,26 @@ def test_the_rules_wizard_converts_none_of_the_inbox_assistant_s_own_rules():
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
     assert [rule[exstore.PR_RULE_STATE] for rule in inbox.rules] == [0x11] and 0x41 not in rops
     assert bytes(emu.files["C:\\WINDOWS\\OUTLOOK.RWZ"]) == NO_RULES_PROMPT_ON
+
+
+@pytest.mark.timeout(900)
+def test_a_server_that_gives_an_empty_value_for_the_missing_provider_data_lets_the_inbox_assistant_s_rule_convert():
+    """The other answer MS-OXORULE 3.1.4.1 allows for the Inbox Assistant's missing PR_RULE_PROVIDER_DATA: a default
+    value, here an empty binary (and "" for its missing PR_RULE_NAME). Yes to the prompt converts the rule: it is
+    added as RuleOrganizer's "Inbox Assistant rule #1", and the Inbox Assistant's own rule is turned off (ST_ERROR
+    0x10 left, ST_ENABLED cleared), with two RopModifyRules and no message."""
+    from windowsharness import exstore
+    from test_outlook97 import CONVERT_PROMPT
+
+    rules, _ = _assistant_rules()
+    emu, server, stopped, seen, rops = _convert([{**rule, exstore.PR_RULE_PROVIDER_DATA: b""} for rule in rules])
+    assert stopped.kind == "idle" and emu.messages == []
+    assert seen[0] == (b"Rules Wizard", [CONVERT_PROMPT, b"&Yes", b"&No", b"&Do not prompt me again", b"OK"])
+    assert not [e for e in emu.events if e[0] == "AccessViolation"]
+    inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
+    assert sorted((r[exstore.PR_RULE_PROVIDER], r.get(exstore.PR_RULE_NAME), r[exstore.PR_RULE_STATE])
+                  for r in inbox.rules) == [("MSFT:TDX Rules", "", 0x10), ("RuleOrganizer", "Inbox Assistant rule #1", 1)]
+    assert rops.count(0x41) == 2
 
 
 @pytest.mark.timeout(900)
