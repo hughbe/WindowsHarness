@@ -163,7 +163,10 @@ def test_a_rule_moves_internet_mail_to_a_folder_made_in_the_chooser():
     seen = {}
 
     def answer(emu):
-        seen["asked"] = user32.windows(emu)[user32.GetActiveWindow(emu)].text
+        from windowsharness import outlook97
+
+        # The Office Assistant's balloon, its heading the question
+        seen["asked"] = outlook97.balloon_text(emu, user32.GetActiveWindow(emu))[0].encode("cp1252")
         user32.press(emu, ENTER)
 
     def chooser(emu):
@@ -705,7 +708,8 @@ def test_play_a_sound_plays_the_file_only_if_it_is_there(wave):
     _arrives(emu, server)
     sounds = emu.state.get("sounds_played", [])
     assert ("MailBeep", 0) in sounds
-    assert [s for s in sounds if s[0] != "MailBeep"] == ([("C:\\WINDOWS\\Media\\chimes.wav", 0x20000)] if wave else [])
+    # From files: not Outlook's new-mail sound (an alias), nor the Office Assistant's own (played from memory)
+    assert [s for s in sounds if isinstance(s[0], str) and s[0] != "MailBeep"] == ([("C:\\WINDOWS\\Media\\chimes.wav", 0x20000)] if wave else [])
 
 
 TEMPLATE = "C:\\Documents and Settings\\Administrator\\Desktop\\Appointment.oft"

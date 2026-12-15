@@ -726,8 +726,7 @@ def test_an_alert_for_mail_that_arrives_plays_its_sound_and_lists_the_message(da
     defer_rule(server.store(server.mailboxes[0]), rule, data)
     seen = {}
     run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen)])
-    print(seen, emu.state.get("sounds_played"))
-    sounds = [s for s in emu.state.get("sounds_played", []) if s[0] != "MailBeep" and s[0]]
+    sounds = [s for s in emu.state.get("sounds_played", []) if isinstance(s[0], str) and s[0] != "MailBeep"]  # files, not the Assistant's own
     assert sounds == ([(WAVE, 1)] if sound else [])  # SND_ASYNC
     if listed:
         assert seen["new items"][:2] == (b"Hello", [b"Lee Park"]) or seen["new items"][0] == b"Hello"
@@ -758,7 +757,7 @@ def test_an_alert_found_at_start_up_makes_no_sound():
         seen["classes"] = {w.cls.name for w in user32.windows(emu).values()}
     run_outlook(emu, [new_items(seen, "at once"), wait] + [wait] * 5 + [new_items(seen), classes])
     assert seen["at once"] is None  # not yet at the first idle: the start-up read is on a timer
-    sounds = [s for s in emu.state.get("sounds_played", []) if s[0] != "MailBeep" and s[0]]
+    sounds = [s for s in emu.state.get("sounds_played", []) if isinstance(s[0], str) and s[0] != "MailBeep"]  # files, not the Assistant's own
     assert sounds == [] and seen["new items"][0] == b"Hello" and _daf(server).messages == []
     assert "DAFPROCESSORCLASS" in seen["classes"]  # names upper-cased by the harness
 
@@ -1542,7 +1541,7 @@ def _announce(server, dams, event, seen=None):
 
 
 def _played(emu):
-    return [s for s in emu.state.get("sounds_played", []) if s[0] != "MailBeep" and s[0]]
+    return [s for s in emu.state.get("sounds_played", []) if isinstance(s[0], str) and s[0] != "MailBeep"]  # files, not the Assistant's own
 
 
 @pytest.mark.timeout(900)

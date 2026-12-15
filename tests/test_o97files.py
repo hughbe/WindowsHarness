@@ -257,7 +257,7 @@ EVENT_CHANGE = ("Changing the event type will remove all conditions, actions and
 # The Office Assistant shows the message's line break as a space
 NOT_SET = ("A value in the Rule Description box has not been set. To set a value, click underlined words at the "
            "bottom of the Rules Wizard.")
-NO_SELECTION = "There are no rules in your current selection. Do you wish to proceed? "  # a line break, shown as a space
+NO_SELECTION = "There are no rules in your current selection. Do you wish to proceed?"  # its closing line break isn't drawn
 ACCESS_VIOLATION = "ExitProcess(3221225477)"  # 0xC0000005: Outlook ends on an access violation nothing handles
 THREE = [[" Apply this rule after I send the message", " which has an attachment", " notify me when it is read"],
          [" Apply this rule after the message arrives", " with budget in the subject", " mark it as high importance"],

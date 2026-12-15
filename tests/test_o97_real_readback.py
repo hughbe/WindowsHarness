@@ -14,7 +14,7 @@ DESCRIPTOR = b"\xff\xff\x00\x00\x0c\x00CRuleElement"
 PR_RULE_CONDITION, PR_RULE_NAME, PR_RULE_PROVIDER_DATA = 0x667900FD, 0x6682001E, 0x66840102
 PR_STORE_ENTRYID, PR_RULE_SEQUENCE = 0x0FFB0102, 0x66760003
 PR_MESSAGE_TO_ME, PR_MESSAGE_CLASS = 0x0057000B, 0x001A001E
-NO_RULES = "There are no rules in your current selection. Do you wish to proceed? "  # a line break, shown as a space
+NO_RULES = "There are no rules in your current selection. Do you wish to proceed?"  # its closing line break isn't drawn
 
 # Each rule: (name, sample, what is done to it). "delete" adds "delete it", as the stand-in runs made their rules
 # with it, so that a rule the server can run whole is uploaded with version-1 provider data and read back from its

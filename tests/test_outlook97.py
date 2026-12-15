@@ -138,7 +138,10 @@ def test_a_folder_made_from_the_folder_chooser_is_chosen():
     asked, selected = [], []
 
     def shortcut_question(emu):
-        asked.append(user32.windows(emu)[user32.GetActiveWindow(emu)].text)
+        from windowsharness import outlook97
+
+        # The Office Assistant's balloon, its heading the question
+        asked.append(outlook97.balloon_text(emu, user32.GetActiveWindow(emu))[0].encode("cp1252"))
         user32.press(emu, ENTER)
 
     def chooser(emu):

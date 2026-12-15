@@ -228,11 +228,86 @@ def test_memory_routines_answer_as_the_handlers_do(emu):
     assert all(ecx == 0x1234567 + k for got in runs[True][0] for k, (_, ecx, _) in enumerate(got))
 
 
-def test_a_second_thread_sends_the_memory_calls_to_python(emu):
+LEAF_CALLS = {"GetLastError": 0, "SetLastError": 1, "IsDBCSLeadByte": 1, "TlsGetValue": 1, "TlsSetValue": 2,
+              "MulDiv": 3, "SetRect": 5, "OffsetRect": 3, "IntersectRect": 3, "InterlockedIncrement": 1,
+              "InterlockedDecrement": 1}
+
+
+def _imported(emu, name):
+    """An import pointer for `name`, as the loader makes for a program that imports it (_bind_imports)."""
+    if name not in emu.iat:
+        slot = emu.import_slot("KERNEL32.dll", name)
+        emu._write_slot(slot, emu.handlers[name][1])
+        pointer = emu.alloc_bytes(struct.pack("<I", slot))
+        emu.iat[name] = [(pointer, slot)]
+
+
+def test_leaf_routines_answer_as_the_handlers_do(emu):
+    """The leaf calls in x86 (winapi._leaf_routines) give the answers, registers, flags, last error, TLS values and
+    memory the Python handlers give, for random arguments: MulDiv's rounding, its zero and overflowing quotients,
+    TLS indexes past the 64 slots, rectangles that overlap or don't, and a destination that is also a source."""
+    added = [name for name in LEAF_CALLS if name not in emu.iat]
+    for name in added:
+        _imported(emu, name)
+    try:
+        _compare_leaf_routines(emu)
+    finally:  # the emulator is shared with other tests, and its import table outlives a restore
+        for name in added:
+            del emu.iat[name]
+        emu._routed = None
+
+
+def _compare_leaf_routines(emu):
+    from windowsharness.emu import TEB_BASE
+
+    rects = emu.alloc(16 * 6)
+    word = emu.alloc(8)
+    start = emu.snapshot()
+    edge = [0, 1, 2, 3, 0xFFFFFFFF, 0xFFFFFFFE, 0x7FFFFFFF, 0x80000000, 0x80000001, 0x40000000, 0xC0000000, 65536]
+    runs = {}
+    for fast in (True, False):
+        emu.restore(start)
+        emu.fast_routines = fast
+        rng = random.Random(11)
+        emu.write(rects, bytes(rng.randrange(256) if k % 4 == 0 else rng.choice([0, 0xFF]) for k in range(96)))
+        answers = []
+        try:
+            for _ in range(60):
+                calls = []
+                for _ in range(rng.randrange(1, 12)):
+                    name = rng.choice(list(LEAF_CALLS))
+                    if name == "MulDiv":
+                        args = tuple(rng.choice(edge) if rng.random() < 0.3 else rng.randrange(-5000, 5000) & 0xFFFFFFFF
+                                     for _ in range(3))
+                    elif name.startswith("Tls"):
+                        args = (rng.choice([0, 1, 5, 63, 64, 100]), rng.randrange(1 << 32))[:LEAF_CALLS[name]]
+                    elif name.endswith("Rect"):
+                        pick = [rects + 16 * rng.randrange(6) for _ in range(3)]
+                        small = [rng.randrange(-40, 40) & 0xFFFFFFFF for _ in range(4)]
+                        args = {"SetRect": (pick[0], *small), "OffsetRect": (pick[0], *small[:2]),
+                                "IntersectRect": tuple(pick)}[name]
+                    elif name.startswith("Interlocked"):
+                        args = (word + rng.choice([0, 4]),)
+                    else:
+                        args = tuple(rng.randrange(1 << 32) for _ in range(LEAF_CALLS[name]))
+                    calls.append((name, args))
+                answers.append(_program_calls(emu, calls))
+            routed = sum(call.name in LEAF_CALLS for call in emu.api_log)
+            memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(TEB_BASE, 0x1000)
+            runs[fast] = (answers, memory, routed)
+        finally:
+            emu.fast_routines = True
+    assert runs[True][:2] == runs[False][:2]
+    assert runs[False][2] > 0 and runs[True][2] < runs[False][2] / 4  # the routines answered most calls
+
+
+@pytest.mark.parametrize("uncounted", [False, True])
+def test_a_second_thread_sends_the_memory_calls_to_python(emu, uncounted, monkeypatch):
     """A thread's slice counts instructions, which an x86 routine would change, so once a second thread exists the
-    routines stand aside (Emulator.route_fast)."""
+    routines stand aside (Emulator.route_fast). An emulator whose slices run uncounted (Outlook's) keeps them."""
     from windowsharness import threads
 
+    monkeypatch.setattr(emu, "uncounted_over", 20_000_000 if uncounted else None)
     handle = call_import(emu, "GlobalAlloc", 2, 16)
     before = len(emu.api_log)
     call_import(emu, "GlobalLock", handle)
@@ -242,7 +317,7 @@ def test_a_second_thread_sends_the_memory_calls_to_python(emu):
     saved = emu.__dict__.get("_threads")
     try:
         threads.create(emu, emu.alloc_bytes(b"\xc3"), 0, threads.CREATE_SUSPENDED)
-        assert emu.u32(pointer) == slot
+        assert (emu.u32(pointer) == slot) != uncounted
     finally:  # the emulator is shared with other tests
         emu.__dict__.pop("_threads", None)
         if saved is not None:

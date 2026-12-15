@@ -359,9 +359,148 @@ ROUTINES = {"GlobalLock": (GlobalLock, _lock), "GlobalUnlock": (GlobalUnlock, _u
             "GlobalFlags": (GlobalFlags, _flags), "GlobalSize": (GlobalSize, _size)}
 
 
+# ----- leaf calls in x86 -------------------------------------------------------------------------------------------
+# Calls that only read and write their arguments, the TEB or memory they are given, made thousands of times a second
+# (MSO97.DLL's allocator asks TlsGetValue on every block; the Office Assistant's drawing does MulDiv and rectangle
+# sums on every frame). Each routine gives exactly what the Python handler gives, and leaves every other register
+# and the flags as they were, as the Python handlers do; anything else (a NULL pointer, an index past the TLS slots,
+# a MulDiv that overflows) goes on to the Python handler.
+
+def _scratch(k: int) -> int:
+    from .emu import ROUTINE_SCRATCH
+
+    return ROUTINE_SCRATCH + 4 * k
+
+
+L_ECX, L_EDX, L_EAX, L_FLAGS, L_RESULT, L_T0 = (_scratch(k) for k in range(6))
+
+
+def _ret(pop: int) -> str:
+    return "c2" + struct.pack("<H", pop).hex() if pop else "c3"
+
+
+def _leaf(pop: int, body):
+    """A routine that keeps ECX, EDX and the flags: `body(asm)` sets EAX and jumps to "return", or to "python"
+    for the Python handler. It writes nothing to the stack, so [esp+4] is the first argument throughout."""
+
+    def restore_flags(a):
+        a("a1", L_FLAGS)  # mov eax, [L_FLAGS]: AH from lahf, AL from seto
+        a("047f")  # add al, 0x7F: overflow just when OF was set
+        a("9e")  # sahf
+
+    def build(address: int, slot: int) -> bytes:
+        a = _Asm(address)
+        a("890d", L_ECX)("8915", L_EDX)("a3", L_EAX)  # mov [L_ECX], ecx; mov [L_EDX], edx; mov [L_EAX], eax
+        a("9f0f90c0")("a3", L_FLAGS)  # lahf; seto al; mov [L_FLAGS], eax
+        body(a)
+        a.label("return")("a3", L_RESULT)  # mov [L_RESULT], eax
+        restore_flags(a)
+        a("a1", L_RESULT)("8b0d", L_ECX)("8b15", L_EDX)(_ret(pop))
+        a.label("python")
+        restore_flags(a)
+        a("a1", L_EAX)("8b0d", L_ECX)("8b15", L_EDX)
+        a.jump("e9", slot)  # on to the Python handler, as if called there
+        return a.bytes()
+
+    return build
+
+
+def _plain(code: str):
+    """A routine of moves alone, which change no flag."""
+    return lambda address, slot: bytes.fromhex(code)
+
+
+def _tls_get(a):
+    a("8b442404")("3d", 64).jump("0f83", "python")  # mov eax, [esp+4]; cmp eax, 64; jae
+    a("64c70534000000", 0)  # mov dword fs:[0x34], 0: the last error cleared
+    a("648b0485100e0000").jump("e9", "return")  # mov eax, fs:[0xE10 + eax*4]
+
+
+def _tls_set(a):
+    a("8b4c2404")("81f9", 64).jump("0f83", "python")  # mov ecx, [esp+4]; cmp ecx, 64; jae
+    a("8b442408")("6489048d100e0000")  # mov eax, [esp+8]; mov fs:[0xE10 + ecx*4], eax
+    a("b8", 1).jump("e9", "return")
+
+
+def _mul_div(a):
+    a("8b4c240c")("85c9").jump(JE, "python")  # mov ecx, [esp+12]: c; test ecx, ecx: 0 goes to Python
+    a("8b442404")("f76c2408")  # mov eax, [esp+4]; imul dword [esp+8]: edx:eax = a * b
+    a("8915", L_T0)  # mov [L_T0], edx: the product's sign
+    a("85d2").jump("0f89", "positive")  # test edx, edx; jns
+    a("f7d8")("83d200")("f7da")  # neg eax; adc edx, 0; neg edx: |a * b|
+    a.label("positive")("85c9").jump("0f89", "c_positive")  # test ecx, ecx; jns
+    a("f7d9")  # neg ecx: |c|
+    a.label("c_positive")("85c9").jump("0f88", "python")  # test ecx, ecx; js: |c| is 2^31, 2|c| won't fit
+    a("d1e0")("d1d2")("01c8")("83d200")  # shl eax, 1; rcl edx, 1; add eax, ecx; adc edx, 0: 2|a * b| + |c|
+    a("d1e1")("39ca").jump("0f83", "python")  # shl ecx, 1: 2|c|; cmp edx, ecx; jae: the quotient won't fit
+    a("f7f1")  # div ecx: rounded half away from zero, as MulDiv rounds
+    a("8b15", L_T0)("3354240c").jump("0f89", "return")  # mov edx, [L_T0]; xor edx, [esp+12]; jns: same signs
+    a("f7d8").jump("e9", "return")  # neg eax
+
+
+def _set_rect(a):
+    a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
+    for k in range(4):
+        a("8b4424" + f"{8 + 4 * k:02x}")("8941" + f"{4 * k:02x}")  # mov eax, [esp+8+4k]; mov [ecx+4k], eax
+    a("b8", 1).jump("e9", "return")
+
+
+def _offset_rect(a):
+    a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
+    a("8b442408")("014100")("014108")  # mov eax, [esp+8]: dx; add [ecx], eax; add [ecx+8], eax
+    a("8b44240c")("014104")("01410c")  # mov eax, [esp+12]: dy; add [ecx+4], eax; add [ecx+12], eax
+    a("b8", 1).jump("e9", "return")
+
+
+def _intersect_rect(a):
+    a("8b442404")("85c0").jump(JE, "python")  # mov eax, [esp+4]: dst
+    a("8b4c2408")("85c9").jump(JE, "python")  # mov ecx, [esp+8]: one
+    a("8b54240c")("85d2").jump(JE, "python")  # mov edx, [esp+12]: the other
+    for k in range(4):  # left and top the greater, right and bottom the lesser, into L_T0..L_T0+12
+        d = f"{4 * k:02x}"
+        a("8b41" + d)("3b42" + d).jump("0f8d" if k < 2 else "0f8e", f"keep{k}")  # mov eax, [ecx+d]; cmp eax, [edx+d]
+        a("8b42" + d)  # mov eax, [edx+d]
+        a.label(f"keep{k}")("a3", L_T0 + 4 * k)
+    a("a1", L_T0)("3b05", L_T0 + 8).jump("0f8d", "empty")  # left >= right
+    a("a1", L_T0 + 4)("3b05", L_T0 + 12).jump("0f8d", "empty")  # top >= bottom
+    a("8b4c2404")  # mov ecx, [esp+4]: dst, written after both are read (it may be one of them)
+    for k in range(4):
+        a("a1", L_T0 + 4 * k)("8941" + f"{4 * k:02x}")
+    a("b8", 1).jump("e9", "return")
+    a.label("empty")("8b4c2404")
+    for k in range(4):
+        a("c741" + f"{4 * k:02x}", 0)  # mov dword [ecx+4k], 0
+    a("b8", 0).jump("e9", "return")
+
+
+def _interlocked(delta: int):
+    def body(a):
+        a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
+        a("b8", delta)("f00fc101")  # mov eax, delta; lock xadd [ecx], eax: the old value
+        a("40" if delta == 1 else "48").jump("e9", "return")  # inc eax / dec eax: the new value
+    return body
+
+
+def _leaf_routines() -> Dict[str, Callable]:
+    return {
+        "GetLastError": _plain("64a134000000c3"),  # mov eax, fs:[0x34]; ret
+        "SetLastError": _plain("8b44240464a334000000b800000000c20400"),  # mov fs:[0x34], [esp+4]; eax = 0; ret 4
+        "IsDBCSLeadByte": _plain("b800000000c20400"),  # code page 1252 has no lead bytes: 0
+        "TlsGetValue": _leaf(4, _tls_get),
+        "TlsSetValue": _leaf(8, _tls_set),
+        "MulDiv": _leaf(12, _mul_div),
+        "SetRect": _leaf(20, _set_rect),
+        "OffsetRect": _leaf(12, _offset_rect),
+        "IntersectRect": _leaf(12, _intersect_rect),
+        "InterlockedIncrement": _leaf(4, _interlocked(1)),
+        "InterlockedDecrement": _leaf(4, _interlocked(-1)),
+    }
+
+
 def install(emu) -> None:
     """Map the handle table and give GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and the Local calls
-    that are the same) their x86 routines."""
+    that are the same) their x86 routines, and the leaf calls theirs."""
+    from . import user32  # noqa: F401  (the rectangle calls' handlers)
     from .emu import UC_PROT_ALL
 
     emu.uc.mem_map(HANDLE_TABLE, HANDLE_TABLE_SIZE, UC_PROT_ALL)
@@ -369,6 +508,8 @@ def install(emu) -> None:
     for name, (handler, answer) in ROUTINES.items():
         for alias in (name, "Local" + name[len("Global"):]):
             emu.add_routine(alias, handler, _routine(answer))
+    for name, build in _leaf_routines().items():
+        emu.add_routine(name, HANDLERS[name][0], build)
 
 
 # ----- strings --------------------------------------------------------------
@@ -1497,32 +1638,68 @@ for _local, _global in (("LocalAlloc", "GlobalAlloc"), ("LocalReAlloc", "GlobalR
     HANDLERS[_local] = HANDLERS[_global]
 
 
-def _tls(emu) -> dict:
-    return emu.state.setdefault("tls", {})
+def _tls_used(emu) -> set:
+    """The TLS indexes TlsAlloc has given and TlsFree not yet taken back (the PEB's TlsBitmap, in Windows NT)."""
+    return emu.state.setdefault("tls_used", set())
+
+
+def _tls_slot(index: int) -> int:
+    from .emu import TEB_BASE, TEB_TLS_SLOTS
+
+    return TEB_BASE + TEB_TLS_SLOTS + 4 * index
 
 
 @api("TlsAlloc", 0)
 def TlsAlloc(emu):
-    n = emu.state["tls_next"] = emu.state.get("tls_next", -1) + 1
-    _tls(emu)[n] = 0
-    return n
+    """The lowest free index of the TEB's 64 TLS slots (Windows NT 4.0 has no expansion slots), its value 0 in every
+    thread, or TLS_OUT_OF_INDEXES."""
+    from . import threads
+    from .emu import TLS_MINIMUM_AVAILABLE
+
+    used = _tls_used(emu)
+    index = next((i for i in range(TLS_MINIMUM_AVAILABLE) if i not in used), None)
+    if index is None:
+        emu.last_error = 259  # ERROR_NO_MORE_ITEMS
+        return 0xFFFFFFFF
+    used.add(index)
+    threads.clear_tls(emu, index)
+    return index
 
 
 @api("TlsFree", 1)
 def TlsFree(emu, index):
-    _tls(emu).pop(index, None)
+    """The index is free again, its value cleared in every thread."""
+    from . import threads
+
+    if index not in _tls_used(emu):
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    _tls_used(emu).discard(index)
+    threads.clear_tls(emu, index)
     return 1
 
 
 @api("TlsGetValue", 1)
 def TlsGetValue(emu, index):
+    """The running thread's value in TEB slot `index`, with the last error cleared (as Windows NT does, so a value
+    of 0 can be told from a failure); 0 and ERROR_INVALID_PARAMETER for an index past the slots."""
+    from .emu import TLS_MINIMUM_AVAILABLE
+
+    if index >= TLS_MINIMUM_AVAILABLE:
+        emu.last_error = 87
+        return 0
     emu.last_error = 0
-    return _tls(emu).get(index, 0)
+    return emu.u32(_tls_slot(index))
 
 
 @api("TlsSetValue", 2)
 def TlsSetValue(emu, index, value):
-    _tls(emu)[index] = value
+    from .emu import TLS_MINIMUM_AVAILABLE
+
+    if index >= TLS_MINIMUM_AVAILABLE:
+        emu.last_error = 87
+        return 0
+    emu.put_u32(_tls_slot(index), value)
     return 1
 
 
@@ -1630,7 +1807,10 @@ def MulDiv(emu, a, b, c):
         return 0xFFFFFFFF
     q = abs(a * b) * 2 + abs(c)
     q //= 2 * abs(c)
-    return (q if (a * b < 0) == (c < 0) else -q) & 0xFFFFFFFF
+    q = q if (a * b < 0) == (c < 0) else -q
+    if not -0x80000000 <= q <= 0x7FFFFFFF:
+        return 0xFFFFFFFF  # overflow: -1, as for a zero denominator (Microsoft's MulDiv documentation)
+    return q & 0xFFFFFFFF
 
 
 @api("lstrcpynA", 3)
@@ -2212,17 +2392,30 @@ def OpenFile(emu, name, p_ofstruct, style):
 # ----- WinMM, loaded at run time to play sounds -----------------------------------------------------------
 
 
+SND_MEMORY = 0x4
+
+
 def _sounds(emu) -> list:
+    """Every sound played, in order: (what, flags), `what` the file or alias named, a resource's ID, None (stop
+    playing), or for SND_MEMORY the wave itself (the Office Assistant's characters play theirs from memory)."""
     return emu.state.setdefault("sounds_played", [])
 
 
+def _sound(emu, sound, flags):
+    if not sound or sound < 0x10000:
+        return sound or None
+    if flags & SND_MEMORY:  # a RIFF wave in memory: its chunk's size is in its header
+        return bytes(emu.read(sound, 8 + emu.u32(sound + 4)))
+    return emu.cstr(sound).decode("cp1252")
+
+
 def _snd_play_sound(emu, sound, flags):
-    _sounds(emu).append((emu.cstr(sound).decode("cp1252") if sound else None, flags))
+    _sounds(emu).append((_sound(emu, sound, flags), flags))
     return 1
 
 
 def _play_sound(emu, sound, module, flags):
-    _sounds(emu).append((emu.cstr(sound).decode("cp1252") if sound and sound >= 0x10000 else sound, flags))
+    _sounds(emu).append((_sound(emu, sound, flags), flags))
     return 1
 
 

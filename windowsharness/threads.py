@@ -16,8 +16,8 @@ Each thread has its own stack, exception chain (the TEB is swapped), thread-loca
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Callable, List, Optional
 
 from . import clock
 from .emu import PAGE, TEB_BASE, THREAD_EXIT_TOP, EmuError, Suspend
@@ -40,8 +40,6 @@ class Thread:
     state: str = "ready"  # ready, running, waiting, done
     context: object = None  # the saved CPU state of a suspended thread, or None before it starts
     teb: bytes = b""
-    tls: Dict[int, int] = field(default_factory=dict)
-    last_error: int = 0
     exit_code: int = STILL_ACTIVE
     suspend_count: int = 0
     priority: int = 0
@@ -90,23 +88,31 @@ def by_handle(emu, handle: int) -> Optional[Thread]:
 
 
 def _save(emu, t: Thread) -> None:
-    from . import winapi
-
+    """The thread's TEB, which holds its last error and its TLS values too, as Windows NT keeps them."""
     t.teb = bytes(emu.read(TEB_BASE, PAGE))
-    t.tls = dict(winapi._tls(emu))
-    t.last_error = emu.last_error
 
 
 def _load(emu, t: Thread) -> None:
-    from . import winapi
-
     if t.teb:
         emu.write(TEB_BASE, t.teb)
-    tls = winapi._tls(emu)
-    tls.clear()
-    tls.update(t.tls)
-    emu.last_error = t.last_error
     _state(emu)["current"] = t.id
+
+
+def clear_tls(emu, index: int) -> None:
+    """TLS slot `index` set to 0 in every thread's TEB: the running thread's, and the saved TEBs of the others (as
+    TlsAlloc and TlsFree do)."""
+    import struct
+
+    from .emu import TEB_TLS_SLOTS
+
+    offset = TEB_TLS_SLOTS + 4 * index
+    emu.put_u32(TEB_BASE + offset, 0)
+    st = emu.__dict__.get("_threads")
+    for tid, other in (st["threads"].items() if st else ()):
+        if tid != st["current"] and other.teb:
+            teb = bytearray(other.teb)
+            struct.pack_into("<I", teb, offset, 0)
+            other.teb = bytes(teb)
 
 
 def _runnable(t: Thread, me: Thread) -> bool:
@@ -356,15 +362,19 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
     t = Thread(tid, handle, start, param, stack=stack, stack_size=size,
                exit_address=THREAD_EXIT_TOP - 4 * st["count"], cdecl=cdecl,
                suspend_count=1 if flags & CREATE_SUSPENDED else 0, emu=emu)
-    # The new thread's TEB: no exception frame yet, and its own stack.
+    # The new thread's TEB: no exception frame yet, its own stack, no last error and every TLS value 0.
     import struct
 
     teb = bytearray(emu.read(TEB_BASE, PAGE))
     struct.pack_into("<III", teb, 0, 0xFFFFFFFF, stack + size, stack)
     struct.pack_into("<I", teb, 0x24, tid)  # ClientId.UniqueThread
+    from .emu import TEB_LAST_ERROR, TEB_TLS_SLOTS, TLS_MINIMUM_AVAILABLE
+
+    struct.pack_into("<I", teb, TEB_LAST_ERROR, 0)
+    teb[TEB_TLS_SLOTS:TEB_TLS_SLOTS + 4 * TLS_MINIMUM_AVAILABLE] = bytes(4 * TLS_MINIMUM_AVAILABLE)  # every value 0
     t.teb = bytes(teb)
     st["threads"][tid] = t
-    emu.route_fast()  # x86 routines run outside the slices' instruction count: Python handlers from now on
+    emu.route_fast()  # x86 routines run outside a counted slice's instruction count: Python handlers from now on
     emu.events.append(("CreateThread", tid, hex(start), hex(param)))
     return t
 

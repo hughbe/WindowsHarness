@@ -780,8 +780,8 @@ def test_picking_client_uploads_the_local_rules_but_asks_again_until_the_file_is
     uploaded, _ = _uploaded_forward_and_category()
     rules, rwz, messages, seen = _conflict(_samples(), uploaded, ["look", (ALT, ord("C")), ENTER, ALT, ord("T"),
                                                                  ord("Z"), "look"])
-    # The Office Assistant shows a line break as a space
-    assert messages == ["There are no rules in your current selection. Do you wish to proceed? "]
+    # The Office Assistant's balloon doesn't draw the message's closing line break
+    assert messages == ["There are no rules in your current selection. Do you wish to proceed?"]
     assert rwz == _samples()
     assert [rule[exstore.PR_RULE_NAME] for rule in rules] == ["category", "Display", "category"]
     assert CONFLICT in seen[0] and CONFLICT in seen[1]

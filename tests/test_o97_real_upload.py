@@ -467,7 +467,10 @@ def _folder_rule(element, seen):
     from test_realmapi import _typed
 
     def answer(emu):
-        seen["asked"] = user32.windows(emu)[user32.GetActiveWindow(emu)].text
+        from windowsharness import outlook97
+
+        # The Office Assistant's balloon, its heading the question
+        seen["asked"] = outlook97.balloon_text(emu, user32.GetActiveWindow(emu))[0].encode("cp1252")
         user32.press(emu, ENTER)
 
     def chooser(emu):
@@ -740,7 +743,7 @@ def test_ok_in_the_options_dialog_sets_server_rules_out_of_date():
 TOO_MANY = ("There is not enough space on the Microsoft Exchange Server to store your rules. To store more rules, "
             "unload the Rules Wizard and delete any inactive rules with the Inbox Assistant. Re-enable the Rules "
             "Wizard and activate the rules you wish to keep. The new rules will be added provided there is enough "
-            "space on the server.  For more information about deleting inactive rules, see Outlook Help. ")  # a line break, shown as a space
+            "space on the server.  For more information about deleting inactive rules, see Outlook Help.")  # its closing line break isn't drawn
 
 
 @pytest.mark.timeout(900)

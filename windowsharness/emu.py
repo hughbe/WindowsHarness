@@ -68,6 +68,9 @@ HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000  # mapped at start-up; the heap grows past it on demand (Emulator.alloc)
 HEAP_LIMIT = 0x60000000  # how far it may grow: 1 GB, well inside a Windows process's 2 GB of address space
 TEB_BASE = 0x7FFD0000
+# Where Windows NT keeps a thread's last error and its thread-local storage in its TEB, which the program can read
+# itself through FS (as the C runtime's inlined GetLastError does)
+TEB_LAST_ERROR, TEB_TLS_SLOTS, TLS_MINIMUM_AVAILABLE = 0x34, 0xE10, 64
 GDT_BASE = 0x7FFC0000
 COM_BASE = 0x7F100000  # vtables and objects of the fake COM objects
 COM_SIZE = 0x1000
@@ -81,6 +84,9 @@ RETURN_FLOOR = RETURN_ADDR - 0x400  # nested calls return a little lower; thread
 THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4 * k when it ends
 ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
 ROUTINE_SIZE = 0x10000
+# Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds
+# code makes Unicorn drop that page's translations.
+ROUTINE_SCRATCH = ROUTINE_BASE + ROUTINE_SIZE - 0x1000
 
 RT_STRING = 6
 
@@ -593,18 +599,22 @@ class Emulator:
         the import bound to `slot`; it must return exactly what `handler` would, leave every other register, the
         flags and the stack as they were, and jump to `slot` (the Python handler) for any call it doesn't answer.
         An import's pointer leads to its routine only while its handler is `handler`, nothing observes the stubs and
-        no second thread exists (route_fast): the routine's calls reach neither the observers nor api_log, and a
-        thread's slice counts instructions."""
+        no second thread exists, unless the threads' slices run uncounted (route_fast): the routine's calls reach
+        neither the observers nor api_log, and a counted slice counts instructions."""
         self.fast_routes[name] = (handler, build)
 
     def route_fast(self) -> None:
         """Point each import with an x86 routine (add_routine) at the routine, or at its slot while anything observes
-        the stubs, a thread other than the first exists, its handler was replaced, or `fast_routines` is off. Done as
-        each outermost call starts, and when a thread is made."""
+        the stubs, a thread other than the first exists in an emulator whose slices are counted, its handler was
+        replaced, or `fast_routines` is off. Done as each outermost call starts, and when a thread is made."""
+        from .threads import SLICE
+
         threads = self.__dict__.get("_threads")
+        # A routine runs outside a counted slice's instruction count; an uncounted emulator's slices count nothing.
+        counted_slices = self.uncounted_over is None or SLICE < self.uncounted_over
         fast = (self.fast_routines and not (self.call_observers or self.stub_readers or self.stub_writers
                                             or self.copy_observers)
-                and (threads is None or len(threads["threads"]) <= 1))
+                and (threads is None or len(threads["threads"]) <= 1 or not counted_slices))
         routed = self._routed if self._routed is not None else {}
         for name, (handler, build) in self.fast_routes.items():
             on = fast and self.handlers.get(name, (None,))[0] is handler
@@ -620,7 +630,7 @@ class Emulator:
     def _build_routine(self, slot: int, build: Callable[[int, int], bytes]) -> int:
         address = self._routine_top
         code = build(address, slot)
-        if address + len(code) > ROUTINE_BASE + ROUTINE_SIZE:
+        if address + len(code) > ROUTINE_SCRATCH:
             raise MemoryError("no room for x86 routines")
         self.uc.mem_write(address, code)
         self.uc.ctl_remove_cache(address, address + len(code))
@@ -762,6 +772,15 @@ class Emulator:
 
     def u16(self, addr: int) -> int:
         return struct.unpack("<H", self.read(addr, 2))[0]
+
+    @property
+    def last_error(self) -> int:
+        """The running thread's last error (GetLastError), kept where Windows NT keeps it: in its TEB."""
+        return self.u32(TEB_BASE + TEB_LAST_ERROR)
+
+    @last_error.setter
+    def last_error(self, value: int) -> None:
+        self.uc.mem_write(TEB_BASE + TEB_LAST_ERROR, struct.pack("<I", value & 0xFFFFFFFF))
 
     def u32(self, addr: int) -> int:
         return int.from_bytes(self.read(addr, 4), "little")
@@ -1229,7 +1248,7 @@ class Emulator:
             py_state = copy.deepcopy(py_state)
         return Snapshot(self.uc.context_save(), regions, py_state)
 
-    _SAVED = ("heap_top", "heap_sizes", "heap_capacity", "heap_free", "files", "handles", "last_error", "state")
+    _SAVED = ("heap_top", "heap_sizes", "heap_capacity", "heap_free", "files", "handles", "state")
 
     def _restore_region(self, begin: int, data: bytes) -> None:
         """Put back the pages of a region that differ from `data`. Pages left alone keep Unicorn's translations of
