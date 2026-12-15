@@ -3136,6 +3136,42 @@ def test_large_values_follow_ms_oxcprpt_and_ms_oxctabl():
     assert reply == bytes([0x3A, 2]) + struct.pack("<IIQQ", 0x503, 9, 0, 0)
 
 
+def test_query_rows_sends_as_many_whole_rows_as_fit():
+    """MS-OXCTABL 3.2.5.5: RopQueryRows sends as many whole rows as fit in the ROP response buffer, up to RowCount,
+    and moves the cursor past only those; when not even one fits, it fails with ecBufferTooSmall."""
+    import struct
+
+    from windowsharness import exstore
+
+    _emu, server = _exchange(rules_wizard=False)
+    session = exstore.Session(server, server.mailboxes[0])
+    store = server.store(server.mailboxes[0])
+    session.logons[0] = exstore.Logon(store, 0)
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    for i in range(5):
+        store.add_message(inbox, {exstore.PR_SUBJECT: f"{i}" * 100})
+    handles = [session.next_handle]
+    session.objects[session.next_handle] = exstore.Table("contents", inbox)
+    session.next_handle += 1
+
+    def call(buffer, room=0x8000):
+        session.room = room
+        reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", *handles))
+        return reply[2:struct.unpack_from("<H", reply)[0]]
+
+    call(bytes([0x12, 0, 0, 0]) + struct.pack("<HI", 1, exstore.PR_SUBJECT))
+    row = 1 + 100 + 1  # the row's flag, then the subject and its NUL
+    overhead = 2 + 4 + 1 + 2 + 4 + 2  # RopId and index, ReturnValue, Origin, RowCount; the handle table, RopSize
+    reply = call(bytes([0x15, 0, 0, 0, 1]) + struct.pack("<H", 10), overhead + 2 * row + row // 2)
+    assert struct.unpack_from("<IBH", reply, 2) == (0, 1, 2) and len(reply) == 9 + 2 * row
+    assert reply[10:13] == b"000" and reply[9 + row + 1:9 + row + 4] == b"111"
+    reply = call(bytes([0x15, 0, 0, 0, 1]) + struct.pack("<H", 10))  # the rest, from the third
+    assert struct.unpack_from("<IBH", reply, 2) == (0, 2, 3) and reply[10:13] == b"222"
+    call(bytes([0x18, 0, 0, 0]) + struct.pack("<iB", 0, 0))  # RopSeekRow to the beginning
+    assert call(bytes([0x15, 0, 0, 0, 1]) + struct.pack("<H", 10), overhead + row - 1) == (
+        bytes([0x15, 0]) + struct.pack("<I", exstore.ecBufferTooSmall))
+
+
 def test_the_server_packs_one_provider_s_deferred_actions_for_a_message_into_one_deferred_action_message():
     """MS-OXORULE 3.2.5.1.2: the server SHOULD pack the OP_DEFER_ACTION actions of rules of the same provider for one
     message into one DAM, and MUST make separate DAMs for separate providers. The packed DAM's PidTagClientActions is

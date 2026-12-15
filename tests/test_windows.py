@@ -312,6 +312,27 @@ def test_a_list_box_that_wants_the_keyboard_asks_its_owner_first(emu):
     assert asked == []
 
 
+def test_a_list_box_hears_a_double_click_and_tells_its_parent(emu):
+    """Windows registers the LISTBOX class with CS_DBLCLKS, so the second press of a double click comes as
+    WM_LBUTTONDBLCLK, which a list box with LBS_NOTIFY tells its parent as LBN_DBLCLK."""
+    parent, box, _ = list_box(emu, 0x1)  # LBS_NOTIFY
+    told = []
+    proc = user32.windows(emu)[parent].cls.python_proc
+
+    def owner(emu, win, msg, wparam, lparam):
+        if msg == 0x0111:  # WM_COMMAND
+            told.append((wparam >> 16, wparam & 0xFFFF, lparam))
+        return proc(emu, win, msg, wparam, lparam)
+
+    user32.windows(emu)[parent].cls.python_proc = owner
+    assert user32.windows(emu)[box].cls.style & 0x0008  # CS_DBLCLKS
+    user32.click(emu, box, 4, 4, double=True)
+    assert [m[1] for m in user32._state(emu)["queue"] if m[0] == box] == [0x0200, 0x0201, 0x0202, 0x0203, 0x0202]
+    user32._state(emu)["queue"].clear()
+    user32.send(emu, box, 0x0203, 0x1, (4 << 16) | 4)  # WM_LBUTTONDBLCLK
+    assert told == [(2, 7, box)]  # LBN_DBLCLK from the list box, ID 7
+
+
 def test_an_owner_drawn_list_box_is_measured_and_drawn_by_its_owner(emu):
     _, box, asked = list_box(emu, 0x10, items=4)  # LBS_OWNERDRAWFIXED, without LBS_HASSTRINGS
     user32.send(emu, box, 0x0186, 1)  # LB_SETCURSEL

@@ -126,6 +126,8 @@ def _state(emu):
             st["classes"][name] = WindowClass(name, 0, 0, python_proc=_mdi_client_proc)
         for name in ("BUTTON", "EDIT", "STATIC", "LISTBOX", "COMBOBOX"):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_standard_control_proc)
+        # a list box hears a double click as WM_LBUTTONDBLCLK (CS_DBLCLKS), which it tells its parent as LBN_DBLCLK
+        st["classes"]["LISTBOX"].style |= 0x0008
         for name in ("SCROLLBAR", "#32770",
                      "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32", "MSCTLS_UPDOWN32",
                      "MSCTLS_PROGRESS32", "MSCTLS_TRACKBAR32", "MSCTLS_HOTKEY32",

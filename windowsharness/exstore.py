@@ -26,6 +26,7 @@ ecNotFound = 0x8004010F
 ecNotSupported = 0x80040102
 ecInvalidBookmark = 0x80040405  # MS-OXCTABL 3.2.5.10
 ecNullObject = 0x000004B9
+ecBufferTooSmall = 0x0000047D  # MS-OXCDATA 2.4.1
 ecDstNullObject = 0x00000503
 ecInvalidParam = 0x80070057
 ecAccessDenied = 0x80070005
@@ -1808,7 +1809,8 @@ class Session:
 
     def rop_15(self, r: In, w: Out, handles: list) -> None:
         """RopQueryRows: LogonId, InputHandleIndex, QueryRowsFlags (0x01 don't advance), ForwardRead, RowCount.
-        Reply: Origin, RowCount and the rows."""
+        Reply: Origin, RowCount and the rows. MS-OXCTABL 3.2.5.5: as many whole rows as fit in the ROP response
+        buffer, up to RowCount; when not even one fits, ecBufferTooSmall."""
         r.u8()
         index, flags, forward, count = r.u8(), r.u8(), r.u8(), r.u16()
         table = self.table_rop(0x15, index, w, handles)
@@ -1817,14 +1819,27 @@ class Session:
         rows = self.table_rows(table)
         at = self.cursor(table, rows)
         chosen = rows[at:at + count] if forward else rows[max(0, at - count):at][::-1]
+        # the room left in the client's buffer (EcDoRpc's cbMax) once this reply's ReturnValue, Origin and RowCount,
+        # the handle table and RopSize are counted
+        room, fitted = self.room - len(w.data) - 7 - 4 * len(handles) - 2, []
+        for row in chosen:
+            one = Out()
+            write_row(one, row, table.columns, True, cut=510)  # MS-OXCTABL: a row's values are cut to 510 bytes
+            if len(one.data) > room:
+                break
+            room -= len(one.data)
+            fitted.append(bytes(one.data))
+        if chosen and not fitted:
+            w.u32(ecBufferTooSmall)
+            return
         if not flags & 0x01:
-            self.place(table, rows, at + len(chosen) if forward else at - len(chosen))
+            self.place(table, rows, at + len(fitted) if forward else at - len(fitted))
         position = table.position
         w.u32(ecNone)
         w.u8(0x02 if position >= len(rows) else (0x00 if position == 0 else 0x01))  # BOOKMARK_END/BEGINNING/CURRENT
-        w.u16(len(chosen))
-        for row in chosen:
-            write_row(w, row, table.columns, True, cut=510)  # MS-OXCTABL: a row's values are cut to 510 bytes
+        w.u16(len(fitted))
+        for data in fitted:
+            w.raw(data)
 
     def rop_18(self, r: In, w: Out, handles: list) -> None:
         """RopSeekRow: LogonId, InputHandleIndex, Origin, RowCount, WantRowMovedCount. Reply: HasSoughtLess,
