@@ -420,3 +420,25 @@ def test_dates_outlook_does_not_write(name):
     line = rule[1]
     assert line.startswith(" received after ") and line.endswith(" and before 4/1/97")
     assert not re.search(r"\d+/\d+/\d+", line[len(" received after "):-len(" and before 4/1/97")])
+
+
+@pytest.mark.timeout(1500)
+def test_modify_on_a_rule_with_no_event_and_no_parameter_ends_outlook_97():
+    """A rule of only "sent directly to me" (0x00C8) and "delete it" (0x012D), made by hand and imported: no 0x0190,
+    so Modify starts the wizard on its last page. That page's PSN_SETACTIVE reads the wizard's Finish button 0x4000,
+    which the sheet creates only after COMCTL32 has activated the start page inside WM_INITDIALOG: GetDlgItem gives
+    NULL, the read faults at 0x1001B3BA (as linked), and the access violation reaches Outlook's unhandled exception
+    filter, which ends Outlook 97 with the exception's code."""
+    from windowsharness import o97corpus as oc
+    from windowsharness import o97corpus_r3c as r3c
+
+    case = oc.Case("NoEvent_Modify", "Options", "", [r3c.A],
+                   r3c.imported([r3c.TO_ME, r3c.DELETE_ELEMENT]) + oc.press(1, oc.MODIFY), expect=[])
+    seen = []
+    case.check = lambda emu, built: seen.append((emu.module_named("RULESWIZ.DLL").base, [
+        e for e in emu.events if e[0] in ("AccessViolation", "UnhandledExceptionFilter")])) or []
+    built = oc.build(case)
+    assert any("ExitProcess(3221225477)" in e for e in built.errors)
+    base, faults = seen[0]
+    at = 0x1001B3BA - 0x10000000 + base
+    assert faults[:2] == [("AccessViolation", at, 0x1C, 0), ("UnhandledExceptionFilter", 0xC0000005, at)]

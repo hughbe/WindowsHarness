@@ -84,11 +84,12 @@ def _wizard_cases() -> List[Case]:
         "specify an action...\")", new() + [NEXT] + ticks(0xC8) + [BACK, click(SENT_EVENT), FINISH],
         [rule([SENT_DIRECTLY], name="sent directly to me")], {EVENT_CHANGE: IDNO},
         messages_shown(EVENT_CHANGE, NO_ACTION, CLIENT_ONLY))
-    add("Event_No_Sent", "a rule for sent messages with a condition, < Back, \"When I receive a message...\", and "
-        "No to \"Changing the event type...\"; then an action both events offer (\"mark it as high importance\")",
+    add("Event_No_Sent", "\"When I send a message...\" on a new rule, and No to \"Changing the event type...\": the rule "
+        "stays for received messages; a condition, < Back, \"When I receive a message...\" (already chosen), and an "
+        "action (\"mark it as high importance\")",
         new() + [click(SENT_EVENT), NEXT] + ticks(0xDE) + [BACK, click(RECEIVED_EVENT), NEXT, NEXT]
         + ticks((0x137, importance(2))) + [NEXT, NEXT] + named("Sent") + [FINISH],
-        # No keeps the rule for received messages: Outlook doesn't go back to the sent event
+        # No refused the first change to the sent event, so the rule was never for sent messages
         [rule([(0xDE, None)], [(0x137, importance(2))], event="received", name="Sent")],
         {EVENT_CHANGE: IDNO}, messages_shown(EVENT_CHANGE))
     add("Next_Unset_Exception", "\"except if from people\" ticked on the exceptions page and Next before it is set: "
