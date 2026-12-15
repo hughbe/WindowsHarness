@@ -564,6 +564,39 @@ def test_a_recipient_with_no_address_type_ends_outlook_97(search_key, matched_fi
 
 
 @pytest.mark.timeout(900)
+@pytest.mark.parametrize("unicode", [False, True], ids=["ANSI", "Unicode"])
+def test_a_one_off_recipient_with_no_address_ends_outlook_97(unicode):
+    """As above, with the recipient a MIME reader makes for an address with no address part (MS-OXCMAIL 2.2.3.1.1):
+    a display name, MAPI_TO, no address type or e-mail address, and a one-off entry ID made from the display name
+    and the empty address type and address, in 8-bit or (MAPI_ONE_OFF_UNICODE) UTF-16 strings. "sent to" still reads
+    MAPI's error value as the type's string: the same access violation ends Outlook 97, and the message stays."""
+    from windowsharness import exchange, exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
+    from test_exchange import MAIL, _exchange
+    from test_realmapi import _with_delete
+    from test_ruleswiz import sample
+
+    emu, server = _exchange(rules=profile_stream(_with_delete(sample("SentTo"))))
+    inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
+    if unicode:  # flags MAPI_ONE_OFF_UNICODE (0x8000) | MAPI_SEND_NO_RICH_INFO (0x0001)
+        entry = (bytes(4) + exchange.MAPI_ONE_OFF_UID + struct.pack("<HH", 0, 0x8001)
+                 + "Nobody\0\0\0".encode("utf-16-le"))
+    else:
+        entry = exchange.one_off_entry_id("Nobody", "", "")
+    row = {0x3001001E: "Nobody", 0x0C150003: 1, 0x0FFF0102: entry}
+
+    def deliver(emu):
+        server.deliver("kim", {**MAIL, 0x0037001E: "x"}, recipients=[row])
+
+    steps = outlook97.drive(emu, [ESC, deliver])
+    stopped = outlook97.start(emu)
+    assert stopped.kind == "exit" and "ExitProcess(3221225477)" in str(stopped) and not steps
+    (fault,) = [e for e in emu.events if e[0] == "UnhandledExceptionFilter"]
+    assert fault[1:] == (0xC0000005, 0x10052E69 - 0x10000000 + emu.module_named("RULESWIZ.DLL").base)
+    assert len(inbox.messages) == 1
+
+
+@pytest.mark.timeout(900)
 def test_sender_address_contains_tests_only_an_smtp_sender_s_search_key():
     """Outlook97_SenderAddressContains.rwz ("word") with "delete it", on the CD's Exchange client. Two messages
     delivered while Outlook runs: one from an SMTP sender whose search key has WORD, one from an Exchange sender

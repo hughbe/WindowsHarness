@@ -421,6 +421,40 @@ def test_an_uploaded_forward_rule_isn_t_run_again_for_a_deferred_action_message(
     assert 0x32 not in rops
 
 
+@pytest.mark.timeout(1500)
+@pytest.mark.parametrize("uploaded_file", [True, False], ids=["rules file from the upload", "samples' rules file"])
+def test_mail_arriving_while_outlook_97_runs_is_forwarded_again_unless_the_rule_is_marked_as_uploaded(uploaded_file):
+    """As the two tests here, but the mail arrives while Outlook 97 runs. The server forwards it, sets nothing else,
+    and leaves a deferred action message for the category rule. Outlook runs its rules on the message for it: the
+    category is set and the deferred action message deleted. With the rules file the upload left (ServerRule 1)
+    that is all, one forward; with the samples' own (ServerRule 0) Outlook forwards it too, from Kim Ellis."""
+    from windowsharness import clock, exstore, outlook97
+    from windowsharness.ruleswiz import profile_stream
+    from test_ruleswiz import one_rule, rule_set
+
+    uploaded, rwz = _uploaded_forward_and_category()
+    samples = profile_stream(rule_set(one_rule("Forward"), one_rule("AssignToCategory")))
+    emu, server = _exchange(rules=rwz if uploaded_file else samples)
+    store = server.store(server.mailboxes[0])
+    store.add_rules(store.special[SPECIAL_INBOX], uploaded)
+    daf = store.special[exstore.SPECIAL.index("Deferred Action")]
+    seen = {}
+
+    def deliver(emu):
+        seen["message"] = server.deliver("kim", MAIL)
+        seen["deferred"] = len(daf.messages)
+        clock.allow_idle(emu, 120)
+
+    steps = outlook97.drive(emu, [ESC, deliver])
+    assert outlook97.start(emu).kind == "idle" and not steps
+    assert seen["deferred"] == 1 and daf.messages == []
+    assert ["category"] in seen["message"].props.values()
+    forwards = server.connectors["SMTP"]
+    assert [[r[exstore.PR_EMAIL_ADDRESS] for r in f[2]] for f in forwards] == [["email@gmail.com"]] * (
+        1 if uploaded_file else 2)
+    assert ("Kim Ellis" in [f[0].get(exstore.SENDER["NAME"]) for f in forwards]) == (not uploaded_file)
+
+
 @pytest.mark.timeout(900)
 def test_a_forward_rule_not_marked_as_uploaded_forwards_the_message_again():
     """As above, but Outlook's rules file is the samples' own, with ServerRule 0. Outlook then runs the forward
@@ -604,7 +638,8 @@ def test_converting_an_inbox_assistant_rule_with_no_name_ends_outlook_if_the_ser
 
 @pytest.mark.timeout(900)
 def test_converting_an_inbox_assistant_rule_with_provider_data_and_an_empty_name():
-    """The same rule on a server that gives "" for the missing PR_RULE_NAME, as Exchange 5.0 did: the Rules Wizard
+    """The same rule on a server that gives "" for the missing PR_RULE_NAME (MS-OXORULE 3.1.4.1 lets a server give a
+    default value or an error): the Rules Wizard
     converts it, under a name of its own, "Inbox Assistant rule #1", uploads it as a RuleOrganizer rule, and turns
     the Inbox Assistant's rule off (ST_ENABLED cleared)."""
     from windowsharness import exstore
