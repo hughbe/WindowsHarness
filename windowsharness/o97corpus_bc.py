@@ -7,6 +7,7 @@ cases run in and how they are written out.
 
 from __future__ import annotations
 
+import re
 from typing import Callable, List
 
 from .o97corpus import (ALICE, ALT, CTRL, Case, DELETE_IT, DESCRIPTION, DOWN, HOME, IDCANCEL, MAILBOX_PATH, MODIFY,
@@ -50,13 +51,18 @@ def rule(conditions=(), actions=(), exceptions=(), event="received", name=None, 
 
 
 def messages_shown(*wanted: str):
-    """A check: each of these pieces of text was in a message Outlook showed, in this order."""
+    """A check: each of these pieces of text was in a message Outlook showed, in this order. Runs of spaces count
+    as one: a message in the Office Assistant's balloon is read from the words MSO97.DLL draws (outlook97.
+    balloon_text), which keeps no count of the spaces between them."""
+    def words(text: str) -> str:
+        return re.sub(" +", " ", text)
+
     def check(emu, built) -> List[str]:
         shown = list(built.messages)
         problems = []
         at = 0
         for text in wanted:
-            found = next((i for i in range(at, len(shown)) if text in shown[i]), None)
+            found = next((i for i in range(at, len(shown)) if words(text) in words(shown[i])), None)
             if found is None:
                 problems.append(f"no message with {text!r} (shown: {shown})")
             else:

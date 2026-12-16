@@ -348,6 +348,21 @@ def shown(*texts: str):
     return check
 
 
+def downloaded(subject: str):
+    """A step: the user waits until the Exchange transport has downloaded the mail `subject` from Kim's Inbox on
+    the server to Personal Folders, the profile's default store (the server's Inbox no longer holds it), and
+    Outlook has settled after it (o97corpus.settled)."""
+    from . import exstore, outlook97
+
+    def step(emu):
+        server = server_of(emu)
+        inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
+        return outlook97.until(lambda emu: all(m.props.get(PR_SUBJECT) != subject for m in inbox.messages),
+                               f"{subject!r} downloaded to Personal Folders")
+
+    return [step, settled()]
+
+
 def personal_inbox_is(*wanted: tuple):
     """A check: the messages in Personal Folders' Inbox (the default store's), each (subject, categories): read
     through MAPI as Outlook has them."""
@@ -488,7 +503,8 @@ def _more_cases() -> List[Case]:
                                        # the mailbox's top is named by its alias in this profile
                                        RuleSpec([from_bob], [(0x139, folder(["Mailbox - kim", "Projects"]))],
                                                 name="Copy Bob")],
-             after_ok(arrive("Budget review", extra=to_me(1))), profile_setup=personal_folders_default,
+             after_ok(arrive("Budget review", extra=to_me(1)), *downloaded("Budget review")),
+             profile_setup=personal_folders_default,
              check=every(personal_inbox_is(("Budget review", ["Business"])),
                          mailbox_folder_holds("Projects", "Budget review"))),
         Case("Run_MessageGone", "Options", "\"with Budget in the subject, assign it to the Business category\"; "

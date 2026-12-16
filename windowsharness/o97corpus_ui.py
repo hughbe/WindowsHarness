@@ -724,6 +724,7 @@ def _dam_cases() -> List[Case]:
     # Outlook opens Rules in Error as it starts: its rows kept, then its own Close, then the Rules Wizard
     after_errors = [settled(), remember, click(text=b"&Close")] + RULES_WIZARD
     from .o97corpus import _element_cases, _value_cases as value_cases, personal_folders_default
+    from .o97corpus_run import downloaded
 
     def made(name):
         return next(c for c in _element_cases() + value_cases() if c.name == name)
@@ -742,7 +743,8 @@ def _dam_cases() -> List[Case]:
         Case("DAM_OtherProvider", "Options", "DAM_Waiting with the deferred action message's provider the Inbox "
              "Assistant's (\"MSFT:TDX Rules\"): the Rules Wizard leaves it, and the mail gets no category; Exchange's "
              "own extension takes it, says \" The rule is too complex to be implemented.\" and deletes it", [],
-             starts_with="0x0133", server_setup=delivered("MSFT:TDX Rules"), expect=category,
+             start=[settled()] + RULES_WIZARD, starts_with="0x0133", server_setup=delivered("MSFT:TDX Rules"),
+             expect=category,
              check=every(mail_state("DAM_OtherProvider", 0, [("Inbox", "Hello", None)]),
                          shows("The rule is too complex to be implemented."))),
         Case("DAM_OtherProfile", "Options", "DAM_Waiting with the deferred action message's provider \"RuleOrganizer\" "
@@ -775,7 +777,7 @@ def _dam_cases() -> List[Case]:
         Case("DAM_RescanTwice", "Options", "Outlook started with 0x0133's rule and Personal Folders the default "
              "store; mail arrives twice while it runs, so it looks for deferred action messages again (the "
              "transport's flags it read the first time kept); both are downloaded to Personal Folders", [],
-             start=[arrives("First"), settled(), arrives("Second"), settled()] + RULES_WIZARD,
+             start=[arrives("First"), *downloaded("First"), arrives("Second"), *downloaded("Second")] + RULES_WIZARD,
              starts_with="0x0133", profile_setup=personal_folders_default, expect=category,
              check=mail_state("DAM_RescanTwice", 0, [], {"Inbox": ["First", "Second"]})),
         Case("DAM_NoTransportFlags", "Options", "DAM_NotDefaultStore in a profile without PR_PROFILE_TRANSPORT_FLAGS in "

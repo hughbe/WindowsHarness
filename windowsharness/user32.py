@@ -399,6 +399,19 @@ def _retarget_keyboard_input(emu) -> None:
             queue[i] = KeyboardInput((target,) + tuple(entry[1:]))
 
 
+def _disabled_within(emu, hwnd: int) -> bool:
+    """Whether the window, or a window it is a child of, up to its top-level window, is disabled: "If a window is
+    disabled, its child windows are implicitly disabled" (EnableWindow)."""
+    ws = windows(emu)
+    while hwnd in ws:
+        if not ws[hwnd].enabled:
+            return True
+        if not ws[hwnd].style & WS_CHILD:
+            return False
+        hwnd = ws[hwnd].parent
+    return False
+
+
 def set_focus(emu, hwnd: int) -> int:
     """Give hwnd the keyboard focus, activating its top-level window first. The window losing it gets
     WM_KILLFOCUS, then the one gaining it WM_SETFOCUS. Returns the window that had it."""
@@ -408,6 +421,13 @@ def set_focus(emu, hwnd: int) -> int:
     if hwnd:
         if hwnd not in ws:
             emu.last_error = 1400  # ERROR_INVALID_WINDOW_HANDLE
+            return 0
+        if hwnd == old:  # nothing to do, and nothing activated (as Wine's NtUserSetFocus)
+            return old
+        if _disabled_within(emu, hwnd):
+            # "Extended error ERROR_INVALID_PARAMETER (0x57) means that window is in disabled state" (SetFocus); Wine
+            # also refuses a window in a disabled parent
+            emu.last_error = 87
             return 0
         if _cbt(emu, HCBT_SETFOCUS, hwnd, old):
             return 0
@@ -462,15 +482,16 @@ def show_window(emu, hwnd: int, cmd: int, notify: bool = True) -> int:
 
 
 def _after_hide(emu, hwnd: int) -> None:
-    """A window was hidden: the focus leaves it for its parent, and if it was active the next window is activated."""
+    """A window was hidden: if it was active the next window is activated, and then, if the focus is still in it,
+    the focus moves to its parent, or for a top-level window to no window (as Wine's show_window for SW_HIDE does)."""
     st = _state(emu)
     win = windows(emu).get(hwnd)
     if win is None:
         return
-    if st["focus"] and _is_within(emu, st["focus"], hwnd) and win.style & WS_CHILD:
-        set_focus(emu, win.parent)
     if st["active"] == hwnd:
         activate(emu, _next_to_activate(emu, hwnd))
+    if st["focus"] and _is_within(emu, st["focus"], hwnd):
+        set_focus(emu, win.parent if win.style & WS_CHILD else 0)
 
 
 def _invalidate_under(emu, win) -> None:
@@ -573,19 +594,22 @@ def create_window(emu, exstyle, cls_ptr, name, style, x, y, w, h, parent, menu, 
     return hwnd
 
 
-def destroy_window(emu, hwnd) -> int:
+def destroy_window(emu, hwnd, hide: bool = True) -> int:
+    """DestroyWindow: the window is hidden, then it and its child windows get WM_DESTROY and WM_NCDESTROY. The
+    child windows are not hidden one by one, so the focus doesn't move through them (as Wine's DestroyWindow, which
+    hides only the window it was given); if the focus was in one, no window has it afterwards."""
     ws = windows(emu)
     win = ws.get(hwnd)
     if win is None:
         return 0
-    if win.visible:
+    if hide and win.visible:
         show_window(emu, hwnd, SW_HIDE)
     st = _state(emu)
     if st["active"] == hwnd:  # a hidden window that was still active
         activate(emu, _next_to_activate(emu, hwnd))
     send(emu, hwnd, WM_DESTROY)
     for child in list(win.children):
-        destroy_window(emu, child)
+        destroy_window(emu, child, hide=False)
     send(emu, hwnd, WM_NCDESTROY)
     ws.pop(hwnd, None)
     if win.parent in ws and hwnd in ws[win.parent].children:

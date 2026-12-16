@@ -726,6 +726,45 @@ def test_hiding_a_window_does_not_activate_a_topmost_window_above_it(emu):
     assert user32.GetActiveWindow(emu) == below
 
 
+def test_set_focus_refuses_a_disabled_window_and_its_children(emu):
+    """SetFocus on a disabled window, or on a child of one, fails: "Extended error ERROR_INVALID_PARAMETER (0x57)
+    means that window is in disabled state". The focus stays where it was."""
+    other = make(emu, WS_VISIBLE)
+    top = make(emu, WS_VISIBLE)
+    child = make(emu, WS_CHILD | WS_VISIBLE, top, 1)
+    user32.set_focus(emu, other)
+    user32.EnableWindow(emu, top, 0)
+    assert user32.set_focus(emu, top) == 0 and emu.last_error == 87
+    assert user32.set_focus(emu, child) == 0 and emu.last_error == 87
+    assert user32.GetFocus(emu) == other and user32.GetActiveWindow(emu) == other
+
+
+def test_set_focus_on_the_window_with_the_focus_activates_nothing(emu):
+    """SetFocus on the window that already has the focus returns it and does nothing else, even when another window
+    has been activated since (Wine's NtUserSetFocus returns before it activates the top-level window)."""
+    first = make(emu, WS_VISIBLE)
+    field = make(emu, WS_CHILD | WS_VISIBLE, first, 1)
+    user32.set_focus(emu, field)
+    second = make(emu, WS_VISIBLE | WS_POPUP)
+    user32._state(emu)["focus"] = field  # the focus left behind in a window that is no longer active
+    assert user32.GetActiveWindow(emu) == second
+    assert user32.set_focus(emu, field) == field and user32.GetActiveWindow(emu) == second
+
+
+def test_destroying_a_window_that_is_not_active_with_the_focus_inside_activates_nothing(emu):
+    """A window that has lost activation but still holds the focus in a child is destroyed: its children are not
+    hidden one by one, so the focus doesn't pass to the window and activate it again. No window has the focus
+    afterwards, and the active window stays active."""
+    main = make(emu, WS_VISIBLE)
+    dialog = make(emu, WS_VISIBLE | WS_POPUP)
+    button = make(emu, WS_CHILD | WS_VISIBLE, dialog, 1)
+    user32.set_focus(emu, button)
+    user32.activate(emu, main)
+    user32._state(emu)["focus"] = button
+    user32.destroy_window(emu, dialog)
+    assert user32.GetActiveWindow(emu) == main and user32.GetFocus(emu) == 0
+
+
 def test_a_thread_timer_with_an_id_it_has_is_replaced_and_one_without_gets_a_new_id(emu):
     """SetTimer with no window: "If the hWnd parameter is NULL, and the nIDEvent does not match an existing timer
     then it is ignored and a new timer ID is generated"; one that matches is replaced, its interval reset."""
