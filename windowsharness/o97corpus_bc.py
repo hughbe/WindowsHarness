@@ -298,7 +298,7 @@ def deliver(subject: str = SUBJECT):
     server is the one Outlook talks to, found from the emulator: o97corpus run as a program (or in --jobs workers)
     is another copy of the module from the one imported here, with its own world."""
     def step(emu):
-        from . import clock, exchange, exstore, rpcrt4
+        from . import exchange, exstore, rpcrt4
 
         server = next(s for s in rpcrt4._servers(emu).values() if isinstance(s, exchange.ExchangeServer))
         bob, kim = (next(m for m in server.mailboxes if m.alias == a) for a in ("bob", "kim"))
@@ -307,7 +307,9 @@ def deliver(subject: str = SUBJECT):
             props.update({names[k]: v for k, v in server.sender(bob).items()})
         server.deliver("kim", props, [{0x3001001E: kim.display_name, 0x3002001E: "EX", 0x3003001E: server.dn(kim),
                                        0x0C150003: 1}])  # PR_RECIPIENT_TYPE MAPI_TO
-        clock.allow_idle(emu, 30)
+        from .o97corpus import settled
+
+        return settled()
     return step
 
 

@@ -87,6 +87,8 @@ class _Memory:
             if begin not in kept and not in_view(begin):
                 uc.mem_unmap(begin, end - begin + 1)
         mapped = {begin: (end, perms) for begin, end, perms in uc.mem_regions()}
+        # What the run being undone keeps of each region (the heap up to its present top), before its top goes back
+        kept = {begin: self.emu.saved_end(begin, end) for begin, (end, _) in mapped.items()}
         for begin, end, perms, data in self.regions:
             now_at = mapped.get(begin)
             if now_at is None and not in_view(begin):
@@ -104,6 +106,9 @@ class _Memory:
                 if current[at:at + PAGE] != page:
                     uc.mem_write(begin + at, page)
                     uc.ctl_remove_cache(begin + at, begin + at + len(page))
+        for begin, end, perms, data in self.regions:
+            if begin in kept:
+                self.emu.zero_after(begin + len(data), kept[begin])
         for handle in set(uc._callbacks) - self.hooks:
             uc.hook_del(handle)
         uc.context_restore(self.context)

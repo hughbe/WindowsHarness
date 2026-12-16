@@ -78,9 +78,65 @@ def _new_handle(emu, obj) -> int:
     return handle
 
 
+# The process's token handles. EMSMDB32 and MAPI32 check the caller's account on every call (OpenThreadToken twice,
+# OpenProcessToken, GetTokenInformation for TokenUser, CloseHandle): tens of thousands of times in one Outlook run.
+# So those calls are x86 routines (install_routines), which need token handles they can give out and take back
+# without Python: TOKEN_POOL kernel handle numbers, taken from the machine's counter once per process, with a bitmap
+# of the free ones in the handle table's header (saved with it at a checkpoint). Each open still gets a handle no
+# other open object has, as on Windows; once all are open, OpenProcessToken gives ordinary handles.
+TOKEN_POOL = 32
+TOKENS_FREE = 0x7F200004  # winapi.HANDLE_TABLE + 4: bit k set while pool handle k is free
+
+
+def _pool(emu) -> int:
+    """The first of this process's pool token handles (the rest follow, 4 apart)."""
+    return emu.token_pool
+
+
+def _pool_index(emu, handle: int):
+    k, rest = divmod(handle - _pool(emu), 4)
+    return k if not rest and 0 <= k < TOKEN_POOL else None
+
+
+def _free_bits(emu) -> int:
+    return emu.u32(TOKENS_FREE)
+
+
+def make_pool(emu) -> None:
+    """Take this process's pool token handles from the machine's counter, all free."""
+    first = winapi.new_handle(emu)
+    for k in range(1, TOKEN_POOL):
+        assert winapi.new_handle(emu) == first + 4 * k
+    emu.token_pool = first
+    for k in range(TOKEN_POOL):
+        emu.handles[first + 4 * k] = Token(0)
+    emu.put_u32(TOKENS_FREE, (1 << TOKEN_POOL) - 1)
+
+
+def close_pooled(emu, handle: int):
+    """CloseHandle of a pool token handle: 1 when it was open, 0 (ERROR_INVALID_HANDLE) when it wasn't; None for a
+    handle not in the pool."""
+    k = _pool_index(emu, handle) if getattr(emu, "token_pool", None) else None
+    if k is None:
+        return None
+    bits = _free_bits(emu)
+    if bits >> k & 1:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    emu.put_u32(TOKENS_FREE, bits | 1 << k)
+    return 1
+
+
 @api("OpenProcessToken", 3)
 def OpenProcessToken(emu, process, access, p_token):
-    emu.put_u32(p_token, _new_handle(emu, Token(access)))
+    """A handle to the process's token: a free pool handle while there is one, else a new handle."""
+    bits = _free_bits(emu) if getattr(emu, "token_pool", None) else 0
+    if bits:
+        k = (bits & -bits).bit_length() - 1
+        emu.put_u32(TOKENS_FREE, bits & ~(1 << k))
+        emu.put_u32(p_token, _pool(emu) + 4 * k)
+    else:
+        emu.put_u32(p_token, _new_handle(emu, Token(access)))
     return 1
 
 
@@ -90,6 +146,62 @@ def OpenThreadToken(emu, thread, access, open_as_self, p_token):
     emu.put_u32(p_token, 0)
     emu.last_error = ERROR_NO_TOKEN
     return 0
+
+
+def _routines(emu) -> dict:
+    """x86 routines that answer as OpenThreadToken, OpenProcessToken, GetTokenInformation (TokenUser) and
+    CloseHandle (a pool token handle) do, for winapi's leaf-routine set; anything else goes on to the handler."""
+    from .winapi import JE, JNE, _leaf
+
+    base, free = _pool(emu), TOKENS_FREE
+    user = sid_bytes(*USER_SID)
+    size = 8 + len(user)
+
+    def open_thread(a):
+        a("8b4c2410")("85c9").jump(JE, "python")  # mov ecx, [esp+16]: p_token
+        a("c701", 0)  # mov dword [ecx], 0
+        a("64c70534000000", ERROR_NO_TOKEN)  # mov dword fs:[0x34]: the last error
+        a("31c0").jump("e9", "return")  # xor eax, eax
+
+    def open_process(a):
+        a("8b4c240c")("85c9").jump(JE, "python")  # mov ecx, [esp+12]: p_token
+        a("a1", free)("0fbcd0").jump(JE, "python")  # mov eax, [free]; bsf edx, eax: none free
+        a("0fb315", free)  # btr [free], edx: taken
+        a("8d0495", base)("8901")  # lea eax, [base + edx*4]; mov [ecx], eax
+        a("b8", 1).jump("e9", "return")
+
+    def pool_index(a, arg):  # eax = the pool index of the handle at [esp+arg], else on to Python
+        a("8b4424" + f"{arg:02x}")("2d", base)  # mov eax, [esp+arg]; sub eax, base
+        a("3d", 4 * TOKEN_POOL).jump("0f83", "python")  # cmp; jae
+        a("a803").jump(JNE, "python")("c1e802")  # test al, 3; jne; shr eax, 2
+
+    def close(a):
+        pool_index(a, 4)
+        a("0fab05", free).jump("0f82", "closed")  # bts [free], eax; jc: it wasn't open
+        a("b8", 1).jump("e9", "return")
+        a.label("closed")("64c70534000000", 6)("31c0").jump("e9", "return")  # ERROR_INVALID_HANDLE; 0
+
+    def token_user(a):
+        a("837c240801").jump(JNE, "python")  # cmp dword [esp+8], TokenUser
+        pool_index(a, 4)
+        a("0fa305", free).jump("0f82", "python")  # bt [free], eax; jc: not open
+        a("8b4c2414")("85c9").jump(JE, "needed")  # mov ecx, [esp+20]: p_needed
+        a("c701", size)  # mov dword [ecx], size
+        a.label("needed")("8b4c240c")("85c9").jump(JE, "small")  # mov ecx, [esp+12]: the buffer
+        a("817c2410", size).jump("0f82", "small")  # cmp dword [esp+16], size; jb
+        a("8d4108")("8901")("c74104", 0)  # lea eax, [ecx+8]; mov [ecx], eax: the SID's address; Attributes 0
+        for k in range(0, len(user), 4):
+            a("c741" + f"{8 + k:02x}", struct.unpack_from("<I", user, k)[0])  # mov dword [ecx+8+k], ...
+        a("b8", 1).jump("e9", "return")
+        a.label("small")("64c70534000000", ERROR_INSUFFICIENT_BUFFER)("31c0").jump("e9", "return")
+
+    def sid_length(a):
+        a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]: the SID
+        a("0fb64101")("8d048508000000").jump("e9", "return")  # movzx eax, byte [ecx+1]; lea eax, [eax*4+8]
+
+    return {"OpenThreadToken": _leaf(16, open_thread), "OpenProcessToken": _leaf(12, open_process),
+            "GetTokenInformation": _leaf(20, token_user), "CloseHandle": _leaf(4, close),
+            "GetLengthSid": _leaf(4, sid_length)}
 
 
 def _token_info(emu, cls: int, at: int):

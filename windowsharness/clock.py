@@ -5,7 +5,10 @@ The clock starts 65.536 seconds after boot (GetTickCount's first answer is 0x100
 - a thread sleeps, or a wait with a timeout runs out;
 - every thread waits, so the machine jumps to the first moment something is due: a timer, the end of a sleep or
   of a timed wait. A driver says how far it may jump (`allow_idle`); by default it may not, so a program with
-  nothing to do is idle at once, as the drivers expect;
+  nothing to do is idle at once, as the drivers expect. While a driver waits for something (`skip_repeats`), a
+  timer that has fired since a moment the driver gives doesn't count as due: the machine jumps past its ticks to
+  the next thing that is new, and the timer fires once there, as Windows posts one WM_TIMER however many of its
+  intervals have passed;
 - a program reads the tick count, which moves it on by READ_COST, so a loop that waits for the tick count to
   reach some value ends [Inferred: a real machine's time would pass while the loop ran].
 Waits and timers are kept by threads.py and user32.py; each registers a function giving its next due time."""
@@ -49,8 +52,20 @@ def advance_to(emu, when: int) -> None:
         _machine(emu).clock_us = when
 
 
+def skip_repeats(emu, since: Optional[int]) -> None:
+    """For a driver: from now on, a timer that has fired at or after `since` doesn't count as due (next_due), so
+    the machine jumps past an animation's ticks to the next thing that is new. None counts every timer again."""
+    _machine(emu).repeats_since = since
+
+
+def repeats_since(emu) -> Optional[int]:
+    """The moment skip_repeats gave: timers that have fired since then aren't due. None: every timer is."""
+    return _machine(emu).__dict__.get("repeats_since")
+
+
 def next_due(emu) -> Optional[int]:
-    """The first moment something is due: a timer, a sleep or timed wait ending."""
+    """The first moment something is due: a timer, a sleep or timed wait ending. While skip_repeats is in force, a
+    timer that has fired since it began isn't counted."""
     found = [d for d in (source(emu) for source in DUE_SOURCES) if d is not None]
     return min(found) if found else None
 
@@ -60,6 +75,12 @@ def allow_idle(emu, seconds: float) -> None:
     already allowed stays."""
     m = _machine(emu)
     m.idle_horizon = max(m.__dict__.get("idle_horizon", 0), now(emu) + int(seconds * 1_000_000))
+
+
+def allow_until(emu, when: int) -> None:
+    """For a driver: let the machine jump ahead, while every thread waits, as far as `when` (a moment in µs, such as
+    next_due's), and no further."""
+    _machine(emu).idle_horizon = max(now(emu), when)
 
 
 def hold(emu) -> None:

@@ -22,7 +22,7 @@ import struct
 from typing import Callable, List
 
 from .o97corpus import (CONFLICT_SERVER, DELETE_IT, IDYES, RULES_WIZARD, SENT_DIRECTLY, SENT_EVENT, Case, RuleSpec,
-                        _plain, click, flag_listed, folder, idle, message, people)
+                        _plain, click, flag_listed, folder, settled, message, people)
 from .o97corpus_bc import BACK, EVENT_CHANGE, FINISH, IDNO, NEXT, NO_ACTION, messages_shown, named, new, rule, ticks
 from .o97corpus_run import (BUDGET, BUSINESS, NEW_MESSAGES, after_ok, arrive, click_main_window, every,
                             flagged, mail_is, remember, remembered)
@@ -299,7 +299,7 @@ def _another_bob(server):
 def arrive_to(subject: str, rows: Callable, sender: str = "bob"):
     """A step: o97corpus_run.arrive with the recipient table `rows(server)` (rows of recipient properties)."""
     def step(emu):
-        from . import clock, exstore
+        from . import exstore
         from .o97corpus_run import PR_BODY as BODY, PR_SUBJECT as SUBJECT, _mailbox, server_of
 
         server = server_of(emu)
@@ -307,7 +307,9 @@ def arrive_to(subject: str, rows: Callable, sender: str = "bob"):
         for names in (exstore.SENDER, exstore.SENT_REPRESENTING):
             props.update({names[k]: v for k, v in server.sender(_mailbox(server, sender)).items()})
         emu.state.setdefault("arrived", {})[subject] = server.deliver("kim", props, rows(server))
-        clock.allow_idle(emu, 30)
+        from .o97corpus import settled
+
+        return settled()
     return step
 
 
@@ -361,7 +363,7 @@ def _run_cases() -> List[Case]:
              "click in Outlook's main window minimises it",
              [RuleSpec([BUDGET], [(0x130, message("Budget one"))], name="One"),
               RuleSpec([BUDGET], [(0x130, message("Budget two"))], name="Two")],
-             after_ok(arrive("Budget review"), idle(30), click_main_window, idle(5), remember),
+             after_ok(arrive("Budget review"), settled(), click_main_window, settled(), remember),
              check=remembered(NEW_MESSAGES, minimized=True, rows=[["Bob Jones", "Budget review"]] * 2)),
         Case("ToMe_SecondRecipient", "Options", "\"sent directly to me, assign it to the Business category\"; mail "
              "to Zoë and Kim (both To, Zoë first), without PR_MESSAGE_TO_ME: Outlook looks through the recipient "

@@ -13,7 +13,7 @@ are stood in for (VBScript, Rich Edit 2.0, MAPI and so on)."""
 from __future__ import annotations
 
 import struct
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from . import binary, clock, mapi, mapisys  # noqa: I001  (mapisys before mapisvc, as the emulator imports them)
 from . import mapisvc, registry
@@ -387,37 +387,119 @@ def install_custom_action(emu: Emulator, dll: str, registration: str, setup_fold
 # ----- running -------------------------------------------------------------------------------------------------
 
 
-PAUSE = 1.0  # seconds a user takes between one action and the next
+# When an until() step gives up: a guard against a condition that never comes while something keeps the machine busy
+# (the Office Assistant's animation always has a frame due), not a time any step waits for.
+UNTIL_GIVE_UP_US = 3600 * 1_000_000
 
 
-def drive(emu: Emulator, steps, pause: float = PAUSE) -> list:
+def drive(emu: Emulator, steps) -> list:
     """Act as the user: each time Outlook waits for input, take the next step. A step is a key (a virtual-key
-    code), keys pressed together (a tuple, as (Alt, T)), or a function called with the emulator. After each step
-    the machine runs on for `pause` seconds before the next, as a user pauses between actions, so timers due in
-    that time fire first (Outlook selects a folder made in its folder chooser on a 250 ms timer). A function step
-    with a `pause` attribute is followed by that pause instead (a user acting at once). Returns the list of steps
-    still to come, which empties as they are taken."""
+    code), keys pressed together (a tuple, as (Alt, T)), or a function called with the emulator. No time passes
+    between steps unless a step asks for it, as a user who acts at once: a step from until() lets the machine run
+    on, event by event, until what it waits for has come (a function step may also return one, to wait for
+    something from the moment it acted); a function step with a `pause` attribute is followed by that many seconds
+    (a test about time, such as a delay a tooltip waits). Returns the list of steps still to come, which empties as
+    they are taken."""
     from . import user32
 
     steps = list(steps)
 
     def on_idle(emu):
+        while steps and getattr(steps[0], "until", None) is not None:
+            step = steps[0]
+            if step.until(emu):
+                steps.pop(0)
+                clock.hold(emu)
+                clock.skip_repeats(emu, None)
+                continue
+            began = step.__dict__.setdefault("began", clock.now(emu))
+            # In rounds: a timer that has fired this round is passed over, so the clock goes straight to the next
+            # thing that is new (a sleep or timed wait ending, another process's, a timer yet to fire this round),
+            # and each timer passed over fires once there. With nothing new due, a new round counts every timer.
+            if clock.repeats_since(emu) is None:
+                clock.skip_repeats(emu, clock.now(emu) + 1)
+            due = clock.next_due(emu)
+            if due is None:
+                clock.skip_repeats(emu, clock.now(emu) + 1)
+                due = clock.next_due(emu)
+            if due is None:
+                clock.skip_repeats(emu, None)
+                raise EmuError("until", f"nothing more is due, and {step.what} never came", 0)
+            if due - began > UNTIL_GIVE_UP_US:
+                clock.skip_repeats(emu, None)
+                raise EmuError("until", f"{step.what} didn't come within an hour of the machine's time", 0)
+            clock.allow_until(emu, due)  # on to the next thing due, and look again when the program waits
+            return True
         if not steps:
             return False
         step = steps.pop(0)
+        clock.hold(emu)
         if callable(step):
-            step(emu)
+            then = step(emu)
+            if getattr(then, "until", None) is not None:
+                steps.insert(0, then)  # what the step goes on to wait for, from the moment it was taken
         else:
             user32.press(emu, *(step if isinstance(step, tuple) else (step,)))
         own = getattr(step, "pause", None)
-        if own is not None:
-            clock.hold(emu)  # a quick step: the next comes after its own pause, whatever came before allowed
-        clock.allow_idle(emu, pause if own is None else own)
+        if own:
+            clock.allow_idle(emu, own)
         return True
 
     on_idle.steps = steps
     emu.on_idle = on_idle
     return steps
+
+
+def until(condition: Callable[[Emulator], bool], what: str = "what the step waits for"):
+    """A step: the user waits until `condition(emu)` holds, while the machine runs on from one thing due to the
+    next (a timer, a sleep or timed wait ending, another process's). It fails, naming `what`, if nothing more is
+    due and the condition hasn't come."""
+
+    def step(emu):
+        pass
+
+    step.until = condition
+    step.what = what
+    return step
+
+
+def selected_in_tree(name: bytes):
+    """A step: until the focused tree view (a folder chooser's) has `name` selected. Outlook's folder chooser
+    selects a folder made from it on a timer, a moment after Create New Folder closes."""
+    from . import treeview, user32
+
+    def selected(emu):
+        tree = user32.windows(emu).get(user32.GetFocus(emu))
+        if tree is None or tree.cls.name != treeview.CLASS:
+            return False
+        caret = treeview._tree(emu, tree)["caret"]
+        return bool(caret) and treeview.text_of(emu, tree, caret) == name
+    return until(selected, f"{name!r} selected in the folder tree")
+
+
+def shown(title: bytes):
+    """A step: until a top-level window titled `title` is visible."""
+    from . import user32
+
+    return until(lambda emu: any(w.text == title and not w.parent and user32.IsWindowVisible(emu, h)
+                                 for h, w in user32.windows(emu).items()), f"a window titled {title!r}")
+
+
+def deferred_actions_handled(emu) -> bool:
+    """Whether the Inbox Assistant's extension has nothing in hand: its window (class DAFPROCESSORCLASS, made once
+    it has read the Deferred Action Folder) exists and has no timer set (it handles one deferred action message
+    per tick, and kills the timer when none is left that it handles)."""
+    from . import user32
+
+    mine = {h for h, w in user32.windows(emu).items() if w.cls.name.upper() == "DAFPROCESSORCLASS"}
+    return bool(mine) and not any(h in mine for h, _ in user32._state(emu)["timers"])
+
+
+def started_up():
+    """A step: wait until Outlook is done starting up, which is when the Inbox Assistant's extension has read the
+    Deferred Action Folder and handled what it found there (deferred_actions_handled). Mail that comes before then
+    is mail found at start-up, not new mail."""
+    return until(deferred_actions_handled, "the start-up read of the Deferred Action Folder")
 
 
 SS_TYPEMASK, SS_ICON, BUTTON_ANSWERS = 0x1F, 0x3, {"OK": 1, "Cancel": 2, "Abort": 3, "Retry": 4, "Ignore": 5,
@@ -527,10 +609,10 @@ def close_welcome(emu) -> bool:
     return True
 
 
-def start(emu: Emulator, idle_seconds: float = 30, budget: int = 400_000_000) -> EmuError:
-    """Run OUTLOOK.EXE from its entry point until it waits for input with nothing due within `idle_seconds` of
-    the machine's time (its timers and threads have run). Returns the EmuError that stopped it: kind "idle" when
-    Outlook is up and waiting.
+def start(emu: Emulator, budget: int = 400_000_000) -> EmuError:
+    """Run OUTLOOK.EXE from its entry point until it waits for input, with no time passing but what it asks for
+    itself (a sleep, a timed wait), taking the steps drive() queued. Returns the EmuError that stopped it: kind
+    "idle" when Outlook is up and waiting.
 
     An emulator from checkpoint.reuse() that nothing has changed since but the steps drive() queued starts from a
     checkpoint of its first idle (made the first time), and takes the steps from there: the same as running it
@@ -539,12 +621,12 @@ def start(emu: Emulator, idle_seconds: float = 30, budget: int = 400_000_000) ->
 
     reused = checkpoint.made(emu)
     if reused is None:
-        return _start(emu, idle_seconds, budget)
+        return _start(emu, budget)
     roots, later = reused
     handler = emu.__dict__.get("on_idle")
     steps = getattr(handler, "steps", [])
-    for (seconds, keys), saved in later.items():
-        if seconds == idle_seconds and tuple(steps[:len(keys)]) == keys:
+    for keys, saved in later.items():
+        if tuple(steps[:len(keys)]) == keys:
             saved.restore()
             del steps[:len(keys)]
             emu.on_idle = handler
@@ -564,12 +646,12 @@ def start(emu: Emulator, idle_seconds: float = 30, budget: int = 400_000_000) ->
         return handler is not None and handler(emu)
 
     emu.on_idle = until_main_loop
-    stopped = _start(emu, idle_seconds, budget)
+    stopped = _start(emu, budget)
     if gave_up or stopped.kind != "idle":
         emu.on_idle = handler
         return stopped
     emu.on_idle = None
-    later[(idle_seconds, tuple(taken))] = checkpoint.Checkpoint(*roots)
+    later[tuple(taken)] = checkpoint.Checkpoint(*roots)
     emu.on_idle = handler
     return resume(emu, budget=budget)
 
@@ -578,8 +660,8 @@ def _is_key(step) -> bool:
     return isinstance(step, int) or (isinstance(step, tuple) and all(isinstance(k, int) for k in step))
 
 
-def _start(emu: Emulator, idle_seconds: float, budget: int) -> EmuError:
-    clock.allow_idle(emu, idle_seconds)
+def _start(emu: Emulator, budget: int) -> EmuError:
+    clock.hold(emu)
     try:
         emu.call(emu.base + emu.pe.OPTIONAL_HEADER.AddressOfEntryPoint, budget=budget)
     except EmuError as stopped:
@@ -587,13 +669,9 @@ def _start(emu: Emulator, idle_seconds: float, budget: int) -> EmuError:
     return EmuError("exit", "Outlook ended", 0)
 
 
-def resume(emu: Emulator, idle_seconds: Optional[float] = None, budget: int = 400_000_000) -> EmuError:
+def resume(emu: Emulator, budget: int = 400_000_000) -> EmuError:
     """As start(), for an Outlook that start() (or resume()) left idle: it carries on from where it waits for input,
-    taking the steps drive() has queued since, until it waits again. Returns the EmuError that stopped it. The idle
-    time allowed stays what it was when it stopped (the last step's pause), so the first new step is taken just as
-    it would have been in one run with all the steps; `idle_seconds` sets another."""
-    if idle_seconds is not None:
-        clock.allow_idle(emu, idle_seconds)
+    taking the steps drive() has queued since, until it waits again. Returns the EmuError that stopped it."""
     try:
         emu.resume(budget=budget)
     except EmuError as stopped:

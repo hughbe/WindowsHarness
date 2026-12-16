@@ -725,8 +725,8 @@ def test_an_alert_for_mail_that_arrives_plays_its_sound_and_lists_the_message(da
     emu.files[WAVE] = bytearray(b"RIFF\x24\0\0\0WAVEfmt ")
     defer_rule(server.store(server.mailboxes[0]), rule, data)
     seen = {}
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen)])
-    sounds = [s for s in emu.state.get("sounds_played", []) if isinstance(s[0], str) and s[0] != "MailBeep"]  # files, not the Assistant's own
+    run_outlook(emu, [*arrives(server), new_items(seen)])
+    sounds = _played(emu)
     assert sounds == ([(WAVE, 1)] if sound else [])  # SND_ASYNC
     if listed:
         assert seen["new items"][:2] == (b"Hello", [b"Lee Park"]) or seen["new items"][0] == b"Hello"
@@ -755,7 +755,7 @@ def test_an_alert_found_at_start_up_makes_no_sound():
 
     def classes(emu):
         seen["classes"] = {w.cls.name for w in user32.windows(emu).values()}
-    run_outlook(emu, [new_items(seen, "at once"), wait] + [wait] * 5 + [new_items(seen), classes])
+    run_outlook(emu, [new_items(seen, "at once"), emptied(server), new_items(seen), classes])
     assert seen["at once"] is None  # not yet at the first idle: the start-up read is on a timer
     sounds = [s for s in emu.state.get("sounds_played", []) if isinstance(s[0], str) and s[0] != "MailBeep"]  # files, not the Assistant's own
     assert sounds == [] and seen["new items"][0] == b"Hello" and _daf(server).messages == []
@@ -777,8 +777,7 @@ def test_two_alerts_for_one_message_are_both_listed():
     defer_rule(store, rule, b"nT=     0;First\0", sequence=100)
     defer_rule(store, rule, b"nT=     0;Again\0", sequence=101)
     seen = {}
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen)])
-    print(seen)
+    run_outlook(emu, [*arrives(server), new_items(seen)])
     text, items, _ = seen["new items"]
     assert len(items) == 2 and text == b"Again"
     assert _daf(server).messages == []
@@ -788,7 +787,7 @@ def test_two_alerts_for_one_message_are_both_listed():
 def test_an_alert_whose_message_is_gone_is_skipped():
     """The message an alert's deferred action message names was deleted before Outlook started: the alert is
     skipped without an error, and the deferred action message is deleted."""
-    from windowsharness import exstore
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -799,13 +798,49 @@ def test_an_alert_whose_message_is_gone_is_skipped():
     message = server.deliver("kim", MAIL)
     store.special[exstore.SPECIAL.index("Inbox")].messages.remove(message)
     seen = {}
-    run_outlook(emu, [new_items(seen), lambda emu: seen.update(errors=_shown(emu, b"Rules in Error"))])
+    run_outlook(emu, [outlook97.started_up(), new_items(seen),
+                      lambda emu: seen.update(errors=_shown(emu, b"Rules in Error"))])
     assert seen["new items"] is None and not seen["errors"] and _daf(server).messages == []
     assert emu.messages == []
 
 
-def wait(emu):
-    """A step that does nothing: the machine runs on for drive()'s pause, a second."""
+def arrives(server, message=None):
+    """Steps: the extension's start-up read over (outlook97.started_up), then `message` (MAIL) delivered to Kim while
+    Outlook runs, and the extension done with the deferred action messages it leaves (emptied)."""
+    from windowsharness import outlook97
+
+    def deliver(emu):
+        server.deliver("kim", MAIL if message is None else message)
+        return emptied(server)
+    return [outlook97.started_up(), deliver]
+
+
+def emptied(server):
+    """A step: wait until the extension has handled every deferred action message (the folder is empty)."""
+    from windowsharness import outlook97
+
+    return outlook97.until(lambda emu: not _daf(server).messages, "the Deferred Action Folder emptied")
+
+
+def listed_items(count):
+    """A step: wait until New Items of Interest lists `count` items."""
+    from windowsharness import outlook97, user32
+
+    def listed(emu):
+        windows = user32.windows(emu)
+        for h, w in windows.items():
+            if w.text == b"New Items of Interest":
+                (box,) = [windows[c] for c in w.children if windows[c].menu == 1003]
+                return len(box.control["items"]) == count
+        return False
+    return outlook97.until(listed, f"New Items of Interest listing {count} items")
+
+
+def shown_window(title):
+    """A step: wait until a top-level window titled `title` is shown."""
+    from windowsharness import outlook97
+
+    return outlook97.shown(title)
 
 
 def _shown(emu, title):
@@ -858,7 +893,7 @@ def test_another_profile_s_old_deferred_action_message_turns_off_its_rules(provi
     lists the first and the third in PR_RULE_IDS. The clock is at 1 January 1996, so 60 days back is 2 November
     1995. When Outlook starts, the extension's whole-folder read gives up on an old message of another profile:
     it clears ST_ENABLED in each rule listed, whatever its provider, and deletes the message. Others are left."""
-    from windowsharness import exstore
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -882,7 +917,7 @@ def test_another_profile_s_old_deferred_action_message_turns_off_its_rules(provi
     dam.props[exstore.PR_DAM_ORIGINAL_SERVER_ID] = exstore.server_id(inbox.fid, message.mid)
     dam.props[exstore.PR_RULE_FOLDER_FID] = inbox.fid
     dam.props[exstore.PR_CREATION_TIME] = filetime(*made)
-    run_outlook(emu, [wait] * 5)
+    run_outlook(emu, [outlook97.started_up()])
     states = [r[exstore.PR_RULE_STATE] for r in inbox.rules]
     assert states == ([0, 1, 2] if turned_off else [1, 1, 3])
     assert (dam in _daf(server).messages) is not turned_off
@@ -941,7 +976,7 @@ def test_a_deferred_error_at_start_up_is_listed_in_rules_in_error(code, text):
 
     emu, server, (rule,) = errors_at_start([code])
     seen = {}
-    run_outlook(emu, [wait] * 5 + [rules_in_error(seen)])
+    run_outlook(emu, [emptied(server), rules_in_error(seen)])
     assert seen["errors"] == ([b"SUBJECT:Hello"], 0, text)
     assert _daf(server).messages == [] and rule[exstore.PR_RULE_STATE] == 3
 
@@ -953,7 +988,7 @@ def test_rules_in_error_lists_each_rule_once_and_selects_the_newest():
     deleted."""
     emu, server, _ = errors_at_start([6, 10, 7], keep=(True, True, False))
     seen = {}
-    run_outlook(emu, [wait] * 6 + [rules_in_error(seen)])
+    run_outlook(emu, [emptied(server), rules_in_error(seen)])
     assert seen["errors"] == ([b"SUBJECT:Hello", b"SUBJECT:Hello"], 1, b"Unable to locate reply template")
     assert _daf(server).messages == []
 
@@ -972,7 +1007,7 @@ def test_rules_in_error_s_buttons(button, answer, left, shown):
     emu, server, made = errors_at_start([6, 10])
     emu.message_answers = {"delete the rule": answer} if answer else {}
     seen = {}
-    run_outlook(emu, [wait] * 6 + [click(button) if button != 2 else _close_errors, wait, rules_in_error(seen)])
+    run_outlook(emu, [emptied(server), click(button) if button != 2 else _close_errors, rules_in_error(seen)])
     inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
     assert len(inbox.rules) == left
     if left == 1:
@@ -1020,8 +1055,8 @@ def test_read_opens_the_alert_s_message_in_its_form():
     emu, server = _exchange(rules_wizard=False)
     defer_rule(server.store(server.mailboxes[0]), rule, b"nT=     0;Look\0")
     seen = {}
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen, "before"), _titles(seen, "titles before"),
-                      _new_items_button(1002), wait, _titles(seen, "titles"), new_items(seen)])
+    run_outlook(emu, [*arrives(server), new_items(seen, "before"), _titles(seen, "titles before"),
+                      _new_items_button(1002), _titles(seen, "titles"), new_items(seen)])
     assert set(seen["titles"]) - set(seen["titles before"]) == {b"Hello - Message  "} and emu.messages == []
     assert seen["new items"][1] == seen["before"][1]
 
@@ -1043,8 +1078,8 @@ def test_an_alert_s_item_leaves_the_list_when_its_message_is_deleted():
         windows = user32.windows(emu)
         (main,) = [h for h, w in windows.items() if w.text == b"Inbox - Microsoft Outlook"]
         user32.set_focus(emu, main)
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen, "before"), main_window, HOME, 0x2E,
-                      wait, new_items(seen)])
+    run_outlook(emu, [*arrives(server), new_items(seen, "before"), main_window, HOME, 0x2E,
+                      listed_items(0), new_items(seen)])
     from windowsharness import exstore
     store = server.store(server.mailboxes[0])
     assert [m.props.get(0x0037001E) for m in store.special[exstore.SPECIAL.index("Deleted Items")].messages] == [
@@ -1061,7 +1096,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
     transport downloads the message to Personal Folders' Inbox and has the deferred action message back-patched.
     Only then the extension handles it: a copy is made in the folder; a move isn't done, and its deferred action
     message is just deleted."""
-    from windowsharness import clock, exstore, realmapi as rm
+    from windowsharness import exstore, realmapi as rm
 
     seen = {}
 
@@ -1069,7 +1104,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
         seen["message"] = seen["server"].deliver("kim", {**MAIL, 0x0E070003: 0x301})  # READ, RN_PENDING, NRN_PENDING
         seen["flags"] = seen["message"].props.get(0x0E070003)
         seen["dams"] = list(_daf(seen["server"]).messages)
-        clock.allow_idle(emu, 120)
+        return emptied(seen["server"])
 
     def look(emu):
         folders = rm.folders_by_name(emu, rm.default_store(emu, rm.shared_session(emu)))
@@ -1086,7 +1121,7 @@ def test_a_copy_to_personal_folders_runs_on_the_client_once_back_patched(move):
     emu, server = _exchange(rules_wizard=False, pst=True)
     seen["server"] = server
     steps = outlook97.drive(emu, INBOX_ASSISTANT_KEYS + [(ALT, ord("A"))] + keys + [
-        ok(b"Edit Rule"), listed(seen), ok(b"Inbox Assistant"), deliver, wait, wait, look])
+        ok(b"Edit Rule"), listed(seen), ok(b"Inbox Assistant"), deliver, look])
     stopped = outlook97.start(emu)
     assert stopped.kind == "idle" and not steps, (stopped, steps, emu.messages)
     (rule,) = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")].rules
@@ -1123,7 +1158,7 @@ def test_a_rule_s_second_deferred_error_is_dropped():
     store.deferred_error(message, made, 10, exstore.OP_MOVE, 0)
     assert len(_daf(server).messages) == 2
     seen = {}
-    run_outlook(emu, [wait] * 6 + [rules_in_error(seen)])
+    run_outlook(emu, [emptied(server), rules_in_error(seen)])
     assert seen["errors"] == ([b"SUBJECT:Hello"], 0, b"Folder to move/copy to does not exist")
     assert _daf(server).messages == []
 
@@ -1145,9 +1180,10 @@ def test_new_items_of_interest_s_close_hides_it_and_empties_the_list():
             seen[key] = any(w.text == b"New Items of Interest" and user32.IsWindowVisible(emu, h)
                             for h, w in user32.windows(emu).items())
         return step
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), new_items(seen, "first"), _new_items_button(2), wait,
+    run_outlook(emu, [*arrives(server), shown_window(b"New Items of Interest"),
+                      new_items(seen, "first"), _new_items_button(2),
                       visible("after close"), lambda emu: server.deliver("kim", {**MAIL, 0x0037001E: "Hello again"}),
-                      wait, visible("again"), new_items(seen)])
+                      shown_window(b"New Items of Interest"), visible("again"), new_items(seen)])
     assert len(seen["first"][1]) == 1 and seen["after close"] is False and seen["again"] is True
     assert len(seen["new items"][1]) == 1
 
@@ -1451,7 +1487,7 @@ def test_a_registered_custom_action_runs_through_its_dll():
     store = server.store(server.mailboxes[0])
     made = defer_rule(store, rule, b"p=      19AddSenderToContacts;\0")
     seen = {}
-    run_outlook(emu, [lambda emu: server.deliver("kim", MAIL), wait, wait, rules_in_error(seen)])
+    run_outlook(emu, [*arrives(server), rules_in_error(seen)])
     assert ("LoadLibrary", "ADCONTAC.DLL") in [e[:2] for e in emu.events if e[0] == "LoadLibrary"]
     assert seen["errors"] == ([b"SUBJECT:Hello"], 0, b"Failed to perform client side action")
     assert made[exstore.PR_RULE_STATE] == 3 and _daf(server).messages == []
@@ -1460,8 +1496,8 @@ def test_a_registered_custom_action_runs_through_its_dll():
 @pytest.mark.timeout(900)
 def test_the_start_up_read_handles_one_message_per_tick():
     """Four deferred action messages (alerts without text, so nothing is shown) in the folder when Outlook starts:
-    the extension deletes them one at a time, 0.75 seconds apart."""
-    from windowsharness import clock, exstore
+    the extension deletes them one at a time, one on each tick of its window's 0.75-second timer."""
+    from windowsharness import clock, exstore, user32
 
     from test_exchange import _exchange
 
@@ -1474,18 +1510,25 @@ def test_the_start_up_read_handles_one_message_per_tick():
     deleted = []
     original = exstore.Session.rop_1E
 
+    def daf_timer(emu):
+        (key,) = [k for k in user32._timer_due(emu)
+                  if user32.windows(emu).get(k[0]) and user32.windows(emu)[k[0]].cls.name.upper() == "DAFPROCESSORCLASS"]
+        return key
+
     def rop_1E(self, r, w, handles):
         before = len(_daf(server).messages)
         original(self, r, w, handles)
-        deleted.extend([clock.now(emu)] * (before - len(_daf(server).messages)))
+        key = daf_timer(emu)  # the tick being handled: when the timer last fired, and its interval
+        deleted.extend([(user32._timer_due(emu)[key][3], user32._state(emu)["timers"][key], clock.now(emu))]
+                       * (before - len(_daf(server).messages)))
     exstore.Session.rop_1E = rop_1E
     try:
-        run_outlook(emu, [wait] * 6)
+        run_outlook(emu, [emptied(server)])
     finally:
         exstore.Session.rop_1E = original
     assert len(deleted) == 4 and _daf(server).messages == []
-    gaps = [b - a for a, b in zip(deleted, deleted[1:])]
-    assert all(abs(g - 750_000) < 50_000 for g in gaps), gaps
+    assert len({fired for fired, _, _ in deleted}) == 4  # one on each tick
+    assert all(interval == 750 and 0 <= now - fired < 750_000 for fired, interval, now in deleted), deleted
 
 
 # ----- the Deferred Action Folder's table events (harness fixes H-A) ------------------------------------------------
@@ -1521,9 +1564,10 @@ def _put_dam(server, rule_ids, data=ALERT_WITH_SOUND, provider="MSFT:TDX Rules",
 def _announce(server, dams, event, seen=None):
     """A step: put `dams()` in the folder and tell each contents table open on the Deferred Action Folder, as
     MS-OXCNOTIF gives the events: "added" a TableRowAdded and "modified" a TableRowModified for each, with the
-    table's columns; "changed" the basic TableChanged."""
+    table's columns; "changed" the basic TableChanged. Then it waits until this profile's alert is handled, or,
+    for "modified" (which Outlook ignores), until Outlook has the notification."""
     def step(emu):
-        from windowsharness import clock
+        from windowsharness import outlook97
 
         made = dams()
         for session in server.sessions(server.mailboxes[0]):
@@ -1536,7 +1580,11 @@ def _announce(server, dams, event, seen=None):
                 for dam in made:
                     session.row_added(dam, 0x0003 if event == "added" else 0x0005)
             server.wake(session)
-        clock.allow_idle(emu, 5)
+        if event == "modified":  # ignored: wait only until Outlook has the notification
+            from test_exchange import _notified
+
+            return _notified(server)
+        return outlook97.until(lambda emu: made[0] not in _daf(server).messages, "this profile's alert handled")
     return step
 
 
@@ -1553,7 +1601,7 @@ def test_the_deferred_action_folder_s_table_events(event):
     TableRowAdded handles the new alert at once, with its sound, and leaves the other profile's message alone.
     TableChanged reads the whole folder again at once: the alert too, with its sound, and the other profile's old
     message turns its rule off. TableRowModified is ignored when the mailbox is the default store."""
-    from windowsharness import exstore
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -1571,7 +1619,7 @@ def test_the_deferred_action_folder_s_table_events(event):
                               "MSFT:TDX Rules" + OTHER, (1995, 10, 1))])
         return made
     seen = {}
-    run_outlook(emu, [_announce(server, dams, event, seen), wait, new_items(seen)])
+    run_outlook(emu, [outlook97.started_up(), _announce(server, dams, event, seen), new_items(seen)])
     print(seen, _played(emu))
     own, others = made
     if event == "modified":
@@ -1593,7 +1641,7 @@ def test_a_new_row_without_one_of_the_ten_properties_is_still_handled(dropped, s
     still has ten values, and the callback's test of cValues (0x6C775D9E) passes. The message is handled and
     deleted either way. Its alert sounds without PR_CREATION_TIME, but not without PR_RULE_IDS or
     PR_MESSAGE_CLASS."""
-    from windowsharness import exstore
+    from windowsharness import exstore, outlook97
 
     from test_exchange import _exchange
 
@@ -1615,7 +1663,7 @@ def test_a_new_row_without_one_of_the_ten_properties_is_still_handled(dropped, s
             rows.append(struct.unpack("<II", emu.read(notifications + 8, 4) + emu.read(notifications + 0x34, 4)))
         emu.watch(base + 0x6C775D10 - 0x6C730000, callback)
     seen = {}
-    run_outlook(emu, [watch_callback, _announce(server, dams, "added", seen), wait])
+    run_outlook(emu, [outlook97.started_up(), watch_callback, _announce(server, dams, "added", seen)])
     # The ten columns EMSUIX32 sets, as EMSMDB32 sends them, after the ones it puts first to identify a row
     assert len(seen["columns"][0]) == 13
     assert (3, 10) in rows  # TABLE_ROW_ADDED, with ten values
@@ -1638,10 +1686,7 @@ def test_an_alert_s_sound_needs_winmm_s_version(version):
     defer_rule(server.store(server.mailboxes[0]), rule, ALERT_WITH_SOUND)
     seen = {}
 
-    def deliver(emu):
-        emu.state["winmm_version"] = version
-        server.deliver("kim", MAIL)
-    run_outlook(emu, [deliver, new_items(seen)])
+    run_outlook(emu, [lambda emu: emu.state.update(winmm_version=version), *arrives(server), new_items(seen)])
     assert _played(emu) == ([(WAVE, 1)] if version else [])
     assert seen["new items"][0] == b"Hello" and _daf(server).messages == []
 

@@ -434,6 +434,7 @@ def _mul_div(a):
     a("d1e0")("d1d2")("01c8")("83d200")  # shl eax, 1; rcl edx, 1; add eax, ecx; adc edx, 0: 2|a * b| + |c|
     a("d1e1")("39ca").jump("0f83", "python")  # shl ecx, 1: 2|c|; cmp edx, ecx; jae: the quotient won't fit
     a("f7f1")  # div ecx: rounded half away from zero, as MulDiv rounds
+    a("85c0").jump("0f88", "python")  # test eax, eax; js: 2^31 or more, which only Python sorts out
     a("8b15", L_T0)("3354240c").jump("0f89", "return")  # mov edx, [L_T0]; xor edx, [esp+12]; jns: same signs
     a("f7d8").jump("e9", "return")  # neg eax
 
@@ -473,6 +474,26 @@ def _intersect_rect(a):
     a("b8", 0).jump("e9", "return")
 
 
+def _bad_block_routine(emu):
+    """IsBadReadPtr and kin for a block inside memory that is always there: the heap's first mapping (HEAP_SIZE
+    from HEAP_BASE, mapped as the emulator is made and never unmapped) and the first thread's stack. An empty
+    block is good; any other block goes on to the handler."""
+    from .emu import HEAP_BASE, HEAP_SIZE, STACK_SIZE
+
+    def body(a):
+        a("8b442408")("85c0").jump(JE, "good")  # mov eax, [esp+8]: the size
+        a("8b4c2404")  # mov ecx, [esp+4]: the block
+        for k, (begin, end) in enumerate([(HEAP_BASE, HEAP_BASE + HEAP_SIZE),
+                                          (emu.stack_base, emu.stack_base + STACK_SIZE)]):
+            a("81f9", begin).jump("0f82", f"out{k}")  # cmp ecx, begin; jb
+            a("81f9", end).jump("0f83", f"out{k}")  # cmp ecx, end; jae
+            a("ba", end)("29ca")("39d0").jump(JBE, "good")  # mov edx, end; sub edx, ecx; cmp eax, edx: it fits
+            a.label(f"out{k}")
+        a.jump("e9", "python")
+        a.label("good")("31c0").jump("e9", "return")
+    return _leaf(8, body)
+
+
 def _interlocked(delta: int):
     def body(a):
         a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
@@ -508,8 +529,16 @@ def install(emu) -> None:
     for name, (handler, answer) in ROUTINES.items():
         for alias in (name, "Local" + name[len("Global"):]):
             emu.add_routine(alias, handler, _routine(answer))
-    for name, build in _leaf_routines().items():
+    from . import security, threads
+
+    security.make_pool(emu)
+    for name, build in {**_leaf_routines(), **security._routines(emu), **threads._routines()}.items():
         emu.add_routine(name, HANDLERS[name][0], build)
+    for name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
+        emu.add_routine(name, _bad_block, _bad_block_routine(emu))
+    for name, (handler, nargs, value) in CONSTS.items():
+        if HANDLERS[name][0] is handler:  # not replaced since by a handler of its own
+            emu.add_routine(name, handler, _plain("b8" + struct.pack("<I", value & 0xFFFFFFFF).hex() + _ret(4 * nargs)))
 
 
 # ----- strings --------------------------------------------------------------
@@ -767,8 +796,11 @@ def FlushFileBuffers(emu, handle):
 
 @api("CloseHandle", 1)
 def CloseHandle(emu, handle):
-    from . import system
+    from . import security, system
 
+    pooled = security.close_pooled(emu, handle)
+    if pooled is not None:
+        return pooled
     if system.close(emu, handle):
         return 1
     return 1 if _close_file(emu, handle) else 0
@@ -799,9 +831,17 @@ def DeleteFileA(emu, name):
     return 1 if emu.files.pop(emu.cstr(name).decode("cp1252").upper(), None) is not None else 0
 
 
+# Each const() call's handler, argument count and value: install() gives each still registered an x86 routine
+CONSTS: Dict[str, Tuple[Callable, int, int]] = {}
+
+
 def const(name: str, nargs: int, value: int) -> None:
     """Register a call that does nothing and returns a fixed value."""
-    HANDLERS[name] = ((lambda emu, *args: value), nargs)
+    def handler(emu, *args):
+        return value
+
+    HANDLERS[name] = (handler, nargs)
+    CONSTS[name] = (handler, nargs, value)
 
 
 def _scratch_string(emu, key: str, text: bytes) -> int:

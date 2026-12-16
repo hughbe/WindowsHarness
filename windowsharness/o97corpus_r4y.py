@@ -16,6 +16,7 @@ from typing import List, Sequence
 
 from .o97corpus import (DELETE, DELETE_IT, ESC, MAILBOX_PATH, MODIFY, SENT_DIRECTLY, SHIFT, TAB, Built, Case,
                         RuleSpec, click, expected, file_path, folder, import_from, keys, message, press, toggle, words)
+from .o97corpus import settled
 from .o97corpus_bc import NEXT, new, ticks
 from .o97corpus_r3c import (DELETE_ELEMENT, HAND_MADE, MESSAGES, RECEIVED_EVENT, TO_ME, _string, description_line,
                             dword_string, every, g0, note_messages, note_rows, note_selection, note_window, put_file)
@@ -113,7 +114,7 @@ def both_of(*setups):
 
 
 def _running_cases() -> List[Case]:
-    from .o97corpus import idle
+    from .o97corpus import settled
     from .o97corpus_r3c import in_folder, note_rows_now
     from .o97corpus_run import NEW_MESSAGES, after_ok, arrive, click_main_window, remember
     from .o97corpus import RULES_WIZARD
@@ -131,7 +132,7 @@ def _running_cases() -> List[Case]:
              "and, after it in the list, \"with Alert in the subject, move it to Projects\"; Update server Manually, "
              "OK; Alert mail arrives: the first rule lists it in New Messages of Interest, the second moves it, and "
              "the alert window is told of the move of a message it lists",
-             [move, alert], after_ok(arrive("Alert one"), idle(30), click_main_window, idle(5), remember,
+             [move, alert], after_ok(arrive("Alert one"), settled(), click_main_window, settled(), remember,
                                      note_rows_now("Y_Run_AlertThenMove_SameMessage"), manually=True),
              check=every(in_folder("Projects", "Alert one"),
                          note_rows("Y_Run_AlertThenMove_SameMessage", NEW_MESSAGES))),
@@ -142,7 +143,7 @@ def _running_cases() -> List[Case]:
              "Outlook isn't running leave a deferred action message each, which Outlook takes as it starts (its "
              "rule's actions on the message in the Inbox, the store's receive folder): it moves each to Projects and "
              "lists it in New Messages of Interest; the second move is told to the window, which already lists the "
-             "first mail", [], start=[idle(120), click_main_window, idle(5), remember,
+             "first mail", [], start=[settled(), click_main_window, settled(), remember,
                                       note_rows_now("Y_DAM_AlertAndMove")] + list(RULES_WIZARD),
              starts_with="Y_Run_AlertAndMove_Upload", server_setup=both_of(delivered(subject="Alert one"),
                                                                         delivered(subject="Alert two")),
@@ -154,9 +155,9 @@ def _running_cases() -> List[Case]:
              "(its object model's SaveAs, Outlook Template); Internet mail from Lee Park (SMTP) \"Hello\", then "
              "\"RE: Hello\", then \"Hello again\" arrives: Outlook replies to the first and the third, and not to "
              "the second, whose subject without its prefix it has already replied to with this template",
-             [reply], after_ok(template_saved(TEMPLATE_PATH), arrive("Hello", extra=from_lee, wait=120),
-                               arrive("RE: Hello", extra=from_lee, wait=120),
-                               arrive("Hello again", extra=from_lee, wait=120), manually=True),
+             [reply], after_ok(template_saved(TEMPLATE_PATH), arrive("Hello", extra=from_lee),
+                               arrive("RE: Hello", extra=from_lee),
+                               arrive("Hello again", extra=from_lee), manually=True),
              check=replies("RE: Hello", "RE: Hello again")),
     ]
 
@@ -323,16 +324,15 @@ def _forward_cases() -> List[Case]:
     ]
 
 
-def arrive_all(subjects: Sequence[str], wait: int):
+def arrive_all(subjects: Sequence[str]):
     """A step: Internet mail from Lee Park with each of `subjects` reaching the server at once, while Outlook runs,
-    then `wait` seconds of Outlook's clock for it to run its rules on them all."""
+    then Outlook settled after them all (o97corpus.settled: it has run its rules on them)."""
     def step(emu):
-        from . import clock
         from .o97corpus_run import arrive
 
         for subject in subjects:
-            arrive(subject, extra=from_lee, wait=0)(emu)
-        clock.allow_idle(emu, wait)
+            arrive(subject, extra=from_lee, settle=False)(emu)
+        return settled()
     return step
 
 
@@ -362,7 +362,7 @@ def _many_replies_cases() -> List[Case]:
              "mails from Lee Park with different subjects, \"Hello 0000\" to \"Hello 1001\", arrive at once, then "
              "four of them again: Outlook keeps the keys it has replied to in two sets, starting the second past 800 "
              "and dropping the first past 1000, so it replies again to Hello 0000, 0799 and 0800 but not 1001",
-             [reply], after_ok(template_saved(TEMPLATE_PATH), arrive_all(first, 3600), arrive_all(again, 120),
+             [reply], after_ok(template_saved(TEMPLATE_PATH), arrive_all(first), arrive_all(again),
                                manually=True),
              check=every(note_replies("Y_Run_ReplyTemplate_ManySubjects"),
                          replies(*[f"RE: {x}" for x in first + ["Hello 0000", "Hello 0799", "Hello 0800"]]))),

@@ -32,7 +32,7 @@ from typing import Callable, List
 
 from .o97corpus import (BOB, CONFLICT_SERVER, DELETE, DELETE_IT, DESCRIPTION, IDCANCEL, IDYES, MODIFY, RULES_WIZARD,
                         SENT_DIRECTLY, SENT_EVENT, Built, Case, RuleSpec, Value, _control,
-                        click, click_text, dates, expected, flag_listed, flag_typed, folder, idle, message, people,
+                        click, click_text, dates, expected, flag_listed, flag_typed, folder, settled, message, people,
                         press, words)
 from .o97corpus_bc import (AFTER_CREATE_RULE, BACK, CREATE_RULE, EVERY_MESSAGE, FINISH, IDNO, NEXT, messages_shown,
                            new, rule, ticks)
@@ -74,7 +74,7 @@ def create_rule_in_projects(inbox: bool = False) -> Case:
         return Case("R4x_CreateRule_InProjects_InboxBackNext", "Rules", "as R4x_CreateRule_InProjects_BackNext, "
                     "with the move's folder changed from Projects (Create Rule's choice) to the Inbox before < Back "
                     "and Next: the actions page is built again with the move in the rule but not with the folder "
-                    "Create Rule offered", [move], after_ok(arrive("Budget review"), idle(30), *go_to_projects,
+                    "Create Rule offered", [move], after_ok(arrive("Budget review"), settled(), *go_to_projects,
                                                             *create, *made, manually=True),
                     [rule([(0xCD, Value([], {"value": SUBJECT}))], [(0x12C, Value([], {"folderName": "Inbox"}))],
                           name=SUBJECT), expected(move)])
@@ -85,7 +85,7 @@ def create_rule_in_projects(inbox: bool = False) -> Case:
                 "Next, \"move it to the specified folder\" (which starts with Projects, the message's folder) "
                 "ticked, < Back and Next again: the actions page lists Create Rule's move with it already in the "
                 "rule; Next, Next, Finish", [move],
-                after_ok(arrive("Budget review"), idle(30), *go_to_projects, *create, *made, manually=True),
+                after_ok(arrive("Budget review"), settled(), *go_to_projects, *create, *made, manually=True),
                 [rule([(0xCD, Value([], {"value": SUBJECT}))], [(0x12C, Value([], {"folderName": "Projects"}))],
                       name=SUBJECT), expected(move)])
 
@@ -144,7 +144,7 @@ def arrive_named(subject: str, name):
     """A step: o97corpus_run.arrive's Budget mail from Bob to Kim, with PR_SENDER_NAME `name` (None: the message has
     none)."""
     def step(emu):
-        from . import clock, exstore
+        from . import exstore
         from .o97corpus_run import PR_BODY, PR_SUBJECT, _mailbox, server_of
 
         server = server_of(emu)
@@ -155,7 +155,9 @@ def arrive_named(subject: str, name):
         if name is not None:
             props[exstore.SENDER["NAME"]] = name
         emu.state.setdefault("arrived", {})[subject] = server.deliver("kim", props, [recipient(server, "kim", 1)])
-        clock.allow_idle(emu, 30)
+        from .o97corpus import settled
+
+        return settled()
     return step
 
 
@@ -200,7 +202,7 @@ def _run_cases() -> List[Case]:
              "with both rows still there",
              [RuleSpec([BUDGET], [(0x130, message("Budget one"))], name="One"),
               RuleSpec([BUDGET], [(0x130, message("Budget two"))], name="Two")],
-             after_ok(arrive("Budget review"), idle(30), click_main_window, idle(5), remember),
+             after_ok(arrive("Budget review"), settled(), click_main_window, settled(), remember),
              check=every(remembered(NEW_MESSAGES, minimized=True, rows=[["Bob Jones", "Budget review"]] * 2), exits)),
         Case("R4x_Run_MoveNoSenderName", "Options", "\"with Budget in the subject, move it to Archive\" (in "
              "Personal Folders), Update server Manually (so Outlook runs it); Budget mail arrives with no "

@@ -1345,13 +1345,16 @@ def personal_folders_default(emu) -> None:
     rm.uninitialize(emu)
 
 
-def idle(seconds: int):
-    """A step: Outlook left idle for `seconds` of its clock, so its timers (the transport's downloads) run."""
-    def step(emu):
-        from . import clock
+def settled():
+    """A step: the user waits until Outlook has taken in what the Exchange server told it: every notification
+    fetched (new mail, a table changed), and the Inbox Assistant's extension done with the deferred action messages
+    it handles (outlook97.deferred_actions_handled). The machine runs on, from one thing due to the next, until
+    then: a transport's downloads, the extension's ticks."""
+    from . import outlook97
+    from .o97corpus_run import server_of
 
-        clock.allow_idle(emu, seconds)
-    return step
+    return outlook97.until(lambda emu: server_of(emu).notifications_fetched()
+                           and outlook97.deferred_actions_handled(emu), "Outlook settled after the server's news")
 
 
 def assistant_rules(*subjects: str):
@@ -1480,7 +1483,7 @@ def _server_cases() -> List[Case]:
         Case("DAM_NotDefaultStore", "Options", "DAM_Waiting with Personal Folders the default store: the deferred "
              "action message isn't handled at start; the transport downloads the mail to Personal Folders and "
              "back-patches it, and Outlook then handles it on the downloaded copy", [],
-             start=[idle(120)] + RULES_WIZARD, starts_with="0x0133", profile_setup=personal_folders_default,
+             start=[settled()] + RULES_WIZARD, starts_with="0x0133", profile_setup=personal_folders_default,
              server_setup=lambda server: server.deliver("kim", {**DELIVERED, PR_MESSAGE_TO_ME: True}),
              expect=[expected(next(c for c in _element_cases() if c.name == "0x0133").rules[0])]),
         Case("ForwardCategory_Upload", "Options", "a client-only rule uploaded: sent directly to me, forward it to "

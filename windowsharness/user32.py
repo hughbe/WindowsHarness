@@ -359,13 +359,16 @@ def activate(emu, hwnd: int) -> int:
 
 def _next_to_activate(emu, hwnd: int) -> int:
     """The window Windows activates when the active one goes: its owner if it can be, else the next visible,
-    enabled top-level window, else none."""
+    enabled top-level window below it in Z order, else none. Topmost windows (WS_EX_TOPMOST) are above every window
+    that is not ("HWND_TOPMOST: Places the window above all non-topmost windows", SetWindowPos), so when the window
+    that goes is not topmost, none of them is next."""
     ws = windows(emu)
     owner = ws[hwnd].parent if hwnd in ws and not ws[hwnd].style & WS_CHILD else 0
     if owner in ws and ws[owner].visible and ws[owner].enabled:
         return root_window(emu, owner)
+    topmost = hwnd in ws and ws[hwnd].exstyle & WS_EX_TOPMOST
     for top in reversed(_top_level(emu)):
-        if top != hwnd and ws[top].visible and ws[top].enabled:
+        if top != hwnd and ws[top].visible and ws[top].enabled and (topmost or not ws[top].exstyle & WS_EX_TOPMOST):
             return top
     return 0
 
@@ -847,13 +850,22 @@ def PeekMessageA(emu, p, hwnd, low, high, flags):
 
 @api("DispatchMessageA", 1)
 def DispatchMessageA(emu, p):
-    """A WM_TIMER with a TIMERPROC goes to the procedure, with the tick count, not to the window."""
+    """A WM_TIMER with a TIMERPROC goes to the procedure, with the tick count, not to the window. While a WM_TIMER
+    is handled, a timer set (SetTimer) carries on the one that fired, for clock.skip_repeats: a program that kills
+    its timer at each tick and sets a new one for the next (an animation's frames) keeps one timer firing."""
     hwnd, msg, wparam, lparam = struct.unpack("<4I", emu.read(p, 16))
-    if msg == WM_TIMER and lparam:
-        from . import clock
+    if msg != WM_TIMER:
+        return send(emu, hwnd, msg, wparam, lparam)
+    from . import clock
 
-        return emu.call(lparam, hwnd, msg, wparam, clock.ticks(emu))
-    return send(emu, hwnd, msg, wparam, lparam)
+    st = _state(emu)
+    outer, st["timer_tick"] = st.get("timer_tick"), clock.now(emu)
+    try:
+        if lparam:
+            return emu.call(lparam, hwnd, msg, wparam, clock.ticks(emu))
+        return send(emu, hwnd, msg, wparam, lparam)
+    finally:
+        st["timer_tick"] = outer
 
 
 const("TranslateMDISysAccel", 2, 0)
@@ -1557,14 +1569,27 @@ def SetTimer(emu, hwnd, ident, ms, proc):
     from . import clock
 
     st = _state(emu)
-    if hwnd == 0:  # a thread timer: Windows picks the ID
-        ident = st["next_timer"] = st.get("next_timer", 0x7FF0) + 1
+    if hwnd == 0:
+        # A thread timer: "If the hWnd parameter is NULL, and the nIDEvent does not match an existing timer then it
+        # is ignored and a new timer ID is generated"; one of this thread's that matches is replaced, as a window's
+        # timer is
+        mine = _timer_due(emu).get((0, ident))
+        if mine is None or len(mine) < 3 or mine[2] != _thread_now(emu):
+            ident = st["next_timer"] = st.get("next_timer", 0x7FF0) + 1
     elif hwnd not in windows(emu):
         emu.last_error = 1400
         return 0
     ms = max(ms, USER_TIMER_MINIMUM)
     st["timers"][(hwnd, ident)] = ms
-    _timer_due(emu)[(hwnd, ident)] = [clock.now(emu) + 1000 * ms, proc, _thread_now(emu)]
+    # When it is next due, its TIMERPROC, the thread that set it, and when it last fired (None: not yet). "When
+    # SetTimer replaces a timer, the timer is reset": it is due a whole interval from now, but it is the same timer,
+    # which fired when it last did. One set while a WM_TIMER is handled carries on the timer that fired
+    # (DispatchMessageA).
+    replaced = _timer_due(emu).get((hwnd, ident))
+    fired = replaced[3] if replaced is not None and len(replaced) > 3 else None
+    if fired is None:
+        fired = st.get("timer_tick")
+    _timer_due(emu)[(hwnd, ident)] = [clock.now(emu) + 1000 * ms, proc, _thread_now(emu), fired]
     return ident or 1
 
 
@@ -1577,7 +1602,13 @@ def KillTimer(emu, hwnd, ident):
 
 
 def _next_timer(emu):
-    due = [entry[0] for entry in _timer_due(emu).values()]
+    """When a timer is next due. While a driver skips repeats (clock.skip_repeats), a timer that has fired since
+    then isn't counted."""
+    from . import clock
+
+    since = clock.repeats_since(emu)
+    due = [entry[0] for entry in _timer_due(emu).values()
+           if since is None or len(entry) < 4 or entry[3] is None or entry[3] < since]
     return min(due) if due else None
 
 
@@ -1608,6 +1639,8 @@ def post_due_timers(emu) -> None:
             message = (hwnd, WM_TIMER, ident, entry[1])
             st["queue"].append(message + (entry[2],) if hwnd == 0 and len(entry) > 2 else message)
         entry[0] = now + 1000 * st["timers"].get((hwnd, ident), USER_TIMER_MINIMUM)
+        if len(entry) > 3:
+            entry[3] = now
 
 
 def _register_timer_clock():

@@ -15,7 +15,7 @@ import struct
 from typing import Callable, List
 
 from .o97corpus import (DELETE, DELETE_IT, MAILBOX_PATH, MODIFY, RULES_FILE, RULES_WIZARD, SENT_DIRECTLY, Built,
-                        Case, RuleSpec, click, expected, folder, idle, message, press, rule_steps)
+                        Case, RuleSpec, click, expected, folder, settled, message, press, rule_steps)
 
 READ_ERROR = "There was an error reading your rules"
 
@@ -290,7 +290,7 @@ def _run_cases() -> List[Case]:
              "In the window again both rules, off, are deleted and another made",
              [to_customers, to_projects],
              after_ok(delete_mailbox_folder("Projects"), delete_mailbox_folder("Customers"), arrive("Budget review"),
-                      idle(30), remember, close, manually=True) + replaced, [expected(A)],
+                      settled(), remember, close, manually=True) + replaced, [expected(A)],
              check=every(mail_is(Budget_review={"folder": "Inbox"}),
                          remembered(RULES_IN_ERROR, rows=[["To Customers", "Cannot move to the 'Customers' "
                                                                            "folder."],
@@ -303,7 +303,7 @@ def _run_cases() -> List[Case]:
         Case("R3a_NewMessages_Exit", "Options", "\"with Budget in the subject, notify me using New budget mail\", "
              "OK; Budget mail arrives and New Messages of Interest lists it; then File > Exit with the window and "
              "its row still there (minimised by a click in the main window)", [alert],
-             after_ok(arrive("Budget review"), idle(30), click_main_window, idle(5), remember),
+             after_ok(arrive("Budget review"), settled(), click_main_window, settled(), remember),
              check=every(remembered(NEW_MESSAGES, minimized=True, rows=[["Bob Jones", "Budget review"]]), exits)),
     ]
 
@@ -381,7 +381,7 @@ def _dam_cases() -> List[Case]:
              "\"Server-Requested Client Action\", \"  MoveCopy, Unable to create dest msg.\", and the deferred action "
              "message is deleted", [], starts_with="Move_Personal",
              server_setup=both(delivered(), original_deleted("Hello")), expect=personal,
-             start=[idle(5), remember, click(text=b"&Close")] + RULES_WIZARD,
+             start=[settled(), remember, click(text=b"&Close")] + RULES_WIZARD,
              check=every(deferred_left, mail_state("R3a_DAM_OriginalGone", 0, [], {"Archive": []}),
                          remembered(RULES_IN_ERROR, rows=[["Server-Requested Client Action",
                                                            "  MoveCopy, Unable to create dest msg."]]))),

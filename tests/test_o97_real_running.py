@@ -67,6 +67,15 @@ def _categories(message):
     return [v for v in message.props.values() if isinstance(v, list) and all(isinstance(s, str) for s in v)]
 
 
+def _handled(server):
+    """What a step that delivers mail returns: wait until Outlook has fetched the server's notification since, and
+    the extension has handled every deferred action message."""
+    from windowsharness import outlook97
+
+    return outlook97.until(lambda emu: server.notifications_fetched()
+                           and not _folder(server, "Deferred Action").messages, "the new mail handled")
+
+
 def _start(emu, *steps):
     from windowsharness import outlook97
 
@@ -163,7 +172,7 @@ def test_a_profile_that_downloads_handles_a_deferred_action_message_only_once_ba
     doesn't handle it: it never sets the category on the server's copy of the message. The transport then downloads
     the message to Personal Folders and back-patches the deferred action message; Outlook runs the rule on the copy
     in Personal Folders, as new mail, and deletes the deferred action message."""
-    from windowsharness import clock, exstore, realmapi as rm
+    from windowsharness import exstore, realmapi as rm
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(pst=True, rules=_rules(one_rule("AssignToCategory")))
@@ -174,7 +183,10 @@ def test_a_profile_that_downloads_handles_a_deferred_action_message_only_once_ba
     seen = {}
 
     def wait(emu):
-        clock.allow_idle(emu, 120)
+        from windowsharness import outlook97
+
+        return outlook97.until(lambda emu: not _folder(server, "Deferred Action").messages,
+                               "the deferred action message handled")
 
     def look(emu):
         store = rm.default_store(emu, rm.shared_session(emu))
@@ -222,7 +234,7 @@ def _rescan(rows, event):
     (provider, age in days, class) put in the folder unannounced, and each contents table open on the folder
     sent `event`: "changed" is MS-OXCNOTIF's basic TableChanged; "modified" a TableRowModified for each new row.
     Returns the rows' originals, the messages and what stays in the folder."""
-    from windowsharness import clock
+    from windowsharness import outlook97
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(rules=_rules(one_rule("AssignToCategory")))
@@ -239,9 +251,11 @@ def _rescan(rows, event):
                 for _, dam in made:
                     session.row_added(dam, 0x0005)
             server.wake(session)
-        clock.allow_idle(emu, 60)
+        return outlook97.until(lambda emu: server.notifications_fetched() and outlook97.deferred_actions_handled(emu),
+                               "the Deferred Action Folder read again")
 
-    _start(emu, put)
+    # The Inbox Assistant's start-up read over first, so the messages come after it
+    _start(emu, outlook97.until(outlook97.deferred_actions_handled, "the start-up read"), put)
     assert emu.messages == []
     return made, list(_folder(server, "Deferred Action").messages)
 
@@ -294,7 +308,6 @@ def test_new_mail_runs_the_rules_wherever_it_is(name, moved, ran):
     """Mail delivered while Outlook runs, moved by a server rule to "Elsewhere" (a folder under the Inbox) or left
     in the Inbox. EMSMDB32 reports the new mail in that folder, and Outlook runs its rules on it: the category is
     set. With only a rule for sent messages, Outlook doesn't open the message at all."""
-    from windowsharness import clock
     from test_exchange import _rop_buffers
     from test_ruleswiz import one_rule
 
@@ -309,7 +322,7 @@ def test_new_mail_runs_the_rules_wherever_it_is(name, moved, ran):
     def deliver(emu):
         seen["start"] = len(server.log)
         seen["message"] = server.deliver("kim", MAIL)
-        clock.allow_idle(emu, 60)
+        return _handled(server)
 
     _start(emu, deliver)
     message = seen["message"]
@@ -325,14 +338,14 @@ def test_new_mail_runs_the_rules_wherever_it_is(name, moved, ran):
 def test_a_rule_for_received_mail_leaves_a_sent_message_alone():
     """The category rule (for received messages) and a message written in Outlook's form and sent: the copy in
     Sent Items and what goes to the server have no category."""
-    from windowsharness import clock, user32
+    from windowsharness import user32
     from test_exchange import TAB
     from test_ruleswiz import one_rule
 
     emu, server = _exchange(rules=_rules(one_rule("AssignToCategory")))
     _start(emu, (0x11, ord("N")), lambda emu: user32.type_text(emu, "lee@example.org"), TAB, TAB,
            lambda emu: user32.type_text(emu, "Hello"), TAB, lambda emu: user32.type_text(emu, "Hi there"),
-           (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 120))
+           (ALT, ord("S")))
     ((sent, _, _),) = server.connectors["SMTP"]
     (copy,) = _folder(server, "Sent Items").messages
     assert not [v for v in sent.values() if v == ["category"]] and _categories(copy) == []
@@ -418,7 +431,6 @@ def test_a_condition_tests_mail_delivered_by_exchange(name):
     PR_IMPORTANCE (high) and PR_SENSITIVITY (personal), PR_SENDER_SEARCH_KEY, and recipient rows with
     PR_RECIPIENT_TYPE and PR_SEARCH_KEY (the sample's one-off address). The messages that match go to Deleted
     Items."""
-    from windowsharness import clock
     from test_realmapi import _with_delete
     from test_ruleswiz import sample
 
@@ -431,7 +443,7 @@ def test_a_condition_tests_mail_delivered_by_exchange(name):
     def deliver(emu):
         for subject, props, recipients in mails:
             server.deliver("kim", {**MAIL, 0x0037001E: subject, **props}, recipients or ())
-            clock.allow_idle(emu, 30)
+        return _handled(server)
 
     _start(emu, deliver)
     assert emu.messages == []

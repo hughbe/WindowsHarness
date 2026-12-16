@@ -169,6 +169,14 @@ def _rop_buffers(server, start=0):
             yield tuple(exstore.xor(blob[32:32 + struct.unpack_from("<I", blob, 28)[0]]) for blob in (request, reply))
 
 
+def _notified(server):
+    """What a step that changes a mailbox returns: wait until Outlook has fetched the server's notifications
+    (after the server's push to its UDP socket)."""
+    from windowsharness import outlook97
+
+    return outlook97.until(lambda emu: server.notifications_fetched(), "Outlook fetching the server's notifications")
+
+
 def test_a_fast_transfer_upload_takes_back_what_a_download_gives():
     """A message's messageContent stream (MS-OXCFXICS 2.2.4.2), as RopFastTransferSourceCopyTo gives it, fed in
     7-byte pieces to an upload context (RopFastTransferDestinationConfigure, CopyTo) on a new message in another
@@ -258,12 +266,14 @@ def test_mail_delivered_while_outlook_runs_reaches_it_by_push_notification():
     def deliver(emu):
         seen["start"] = len(server.log)
         server.deliver("kim", MAIL)
+        return _notified(server)
 
-    steps = outlook97.drive(emu, [deliver, HOME, ENTER, lambda emu: seen.update(note=_note(emu))])
+    steps = outlook97.drive(emu, [outlook97.started_up(), deliver, HOME, ENTER,
+                                  lambda emu: seen.update(note=_note(emu))])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     register = next(request for name, op, request, _ in server.log if (name, op) == ("EMSMDB", 4))
     assert struct.pack("<I", 8) in register  # cbContext
-    request, reply = next(_rop_buffers(server, seen["start"]))
+    request, reply = next((q, p) for q, p in _rop_buffers(server, seen["start"]) if p[2:3] == b"\x2a")
     assert request == b"\x02\x00"  # RopSize only
     assert reply[2] == 0x2A and struct.unpack_from("<H", reply, 8)[0] == 0x8002  # RopNotify, fnevNewMail
     assert seen["note"][4:] == [b"Hello", b"Hi there"]
@@ -324,7 +334,7 @@ def test_mail_delivered_to_personal_folders_back_patches_the_deferred_action_mes
     entry ID (24 bytes for Personal Folders). Outlook runs the rule on the new message in Personal Folders and moves
     it to Deleted Items there. The Rules Wizard handles the deferred action message only once the server has marked
     it back-patched, and deletes it."""
-    from windowsharness import clock, exstore, outlook97, realmapi as rm
+    from windowsharness import exstore, outlook97, realmapi as rm
 
     emu, server = _exchange(pst=True)
     store = server.store(server.mailboxes[0])
@@ -335,7 +345,7 @@ def test_mail_delivered_to_personal_folders_back_patches_the_deferred_action_mes
         seen["start"] = len(server.log)
         seen["message"] = server.deliver("kim", MAIL)
         (seen["dam"],) = deferred.messages
-        clock.allow_idle(emu, 120)
+        return outlook97.until(lambda emu: not deferred.messages, "the deferred action message handled")
 
     def look(emu):
         folders = rm.folders_by_name(emu, rm.default_store(emu, rm.shared_session(emu)))
@@ -428,7 +438,7 @@ def test_mail_arriving_while_outlook_97_runs_is_forwarded_again_unless_the_rule_
     and leaves a deferred action message for the category rule. Outlook runs its rules on the message for it: the
     category is set and the deferred action message deleted. With the rules file the upload left (ServerRule 1)
     that is all, one forward; with the samples' own (ServerRule 0) Outlook forwards it too, from Kim Ellis."""
-    from windowsharness import clock, exstore, outlook97
+    from windowsharness import exstore, outlook97
     from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
@@ -443,9 +453,9 @@ def test_mail_arriving_while_outlook_97_runs_is_forwarded_again_unless_the_rule_
     def deliver(emu):
         seen["message"] = server.deliver("kim", MAIL)
         seen["deferred"] = len(daf.messages)
-        clock.allow_idle(emu, 120)
+        return outlook97.until(lambda emu: not daf.messages, "the deferred action message handled")
 
-    steps = outlook97.drive(emu, [deliver])
+    steps = outlook97.drive(emu, [outlook97.started_up(), deliver])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert seen["deferred"] == 1 and daf.messages == []
     assert ["category"] in seen["message"].props.values()
@@ -670,7 +680,7 @@ def test_a_send_rule_acts_on_a_message_sent_through_exchange(name):
     * "defer delivery" (1 minute): PR_DEFERRED_DELIVERY_TIME a minute after the rule ran, and none of
       PidTagDeferredSendTime, PidTagDeferredSendNumber and PidTagDeferredSendUnits, by which MS-OXOMSG's server
       defers a message, so the server sends it at once."""
-    from windowsharness import clock, exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
     from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import one_rule, rule_set
 
@@ -681,7 +691,7 @@ def test_a_send_rule_acts_on_a_message_sent_through_exchange(name):
         return lambda emu: user32.type_text(emu, text)
 
     steps = outlook97.drive(emu, [(CTRL, ord("N")), typed("lee@example.org"), TAB, TAB, typed("Hello"), TAB,
-                                  typed("Hi there"), (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 120)])
+                                  typed("Hi there"), (ALT, ord("S"))])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert [rop for _, rop in server.rops[start:]].count(0x32) == 1
     ((sent, _, recipients),) = server.connectors["SMTP"]
@@ -691,14 +701,16 @@ def test_a_send_rule_acts_on_a_message_sent_through_exchange(name):
         assert props[exstore.SENDER["NAME"]] == "Kim Ellis"
         if name == "FlagForAction":
             assert props[0x10900003] == 2 and "Forward" in props.values()  # PR_FLAG_STATUS, the flag text
-            assert props[0x00300040] - props[exstore.PR_CLIENT_SUBMIT_TIME] // 10**7 * 10**7 == 20 * 86400 * 10**7
+            # PR_REPLY_TIME: 20 days from the second the rule ran, a moment before the message was submitted
+            assert 0 <= props[exstore.PR_CLIENT_SUBMIT_TIME] - (props[0x00300040] - 20 * 86400 * 10**7) < 5 * 10**7
         elif name == "Cc":
             assert props[0x0E03001E] == "'Display'"  # PR_DISPLAY_CC
         elif name in ("NotifyRead", "NotifyDelivered"):
             # PR_READ_RECEIPT_REQUESTED, PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED
             assert (props[0x0029000B], props[0x0023000B]) == ((True, False) if name == "NotifyRead" else (False, True))
         else:
-            assert props[0x000F0040] - props[exstore.PR_CLIENT_SUBMIT_TIME] // 10**7 * 10**7 == 60 * 10**7
+            # PR_DEFERRED_DELIVERY_TIME: a minute from the second the rule ran
+            assert 0 <= props[exstore.PR_CLIENT_SUBMIT_TIME] - (props[0x000F0040] - 60 * 10**7) < 5 * 10**7
             assert not {0x3FEF0040, 0x3FEB0003, 0x3FEC0003} & set(props)
     addresses = [(r[exstore.PR_EMAIL_ADDRESS], r[exstore.PR_RECIPIENT_TYPE]) for r in recipients]
     assert addresses == ([("lee@example.org", 1), ("display@gmail.com", 2)] if name == "Cc" else
@@ -1213,6 +1225,9 @@ def test_an_inbox_assistant_alert_reaches_new_items_of_interest_through_a_deferr
 
     def deliver(emu):
         server.deliver("kim", MAIL)
+        return outlook97.until(lambda emu: outlook97.deferred_actions_handled(emu)
+                               and user32.windows(emu)[user32.GetActiveWindow(emu)].text == b"New Items of Interest",
+                               "New Items of Interest, with the deferred action message handled")
 
     def window(emu):
         windows = user32.windows(emu)
@@ -1281,7 +1296,7 @@ def test_rules_in_error_lists_a_failed_client_action_and_the_server_s_deferred_e
         windows = user32.windows(emu)
         texts.append(next(windows[c].text for c in windows[user32.GetActiveWindow(emu)].children if windows[c].menu == 1011))
 
-    steps = outlook97.drive(emu, [deliver, window, first, error_text])
+    steps = outlook97.drive(emu, [outlook97.started_up(), deliver, window, first, error_text])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen == [(b"Rules in Error", [b"SUBJECT:Hello", b"SUBJECT:Hello"], 1, b"Folder to move/copy to does not exist")]
     assert texts == [b"Failed to perform client side action"]
@@ -1790,7 +1805,7 @@ def test_outlook_97_deletes_a_deferred_error_for_its_own_rule_and_shows_nothing(
         seen.append([w.text for h, w in windows.items() if w.parent in (0, None) and user32.IsWindowVisible(emu, h)])
         seen.append(list(_deferred_action_folder(server).messages))
 
-    steps = outlook97.drive(emu, [deliver, look])
+    steps = outlook97.drive(emu, [outlook97.started_up(), deliver, look])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     assert seen == [["IPC.Microsoft Exchange 4.0.Deferred Action", "IPC.Microsoft Exchange 4.0.Deferred Error"],
                     [b"Inbox - Microsoft Outlook"], []]
@@ -2400,7 +2415,7 @@ def test_outlook_opens_the_server_s_non_delivery_report():
     The message as sent has PidTagSubjectPrefix and PidTagNormalizedSubject, not PidTagSubject; the server joins
     them (MS-OXCMSG 2.2.1.46). Opening the report reads its attachment table, whose rows need PidTagMid, and shows
     the embedded message's icon through OLE's data cache and embedding helper."""
-    from windowsharness import clock, exstore, outlook97, user32
+    from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules_wizard=False, others=(SAM,))
     kim, sam = server.mailboxes
@@ -2410,6 +2425,7 @@ def test_outlook_opens_the_server_s_non_delivery_report():
         (message,) = server.store(sam).special[exstore.SPECIAL.index("Inbox")].messages
         seen["sent"] = dict(message.props)
         server.bounce(server.sender(sam), message, 0x26)
+        return _notified(server)
 
     def look(emu):
         windows, active = user32.windows(emu), user32.GetActiveWindow(emu)
@@ -2424,8 +2440,7 @@ def test_outlook_opens_the_server_s_non_delivery_report():
         seen["texts"] = texts
 
     steps = outlook97.drive(emu, [(CTRL, ord("N")), _typed("sam"), TAB, TAB, _typed("Hello"), TAB,
-                                  _typed("Hi there"), (ALT, ord("S")), lambda e: clock.allow_idle(e, 60), bounce,
-                                  lambda e: clock.allow_idle(e, 60), HOME, ENTER, look])
+                                  _typed("Hi there"), (ALT, ord("S")), bounce, HOME, ENTER, look])
     assert outlook97.start(emu).kind == "idle" and not steps and not emu.messages
     assert 0x0037001E not in seen["sent"] and seen["sent"][0x0E1D001E] == "Hello"
     assert seen["title"].startswith(b"Undeliverable: Hello - Report")
@@ -2463,7 +2478,7 @@ def test_outlook_opens_a_message_with_an_embedded_message():
     def look(emu):
         seen["title"] = user32.windows(emu)[user32.GetActiveWindow(emu)].text
 
-    steps = outlook97.drive(emu, [deliver, HOME, ENTER, look])
+    steps = outlook97.drive(emu, [outlook97.started_up(), deliver, HOME, ENTER, look])
     assert outlook97.start(emu).kind == "idle" and not steps and not emu.messages
     assert seen["title"].startswith(b"With attachment - Message")
     rops = [rop for alias, rop in server.rops if alias == "kim"]
@@ -2579,7 +2594,7 @@ def test_outlook_sends_a_meeting_request_that_the_delegate_rule_copies_and_both_
     2.11.6). Kim gets it; the delegate rule sends Lee a copy with Kim as received representing. The copies carry
     named properties, with the IDs of the server's private database, which all three mailboxes are in. Kim and Lee
     each open theirs (Home, Enter): Outlook's meeting form, "Planning - Meeting", organizer Sam Hill."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     steps = outlook97.drive(emu, DELEGATES + _add_delegate("Lee") + [_ok_active])
@@ -2587,7 +2602,7 @@ def test_outlook_sends_a_meeting_request_that_the_delegate_rule_copies_and_both_
 
     sam = _outlook_as(server, "sam")
     steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
-                                  (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
+                                  (ALT, ord("S"))])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     kim_copy, lee_copy = _subjects(server, "kim")["Planning"], _subjects(server, "lee")["Planning"]
     assert kim_copy.props[0x001A001E] == lee_copy.props[0x001A001E] == "IPM.Schedule.Meeting.Request"
@@ -2759,7 +2774,7 @@ def test_outlook_mails_the_delegates_in_the_recipient_s_free_busy_unless_told_no
     from unicorn import UC_HOOK_CODE
     from unicorn.x86_const import UC_X86_REG_ECX
 
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     _emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     _publish_delegates(server, "kim", ["lee"], dont_mail)
@@ -2771,7 +2786,7 @@ def test_outlook_mails_the_delegates_in_the_recipient_s_free_busy_unless_told_no
         uc.reg_write(UC_X86_REG_ECX, 0)
     sam.uc.hook_add(UC_HOOK_CODE, not_ex, None, 0x6E073D3A, 0x6E073D3A)
     steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
-                                  (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
+                                  (ALT, ord("S"))])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     assert checked == [1]  # Sam is EX
     assert [m.props[0x001A001E] for m in _subjects_all(server, "kim")] == ["IPM.Schedule.Meeting.Request"]
@@ -2797,7 +2812,7 @@ def delegated_meeting():
     """The server once Kim has added Lee on the Delegates page, with Editor on Inbox too (Alt+I, the role list's
     fourth entry), and Sam's Outlook has sent Kim "Planning": the request in Kim's Inbox and the delegate rule's copy
     in Lee's (exchange.snapshot)."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     emu, server = _exchange(rules_wizard=False, others=(LEE, SAM))
     inbox_editor = [(ALT, ord("I")), DOWN, DOWN, DOWN]
@@ -2805,7 +2820,7 @@ def delegated_meeting():
     assert outlook97.start(emu).kind == "idle" and not steps
     sam = _outlook_as(server, "sam")
     steps = outlook97.drive(sam, [(CTRL, 0x10, ord("Q")), _typed("kim"), TAB, _typed("Planning"),
-                                  (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
+                                  (ALT, ord("S"))])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     assert _rights(server.store(server.mailboxes[0]))["Inbox"] == {"lee": 0x7B, "": 0}
     return exchange.snapshot(server)
@@ -2832,11 +2847,11 @@ def test_a_delegate_answers_the_delegate_rule_s_copy_as_themself(delegated_meeti
     response now"). Outlook 97 doesn't read the copy's received representing properties: the acceptance goes to
     Sam from Lee alone (PR_SENT_REPRESENTING_NAME "Lee Park"), the appointment goes in Lee's own Calendar, and Kim's
     Calendar gets nothing."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
-    steps = outlook97.drive(lee, [HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
+    steps = outlook97.drive(lee, [HOME, ENTER, (ALT, ord("C")), ENTER])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     (answer,) = [m for m in _subjects_all(server, "sam") if m.props[0x001A001E] == "IPM.Schedule.Meeting.Resp.Pos"]
     assert (answer.props[0x0042001E], answer.props[0x0C1A001E]) == ("Lee Park", "Lee Park")
@@ -2918,13 +2933,14 @@ def test_a_delegate_answers_in_kim_s_inbox_on_kim_s_behalf(delegated_meeting):
     appointment goes in Kim's Calendar as busy and accepted, and the request leaves Kim's Inbox. Lee's Outlook,
     idle, puts the delegate rule's copy in Lee's own Calendar as tentative and not responded, as with any request
     it gets."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
     seen = {}
-    steps = outlook97.drive(lee, OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _active_form(seen, "ask"),
-                                                            ENTER, lambda e: clock.allow_idle(e, 120)])
+    filed = outlook97.until(lambda e: _meeting_status(server, "lee", "Calendar"), "the copy in Lee's own Calendar")
+    steps = outlook97.drive(lee, OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _active_form(seen, "ask"), ENTER,
+                                                    filed])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     assert seen["ask"][1][0].startswith(b"This meeting has been accepted and will be moved to your Cal")
     (answer,) = [m for m in _subjects_all(server, "sam") if m.props[0x001A001E] == "IPM.Schedule.Meeting.Resp.Pos"]
@@ -2943,15 +2959,15 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
     representing. Kim keeps hers. Each opens theirs: "Accepted: Review - Meeting Response", from Sam Hill to Kim
     Ellis. Kim's shows who has answered ("No attendees have declined."); Lee's, with no such meeting in Lee's
     Calendar, shows "Unknown"."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     kim = _outlook_as(server, "kim")
     steps = outlook97.drive(kim, [(CTRL, 0x10, ord("Q")), _typed("sam"), TAB, _typed("Review"),
-                                  (ALT, ord("S")), lambda e: clock.allow_idle(e, 120)])
+                                  (ALT, ord("S"))])
     assert outlook97.start(kim).kind == "idle" and not steps and not kim.messages
     sam = _outlook_as(server, "sam")
-    steps = outlook97.drive(sam, [HOME, ENTER, (ALT, ord("C")), ENTER, lambda e: clock.allow_idle(e, 120)])
+    steps = outlook97.drive(sam, [HOME, ENTER, (ALT, ord("C")), ENTER])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
 
     answers = {alias: [m for m in _subjects_all(server, alias, "Inbox")
@@ -2977,14 +2993,13 @@ def test_the_delegate_rule_copies_a_cancellation_that_the_delegate_opens(delegat
     meeting" (Enter) opens the cancellation, sent with Alt+S. The appointment goes to Sam's Deleted Items. The
     cancellation (IPM.Schedule.Meeting.Canceled) reaches Kim, and the delegate rule copies it to Lee with Kim as
     received representing. Lee opens it: "Canceled: Planning - Meeting", Show time as Free."""
-    from windowsharness import clock, exchange, outlook97
+    from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
     sam = _outlook_as(server, "sam")
     seen = {}
     steps = outlook97.drive(sam, [(CTRL, ord("Y")), TAB, TAB, _typed("Cal"), ENTER, TAB, ESC, DELETE,
-                                  _active_form(seen, "ask"), ENTER, (ALT, ord("S")),
-                                  lambda e: clock.allow_idle(e, 120)])
+                                  _active_form(seen, "ask"), ENTER, (ALT, ord("S"))])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
     assert seen["ask"][1][0].startswith(b'The attendees have not been notified that this meeting "Planning" has')
     assert [m.props[0x001A001E] for m in _subjects_all(server, "sam", "Deleted Items")] == ["IPM.Appointment"]

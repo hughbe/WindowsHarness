@@ -20,7 +20,7 @@ from .o97corpus import (ALICE, ALT, COPY, DELETE, DELETE_IT, DELIVERED, DOWN, EN
                         MAILBOX_PATH, MODIFY, OPTIONS, PR_MESSAGE_TO_ME, PR_SUBJECT, RULES_WIZARD, SENT_DIRECTLY,
                         SENT_EVENT, SHIFT, TAB, UPDATE_MANUALLY, WINDOW_DESCRIPTION, Built, Case, RuleSpec, Value,
                         _click_list_item, _control, categories, click, click_text, custom_action, defer, expected,
-                        folder, importance, keys, line_texts, people, press, replace_text, select_rule, words)
+                        folder, importance, keys, line_texts, people, press, replace_text, select_rule, settled, words)
 from .o97corpus_bc import (AFTER_CREATE_RULE, BACK, EVENT_CHANGE, EVERY_MESSAGE, FINISH, IDNO, NEXT, NO_ACTION,
                            NOT_SET, PERSON, held, messages_shown, named, new, rule, set_value, ticks)
 from .o97corpus_eg import (AUTHOR, CRITERIA, INVALID_NUMBER, PAGES, REMOVE, STATUS, WITH_FORMS, criteria_are,
@@ -120,7 +120,7 @@ def deliver_with(extra: Optional[Callable] = None, to_kim: int = 1, subject: str
     recipient of type `to_kim` (PR_RECIPIENT_TYPE: MAPI_TO 1), or no recipients with 0 (as a message sent with
     everyone on Bcc arrives); then time for Outlook to show it."""
     def step(emu):
-        from . import clock, exchange, exstore, rpcrt4
+        from . import exchange, exstore, rpcrt4
 
         server = next(s for s in rpcrt4._servers(emu).values() if isinstance(s, exchange.ExchangeServer))
         bob, kim = (next(m for m in server.mailboxes if m.alias == a) for a in ("bob", "kim"))
@@ -131,7 +131,9 @@ def deliver_with(extra: Optional[Callable] = None, to_kim: int = 1, subject: str
             props.update(extra(server.store(kim)))
         server.deliver("kim", props, [{0x3001001E: kim.display_name, 0x3002001E: "EX", 0x3003001E: server.dn(kim),
                                        0x0C150003: to_kim}] if to_kim else [])
-        clock.allow_idle(emu, 30)
+        from .o97corpus import settled
+
+        return settled()
     return step
 
 
@@ -490,13 +492,13 @@ def _keyboard_cases() -> List[Case]:
              "there past the tip's autopop delay. The tip \"Office Assistant\" shows each time the mouse rests on "
              "0x4001",
              [RuleSpec(steps=new() + [
-                 hover(0x4001, pause=0.2), mouse_off_wizard, idle_(1), note_tip("left before the delay"),
-                 hover(0x4001), idle_(1), note_tip("own button"),
-                 hover(0x3024), idle_(1), note_tip("Next"),
-                 hover(1001), idle_(1), note_tip("list"),
-                 hover_bare_sheet, idle_(1), note_tip("bare sheet"),
-                 hover(0x4001), idle_(1), keys(0x10), note_tip("Shift pressed"),
-                 hover(0x3024), hover(0x4001), idle_(7), note_tip("autopop"),
+                 hover(0x4001, pause=0.2), mouse_off_wizard, wait_(1), note_tip("left before the delay"),
+                 hover(0x4001), wait_(1), note_tip("own button"),
+                 hover(0x3024), wait_(1), note_tip("Next"),
+                 hover(1001), wait_(1), note_tip("list"),
+                 hover_bare_sheet, wait_(1), note_tip("bare sheet"),
+                 hover(0x4001), wait_(1), keys(0x10), note_tip("Shift pressed"),
+                 hover(0x3024), hover(0x4001), wait_(7), note_tip("autopop"),
                  NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT, NEXT] + named("Plain") + [FINISH])],
              expect=plain, check=tips_shown(*[b"Office Assistant"] * 3)),
     ]
@@ -654,13 +656,16 @@ def no_transport_flags(emu) -> None:
 
 
 def arrives(subject: str):
-    """A step: mail sent directly to Kim arriving at the server while Outlook runs, then a minute of Outlook's time."""
+    """A step: mail sent directly to Kim arriving at the server while Outlook runs, and Outlook settled after it
+    (o97corpus.settled)."""
     def step(emu):
-        from . import clock, exchange, rpcrt4
+        from . import exchange, rpcrt4
+        from .o97corpus import settled
+
 
         server = next(s for s in rpcrt4._servers(emu).values() if isinstance(s, exchange.ExchangeServer))
         server.deliver("kim", {**DIRECT, PR_SUBJECT: subject})
-        clock.allow_idle(emu, 60)
+        return settled()
     return step
 
 
@@ -717,7 +722,7 @@ def _dam_cases() -> List[Case]:
     from .o97corpus_run import RULES_IN_ERROR, remember, remembered
 
     # Outlook opens Rules in Error as it starts: its rows kept, then its own Close, then the Rules Wizard
-    after_errors = [idle_(5), remember, click(text=b"&Close")] + RULES_WIZARD
+    after_errors = [settled(), remember, click(text=b"&Close")] + RULES_WIZARD
     from .o97corpus import _element_cases, _value_cases as value_cases, personal_folders_default
 
     def made(name):
@@ -770,23 +775,27 @@ def _dam_cases() -> List[Case]:
         Case("DAM_RescanTwice", "Options", "Outlook started with 0x0133's rule and Personal Folders the default "
              "store; mail arrives twice while it runs, so it looks for deferred action messages again (the "
              "transport's flags it read the first time kept); both are downloaded to Personal Folders", [],
-             start=[arrives("First"), idle_(120), arrives("Second"), idle_(120)] + RULES_WIZARD,
+             start=[arrives("First"), settled(), arrives("Second"), settled()] + RULES_WIZARD,
              starts_with="0x0133", profile_setup=personal_folders_default, expect=category,
              check=mail_state("DAM_RescanTwice", 0, [], {"Inbox": ["First", "Second"]})),
         Case("DAM_NoTransportFlags", "Options", "DAM_NotDefaultStore in a profile without PR_PROFILE_TRANSPORT_FLAGS in "
              "its global section: the transport doesn't download the mail to Personal Folders, and Outlook handles "
              "the deferred action message in the mailbox as it starts (the mail gets its category there)", [],
-             start=[idle_(120)] + RULES_WIZARD, starts_with="0x0133",
+             start=[settled()] + RULES_WIZARD, starts_with="0x0133",
              profile_setup=both(personal_folders_default, no_transport_flags), server_setup=delivered(),
              expect=category,
              check=mail_state("DAM_NoTransportFlags", 0, [("Inbox", "Hello", ["Business"])], {"Inbox": []})),
     ]
 
 
-def idle_(seconds: int):
-    from .o97corpus import idle
+def wait_(seconds: float):
+    """A step that does nothing, followed by `seconds` of the machine's time: for a test about a delay (a tooltip's
+    initial and autopop delays)."""
+    def step(emu):
+        pass
 
-    return idle(seconds)
+    step.pause = seconds
+    return step
 
 def cases() -> List[Case]:
     return (_wizard_cases() + _create_rule_cases() + _value_cases() + _window_cases() + _keyboard_cases()

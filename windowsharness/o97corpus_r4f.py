@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Tuple
 from . import user32
 from .o97corpus import (ALICE, DELETE, DELETE_IT, SENT_DIRECTLY, Built, Case, RuleSpec, Value, dates, expected,
                         export_to, import_from, people, press)
+from .o97corpus import settled
 from .o97corpus_r3d import patched
 
 OUT = os.path.join("out", "o97-coverage-round4", "findings")
@@ -238,7 +239,7 @@ def rows_are(key: str, **wanted: List[List[str]]):
 
 
 def _error_cases() -> List[Case]:
-    from .o97corpus import MAILBOX_PATH, RULES_WIZARD, folder, idle, rule_steps
+    from .o97corpus import MAILBOX_PATH, RULES_WIZARD, folder, settled, rule_steps
     from .o97corpus_r3a import original_deleted
     from .o97corpus_run import BUDGET, after_ok, arrive, click_main_window, delete_mailbox_folder
     from .o97corpus_ui import both, delivered
@@ -267,8 +268,8 @@ def _error_cases() -> List[Case]:
              "OK; the three folders deleted, Budget mail arrives (Kim in Cc) and the client's three moves fail; "
              "then Customers deleted and mail sent directly to Kim arrives: the server's move fails and leaves a "
              "deferred error message. Rules in Error's rows each time", made,
-             [traced(ERRORS)] + after_ok(*gone, budget, idle(30), snapshot("client"), delete_mailbox_folder("Customers"),
-                                         to_kim, idle(60), snapshot("server"), click_main_window,
+             [traced(ERRORS)] + after_ok(*gone, budget, settled(), snapshot("client"), delete_mailbox_folder("Customers"),
+                                         to_kim, settled(), snapshot("server"), click_main_window,
                                          manually=True)
              + replaced, expect=[expected(last)], starts_with="Move_Customers",
              check=every(rows_are("R4F_Errors_ClientThenServer", client=failed,
@@ -280,11 +281,11 @@ def _error_cases() -> List[Case]:
              "opens as Outlook starts with \"Server-Requested Client Action\". Left open, the Rules Wizard: three rules "
              "for Budget mail as R4F_Errors_ClientThenServer's, Update server Manually, OK; the folders deleted and "
              "Budget mail arrives (Kim in Cc): the three client moves fail", made,
-             [traced(ERRORS)] + after_ok(*gone, budget, idle(30), snapshot("client"), click_main_window,
+             [traced(ERRORS)] + after_ok(*gone, budget, settled(), snapshot("client"), click_main_window,
                                          manually=True) + replaced,
              expect=[expected(last)], starts_with="Move_Personal",
              server_setup=both(delivered(), original_deleted("Hello")),
-             start=[idle(5), snapshot("start"), click_main_window] + RULES_WIZARD,
+             start=[settled(), snapshot("start"), click_main_window] + RULES_WIZARD,
              check=every(rows_are("R4F_Errors_DamThenClient", start=[srca], client=failed + [srca]),
                          trace_note("R4F_Errors_DamThenClient"))),
     ]

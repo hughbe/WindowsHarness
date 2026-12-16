@@ -68,6 +68,7 @@ HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000  # mapped at start-up; the heap grows past it on demand (Emulator.alloc)
 HEAP_LIMIT = 0x60000000  # how far it may grow: 1 GB, well inside a Windows process's 2 GB of address space
 TEB_BASE = 0x7FFD0000
+MAIN_THREAD_ID = 0x104  # the first thread's ID, in its TEB at +0x24 as on Windows NT
 # Where Windows NT keeps a thread's last error and its thread-local storage in its TEB, which the program can read
 # itself through FS (as the C runtime's inlined GetLastError does)
 TEB_LAST_ERROR, TEB_TLS_SLOTS, TLS_MINIMUM_AVAILABLE = 0x34, 0xE10, 64
@@ -483,6 +484,7 @@ class Emulator:
         struct.pack_into("<I", teb, 0x04, self.stack_base + STACK_SIZE)  # stack top
         struct.pack_into("<I", teb, 0x08, self.stack_base)  # stack limit
         struct.pack_into("<I", teb, 0x18, TEB_BASE)  # self pointer
+        struct.pack_into("<I", teb, 0x24, MAIN_THREAD_ID)  # ClientId.UniqueThread: the first thread's ID
         self.uc.mem_write(TEB_BASE, bytes(teb))
 
         # In 32-bit mode FS can only get a base through a descriptor, so set
@@ -1227,8 +1229,8 @@ class Emulator:
 
     def saved_end(self, begin: int, end: int) -> int:
         """The last address of the region [begin, end] that a snapshot or checkpoint keeps. The heap is kept only
-        up to its top: blocks above it are zeroed when they are allocated, so whatever a later run left there is
-        harmless. A region in region_ends likewise (the handle table up to its last handle)."""
+        up to its top, and a restore zeroes what a later run wrote above it (zero_after). A region in region_ends
+        likewise (the handle table up to its last handle)."""
         if HEAP_BASE <= begin < self.heap_end:  # the first 64 MB, and any the heap grew by
             return min(end, self.heap_top - 1)
         upto = self.region_ends.get(begin)
@@ -1268,6 +1270,21 @@ class Emulator:
                 offset += PAGE
             self.write(begin + start, data[start:offset])
 
+    def zero_after(self, start: int, last: int) -> None:
+        """Zero what this run wrote in [start, last] that a snapshot or checkpoint didn't keep: the heap between the
+        top it had then and the top it has now, say. Memory above the top is zeros in a fresh run, and a program may
+        read past the end of a block it allocated last (a string that its block doesn't end), so a restored run has
+        to see zeros there too. Pages that are zeros already are left alone, keeping their translations."""
+        if last < start:
+            return
+        current = self.uc.read_bytes(start, last - start + 1)
+        offset = start
+        while offset <= last:
+            page_end = min((offset | (PAGE - 1)) + 1, last + 1)
+            if current[offset - start:page_end - start].strip(b"\0"):
+                self.write(offset, bytes(page_end - offset))
+            offset = page_end
+
     def _drop_stale_code(self) -> None:
         """Drop every translation if a hook was added that the code translated before it doesn't call (see
         hooks_changed), as rewriting all of memory on each restore used to."""
@@ -1278,8 +1295,14 @@ class Emulator:
     def restore(self, snap: "Snapshot") -> None:
         self.uc.context_restore(snap.context)
         self._drop_stale_code()
-        for begin, data in snap.regions:
-            self._restore_region(begin, data)
+        saved = dict(snap.regions)
+        for begin, end, _ in list(self.uc.mem_regions()):
+            # what this run keeps of the region (the heap up to its present top), before the snapshot's top is back
+            kept = self.saved_end(begin, end)
+            data = saved.get(begin, b"")
+            if data:
+                self._restore_region(begin, data)
+            self.zero_after(begin + len(data), kept)
         self._rewrite_slots()
         self._routed = None  # the import pointers are as the snapshot had them
         state = snap.py_state

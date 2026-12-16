@@ -14,6 +14,7 @@ Microsoft's "Windows NT 4.0 through Windows Server 2003 Sorting Weight Table.txt
 10921). `python -m windowsharness.collation TABLE` prints this list from that file. The algorithm, the levels and the
 special level's encoding follow Wine (dlls/kernelbase/locale.c), whose tests run against Windows.
 """
+import functools
 import re
 import sys
 from typing import List, Optional, Tuple
@@ -287,8 +288,10 @@ WEIGHTS: List[Optional[tuple]] = [
 ]
 
 
+@functools.lru_cache(maxsize=8192)
 def sort_key(text: bytes, flags: int = 0) -> Tuple[bytes, bytes, bytes, bytes]:
-    """The four levels of a string's sort key: primary, diacritic, case and special."""
+    """The four levels of a string's sort key: primary, diacritic, case and special. Kept for the strings last
+    asked for: programs compare the same names again and again (lstrcmpiA)."""
     primary, diacritic, case, special = bytearray(), bytearray(), bytearray(), bytearray()
     case_mask = CASE_UPPER_MASK if flags & NORM_IGNORECASE else 0xFF
 

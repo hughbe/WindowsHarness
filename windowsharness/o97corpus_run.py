@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from . import user32
 from .o97corpus import (ALICE, ALT, BOB, CTRL, DELETE_IT, IDOK, MAILBOX_PATH, OPTIONS, RULES_WIZARD, SENT_DIRECTLY,
                         TAB, UPDATE_MANUALLY, WINDOW_DESCRIPTION, Built, Case, RuleSpec, categories, click, click_text,
-                        expected, flag_listed, folder, idle, keys, message, people, toggle, typed, words)
+                        expected, flag_listed, folder, settled, keys, message, people, toggle, typed, words)
 
 PS_PUBLIC_STRINGS = struct.pack("<IHH", 0x00020329, 0, 0) + bytes.fromhex("c000000000000046")
 PR_SUBJECT, PR_BODY, PR_RECIPIENT_TYPE = 0x0037001E, 0x1000001E, 0x0C150003
@@ -81,14 +81,15 @@ def received_by(server, alias: str) -> dict:
 
 
 def arrive(subject: str, sender: str = "bob", to: Sequence[str] = ("kim",), cc: Sequence[str] = (),
-           extra: Optional[Callable] = None, wait: int = 30, then: Optional[Callable] = None):
+           extra: Optional[Callable] = None, settle: bool = True, then: Optional[Callable] = None):
     """A step: mail from mailbox `sender` to Kim arriving at the Exchange server while Outlook runs (its sender and
     represented sender the sender's mailbox, as the server makes them; recipients `to` and `cc`, MAPI_TO and
-    MAPI_CC), and `wait` seconds of Outlook's clock for it to take the new-mail notification and run its rules.
+    MAPI_CC), and, with `settle`, Outlook settled after it (o97corpus.settled: it has taken the new-mail
+    notification and run its rules).
     `extra(server)` gives more properties; `then(server, message)` is done at once after delivery, before Outlook
     has had the notification. The message is kept in emu.state["arrived"] by its subject."""
     def step(emu):
-        from . import clock, exstore
+        from . import exstore
 
         server = server_of(emu)
         props = {PR_SUBJECT: subject, PR_BODY: "The numbers are attached."}
@@ -101,7 +102,7 @@ def arrive(subject: str, sender: str = "bob", to: Sequence[str] = ("kim",), cc: 
         emu.state.setdefault("arrived", {})[subject] = made
         if then is not None:
             then(server, made)
-        clock.allow_idle(emu, wait)
+        return settled() if settle else None
     return step
 
 
@@ -119,13 +120,9 @@ def deleted_by_another_client(server, message) -> None:
 
 def send(to: str, subject: str, body: str = "Hi there") -> List[Callable]:
     """Steps: a new message in Outlook's own form (Ctrl+N), `to` typed in To, Subject and the body (Tab to Cc, to
-    Subject, to the body), sent (Alt+S), and two minutes for Outlook and the transport to send it."""
-    def wait(emu):
-        from . import clock
-
-        clock.allow_idle(emu, 120)
+    Subject, to the body), sent (Alt+S)."""
     return [keys(CTRL, ord("N")), typed(to), keys(TAB), keys(TAB), typed(subject), keys(TAB), typed(body),
-            keys(ALT, ord("S")), wait]
+            keys(ALT, ord("S"))]
 
 
 def delete_mailbox_folder(name: str):
@@ -277,7 +274,7 @@ def _run_cases() -> List[Case]:
     error = [["To Projects", "Cannot move to the 'Projects' folder."]]
     # the failed rule is off in the window; its folder chosen again (Customers) and turned on again before OK
     refix = [click_text(WINDOW_DESCRIPTION, "specified")] + folder(MAILBOX_PATH + ["Customers"]).steps + toggle(0)
-    failing = [delete_mailbox_folder("Projects"), arrive("Budget review"), idle(30), remember]
+    failing = [delete_mailbox_folder("Projects"), arrive("Budget review"), settled(), remember]
     close = click(text=b"&Close")  # the result window's own Close, which empties its list and hides it
     return [
         Case("Run_NoMatch", "Options", "\"with Budget in the subject, assign it to the Business category\" (client-"
@@ -304,12 +301,12 @@ def _run_cases() -> List[Case]:
              check=every(mail_is(Budget_review={"folder": "Inbox"}), remembered(RULES_IN_ERROR, rows=error))),
         Case("RulesInError_Deactivate", "Options", "Run_FailingAction, then a click in Outlook's main window while "
              "the Rules in Error window is active: it is minimised, not hidden", [move],
-             after_ok(*failing, click_main_window, idle(5), remember, manually=True) + refix, [expected(moved_again)],
+             after_ok(*failing, click_main_window, settled(), remember, manually=True) + refix, [expected(moved_again)],
              check=remembered(RULES_IN_ERROR, minimized=True, rows=error)),
         Case("NewMessages_Deactivate", "Options", "\"with Budget in the subject, notify me using New budget mail\", "
              "OK; Budget mail arrives and New Messages of Interest lists it; a click in Outlook's main window "
              "minimises it", [RuleSpec([BUDGET], [(0x130, message("New budget mail"))], name="Alert")],
-             after_ok(arrive("Budget review"), idle(30), click_main_window, idle(5), remember),
+             after_ok(arrive("Budget review"), settled(), click_main_window, settled(), remember),
              check=remembered(NEW_MESSAGES, minimized=True, rows=[["Bob Jones", "Budget review"]])),
     ]
 
@@ -491,7 +488,7 @@ def _more_cases() -> List[Case]:
                                        # the mailbox's top is named by its alias in this profile
                                        RuleSpec([from_bob], [(0x139, folder(["Mailbox - kim", "Projects"]))],
                                                 name="Copy Bob")],
-             after_ok(arrive("Budget review", extra=to_me(1), wait=120)), profile_setup=personal_folders_default,
+             after_ok(arrive("Budget review", extra=to_me(1))), profile_setup=personal_folders_default,
              check=every(personal_inbox_is(("Budget review", ["Business"])),
                          mailbox_folder_holds("Projects", "Budget review"))),
         Case("Run_MessageGone", "Options", "\"with Budget in the subject, assign it to the Business category\"; "
@@ -499,7 +496,7 @@ def _more_cases() -> List[Case]:
              "notification: Outlook can't open it, and the Rules in Error window lists, as rule \"all\", "
              "\"Could not apply the rules;  the message may have been deleted or moved.\"",
              [RuleSpec([BUDGET], [BUSINESS], name="Budget")],
-             after_ok(arrive("Budget review", then=deleted_by_another_client), idle(30), remember,
+             after_ok(arrive("Budget review", then=deleted_by_another_client), settled(), remember,
                       click(text=b"&Close")),
              check=remembered(RULES_IN_ERROR, rows=[["all", "Could not apply the rules;  the message may have "
                                                                "been deleted or moved."]])),

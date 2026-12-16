@@ -21,6 +21,7 @@ from .o97corpus import (DELETE, DELETE_IT, DOWN, ENTER, ESC, EXPORT_RULES, IDCAN
                         OPTIONS, RULE_LIST, RULES_FILE, RULES_WIZARD, SENT_DIRECTLY, TAB, WINDOW_DESCRIPTION, Built,
                         Case, RuleSpec, _control, categories, click, click_text, describe_rules, expected, folder,
                         import_from, keys, message, press, replace_text, select_rule, toggle, words)
+from .o97corpus import settled
 from .o97corpus_bc import (EVENT_CHANGE, EVERY_MESSAGE, FINISH, IDNO, NEXT, NO_ACTION, NOT_SET, messages_shown, named,
                            new, rule, ticks)
 from .o97corpus_file import IMPROPER
@@ -399,15 +400,15 @@ def rule_replaced(server) -> None:
 
 def _running_cases() -> List[Case]:
     from .o97corpus import _value_cases as value_cases
-    from .o97corpus import idle
+    from .o97corpus import settled
     from .o97corpus_run import (BUDGET, NEW_MESSAGES, RULES_IN_ERROR, after_ok, arrive, click_main_window, mail_is,
                                 remember)
-    from .o97corpus_ui import both, folder_gone, idle_, mail_state
+    from .o97corpus_ui import both, folder_gone, mail_state
 
     customers = [expected(next(c for c in value_cases() if c.name == "Move_Customers").rules[0])]
     gone = [r | {"enabled": False, "values": {k: v | ({"folderName": ""} if "folderName" in v else {})
                                               for k, v in r.get("values", {}).items()}} for r in customers]
-    after_errors = [idle_(5), remember, click(text=b"&Close")] + RULES_WIZARD
+    after_errors = [settled(), remember, click(text=b"&Close")] + RULES_WIZARD
     alert = RuleSpec([(0xCD, words("Alert"))], [(0x130, message("New alert"))], name="Alert")
     move = RuleSpec([BUDGET], [(0x12C, folder(MAILBOX_PATH + ["Projects"]))], name="To Projects")
     return [
@@ -421,8 +422,8 @@ def _running_cases() -> List[Case]:
         Case("Run_AlertThenMove", "Options", "\"with Alert in the subject, notify me\" and \"with Budget in the "
              "subject, move it to Projects\", Update server Manually, OK; Alert mail arrives (New Messages of "
              "Interest lists it), then Budget mail, which the client moves: the alert window is told of the move",
-             [alert, move], after_ok(arrive("Alert one"), idle(30), remember, note_rows_now("Run_AlertThenMove before"),
-                                     arrive("Budget review"), idle(30), click_main_window, idle(5), remember,
+             [alert, move], after_ok(arrive("Alert one"), settled(), remember, note_rows_now("Run_AlertThenMove before"),
+                                     arrive("Budget review"), settled(), click_main_window, settled(), remember,
                                      manually=True),
              check=every(in_folder("Projects", "Budget review"), note_rows("Run_AlertThenMove", NEW_MESSAGES))),
     ]
@@ -446,15 +447,12 @@ def _create_rule_cases() -> List[Case]:
              "Update server Manually, OK; Budget mail arrives and the rule moves it; Go to Folder (Ctrl+Y) Projects, "
              "the message opened and Tools > Create Rule: \"with Budget review in the subject\" and \"move it to "
              "the specified folder\", which starts with Projects, the message's folder", [move],
-             after_ok(arrive("Budget review"), idle_(30), *go_to_projects, *create, *made, manually=True),
+             after_ok(arrive("Budget review"), settled(), *go_to_projects, *create, *made, manually=True),
              [rule([(0xCD, Value([], {"value": SUBJECT}))], [(0x12C, Value([], {"folderName": "Projects"}))],
                    name=SUBJECT), expected(move)]),
     ]
 
 
-def idle_(seconds: int):
-    from .o97corpus import idle
-    return idle(seconds)
 
 
 def in_folder(name: str, subject: str):

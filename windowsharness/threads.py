@@ -20,10 +20,9 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from . import clock
-from .emu import PAGE, TEB_BASE, THREAD_EXIT_TOP, EmuError, Suspend
+from .emu import MAIN_THREAD_ID, PAGE, TEB_BASE, THREAD_EXIT_TOP, EmuError, Suspend
 from .winapi import HANDLERS, api
 
-MAIN_THREAD_ID = 0x104
 STILL_ACTIVE = 259
 CREATE_SUSPENDED = 0x4
 DEFAULT_STACK = 0x40000
@@ -567,6 +566,33 @@ def LeaveCriticalSection(emu, p):
     recursion -= 1
     emu.write(p + 4, struct.pack("<iII", lock - 1, recursion, owner if recursion else 0))
     return 0
+
+
+def _routines() -> dict:
+    """x86 routines for EnterCriticalSection and LeaveCriticalSection, which every allocation in MSVCRT and MAPI
+    makes: a section that is free, or already the caller's, is entered as _try_enter enters it, and left as
+    LeaveCriticalSection leaves it, with the thread's ID read from its TEB (+0x24). A section another thread holds
+    goes on to the Python handler, which waits."""
+    from .winapi import JE, JNE, _leaf
+
+    def enter(a):
+        a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]: the section
+        a("8b410c")("85c0").jump(JE, "take")  # mov eax, [ecx+12]: OwningThread; none
+        a("643b0524000000").jump(JE, "take")  # cmp eax, fs:[0x24]: the caller's own
+        a("83790800").jump(JNE, "python")  # cmp dword [ecx+8], 0: RecursionCount; held by another
+        a.label("take")("ff4104")("ff4108")  # inc dword [ecx+4]: LockCount; inc dword [ecx+8]
+        a("64a124000000")("89410c")  # mov eax, fs:[0x24]; mov [ecx+12], eax
+        a("31c0").jump("e9", "return")
+
+    def leave(a):
+        a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]
+        a("64a124000000")("39410c").jump(JNE, "done")  # mov eax, fs:[0x24]; cmp [ecx+12], eax: not the owner
+        a("83790800").jump(JE, "done")  # cmp dword [ecx+8], 0: not entered
+        a("ff4904")("ff4908").jump(JNE, "done")  # dec dword [ecx+4]; dec dword [ecx+8]: still entered
+        a("c7410c", 0)  # mov dword [ecx+12], 0: free
+        a.label("done")("31c0").jump("e9", "return")
+
+    return {"EnterCriticalSection": _leaf(4, enter), "LeaveCriticalSection": _leaf(4, leave)}
 
 
 HANDLERS["_beginthreadex"] = (_beginthreadex, None)

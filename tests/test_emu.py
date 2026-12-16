@@ -230,7 +230,9 @@ def test_memory_routines_answer_as_the_handlers_do(emu):
 
 LEAF_CALLS = {"GetLastError": 0, "SetLastError": 1, "IsDBCSLeadByte": 1, "TlsGetValue": 1, "TlsSetValue": 2,
               "MulDiv": 3, "SetRect": 5, "OffsetRect": 3, "IntersectRect": 3, "InterlockedIncrement": 1,
-              "InterlockedDecrement": 1}
+              "InterlockedDecrement": 1, "OpenThreadToken": 4, "OpenProcessToken": 3, "GetTokenInformation": 5,
+              "CloseHandle": 1, "EnterCriticalSection": 1, "LeaveCriticalSection": 1, "GetLengthSid": 1,
+              "IsBadReadPtr": 2, "IsBadWritePtr": 2, "GetCurrentThread": 0, "IsDBCSLeadByteEx": 2}
 
 
 def _imported(emu, name):
@@ -245,7 +247,9 @@ def _imported(emu, name):
 def test_leaf_routines_answer_as_the_handlers_do(emu):
     """The leaf calls in x86 (winapi._leaf_routines) give the answers, registers, flags, last error, TLS values and
     memory the Python handlers give, for random arguments: MulDiv's rounding, its zero and overflowing quotients,
-    TLS indexes past the 64 slots, rectangles that overlap or don't, and a destination that is also a source."""
+    TLS indexes past the 64 slots, rectangles that overlap or don't, a destination that is also a source, and the
+    process's token handles opened, read (TokenUser, into buffers too small or not) and closed, more than the pool
+    holds and some twice, and critical sections entered and left, more often than entered."""
     added = [name for name in LEAF_CALLS if name not in emu.iat]
     for name in added:
         _imported(emu, name)
@@ -258,10 +262,14 @@ def test_leaf_routines_answer_as_the_handlers_do(emu):
 
 
 def _compare_leaf_routines(emu):
+    from windowsharness import security
     from windowsharness.emu import TEB_BASE
 
     rects = emu.alloc(16 * 6)
     word = emu.alloc(8)
+    tokens = emu.alloc(0x40)  # handles written, and TokenUser read
+    sections = emu.alloc(24 * 3)
+    pool = [security._pool(emu) + 4 * k for k in range(security.TOKEN_POOL)]
     start = emu.snapshot()
     edge = [0, 1, 2, 3, 0xFFFFFFFF, 0xFFFFFFFE, 0x7FFFFFFF, 0x80000000, 0x80000001, 0x40000000, 0xC0000000, 65536]
     runs = {}
@@ -270,6 +278,9 @@ def _compare_leaf_routines(emu):
         emu.fast_routines = fast
         rng = random.Random(11)
         emu.write(rects, bytes(rng.randrange(256) if k % 4 == 0 else rng.choice([0, 0xFF]) for k in range(96)))
+        # Three critical sections: free, and two held by the first thread (the caller), twice and once
+        emu.write(sections, struct.pack("<6I", 0, 0xFFFFFFFF, 0, 0, 0, 0) + struct.pack("<6I", 0, 1, 2, 0x104, 0, 0) +
+                  struct.pack("<6I", 0, 0, 1, 0x104, 0, 0))
         answers = []
         try:
             for _ in range(60):
@@ -288,15 +299,37 @@ def _compare_leaf_routines(emu):
                                 "IntersectRect": tuple(pick)}[name]
                     elif name.startswith("Interlocked"):
                         args = (word + rng.choice([0, 4]),)
+                    elif name == "OpenThreadToken":
+                        args = (0xFFFFFFFE, 8, rng.randrange(2), tokens)
+                    elif name == "OpenProcessToken":
+                        args = (0xFFFFFFFF, 8, tokens + 4 * rng.randrange(2))
+                    elif name == "GetTokenInformation":
+                        args = (rng.choice(pool), rng.choice([1, 1, 1, 2]), rng.choice([tokens + 8, 0]),
+                                rng.choice([0, 35, 36, 37, 48]), rng.choice([tokens + 4, 0]))
+                    elif name == "GetLengthSid":
+                        args = (tokens + 0x10 + 4 * rng.randrange(4),)
+                    elif name.startswith("IsBad"):
+                        from windowsharness.emu import HEAP_BASE, HEAP_SIZE
+
+                        args = (rng.choice([0, rects, HEAP_BASE + HEAP_SIZE - 8, 0x7FF00000, emu.stack_base + 0x100]),
+                                rng.choice([0, 1, 8, 9, 0x10000, 0xFFFFFFFF]))
+                    elif name.endswith("CriticalSection"):
+                        args = (sections + 24 * rng.randrange(3),)
+                    elif name == "CloseHandle":
+                        args = (rng.choice(pool[:4] + [pool[-1], pool[0] + 2]),)
                     else:
                         args = tuple(rng.randrange(1 << 32) for _ in range(LEAF_CALLS[name]))
                     calls.append((name, args))
                 answers.append(_program_calls(emu, calls))
+                runs.setdefault("calls", []).append(calls) if fast else None
             routed = sum(call.name in LEAF_CALLS for call in emu.api_log)
-            memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(TEB_BASE, 0x1000)
+            memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(TEB_BASE, 0x1000) + emu.read(tokens, 0x40) + \
+                emu.read(security.TOKENS_FREE, 4) + emu.read(sections, 24 * 3)
             runs[fast] = (answers, memory, routed)
         finally:
             emu.fast_routines = True
+    for a, b, c in zip(runs[True][0], runs[False][0], runs.get("calls", [])):
+        assert a == b, [(x, y, z) for x, y, z in zip(a, b, c) if x != y]
     assert runs[True][:2] == runs[False][:2]
     assert runs[False][2] > 0 and runs[True][2] < runs[False][2] / 4  # the routines answered most calls
 

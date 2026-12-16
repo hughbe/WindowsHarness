@@ -111,7 +111,7 @@ def test_a_rule_that_moves_to_a_folder_chosen_in_outlooks_folder_chooser():
         user32.press(emu, ord("P"))
 
     emu, stopped = run([lambda emu: made.append(add_folder(emu, "Projects")),
-                        ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+                        ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
                         (ALT, ord("N")), HOME, SPACE, TAB, ENTER, chooser, ENTER, (ALT, ord("N")), (ALT, ord("N")),
                         ENTER, ENTER,
                         lambda emu: arrived.append(mapistore.receive_message(
@@ -132,8 +132,9 @@ def test_a_rule_that_moves_to_a_folder_chosen_in_outlooks_folder_chooser():
 def test_a_folder_made_from_the_folder_chooser_is_chosen():
     """In Outlook's folder chooser, New... (Alt+N) opens Create New Folder; the name is typed into its Rich Edit box
     and Enter makes the folder, under the selected folder (the Inbox), for mail items. Outlook asks whether to add a
-    shortcut to the Outlook Bar (Enter is No), and the chooser selects the new folder, so Enter chooses it."""
-    from windowsharness import mapistore, treeview, user32
+    shortcut to the Outlook Bar (Enter is No), and the chooser selects the new folder (on a timer), so Enter
+    chooses it."""
+    from windowsharness import mapistore, outlook97, treeview, user32
 
     asked, selected = [], []
 
@@ -151,7 +152,7 @@ def test_a_folder_made_from_the_folder_chooser_is_chosen():
 
     emu, stopped = run([ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
                         (ALT, ord("N")), HOME, SPACE, TAB, ENTER, (ALT, ord("N")),
-                        lambda emu: user32.type_text(emu, "Budget"), ENTER, shortcut_question, chooser,
+                        lambda emu: user32.type_text(emu, "Budget"), ENTER, shortcut_question, outlook97.selected_in_tree(b'Budget'), chooser,
                         (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER])
     assert stopped.kind == "idle" and emu.messages == [EVERY_MESSAGE]
     assert asked == [b"Add shortcut to Outlook Bar?"] and selected == [b"Budget"]
@@ -183,7 +184,7 @@ def test_a_rule_for_sent_mail_runs_on_a_message_sent_from_a_new_message_form():
 
     made, forms = [], []
     emu, stopped = run([address_book, lambda emu: made.append(add_folder(emu, "Projects")),
-                        ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("S")),
+                        ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("S")),
                         (ALT, ord("N")), (ALT, ord("N")), HOME, SPACE, TAB, ENTER, ord("P"), ENTER, (ALT, ord("N")),
                         (ALT, ord("N")), ENTER, ENTER,
                         (CTRL, ord("N")), lambda emu: forms.append(active_title(emu)), typed("Kim"), TAB, TAB,

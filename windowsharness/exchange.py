@@ -389,6 +389,13 @@ class ExchangeServer:
         return next((f for f in self.stores[None].folders.values()
                      if f.props.get(PR_ADDRESS_BOOK_ENTRYID) == entry.props[PR_ENTRYID]), None)
 
+    def notifications_fetched(self) -> bool:
+        """Whether a client has registered for push notifications (EcRRegisterPushNotification), and every session
+        that has has fetched what was queued for it (an EcDoRpc reply carried its RopNotify replies, MS-OXCNOTIF
+        3.1.5.4): what a client has to know of a change has reached it."""
+        pushed = [session for session in self.all_sessions() if session.push]
+        return bool(pushed) and not any(session.pending for session in pushed)
+
     def wake(self, session) -> None:
         """Push notification (MS-OXCNOTIF 3.1.5.4): a session with notifications queued since it was last told,
         and registered with EcRRegisterPushNotification, gets a UDP datagram carrying its context."""

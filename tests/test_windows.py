@@ -711,3 +711,69 @@ def test_an_observer_sees_messages_before_the_window(emu):
     user32.remove_observer(emu, hwnd, "watch")
     user32.send(emu, hwnd, WM_COMMAND, 1, 2)
     assert len(seen) == 1
+
+
+def test_hiding_a_window_does_not_activate_a_topmost_window_above_it(emu):
+    """Windows activates the next window below the one that goes, in Z order, and topmost windows (WS_EX_TOPMOST)
+    are above all others: when the active window isn't topmost, a topmost one (an Office Assistant's, say) is
+    passed over for the window below."""
+    below = make(emu, WS_VISIBLE)
+    active = make(emu, WS_VISIBLE)
+    topmost = make(emu, WS_VISIBLE | WS_POPUP)
+    user32.windows(emu)[topmost].exstyle |= 0x8  # WS_EX_TOPMOST
+    user32.activate(emu, active)
+    user32.show_window(emu, active, 0)  # SW_HIDE
+    assert user32.GetActiveWindow(emu) == below
+
+
+def test_a_thread_timer_with_an_id_it_has_is_replaced_and_one_without_gets_a_new_id(emu):
+    """SetTimer with no window: "If the hWnd parameter is NULL, and the nIDEvent does not match an existing timer
+    then it is ignored and a new timer ID is generated"; one that matches is replaced, its interval reset."""
+    from windowsharness import clock
+
+    first = user32.SetTimer(emu, 0, 0, 100, 0)
+    assert user32.SetTimer(emu, 0, first, 300, 0) == first
+    assert user32._state(emu)["timers"][(0, first)] == 300
+    assert user32._timer_due(emu)[(0, first)][0] == clock.now(emu) + 300_000
+    assert user32.SetTimer(emu, 0, 0, 100, 0) not in (0, first)
+    assert user32.SetTimer(emu, 0, 0x1234, 100, 0) not in (0, 0x1234, first)
+
+
+def test_while_a_driver_skips_repeats_the_clock_goes_past_a_timer_that_fired_to_the_next_new_one(emu):
+    """clock.skip_repeats: a timer that has fired since the moment given doesn't count as due, so the clock goes
+    to the next timer that hasn't; there the one passed over gets one WM_TIMER, however many of its intervals went
+    by, as Windows posts it. A timer set while a WM_TIMER is handled carries on the one that fired, as an
+    animation that sets a new timer for each frame keeps one timer firing."""
+    from windowsharness import clock
+
+    seen = []
+
+    def frames(emu, win, msg, wparam, lparam):
+        if msg == user32.WM_TIMER and wparam == 1:
+            seen.append(clock.now(emu))
+            user32.KillTimer(emu, hwnd, 1)
+            user32.SetTimer(emu, hwnd, 1, 10, 0)  # the next frame
+            return 0
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32._state(emu)["classes"]["FRAMES"] = user32.WindowClass("FRAMES", 0, 0, python_proc=frames)
+    hwnd = make(emu, WS_VISIBLE, cls=b"FRAMES")
+    start = clock.now(emu)
+    user32.SetTimer(emu, hwnd, 1, 10, 0)
+    user32.SetTimer(emu, hwnd, 2, 1000, 0)
+    msg = emu.alloc(28)
+
+    def tick():
+        clock.advance_to(emu, clock.next_due(emu))
+        user32.post_due_timers(emu)
+        while user32.PeekMessageA(emu, msg, 0, 0, 0, 1):
+            user32.DispatchMessageA(emu, msg)
+
+    tick()
+    assert seen == [start + 10_000]
+    clock.skip_repeats(emu, start + 1)
+    assert clock.next_due(emu) == start + 1_000_000  # the frames' timer has fired: the other one is next
+    tick()
+    assert seen == [start + 10_000, start + 1_000_000]  # one WM_TIMER for the 99 frames passed over
+    clock.skip_repeats(emu, None)
+    assert clock.next_due(emu) == start + 1_010_000

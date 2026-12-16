@@ -29,8 +29,101 @@ HANDLE_BASE = 0x80002000
 Key = Tuple[int, str]
 
 
-def table(emu) -> Dict[Key, Dict[str, Tuple[int, bytes]]]:
-    return emu.state.setdefault("registry", {})
+class Table(dict):
+    """The registry's keys and values, as a dict, with an index kept up to date as keys come and go: each key by its
+    lower-cased path (its stored spelling), and how many stored keys lie under each lower-cased ancestor path, so
+    that a key is found ignoring case without looking through them all."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self._spelling: Dict[Key, Key] = {}
+        self._under: Dict[Key, int] = {}
+        self.update(*args, **kwargs)
+
+    def __reduce__(self):  # a copy or a pickle is made again from the items, which makes the index again
+        return Table, (dict(self),)
+
+    @staticmethod
+    def _ancestors(key: Key):
+        root, low = key[0], key[1].lower()
+        yield root, ""
+        at = low.find("\\")
+        while at >= 0:
+            yield root, low[:at]
+            at = low.find("\\", at + 1)
+
+    def _added(self, key: Key) -> None:
+        self._spelling[(key[0], key[1].lower())] = key
+        for ancestor in self._ancestors(key):
+            self._under[ancestor] = self._under.get(ancestor, 0) + 1
+
+    def _removed(self, key: Key) -> None:
+        low = (key[0], key[1].lower())
+        if self._spelling.get(low) == key:
+            del self._spelling[low]
+            other = next((k for k in self if k != key and (k[0], k[1].lower()) == low), None)
+            if other is not None:  # two spellings of one key, as a program writing the table directly may leave
+                self._spelling[low] = other
+        for ancestor in self._ancestors(key):
+            left = self._under[ancestor] - 1
+            if left:
+                self._under[ancestor] = left
+            else:
+                del self._under[ancestor]
+
+    def __setitem__(self, key, value) -> None:
+        if not dict.__contains__(self, key):
+            self._added(key)
+        dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key) -> None:
+        dict.__delitem__(self, key)
+        self._removed(key)
+
+    def setdefault(self, key, default=None):
+        if not dict.__contains__(self, key):
+            self[key] = default
+        return dict.__getitem__(self, key)
+
+    _MISSING = object()
+
+    def pop(self, key, default=_MISSING):
+        if dict.__contains__(self, key):
+            value = dict.pop(self, key)
+            self._removed(key)
+            return value
+        if default is Table._MISSING:
+            raise KeyError(key)
+        return default
+
+    def popitem(self):
+        key, value = dict.popitem(self)
+        self._removed(key)
+        return key, value
+
+    def update(self, *args, **kwargs) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def clear(self) -> None:
+        dict.clear(self)
+        self._spelling.clear()
+        self._under.clear()
+
+    def find(self, key: Key) -> Optional[Key]:
+        """The stored spelling of `key`, `key` itself if it is only an ancestor of stored keys, or None."""
+        low = (key[0], key[1].lower())
+        found = self._spelling.get(low)
+        if found is not None:
+            return found
+        return key if low in self._under else None
+
+
+def table(emu) -> Table:
+    found = emu.state.get("registry")
+    if type(found) is not Table:  # a plain dict put there by a caller: indexed from now on
+        found = emu.state["registry"] = Table(found or {})
+    return found
 
 
 def _handles(emu) -> Dict[int, Key]:
@@ -43,15 +136,7 @@ def _norm(path: str) -> str:
 
 def _find(emu, key: Key) -> Optional[Key]:
     """The stored spelling of a key, or None. An ancestor of a stored key is found as itself."""
-    root, path = key
-    low = path.lower()
-    for k in table(emu):
-        if k[0] == root and k[1].lower() == low:
-            return k
-    for k in table(emu):
-        if k[0] == root and (low == "" or k[1].lower().startswith(low + "\\")):
-            return key
-    return None
+    return table(emu).find(key)
 
 
 def _resolve(emu, handle: int, sub: str) -> Optional[Key]:

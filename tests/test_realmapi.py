@@ -146,6 +146,43 @@ def _messages(emu, folder):
     return [(r[0x0037001E], r[0x001A001E]) for r in rm.contents(emu, folder)]  # PR_SUBJECT, PR_MESSAGE_CLASS
 
 
+def _collected(server, sent=False):
+    """What a step that delivers mail returns: wait until Internet Mail next collects it (a POP3 session ends), and
+    with `sent` until it has then sent what the rules made (an SMTP session ends after that)."""
+    from windowsharness import outlook97
+
+    start = len(server.log)
+
+    def done(emu):
+        log = server.log[start:]
+        collected = next((k for k, (p, text) in enumerate(log) if p == "POP3" and text == "QUIT"), None)
+        return collected is not None and (not sent or ("SMTP", "QUIT") in log[collected:])
+    return outlook97.until(done, "Internet Mail collecting the mail" + (" and sending" if sent else ""))
+
+
+def _checked(server):
+    """A step: wait until Internet Mail has made a check (a POP3 session has ended), as it does as Outlook starts.
+    Mail that comes before then is collected while Outlook is still starting, not as new mail."""
+    from windowsharness import outlook97
+
+    return outlook97.until(lambda emu: ("POP3", "QUIT") in server.log, "Internet Mail's first check")
+
+
+def _left(steps):
+    """The steps a run left that aren't waits: a program that ended leaves the wait it was in."""
+    return [step for step in steps if getattr(step, "until", None) is None]
+
+
+def _sent(server):
+    """A step after Send: wait until Internet Mail has sent it, that is until an SMTP session has ended since the
+    steps were made (Internet Mail may send at once, inside the Send step)."""
+    from windowsharness import outlook97
+
+    start = len(server.log)
+    return outlook97.until(lambda emu: "QUIT" in [text for p, text in server.log[start:] if p == "SMTP"],
+                           "an SMTP session to end")
+
+
 def _typed(text):
     from windowsharness import user32
 
@@ -157,7 +194,7 @@ def test_a_rule_moves_internet_mail_to_a_folder_made_in_the_chooser():
     under the Inbox, and once the shortcut question is answered Outlook selects it (on a 250 ms timer), so Enter
     chooses it. Mail waiting on the POP3 server is collected by MAPI's spooler on Internet Mail's next check, 15
     minutes on. It arrives as IPM.Note.RFC822, and the rule moves it to Projects."""
-    from windowsharness import clock, mailserver, outlook97, realmapi as rm, treeview, user32
+    from windowsharness import mailserver, outlook97, realmapi as rm, treeview, user32
 
     emu, server = _with_internet_mail()
     seen = {}
@@ -177,12 +214,12 @@ def test_a_rule_moves_internet_mail_to_a_folder_made_in_the_chooser():
     def mail(emu):
         server.deliver("outlook", mailserver.message("Kim Ellis <kim@example.com>", ["Pat Doe <outlook@example.com>"],
                                                      "Hello", "Hi there"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
     steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN,
                                   (ALT, ord("N")), (ALT, ord("N")), HOME, SPACE, TAB, ENTER, (ALT, ord("N")),
-                                  _typed("Projects"), ENTER, answer, chooser, (ALT, ord("N")), (ALT, ord("N")), ENTER,
-                                  ENTER, mail])
+                                  _typed("Projects"), ENTER, answer, outlook97.selected_in_tree(b'Projects'), chooser, (ALT, ord("N")), (ALT, ord("N")), ENTER,
+                                  ENTER, _checked(server), mail])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert emu.messages == [EVERY_MESSAGE]
     assert seen == {"asked": b"Add shortcut to Outlook Bar?", "chosen": b"Projects"}
@@ -201,18 +238,18 @@ def test_a_sent_mail_rule_copies_a_message_sent_by_internet_mail():
     """"When I send a message" with "move a copy to the specified folder" and Projects. A message to
     kim@example.com from Outlook's form goes out through MAPI's spooler by SMTP, from the profile's name and
     address. The Rules Wizard's copy is in Projects, and the message in Sent Items."""
-    from windowsharness import clock, outlook97, realmapi as rm
+    from windowsharness import outlook97, realmapi as rm
 
     emu, server = _with_internet_mail()
 
     def projects(emu):
         rm.create_folder(emu, rm.ipm_subtree(emu, rm.default_store(emu, rm.shared_session(emu))), "Projects")
 
-    steps = outlook97.drive(emu, [projects, ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME,
+    steps = outlook97.drive(emu, [projects, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME,
                                   DOWN, (ALT, ord("S")), (ALT, ord("N")), (ALT, ord("N")), HOME, SPACE, TAB, ENTER,
                                   ord("P"), ENTER, (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, (CTRL, ord("N")),
                                   _typed("kim@example.com"), TAB, TAB, _typed("Hello"), TAB, _typed("Hi there"),
-                                  (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 60)])
+                                  (ALT, ord("S")), _sent(server)])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert emu.messages == [
         "Changing the event type will remove all conditions, actions and exceptions. Are you sure you wish this to "
@@ -318,18 +355,19 @@ def _with_rules(name, section=True, g0=None):
     return emu, server
 
 
-def _arrives(emu, server, *before, messages=None):
-    """Outlook starts, runs `before`, and mail from Kim Ellis (or `messages`, RFC 822 texts) arrives by POP3 on
-    Internet Mail's next check."""
-    from windowsharness import clock, mailserver, outlook97
+def _arrives(emu, server, *before, messages=None, sent=False, then=()):
+    """Outlook starts, runs `before`, and once Internet Mail has made its first check, mail from Kim Ellis (or
+    `messages`, RFC 822 texts) arrives by POP3 on its next one (and with `sent`, what the rules made is sent); then
+    the steps `then`."""
+    from windowsharness import mailserver, outlook97
 
     def mail(emu):
         for text in messages or [mailserver.message("Kim Ellis <kim@example.com>", ["Pat Doe <outlook@example.com>"],
                                                     "Hello", "Hi there")]:
             server.deliver("outlook", text)
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server, sent)
 
-    steps = outlook97.drive(emu, [*before, mail])
+    steps = outlook97.drive(emu, [*before, _checked(server), mail, *then])
     assert outlook97.start(emu).kind == "idle" and not steps
 
 
@@ -458,13 +496,13 @@ def test_a_condition_tests_mail_collected_by_internet_mail(name, mail, deleted):
         assert not any(tag >> 16 >= 0x8000 for tag in message)  # no named property, PR_KEYWORDS among them
 
 
-def _sends(emu, *before):
+def _sends(emu, server, *before):
     """Outlook starts, runs `before`, and a message to kim@example.com is written in Outlook's form and sent."""
-    from windowsharness import clock, outlook97
+    from windowsharness import outlook97
 
     steps = outlook97.drive(emu, [*before, (CTRL, ord("N")), _typed("kim@example.com"), TAB, TAB,
                                   _typed("Hello"), TAB, _typed("Hi there"), (ALT, ord("S")),
-                                  lambda emu: clock.allow_idle(emu, 60)])
+                                  _sent(server)])
     assert outlook97.start(emu).kind == "idle" and not steps
 
 
@@ -478,29 +516,34 @@ def _filetime(value):
 @pytest.mark.parametrize("name", ["FlagForAction", "Cc", "NotifyRead", "NotifyDelivered", "DeferDelivery"])
 def test_a_send_rule_acts_on_a_message_sent_by_internet_mail(name):
     """These samples are rules for sent mail (0x0190's flags are 4, "after I send the message"); on arriving mail
-    they do nothing. A message sent from Outlook's form at 00:00:36:
+    they do nothing. A message sent from Outlook's form, whose Date line gives the time it was sent:
     * "flag message" ("Forward", 20 days) flags the copy in Sent Items, due 20 days on; nothing of it goes by SMTP;
     * "Cc" adds the sample's 'Display' <display@gmail.com>. The address asks for rich text (PR_SEND_RICH_INFO), so
       Internet Mail sends it a second message of its own, with the message as an application/ms-tnef part; both
       messages carry the Cc line;
     * the read receipt and the delivery receipt each set their property, and Internet Mail writes either as
       Return-Receipt-To with the sender's address;
-    * "defer delivery" (1 minute) sets PR_DEFERRED_DELIVERY_TIME to 00:01:36, but Internet Mail sends the message
+    * "defer delivery" (1 minute) sets PR_DEFERRED_DELIVERY_TIME a minute on, but Internet Mail sends the message
       at once."""
     import datetime
+    import email
+    import email.utils
 
     emu, server = _with_rules(name)
-    _sends(emu)
+    _sends(emu, server)
     assert emu.messages == []
     (sent,) = _all_props(emu, "Sent Items")
     heads = [text.partition(b"\r\n\r\n")[0] for _, _, text in server.sent]
     times = [line for protocol, line in server.log if protocol == "SMTP"]
-    assert all(b"\r\nDate: Mon, 1 Jan 1996 00:00:36 -0000" in head for head in heads)
+    dates = {line for head in heads for line in head.split(b"\r\n") if line.startswith(b"Date: ")}
+    assert len(dates) == 1  # every message sent carries the same Date line
+    when = email.utils.parsedate_to_datetime(dates.pop()[6:].decode()).replace(tzinfo=None)
     receipt = b"\r\nReturn-Receipt-To: <outlook@example.com>\r\n"
     if name == "FlagForAction":
         assert (sent[0x10900003], sent[0x0063000B], sent[0x0C17000B]) == (2, True, True)  # PR_FLAG_STATUS, ...
         assert "Forward" in sent.values()  # the flag text, a named property
-        assert _filetime(sent[0x00300040]) == datetime.datetime(1996, 1, 21, 0, 0, 36)  # PR_REPLY_TIME
+        due = _filetime(sent[0x00300040]) - datetime.timedelta(days=20)  # PR_REPLY_TIME, set as the rule ran
+        assert datetime.timedelta(0) <= when - due < datetime.timedelta(seconds=5)  # before Internet Mail sent it
         assert [r for _, r, _ in server.sent] == [["kim@example.com"]]
     elif name == "Cc":
         assert sent[0x0E03001E] == "'Display'"  # PR_DISPLAY_CC
@@ -514,8 +557,11 @@ def test_a_send_rule_acts_on_a_message_sent_by_internet_mail(name):
                          "DeferDelivery": (False, False)}[name]
         assert (receipt in heads[0]) == (name != "DeferDelivery")
     if name == "DeferDelivery":
-        assert _filetime(sent[0x000F0040]) == datetime.datetime(1996, 1, 1, 0, 1, 36)  # PR_DEFERRED_DELIVERY_TIME
-        assert b"00:00:37 -0000" in heads[0] and len(server.sent) == 1  # the Received line: sent at once
+        deferred = _filetime(sent[0x000F0040]) - datetime.timedelta(minutes=1)  # PR_DEFERRED_DELIVERY_TIME
+        assert datetime.timedelta(0) <= when - deferred < datetime.timedelta(seconds=5)
+        received = email.message_from_bytes(heads[0] + b"\r\n\r\n")["Received"]  # a header folded over lines
+        at = email.utils.parsedate_to_datetime(" ".join(received.rsplit(";", 1)[1].split())).replace(tzinfo=None)
+        assert datetime.timedelta(0) <= at - when < datetime.timedelta(seconds=5) and len(server.sent) == 1  # at once
     assert times.count("QUIT") == len(server.sent)
 
 
@@ -554,13 +600,13 @@ def test_a_send_rule_tests_what_outlook_s_form_marks(name, keys, prop, value, ma
     tab (Ctrl+PgDn from the To box; in the body, Rich Edit takes the key) has Importance (Alt+P), Sensitivity (Alt+Y)
     and Categories. A marked message matches and goes with Return-Receipt-To; an unmarked one doesn't. Internet Mail
     writes no header for the importance, sensitivity or categories."""
-    from windowsharness import clock, outlook97
+    from windowsharness import outlook97
     from test_ruleswiz import sample
 
     emu, server = _with_rules(name, g0=_sent_rule(sample(name)))
     steps = outlook97.drive(emu, [(CTRL, ord("N")), (CTRL, PGDN), *(keys if marked else []), (CTRL, PGUP),
                                   _typed("kim@example.com"), TAB, TAB, _typed("Hello"), TAB, _typed("Hi there"),
-                                  (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 60)])
+                                  (ALT, ord("S")), _sent(server)])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     (sent,) = _all_props(emu, "Sent Items")
     if prop is not None:
@@ -653,7 +699,7 @@ def test_a_failing_action_puts_the_rule_in_rules_in_error_and_turns_it_off():
     'Personal Folders' folder.". Close empties its list. A second message doesn't run the rule: no row, and the window
     stays hidden. The Rules Wizard empties the folder it can't find, so its OK says a value isn't set; Escape cancels it.
     Outlook keeps the rule's state in memory only: on exit OUTLOOK.RWZ still has Enabled 1 and RunError 0."""
-    from windowsharness import clock, listview, mailserver, outlook97, user32
+    from windowsharness import listview, mailserver, outlook97, user32
 
     emu, server = _with_rules("MoveToFolder")
     seen = []
@@ -668,11 +714,11 @@ def test_a_failing_action_puts_the_rule_in_rules_in_error_and_turns_it_off():
     def mail(subject):
         def arrives(emu):
             server.deliver("outlook", mailserver.message(KIM, [ME], subject, "Hi there"))
-            clock.allow_idle(emu, 20 * 60)
+            return _collected(server)
         return arrives
 
-    steps = outlook97.drive(emu, [errors, mail("One"), errors, (ALT, ord("C")), errors, mail("Two"), errors,
-                                  ALT, ord("T"), ord("Z"), ENTER, ESC, (ALT, ord("F")), ord("X")])
+    steps = outlook97.drive(emu, [_checked(server), errors, mail("One"), errors, (ALT, ord("C")), errors, mail("Two"),
+                                  errors, ALT, ord("T"), ord("Z"), ENTER, ESC, (ALT, ord("F")), ord("X")])
     assert outlook97.start(emu).kind == "exit" and not steps
     assert emu.messages == ["A value in the Rule Description box has not been set. To set a value, click underlined "
                             "words at the bottom of the Rules Wizard."]
@@ -688,7 +734,7 @@ def test_forward_sends_the_message_on_by_internet_mail():
     """"forward it to people": the sample's recipient gets "FW: Hello" by SMTP; the copy in Sent Items is marked
     PR_AUTO_FORWARDED; the message stays in the Inbox."""
     emu, server = _with_rules("Forward")
-    _arrives(emu, server)
+    _arrives(emu, server, sent=True)
     ((sender, recipients, text),) = server.sent
     assert (sender, recipients) == ("outlook@example.com", ["email@gmail.com"])
     assert b"\r\nSubject: FW: Hello\r\n" in text.partition(b"\r\n\r\n")[0]
@@ -702,10 +748,13 @@ def test_forward_sends_the_message_on_by_internet_mail():
 def test_play_a_sound_plays_the_file_only_if_it_is_there(wave):
     """The sample's sound is C:\\WINDOWS\\MEDIA\\CHIMES.WAV. Outlook 97 checks it with OpenFile(OF_EXIST) and plays
     it with PlaySound(SND_FILENAME), beside its own new-mail sound."""
+    from windowsharness import outlook97
+
     emu, server = _with_rules("PlaySound")
     if wave:
         emu.files["C:\\WINDOWS\\MEDIA\\CHIMES.WAV"] = bytearray(b"RIFF\x24\0\0\0WAVEfmt ")
-    _arrives(emu, server)
+    beep = outlook97.until(lambda emu: ("MailBeep", 0) in emu.state.get("sounds_played", []), "the new-mail sound")
+    _arrives(emu, server, then=[beep])
     sounds = emu.state.get("sounds_played", [])
     assert ("MailBeep", 0) in sounds
     # From files: not Outlook's new-mail sound (an alias), nor the Office Assistant's own (played from memory)
@@ -739,7 +788,7 @@ def test_reply_using_a_template_runs_through_outlook_s_object_model(subject, rep
         item.call("SaveAs", TEMPLATE, 2)  # olTemplate
         item.call("Close", 1)  # olDiscard
 
-    _arrives(emu, server, template)
+    _arrives(emu, server, template, sent=True)
     assert bytes(emu.files[TEMPLATE.upper()][:8]) == bytes.fromhex("d0cf11e0a1b11ae1")  # a compound file
     started = [e for e in emu.events if e[0] == "CreateProcess" and "OUTLOOK.EXE" in e[1]]
     assert [e[2] for e in started] == ["C:\\OFFICE\\OUTLOOK.EXE -Embedding"]
@@ -772,7 +821,7 @@ def test_from_people_picked_in_mapi_s_address_book_runs_on_arriving_mail():
     (WMSUI32), titled "Rule Address", with one "From" box. "Bob" typed, From -> and OK, then "delete it". Outlook
     keeps the recipient as the address book gives it: eight properties, in this order, with the Outlook Address
     Book's entry ID. Mail from Bob is deleted when it arrives; mail from Kim stays."""
-    from windowsharness import clock, mailserver, outlook97, realmapi as rm, user32
+    from windowsharness import mailserver, outlook97, realmapi as rm, user32
 
     emu, server = _with_internet_mail()
     rm.initialize(emu)
@@ -787,12 +836,13 @@ def test_from_people_picked_in_mapi_s_address_book_runs_on_arriving_mail():
     def mail(emu):
         for sender in ("Bob Example <bob@example.com>", "Kim Ellis <kim@example.com>"):
             server.deliver("outlook", mailserver.message(sender, ["Pat Doe <outlook@example.com>"], "Hello", "Hi"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
     steps = outlook97.drive(emu, [
-        ESC, contact, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+        contact, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
         outlook97.tick(0xCB), outlook97.click_value(1), _address_book_dialog(seen), _typed("Bob"), (ALT, ord("F")),
-        ENTER, (ALT, ord("N")), outlook97.tick(0x12D), (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, mail])
+        ENTER, (ALT, ord("N")), outlook97.tick(0x12D), (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER,
+        _checked(server), mail])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     title, controls = seen["dialog"]
     assert title == b"Rule Address" and seen["containers"] == 2
@@ -844,7 +894,7 @@ def test_uses_the_form_picked_in_mapi_s_form_chooser_needs_the_same_class():
     "Application Forms" library, with the forms that aren't hidden in alphabetical order, and the selected form's
     description. Down three times picks Message. The rule is named after the form and keeps its name and class.
     Mail from Internet Mail arrives as IPM.Note.RFC822, which isn't IPM.Note, so "delete it" leaves it alone."""
-    from windowsharness import clock, mailserver, outlook97
+    from windowsharness import mailserver, outlook97
 
     emu, server = _with_internet_mail()
     assert [r for _, r in next(e for e in emu.events if e[0] == "register_forms")[1]] == [0] * 30
@@ -853,13 +903,13 @@ def test_uses_the_form_picked_in_mapi_s_form_chooser_needs_the_same_class():
     def mail(emu):
         server.deliver("outlook", mailserver.message("Bob Example <bob@example.com>",
                                                      ["Pat Doe <outlook@example.com>"], "Hello", "Hi"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+        ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
         outlook97.tick(0xE4), _form_chooser(seen, "before"), outlook97.click_value(1), _form_chooser(seen, "opened"),
         DOWN, DOWN, DOWN, _form_chooser(seen, "picked"), ENTER, (ALT, ord("N")), outlook97.tick(0x12D),
-        (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, mail])
+        (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, _checked(server), mail])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     title, texts, drawn = seen["opened"]
     assert title == b"Rules Wizard" and texts[6134] == b"Application Forms"
@@ -1059,7 +1109,7 @@ def test_form_fields_come_from_mapi_s_select_forms_dialog():
     outlook97.install_rules_wizard(emu)
     seen, menus, END = {}, [], 0x23
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
+        ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")),
         outlook97.tick(0xDF), outlook97.click_value(1), _field("Forms...", menus), _form_chooser(seen, "opened"),
         DOWN, DOWN, _form_chooser(seen, "library"), TAB, END, _form_chooser(seen, "end"), (ALT, ord("A")),
         _form_chooser(seen, "added"), ENTER, _field("Vacation Request/Days", menus), _form_chooser(seen, "field"),
@@ -1118,7 +1168,7 @@ def test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97():
     puts it in the default Contacts folder. It then moves it to the folder picked, which is the same folder. Outlook 97
     moves nothing when an item is already in the folder, so Move raises "Can't move the items." (DISP_E_EXCEPTION).
     The sample catches nothing, and Outlook ends with the C++ run-time's "abnormal program termination"."""
-    from windowsharness import clock, mailserver, outlook97, realmapi as rm
+    from windowsharness import mailserver, outlook97, realmapi as rm
 
     emu, server = _with_internet_mail()
     rm.initialize(emu)
@@ -1129,7 +1179,7 @@ def test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97():
     def mail(emu):
         server.deliver("outlook", mailserver.message("Bob Example <bob@example.com>", ["Pat Doe <outlook@example.com>"],
                                                      "Hello", "Hi"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
     thrown = []
 
@@ -1142,12 +1192,12 @@ def test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97():
     emu.call_observers.append(watch)
     seen = {}
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")), (ALT, ord("N")),
+        ALT, ord("T"), ord("Z"), (ALT, ord("N")), (ALT, ord("T")), HOME, DOWN, (ALT, ord("N")), (ALT, ord("N")),
         outlook97.tick(0x13F), outlook97.click_value(1), _controls(seen, "select"), DOWN, (ALT, ord("C")),
         _controls(seen, "adcontac"), DOWN, _controls(seen, "picked"), ENTER, _controls(seen, "value"), ENTER,
-        (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, mail])
+        (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, _checked(server), mail])
     stopped = outlook97.start(emu)
-    assert stopped.kind == "exit" and not steps
+    assert stopped.kind == "exit" and not _left(steps)
     assert emu.messages == [
         EVERY_MESSAGE,
         'This rule, "AddSenderToContacts," is a client-only rule, and will process only when Outlook is running. '
@@ -1183,7 +1233,7 @@ def test_the_custom_action_s_export_number_after_the_nul_is_not_read(separator, 
     it doesn't have, and the action is skipped without a message. With the NUL, Outlook reads Location only as far
     as the NUL, so it asks for export 1, and AdContac's action runs (and ends Outlook, as in
     test_microsoft_s_add_sender_to_contacts_custom_action_ends_outlook_97)."""
-    from windowsharness import clock, mailserver, outlook97, realmapi as rm
+    from windowsharness import mailserver, outlook97, realmapi as rm
     from windowsharness.o97corpus import RULES_FILE
     from windowsharness.ruleswiz import profile_stream
     from test_ruleswiz import sample
@@ -1204,7 +1254,7 @@ def test_the_custom_action_s_export_number_after_the_nul_is_not_read(separator, 
     def mail(emu):
         server.deliver("outlook", mailserver.message("Bob Example <bob@example.com>", ["Pat Doe <outlook@example.com>"],
                                                      "Hello", "Hi"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
     exports = []
 
@@ -1214,9 +1264,9 @@ def test_the_custom_action_s_export_number_after_the_nul_is_not_read(separator, 
             exports.append(args[1])
 
     emu.call_observers.append(watch)
-    steps = outlook97.drive(emu, [mail])
+    steps = outlook97.drive(emu, [_checked(server), mail])
     stopped = outlook97.start(emu)
-    assert not steps and exports == [asked]
+    assert not _left(steps) and exports == [asked]
     if asked == 2:
         assert stopped.kind == "idle" and emu.messages == []
     else:
@@ -1232,7 +1282,7 @@ def test_the_alert_s_open_shows_the_message_in_outlook_s_own_window():
     message's form in the forms registry and asks COM for Outlook's form class object. COM starts OUTLOOK.EXE
     -Embedding, which hands over to the running Outlook; that registers its class objects, and Outlook shows the
     message in its own Message window."""
-    from windowsharness import clock, listview, mailserver, outlook97, user32
+    from windowsharness import listview, mailserver, outlook97, user32
 
     emu, server = _with_rules("NotifyMe")
     seen = {}
@@ -1252,9 +1302,9 @@ def test_the_alert_s_open_shows_the_message_in_outlook_s_own_window():
     def mail(emu):
         server.deliver("outlook", mailserver.message("Kim Ellis <kim@example.com>", ["Pat Doe <outlook@example.com>"],
                                                      "Hello", "Hi there"))
-        clock.allow_idle(emu, 20 * 60)
+        return _collected(server)
 
-    steps = outlook97.drive(emu, [mail, look])
+    steps = outlook97.drive(emu, [_checked(server), mail, look])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert seen["alert"] == (b"New Messages of Interest", b"Message", [[b"Kim Ellis", b"Hello"]], [0],
                              [(b"From", 130), (b"Subject", 216)], b"&Open", b"&Close")
@@ -1286,11 +1336,12 @@ def test_mapi_s_spooler_reports_a_message_no_transport_takes():
     * one recipient row, FAX:123, with PR_REPORT_TEXT string 37, PR_NDR_REASON_CODE 0, PR_NDR_DIAG_CODE -1 and
       PR_REPORT_TIME;
     * the message as an embedded attachment (ATTACH_EMBEDDED_MSG)."""
-    from windowsharness import clock, exchange, outlook97, realmapi as rm
+    from windowsharness import exchange, outlook97, realmapi as rm
 
     emu, _server = _with_internet_mail()
     steps = outlook97.drive(emu, [(CTRL, ord("N")), _typed("[FAX:123]"), TAB, TAB, _typed("Hello"), TAB,
-                                  _typed("Hi there"), (ALT, ord("S")), lambda emu: clock.allow_idle(emu, 90)])
+                                  _typed("Hi there"), (ALT, ord("S")),
+                                  outlook97.until(lambda emu: _all_props(emu, "Inbox"), "the non-delivery report")])
     assert outlook97.start(emu).kind == "idle" and not steps and emu.messages == []
     (sent,) = _all_props(emu, "Sent Items")
     (report,) = _all_props(emu, "Inbox")

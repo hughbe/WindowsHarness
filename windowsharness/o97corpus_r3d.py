@@ -130,14 +130,16 @@ def deliver_without_sender(subject: str = SUBJECT):
     or PR_SENT_REPRESENTING_*, as a MAPI program that saves a message into a folder leaves one; then time for
     Outlook to show it."""
     def step(emu):
-        from . import clock, exchange, rpcrt4
+        from . import exchange, rpcrt4
 
         server = next(s for s in rpcrt4._servers(emu).values() if isinstance(s, exchange.ExchangeServer))
         kim = next(m for m in server.mailboxes if m.alias == "kim")
         server.deliver("kim", {PR_SUBJECT: subject, PR_BODY: "Saved here by a program."},
                        [{0x3001001E: kim.display_name, 0x3002001E: "EX", 0x3003001E: server.dn(kim),
                          0x0C150003: 1}])
-        clock.allow_idle(emu, 30)
+        from .o97corpus import settled
+
+        return settled()
     return step
 
 

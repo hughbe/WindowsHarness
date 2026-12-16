@@ -183,3 +183,20 @@ def test_reuse_keeps_the_last_two_setups():
     for name in ("a", "b", "a", "c", "a", "b"):
         checkpoint.reuse(("test", "keep", name), maker(name))
     assert made == ["a", "b", "c", "b"]
+
+
+@pytest.mark.parametrize("how", ["checkpoint", "snapshot"])
+def test_a_restore_zeroes_what_a_later_run_wrote_above_the_heap_top(how):
+    """A checkpoint or snapshot keeps the heap only up to its top. What a later run wrote above that top is zeroed
+    by a restore, as a fresh run has it: a program that reads past the end of the block it allocated last (a string
+    its block doesn't end) sees the same zeros after a restore as at first."""
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    top = emu.heap_top
+    saved = Checkpoint(emu) if how == "checkpoint" else emu.snapshot()
+    for size in (0x2000, 0x10):
+        emu.write(emu.alloc(size, zero=False), b"\xF5" * size)
+    saved.restore() if how == "checkpoint" else emu.restore(saved)
+    assert emu.heap_top == top and emu.read(top, 0x2010) == bytes(0x2010)

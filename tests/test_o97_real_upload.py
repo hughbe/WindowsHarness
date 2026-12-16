@@ -480,7 +480,8 @@ def _folder_rule(element, seen):
 
     N = ord("N")
     return [(ALT, N), (ALT, ord("T")), HOME, DOWN, (ALT, N), (ALT, N), outlook97.tick(element), TAB, ENTER,
-            (ALT, N), _typed("Projects"), ENTER, answer, chooser, (ALT, N), (ALT, N), ENTER, ENTER]
+            (ALT, N), _typed("Projects"), ENTER, answer, outlook97.selected_in_tree(b"Projects"), chooser, (ALT, N),
+            (ALT, N), ENTER, ENTER]
 
 
 @pytest.mark.timeout(900)

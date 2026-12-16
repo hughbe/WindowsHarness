@@ -333,7 +333,7 @@ def test_the_field_menu_offers_a_form_s_fields_of_eight_types_and_mishandles_two
     outlook97.install_rules_wizard(emu)
     seen, menus = {}, []
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
+        ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
         _field("Forms...", menus), DOWN, DOWN, TAB, END, (ALT, ord("A")), ENTER,
         _field("Zeta Types/T1003", menus), _controls(seen, "mv long"), (ALT, ord("D")),
         _field("Zeta Types/T001F", menus), _controls(seen, "unicode"), (ALT, ord("V")), _typed("uni"), (ALT, ord("D")),
@@ -401,7 +401,7 @@ def test_an_office_document_property_is_written_twice_and_the_copy_s_tag_shifts_
     outlook97.install_rules_wizard(emu)
     menus = []
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
+        ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
         *_criterion("Document fields/Bytes", 3, "1234", menus), *_criterion("Document fields/Author", 1, "Smith", menus),
         *_criterion("Document fields/Words", 3, "7", menus),
         _field("Document fields/Creation Time", menus), (ALT, ord("C")), DOWN, DOWN, (ALT, ord("V")), _typed("3/15/97"),
@@ -449,7 +449,7 @@ def test_a_document_property_pair_needs_the_property_on_mail_delivered_by_exchan
 
     menus = []
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
+        ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
         *_criterion("Document fields/Author", 1, "Smith", menus), _click(1), (ALT, ord("N")), outlook97.tick(0x12D),
         (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, deliver])
     assert outlook97.start(emu).kind == "idle" and not steps
@@ -654,7 +654,7 @@ def test_the_copy_of_a_second_document_property_tests_another_property_on_mail_d
 
     menus = []
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
+        ALT, ord("T"), ord("Z"), *RECEIVED, (ALT, ord("N")), outlook97.tick(0xDF), outlook97.click_value(1),
         *_criterion("Document fields/Author", 1, "Smith", menus), *_criterion("Document fields/Words", 3, "7", menus),
         _click(1), (ALT, ord("N")), outlook97.tick(0x12D), (ALT, ord("N")), (ALT, ord("N")), ENTER, ENTER, deliver])
     assert outlook97.start(emu).kind == "idle" and not steps
@@ -673,21 +673,30 @@ def test_the_copy_of_a_second_document_property_tests_another_property_on_mail_d
 EVERY_SENT = "This rule will be applied to every message you send. Is this correct?"
 
 
-def _callers_of_message_boxes(monkeypatch, seen):
-    """Record, for each MessageBoxA, the message and the RULESWIZ.DLL return addresses on the stack (at its
-    linked base), innermost first."""
+SHOW_MESSAGE = 0x1003E6DD  # RULESWIZ.DLL's own message routine: to the Office Assistant's balloon, or a message box
+
+
+def _questions(seen):
+    """A step, taken once the Rules Wizard is open (RULESWIZ.DLL loaded): from then on, record each message
+    RULESWIZ.DLL shows through its own routine (SHOW_MESSAGE, which goes to the Office Assistant's balloon when
+    Outlook has one), with its flags and the RULESWIZ.DLL return addresses on the stack (at its linked base),
+    innermost first."""
+    from unicorn import UC_HOOK_CODE
     from unicorn.x86_const import UC_X86_REG_ESP
-    from windowsharness import winapi
 
-    show, count = winapi.HANDLERS["MessageBoxA"]
-
-    def message_box(emu, hwnd, text, caption, flags):
+    def step(emu):
         base = emu.module_named("RULESWIZ.DLL").base
-        stack = struct.unpack("<512I", bytes(emu.uc.mem_read(emu.uc.reg_read(UC_X86_REG_ESP), 2048)))
-        seen.append((emu.cstr(text).decode("cp1252"), flags,
-                     [x - base + 0x10000000 for x in stack if base <= x < base + 0x90000]))
-        return show(emu, hwnd, text, caption, flags)
-    monkeypatch.setitem(winapi.HANDLERS, "MessageBoxA", (message_box, count))
+        address = base + SHOW_MESSAGE - 0x10000000
+
+        def hook(uc, _address, _size, _data):
+            esp = uc.reg_read(UC_X86_REG_ESP)
+            text, flags = struct.unpack("<II", bytes(uc.mem_read(esp + 4, 8)))
+            stack = struct.unpack("<512I", bytes(uc.mem_read(esp, 2048)))
+            seen.append((emu.cstr(text).decode("cp1252"), flags,
+                         [x - base + 0x10000000 for x in stack if base <= x < base + 0x90000]))
+        emu.uc.hook_add(UC_HOOK_CODE, hook, begin=address, end=address)
+        emu.uc.ctl_remove_cache(address, address + 1)
+    return step
 
 
 @pytest.mark.timeout(900)
@@ -695,16 +704,15 @@ def test_next_on_an_empty_conditions_page_asks_about_a_rule_for_every_message(mo
     """Outlook 97 on Windows Messaging's MAPI: New, "Build as I go", Next to the conditions page, Next with none
     ticked, tick "delete it", Next, Next and Finish. The question comes once, at the second Next (the conditions
     page's PSN_WIZNEXT in RULESWIZ.DLL's 0x10014B1E, shown by its call at 0x10014C51), with Yes and No (MB_YESNO |
-    MB_ICONEXCLAMATION), and not at Finish."""
+    MB_ICONEXCLAMATION), in the Office Assistant's balloon, and not at Finish."""
     from windowsharness import outlook97
 
     seen, counts = [], []
-    _callers_of_message_boxes(monkeypatch, seen)
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
     count = lambda emu: counts.append(len(emu.messages))
     steps = outlook97.drive(emu, [
-        ESC, ALT, ord("T"), ord("Z"), *RECEIVED, count, (ALT, ord("N")), count, (ALT, ord("N")), count,
+        ALT, ord("T"), ord("Z"), _questions(seen), *RECEIVED, count, (ALT, ord("N")), count, (ALT, ord("N")), count,
         outlook97.tick(0x12D), (ALT, ord("N")), count, (ALT, ord("N")), count, ENTER, count, ENTER])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert counts == [0, 0, 1, 1, 1, 1] and emu.messages == [EVERY_MESSAGE]
@@ -719,18 +727,17 @@ def test_next_on_an_empty_conditions_page_of_a_rule_for_sent_mail_asks_about_eve
     from windowsharness import outlook97
 
     seen, counts = [], []
-    _callers_of_message_boxes(monkeypatch, seen)
     emu = outlook97.emulator(real_mapi=True)
     outlook97.install_rules_wizard(emu)
     count = lambda emu: counts.append(len(emu.messages))
-    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), *SENT, (ALT, ord("N")), count, (ALT, ord("N")), count,
+    steps = outlook97.drive(emu, [ALT, ord("T"), ord("Z"), _questions(seen), *SENT, (ALT, ord("N")), count, (ALT, ord("N")), count,
                                   ESC, ESC])
     assert outlook97.start(emu).kind == "idle" and not steps
     assert counts == [1, 2] and emu.messages == [
         "Changing the event type will remove all conditions, actions and exceptions. Are you sure you wish this to "
         "happen?", EVERY_SENT]
-    text, flags, callers = seen[1]
-    assert flags == 0x34 and 0x10014C56 in callers
+    text, flags, callers = seen[-1]  # changing the event type asks through another routine
+    assert text.split() == EVERY_SENT.split() and flags == 0x34 and 0x10014C56 in callers
 
 
 @pytest.mark.timeout(900)
