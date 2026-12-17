@@ -31,10 +31,13 @@ import json
 import os
 import struct
 import sys
+import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import exchange, user32
+from .binary import CACHE_DIR
 from .mapi import FormSpec
 from .ruleswiz import CHOICES, DESCRIPTION, IDCANCEL, IDOK, NAME, TURN_ON
 
@@ -1617,12 +1620,77 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
     return stem, entry
 
 
-def _make_shard(names: List[str], out_dir: str, with_coverage: bool) -> Tuple[Dict[str, dict], Optional[dict]]:
-    """A worker process's share of --jobs: these cases, by name."""
-    blocks = {} if with_coverage else None
+def _make_safely(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
+    """_make, with an exception reported as the case's problem (FAIL and its traceback), not raised."""
+    try:
+        return _make(case, out_dir, blocks)
+    except Exception:
+        stem = f"Outlook97_{case.section}_{case.name}"
+        problem = "raised " + traceback.format_exc()
+        print(f"FAIL {stem}  {problem}", flush=True)
+        return stem, {"problems": [problem], "corpus": case.corpus}
+
+
+# One worker process's cases by name, and whether to count coverage, set up once by _start_worker.
+_WORKER: dict = {}
+
+
+def _start_worker(with_coverage: bool) -> None:
     COUNT_STARTUP[0] = with_coverage
-    by_name = {c.name: c for c in cases()}
-    return dict(_make(by_name[n], out_dir, blocks) for n in names), blocks
+    _WORKER.update(by_name={c.name: c for c in cases()}, coverage=with_coverage)
+
+
+def _make_in_worker(name: str, out_dir: str) -> Tuple[str, dict, Optional[dict], float]:
+    """One case in a --jobs worker: its manifest entry, the blocks it ran, and how long it took."""
+    blocks = {} if _WORKER["coverage"] else None
+    started = time.monotonic()
+    stem, entry = _make_safely(_WORKER["by_name"][name], out_dir, blocks)
+    return stem, entry, blocks, time.monotonic() - started
+
+
+# How long each case took last time, so that --jobs starts the slowest first: with the cases dealt out in order, one
+# long case started last keeps the run going after every other worker has finished.
+TIMINGS = os.path.join(CACHE_DIR, "o97corpus-timings.json")
+
+
+def _read_timings() -> Dict[str, float]:
+    try:
+        with open(TIMINGS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _slowest_first(todo: List[Case], timings: Dict[str, float]) -> List[Case]:
+    """The cases in the order --jobs starts them: those not timed before, then the rest, slowest first."""
+    return sorted(todo, key=lambda c: -timings.get(c.name, float("inf")))
+
+
+def _make_in_parallel(todo: List[Case], out_dir: str, jobs: int, blocks: Optional[dict]) -> Dict[str, dict]:
+    """Build the cases in `jobs` worker processes. Each worker takes the next case when it finishes one, slowest
+    first by the last run's timings (cases not timed before go first), and the run prints its progress every 5%."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    timings = _read_timings()
+    order = _slowest_first(todo, timings)
+    manifest: Dict[str, dict] = {}
+    step = max(1, len(order) // 20)
+    with ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker,
+                             initargs=(blocks is not None,)) as pool:
+        futures = {pool.submit(_make_in_worker, c.name, out_dir): c.name for c in order}
+        for done, future in enumerate(as_completed(futures), 1):
+            stem, entry, case_blocks, seconds = future.result()
+            manifest[stem] = entry
+            timings[futures[future]] = round(seconds, 1)
+            for address, n in (case_blocks or {}).items():
+                blocks[address] = max(blocks.get(address, 0), n)
+            if done % step == 0 or done == len(order):
+                print(f"progress: {done} of {len(order)} cases ({100 * done // len(order)}%)", flush=True)
+    os.makedirs(os.path.dirname(TIMINGS), exist_ok=True)
+    with open(TIMINGS, "w") as f:
+        json.dump(timings, f, indent=0, sort_keys=True)
+    return manifest
 
 
 def main(argv=None) -> int:
@@ -1639,19 +1707,10 @@ def main(argv=None) -> int:
     assert len(set(names)) == len(names), "case names must be unique"
     manifest: Dict[str, dict] = {}
     if args.jobs > 1 and len(todo) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        shards = [names[i::args.jobs] for i in range(args.jobs)]
-        with ProcessPoolExecutor(args.jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
-            for part, part_blocks in pool.map(_make_shard, [s for s in shards if s],
-                                              [args.out] * len(shards), [blocks is not None] * len(shards)):
-                manifest.update(part)
-                for address, n in (part_blocks or {}).items():
-                    blocks[address] = max(blocks.get(address, 0), n)
+        manifest = _make_in_parallel(todo, args.out, args.jobs, blocks)
     else:
         for case in todo:
-            stem, entry = _make(case, args.out, blocks)
+            stem, entry = _make_safely(case, args.out, blocks)
             manifest[stem] = entry
     failed = [stem for stem, entry in manifest.items() if entry["problems"]]
     manifest = {stem: entry for stem, entry in manifest.items() if entry.get("corpus", True)}
