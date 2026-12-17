@@ -550,3 +550,30 @@ def test_lstrlen_is_0_for_a_string_that_runs_into_missing_memory(emu):
     emu.write(end - 4, "z\0".encode("utf-16-le"))
     assert winapi.lstrlenW(emu, end - 4) == 1
     assert winapi.lstrlenA(emu, 0) == 0 and HEAP_BASE < end
+
+
+def test_a_region_mapped_after_a_larger_one_keeps_its_translated_code():
+    """Unicorn 2.1.4 can give a region the RAM of a larger region mapped before it (unicorn-engine/unicorn#2523),
+    after which dropping the larger region's code drops the smaller one's too. new_engine avoids that."""
+    from unicorn import UC_HOOK_EDGE_GENERATED
+    from unicorn.x86_const import UC_X86_REG_ESP
+
+    from windowsharness.emu import new_engine
+
+    stack, data, code = 0x10000000, 0x20000000, 0x30000000
+    uc = new_engine()
+    uc.mem_map(stack, 0x100000)
+    uc.mem_map(data, 0x1000000)
+    uc.mem_map(code, 0x1000)
+    uc.mem_write(code, bytes.fromhex("90eb0d"))  # nop; jmp +0x10
+    uc.mem_write(code + 0x10, bytes.fromhex("90eb0d"))  # nop; jmp +0x20
+    uc.mem_write(code + 0x20, bytes.fromhex("f4"))  # hlt, where the run ends
+    uc.reg_write(UC_X86_REG_ESP, stack + 0x80000)
+    translated = []
+    uc.hook_add(UC_HOOK_EDGE_GENERATED, lambda uc, cur, prev, data: translated.append(cur.pc))
+    uc.emu_start(code, code + 0x20)
+    uc.ctl_remove_cache(data, data + 4)
+    del translated[:]
+    uc.emu_start(code, code + 0x20)
+    # The block before the end address is always translated again; the block at `code` should not be.
+    assert code not in translated

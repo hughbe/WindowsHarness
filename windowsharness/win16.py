@@ -43,13 +43,13 @@ import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from unicorn import UC_ARCH_X86, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_MODE_32, UC_PROT_ALL, Uc, UcError
+from unicorn import UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL, Uc, UcError
 from unicorn.x86_const import (
     UC_X86_REG_AX, UC_X86_REG_BP, UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_DX, UC_X86_REG_ES, UC_X86_REG_FPCW,
     UC_X86_REG_GDTR, UC_X86_REG_IP, UC_X86_REG_LDTR, UC_X86_REG_SP, UC_X86_REG_SS,
 )
 
-from .emu import EmuError
+from .emu import EmuError, new_engine
 
 GDT_BASE = 0x00010000
 LDT_BASE = 0x00020000  # 8192 descriptors
@@ -207,7 +207,7 @@ class Win16:
         self._budget = DEFAULT_BUDGET
         self._resume_ip: Optional[int] = None
 
-        self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        self.uc = new_engine()
         self.uc.mem_map(GDT_BASE, 0x30000, UC_PROT_ALL)
         self.uc.mem_map(GLOBAL_BASE, GLOBAL_SIZE, UC_PROT_ALL)
         self.blocks: Dict[int, Block] = {}  # first selector -> block

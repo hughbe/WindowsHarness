@@ -132,6 +132,22 @@ def _image(data: bytes, base: Optional[int] = None):
     return found
 
 
+def new_engine() -> Uc:
+    """A 32-bit x86 Unicorn engine whose memory regions each get RAM of their own.
+
+    Unicorn 2.1.4 numbers each region's RAM after the block it calls last_block, which it keeps sorted from the
+    largest region to the smallest. Mapping a region larger than one mapped before it (the 64 MB heap after the 1 MB
+    stack) leaves last_block at the smaller one, so the next region mapped (a module's image) is numbered over the
+    larger one. Unicorn then files both regions' translated code under the same pages, and dropping the code of a heap
+    page, as Emulator.write does, drops the code of the module page that shares its number. Once a region has been
+    unmapped, Unicorn looks for a free range instead (find_ram_offset in qemu/exec.c), so a page is mapped and unmapped
+    before anything else."""
+    uc = Uc(UC_ARCH_X86, UC_MODE_32)
+    uc.mem_map(0, PAGE, UC_PROT_ALL)
+    uc.mem_unmap(0, PAGE)
+    return uc
+
+
 def _fast_unicorn(uc: Uc) -> None:
     """Give this Uc quicker reg_read, reg_write, mem_read, mem_write and ctl_remove_cache. They do what Unicorn's own
     methods do, but call its C library directly. The binding's methods pick a ctypes class for the register and
@@ -343,7 +359,7 @@ class Emulator:
         image_end = self.base + _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
         overlaps = self.base < STACK_BASE + STACK_SIZE and STACK_BASE < image_end
         self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
-        self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        self.uc = new_engine()
         _fast_unicorn(self.uc)
         # Added before any code is translated, so every block counts. The stub page and the routines are left out:
         # a call runs a stub's `ret` or an x86 routine (add_routine) depending on what observes the run, and the
