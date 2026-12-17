@@ -70,14 +70,45 @@ def subject_of(props: Dict[int, object]) -> tuple:
     return get(0x003D), get(0x0E1D)
 
 
+# Where header() leaves the original message's sent time for the check to fill in (sent_text)
+SENT = b"<sent>"
+
+
+def sent_text(filetime: int) -> bytes:
+    """A time as RULESWIZ writes it on the "Sent:" line: the short date (M/D/YY), then the time (h:mm:ss AM/PM)
+    unless it is midnight, as VarBstrFromDate formats a date with no time part."""
+    import datetime
+
+    t = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=filetime // 10)
+    text = f"{t.month}/{t.day}/{t.year % 100:02d}"
+    if (t.hour, t.minute, t.second) != (0, 0, 0):
+        text += f" {(t.hour + 11) % 12 + 1}:{t.minute:02d}:{t.second:02d} {'AM' if t.hour < 12 else 'PM'}"
+    return text.encode()
+
+
+def _original_sent(emu, forward) -> Optional[int]:
+    """The PR_CLIENT_SUBMIT_TIME of the message the forward was made from: the one in Kim's mailbox with the same
+    PR_NORMALIZED_SUBJECT."""
+    from . import exstore
+
+    server = server_of(emu)
+    kim = next(m for m in server.mailboxes if m.alias == "kim")
+    subject = forward.props.get(0x0E1D001E)
+    for folder in server.store(kim).folders.values():
+        for message in folder.messages:
+            if message.props.get(0x0E1D001E) == subject and exstore.PR_CLIENT_SUBMIT_TIME in message.props:
+                return message.props[exstore.PR_CLIENT_SUBMIT_TIME]
+    return None
+
+
 def header(subject: bytes, sender: bytes = b"Lee Park", font: int = 1, to: bytes = b"", cc: bytes = b"") -> bytes:
     """The group RULESWIZ writes into the forward's RTF: two empty paragraphs, "-----Original Message-----"
     (string 59226) and the From, Sent, To, Cc and Subject lines, each label followed by three tabs, in its own font
-    (`font`, the one it adds to the font table); then CR LF. The harness's clock starts on 1 January 1996, at
-    midnight, so "Sent:" is the date alone."""
-    return (b"{\\pard\\plain\\f%d\\fs20 \\par\\par -----Original Message-----\\par From:\\tab\\tab\\tab %s\\par "
-            b"Sent:\\tab\\tab\\tab 1/1/96\\par To:\\tab\\tab\\tab%s\\par Cc:\\tab\\tab\\tab%s\\par "
-            b"Subject:\\tab\\tab\\tab %s\\par\\par\\par\\par}\r\n"
+    (`font`, the one it adds to the font table); then CR LF. "Sent:" is the original message's PR_CLIENT_SUBMIT_TIME
+    (sent_text), which the check puts in place of SENT."""
+    return ((b"{\\pard\\plain\\f%d\\fs20 \\par\\par -----Original Message-----\\par From:\\tab\\tab\\tab %s\\par "
+            b"Sent:\\tab\\tab\\tab " + SENT + b"\\par To:\\tab\\tab\\tab%s\\par Cc:\\tab\\tab\\tab%s\\par "
+            b"Subject:\\tab\\tab\\tab %s\\par\\par\\par\\par}\r\n")
             % (font, sender, b" " + to if to else b"", b" " + cc if cc else b"", subject))
 
 
@@ -92,7 +123,7 @@ def forwarded(rtf_text: Optional[bytes], subject: tuple, more: Optional[Callable
               raw: Optional[bytes] = None):
     """A check: Bob's Inbox holds one message, the forward, whose PR_SUBJECT_PREFIX and PR_NORMALIZED_SUBJECT are
     `subject` and whose PR_RTF_COMPRESSED decompresses to `rtf_text` ([MS-OXRTFCP]); None: it has no
-    PR_RTF_COMPRESSED. With `raw`, PR_RTF_COMPRESSED is those bytes as they are. `more(forward)` gives any other
+    PR_RTF_COMPRESSED. With `raw`, PR_RTF_COMPRESSED is those bytes as they are. `more(emu, forward)` gives any other
     problems."""
     def check(emu, built) -> List[str]:
         from . import rtfcomp
@@ -116,9 +147,16 @@ def forwarded(rtf_text: Optional[bytes], subject: tuple, more: Optional[Callable
                 text = rtfcomp.decompress(bytes(packed))
             except rtfcomp.RtfError as exc:
                 text = f"not compressed RTF ({exc}): {bytes(packed[:32])!r}"
-            if text != rtf_text:
+            want = rtf_text
+            if SENT in want:
+                sent = _original_sent(emu, forward)
+                if sent is None:
+                    problems.append("no message in Kim's mailbox with the forward's subject, to take its sent time from")
+                else:
+                    want = want.replace(SENT, sent_text(sent))
+            if text != want:
                 problems.append(f"the forward's RTF is {text!r}")
-        return problems + (more(forward) if more else [])
+        return problems + (more(emu, forward) if more else [])
     return check
 
 
@@ -229,14 +267,17 @@ def cases() -> List[Case]:
         PR_RENDERING_POSITION: 9, PR_ATTACH_SIZE: 7})
     with_attachment = rtf.from_text(b"See this: \r").replace(b"this: ", b"this:{\\objattph  }")
 
-    def moved(forward):
+    def moved(emu, forward):
+        """The attachment moved past the header RULESWIZ puts first: 100 characters of PR_BODY, and the Sent time's"""
+        sent = _original_sent(emu, forward)
+        want = [100 + len(sent_text(sent))] if sent is not None else None
         found = [a.props.get(PR_RENDERING_POSITION) for a in forward.attachments]
-        return [] if found == [106] else [f"the forward's attachments are at {found}"]
+        return [] if found == want else [f"the forward's attachments are at {found}, not {want}"]
 
-    def no_body(forward):
+    def no_body(emu, forward):
         return [f"the forward has PR_BODY {forward.props[PR_BODY]!r}"] if PR_BODY in forward.props else []
 
-    def body_kept(forward):
+    def body_kept(emu, forward):
         return [] if forward.props.get(PR_BODY) == "Hi there\r\n" else [f"PR_BODY is {forward.props.get(PR_BODY)!r}"]
 
     specials = "budget {draft} c:\\temp é\tx\r\ny"

@@ -751,6 +751,19 @@ def test_set_focus_on_the_window_with_the_focus_activates_nothing(emu):
     assert user32.set_focus(emu, field) == field and user32.GetActiveWindow(emu) == second
 
 
+def test_set_active_window_gives_a_disabled_window_the_focus(emu):
+    """SetActiveWindow activates a disabled window, and when the focus isn't in it, the window itself gets the focus
+    (Wine's set_active_window moves it there with set_focus_window, which doesn't check that the window is
+    enabled), though SetFocus on that window fails."""
+    other = make(emu, WS_VISIBLE)
+    top = make(emu, WS_VISIBLE)
+    user32.set_focus(emu, other)
+    user32.EnableWindow(emu, top, 0)
+    assert user32.set_focus(emu, top) == 0
+    user32.HANDLERS["SetActiveWindow"][0](emu, top)
+    assert user32.GetActiveWindow(emu) == top and user32.GetFocus(emu) == top
+
+
 def test_destroying_a_window_that_is_not_active_with_the_focus_inside_activates_nothing(emu):
     """A window that has lost activation but still holds the focus in a child is destroyed: its children are not
     hidden one by one, so the focus doesn't pass to the window and activate it again. No window has the focus

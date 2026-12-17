@@ -315,11 +315,13 @@ def _top_level(emu) -> List[int]:
     return [h for h, w in windows(emu).items() if not w.style & WS_CHILD]
 
 
-def activate(emu, hwnd: int) -> int:
+def activate(emu, hwnd: int, focus: bool = False) -> int:
     """Make hwnd's top-level window the active one (0: none). The window losing it gets WM_NCACTIVATE and
     WM_ACTIVATE(WA_INACTIVE); when the program had no active window, its top-level windows get WM_ACTIVATEAPP; the
     window gaining it gets WM_NCACTIVATE and WM_ACTIVATE(WA_ACTIVE), whose default handling gives it the focus.
-    Returns the window that was active."""
+    With `focus` (SetActiveWindow's, SetForegroundWindow's), if the window is still active afterwards and the focus
+    is not in it, the window itself gets the focus, even when it is disabled (Wine's set_active_window, which
+    moves it with set_focus_window, not SetFocus). Returns the window that was active."""
     st = _state(emu)
     ws = windows(emu)
     if hwnd:
@@ -354,6 +356,9 @@ def activate(emu, hwnd: int) -> int:
         send(emu, hwnd, WM_NCACTIVATE, 1, 0)
         minimized = 0x10000 if ws[hwnd].style & WS_MINIMIZE else 0
         send(emu, hwnd, WM_ACTIVATE, WA_ACTIVE | minimized, old)
+    if (focus and hwnd and st["active"] == hwnd and hwnd in ws
+            and (not st["focus"] or root_window(emu, st["focus"]) != hwnd)):
+        _set_focus_window(emu, hwnd)
     return old
 
 
@@ -412,6 +417,22 @@ def _disabled_within(emu, hwnd: int) -> bool:
     return False
 
 
+def _set_focus_window(emu, hwnd: int) -> None:
+    """Move the focus to hwnd with no checks: the window losing it gets WM_KILLFOCUS, then the one gaining it
+    WM_SETFOCUS (Wine's set_focus_window)."""
+    st = _state(emu)
+    ws = windows(emu)
+    was = st["focus"]
+    if was == hwnd:
+        return
+    if was in ws:
+        send(emu, was, WM_KILLFOCUS, hwnd, 0)
+    st["focus"] = hwnd
+    _retarget_keyboard_input(emu)
+    if hwnd in ws:
+        send(emu, hwnd, WM_SETFOCUS, was, 0)
+
+
 def set_focus(emu, hwnd: int) -> int:
     """Give hwnd the keyboard focus, activating its top-level window first. The window losing it gets
     WM_KILLFOCUS, then the one gaining it WM_SETFOCUS. Returns the window that had it."""
@@ -438,13 +459,7 @@ def set_focus(emu, hwnd: int) -> int:
                 return 0
     if st["focus"] == hwnd:
         return old
-    was = st["focus"]
-    if was in ws:
-        send(emu, was, WM_KILLFOCUS, hwnd, 0)
-    st["focus"] = hwnd
-    _retarget_keyboard_input(emu)
-    if hwnd in ws:
-        send(emu, hwnd, WM_SETFOCUS, was, 0)
+    _set_focus_window(emu, hwnd)
     return old
 
 
@@ -1347,7 +1362,7 @@ def BringWindowToTop(emu, hwnd):
 def SetForegroundWindow(emu, hwnd):
     if hwnd not in windows(emu):
         return 0
-    activate(emu, hwnd)
+    activate(emu, hwnd, focus=True)
     return 1
 const("ScrollWindow", 5, 1)
 const("DrawMenuBar", 1, 1)
@@ -1556,7 +1571,7 @@ def GetFocus(emu):
 
 @api("SetActiveWindow", 1)
 def SetActiveWindow(emu, hwnd):
-    return activate(emu, hwnd)
+    return activate(emu, hwnd, focus=True)
 
 
 @api("GetActiveWindow", 0)

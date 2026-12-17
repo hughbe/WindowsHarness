@@ -348,10 +348,10 @@ def _conflict_cases() -> List[Case]:
     ]
 
 
-# The profile the read-back cases start in: CreateRule_From's, whose one rule Outlook uploaded. Every case is put back
-# to the same moment of the harness's clock, so rules saved by two cases have the same footer Timestamp and the same
-# date in their provider data, which Outlook takes as the same rules (Server rules §6); CreateRule_From waits for its
-# mail to arrive first, so its rules were saved later than the other cases'.
+# The profile the read-back cases start in: CreateRule_From's, whose one rule Outlook uploaded. Every case starts at
+# the same moment of the harness's clock, so rules saved by two cases would have the same footer Timestamp and the
+# same date in their provider data, which Outlook takes as the same rules (Server rules §6); the server's case is
+# therefore made the day after CreateRule_From's (o97corpus.LATER_SESSION_US).
 LOCAL = "CreateRule_From"
 
 

@@ -796,6 +796,7 @@ class Built:
     messages: List[str]
     errors: List[str]
     descriptions: Optional[List[List[str]]] = None  # Outlook's own, of each rule in the window (describe_rules)
+    ended: int = 0  # the machine's clock (clock.now) when the case's steps were done
 
 
 def file_problems(case: Case, built: Built) -> List[str]:
@@ -838,18 +839,30 @@ def _ruleswiz_coverage(emu, module):
                                           module.base + text.VirtualAddress + text.Misc_VirtualSize, module)
 
 
-def _left_by(source: str):
-    """Case `source` made as usual, and what it left: Outlook's own copy of the rules, the profile's registry keys
-    and a copy of the server (exchange.snapshot)."""
+# A session that starts with what another case left (its rules, profile or server) is a later session, the next day.
+# Outlook 97 stores the time it saves rules to the second and takes equal times on the profile's rules and the
+# server's as the same rules (ServerRules §6); the harness runs code in no time, so a session started at once would
+# save at the same second as the one before it.
+LATER_SESSION_US = 24 * 3600 * 1_000_000
+
+
+def _later(ended: Optional[int]) -> Optional[int]:
+    return None if ended is None else ended + LATER_SESSION_US
+
+
+def _left_by(source: str, start_after: Optional[int] = None):
+    """Case `source` made as usual (its steps taken after `start_after` on the machine's clock, if given), and what
+    it left: Outlook's own copy of the rules, the profile's registry keys, a copy of the server
+    (exchange.snapshot), and the clock when its steps were done."""
     from . import registry
 
-    own = build(next(c for c in cases() if c.name == source)).own
-    if own is None:
+    built = build(next(c for c in cases() if c.name == source), start_after=start_after)
+    if built.own is None:
         raise RuntimeError(f"{source} saved no rules to start with")
     emu, server, _saved = world()
     profiles = "Windows Messaging Subsystem\\Profiles\\"
     profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
-    return own, profile, exchange.snapshot(server)
+    return built.own, profile, exchange.snapshot(server), built.ended
 
 
 def _started_with(case: Case, coverage: Optional[dict]):
@@ -860,12 +873,18 @@ def _started_with(case: Case, coverage: Optional[dict]):
     rules file only for a profile with its rules' section, which it makes when it first saves rules
     (ruleswiz.RulesWizard.load). With `coverage`, RULESWIZ.DLL's coverage is taken from when it is loaded. Returns
     (the emulator, the coverage)."""
-    from . import outlook97, registry
+    from . import clock, outlook97, registry
 
-    own, profile, server = _left_by(case.starts_with) if case.starts_with else (None, {}, None)
+    own, profile, server, ended = _left_by(case.starts_with) if case.starts_with else (None, {}, None, None)
     if case.server_from is not None:
-        server = _left_by(case.server_from)[2] if case.server_from else None
+        # the server's rules were saved in a session of their own, the day after the one that left the profile
+        if case.server_from:
+            server, ended = _left_by(case.server_from, start_after=_later(ended))[2:]
+        else:
+            server = None
     emu, made = _new_world(exchange.restore(server) if server is not None else None, case.mailbox)
+    if ended is not None:  # this session follows the ones whose leftovers it starts with, the next day
+        clock.advance_to(emu, _later(ended))
     emu.message_answers = dict(ANSWERS)
     if own is not None:
         emu.files[RULES_FILE.upper()] = bytearray(own)
@@ -885,10 +904,11 @@ def _started_with(case: Case, coverage: Optional[dict]):
     return emu, started.get("cov")
 
 
-def build(case: Case, coverage: Optional[dict] = None) -> Built:
+def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int] = None) -> Built:
     """Run the case's steps in Outlook, put back as world() made it. With `coverage` (a dict), the blocks of
-    RULESWIZ.DLL's code that ran are added to it (windowsharness.coverage)."""
-    from . import outlook97
+    RULESWIZ.DLL's code that ran are added to it (windowsharness.coverage). With `start_after` (a time on the
+    machine's clock), Outlook waits until then before the steps: the user comes back to it later."""
+    from . import clock, outlook97
 
     cov = None
     # Outlook started afresh for the case
@@ -913,6 +933,8 @@ def build(case: Case, coverage: Optional[dict] = None) -> Built:
         emu.files.pop(RULES_FILE.upper(), None)
     if coverage is not None and cov is None:
         cov = _ruleswiz_coverage(emu, emu.module_named("RULESWIZ.DLL"))
+    if start_after is not None:
+        clock.advance_to(emu, start_after)
     errors = []
     steps = outlook97.drive(emu, case_steps(case))
     try:
@@ -924,7 +946,7 @@ def build(case: Case, coverage: Optional[dict] = None) -> Built:
             errors.append(f"{len(steps)} steps not taken; Outlook shows {shown.text if shown else None!r}")
         export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(RULES_FILE.upper())
         built = Built(bytes(export) if export is not None else None, bytes(own) if own is not None else None,
-                      list(emu.messages), errors, emu.state.get("descriptions"))
+                      list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu))
         if case.check is not None:  # counted too: a check can work Outlook further (File > Exit, say)
             built.errors += case.check(emu, built)
     finally:

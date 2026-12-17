@@ -73,11 +73,12 @@ def started(edit: Callable[[bytes], bytes], then: Sequence[Callable] = (), cover
     """Outlook started afresh with Window_Three's own copy (made in this run) edited by `edit` as its rules file, in
     the profile that copy was saved in; then the Rules Wizard window opened, `then`, and the window's usual end.
     With `coverage`, RULESWIZ.DLL's blocks run are added to it (windowsharness.coverage)."""
-    from windowsharness import checkpoint, exchange, o97corpus as oc, outlook97, registry, user32
+    from windowsharness import checkpoint, clock, exchange, o97corpus as oc, outlook97, registry, user32
 
     def make():
-        own, profile, server = oc._left_by("Three")
+        own, profile, server, ended = oc._left_by("Three")
         emu, made = oc._new_world(exchange.restore(server))
+        clock.advance_to(emu, oc._later(ended))
         registry.table(emu).update(profile)
         emu.files[RULES] = bytearray(own)
         return emu, made
