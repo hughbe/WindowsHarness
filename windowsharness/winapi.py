@@ -1408,10 +1408,21 @@ def _codec(cp: int) -> str:
     return name
 
 
+def _windows_code_page(cp: int) -> Optional[int]:
+    """The code page an argument names when Windows's own tables for it are in codepages (1252 and 437), or None."""
+    from . import codepages
+
+    cp = {0: 1252, 3: 1252, 1: 437}.get(cp, cp)
+    return cp if cp in codepages.DECODE else None
+
+
 @api("MultiByteToWideChar", 6)
 def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
+    from . import codepages
+
     raw = emu.cstr(src) + b"\0" if _signed(n) == -1 else emu.read(src, n)
-    text = raw.decode(_codec(cp), "replace").encode("utf-16-le")
+    table = _windows_code_page(cp)
+    text = (codepages.decode(raw, table) if table else raw.decode(_codec(cp), "replace")).encode("utf-16-le")
     count = len(text) // 2
     if size == 0:
         return count
@@ -1431,7 +1442,18 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
                 break
     else:
         raw = emu.read(src, 2 * n)
-    text = bytes(raw).decode("utf-16-le", "replace").encode(_codec(cp), "replace")
+    wide = bytes(raw).decode("utf-16-le", "replace")
+    table = _windows_code_page(cp)
+    if table:
+        # A character the code page lacks takes its best fit, unless WC_NO_BEST_FIT_CHARS (0x400), then the default.
+        from . import codepages
+
+        text, defaulted = codepages.encode(wide, table, best_fit=not flags & 0x400,
+                                           default=emu.read(default, 1)[0] if default else None)
+        if used:
+            emu.write(used, struct.pack("<I", int(defaulted)))
+    else:
+        text = wide.encode(_codec(cp), "replace")
     if size == 0:
         return len(text)
     text = text[:size]

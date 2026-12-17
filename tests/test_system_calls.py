@@ -187,6 +187,35 @@ def test_code_page_conversions_use_the_code_page_asked_for(emu):
             assert emu.read(wide, 2) == "é".encode("utf-16-le")
 
 
+def test_a_character_the_code_page_lacks_takes_its_best_fit(emu):
+    """codepages: Windows encodes a character 1252 or 437 lacks as a similar one, unless asked not to
+    (WC_NO_BEST_FIT_CHARS), and only then as the default character, saying so. OemToCharA and CharToOemA convert the
+    same way, and 1252's bytes 0x81, 0x8D, 0x8F, 0x90 and 0x9D decode as control characters."""
+    from windowsharness import user32, winapi
+
+    wide, out, used = emu.alloc(16), emu.alloc(8), emu.alloc(4)
+    emu.write(wide, "\u2500\u0100\u4e00".encode("utf-16-le"))  # a box-drawing line, A with macron, a Han character
+    assert winapi.WideCharToMultiByte(emu, 0, 0, wide, 3, out, 8, 0, used) == 3
+    assert emu.read(out, 3) == b"-A?" and emu.u32(used) == 1
+    emu.write(wide, "\u2500".encode("utf-16-le"))
+    assert winapi.WideCharToMultiByte(emu, 0, 0x400, wide, 1, out, 8, 0, used) == 1
+    assert emu.read(out, 1) == b"?" and emu.u32(used) == 1
+    emu.write(wide, "\u0100".encode("utf-16-le"))
+    assert winapi.WideCharToMultiByte(emu, 437, 0, wide, 1, out, 8, 0, used) == 1
+    assert emu.read(out, 1) == b"A" and emu.u32(used) == 0
+
+    src = emu.alloc(8)
+    emu.write(src, b"\x81")
+    assert winapi.MultiByteToWideChar(emu, 1252, 0, src, 1, wide, 8) == 1 and emu.read(wide, 2) == b"\x81\0"
+
+    emu.write(src, b"\xb3\xc4\xc9\x82\0")  # OEM: a vertical line, a horizontal line, a corner and e acute
+    user32.OemToCharA(emu, src, out)
+    assert emu.cstr(out) == b"\xa6-+\xe9"
+    emu.write(src, "\u0160\u00e9".encode("cp1252") + b"\0")  # S with caron, e acute
+    user32.CharToOemA(emu, src, out)
+    assert emu.cstr(out) == b"S\x82"
+
+
 # ----- clipboard ------------------------------------------------------------------------------------------------
 
 

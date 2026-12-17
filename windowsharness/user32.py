@@ -2865,15 +2865,20 @@ def CharNextExA(emu, code_page, p, flags):
 
 @api("CharToOemA", 2)
 def CharToOemA(emu, src, dst):
-    text = emu.cstr(src).decode("cp1252", "replace").encode("cp437", "replace")
-    emu.write(dst, text + b"\0")
+    """The ANSI text as OEM text, a character 437 lacks as its best fit (codepages)."""
+    from . import codepages
+
+    emu.write(dst, codepages.convert(emu.cstr(src), 1252, 437) + b"\0")
     return 1
 
 
 @api("OemToCharA", 2)
 def OemToCharA(emu, src, dst):
-    text = emu.cstr(src).decode("cp437", "replace").encode("cp1252", "replace")
-    emu.write(dst, text + b"\0")
+    """The OEM text as ANSI text, a character 1252 lacks as its best fit (codepages): a box-drawing line becomes '-'
+    or '¦', not '?'."""
+    from . import codepages
+
+    emu.write(dst, codepages.convert(emu.cstr(src), 437, 1252) + b"\0")
     return 1
 
 
