@@ -593,6 +593,21 @@ def GetFileTime(emu, handle, created, accessed, written):
     return 1
 
 
+@api("GetFileInformationByHandle", 2)
+def GetFileInformationByHandle(emu, handle, p):
+    """A BY_HANDLE_FILE_INFORMATION: the file's attributes and times, GetVolumeInformation's serial number, its size,
+    one link, and as its index the file's position in the file system's list of files."""
+    if handle not in emu.handles:
+        emu.last_error = 6
+        return 0
+    path = emu.handles[handle][0]
+    times = _times(emu).get(path, (FILE_TIME, FILE_TIME, FILE_TIME))
+    size = len(emu.files[path])
+    index = list(emu.files).index(path) + 1
+    emu.write(p, struct.pack("<I3QIIIIII", 0x80, *times, 0x12345678, size >> 32, size & 0xFFFFFFFF, 1, 0, index))
+    return 1
+
+
 @api("SetFileTime", 4)
 def SetFileTime(emu, handle, created, accessed, written):
     if handle not in emu.handles:

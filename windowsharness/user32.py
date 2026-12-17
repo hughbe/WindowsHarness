@@ -2872,6 +2872,12 @@ def CharNextA(emu, p):
     return p + 1 if emu.read(p, 1) != b"\0" else p
 
 
+@api("CharNextExA", 3)
+def CharNextExA(emu, code_page, p, flags):
+    """As CharNextA: the code pages the harness's programs use have no lead bytes."""
+    return CharNextA(emu, p)
+
+
 @api("CharToOemA", 2)
 def CharToOemA(emu, src, dst):
     text = emu.cstr(src).decode("cp1252", "replace").encode("cp437", "replace")

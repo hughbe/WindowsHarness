@@ -954,9 +954,31 @@ def GetCommandLineW(emu):
     return _scratch_string(emu, "cmdlinew", emu.command_line.decode("cp1252").encode("utf-16-le") + b"\0")
 
 
+# The process's environment variables: GetEnvironmentStrings's block and what GetEnvironmentVariable reads.
+ENVIRONMENT = {"PATH": "C:\\WINDOWS"}
+ERROR_ENVVAR_NOT_FOUND = 203
+
+
 @api("GetEnvironmentStrings", 0)
 def GetEnvironmentStrings(emu):
-    return _scratch_string(emu, "env", b"PATH=C:\\WINDOWS\0")  # double NUL ends the block
+    block = b"".join(f"{name}={value}".encode("cp1252") + b"\0" for name, value in ENVIRONMENT.items())
+    return _scratch_string(emu, "env", block)  # with the NUL _scratch_string adds, a double NUL ends the block
+
+
+@api("GetEnvironmentVariableA", 3)
+def GetEnvironmentVariableA(emu, name, buf, size):
+    """The variable's value and its length, or if `buf` is too small the size it needs, counting the NUL; 0 with
+    ERROR_ENVVAR_NOT_FOUND for a variable that isn't set."""
+    wanted = emu.cstr(name).decode("cp1252").upper()
+    value = next((value for key, value in ENVIRONMENT.items() if key.upper() == wanted), None)
+    if value is None:
+        emu.last_error = ERROR_ENVVAR_NOT_FOUND
+        return 0
+    data = value.encode("cp1252")
+    if len(data) + 1 > size:
+        return len(data) + 1
+    emu.write(buf, data + b"\0")
+    return len(data)
 
 
 @api("GetStartupInfoA", 1)
