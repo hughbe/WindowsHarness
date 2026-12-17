@@ -2437,6 +2437,16 @@ def GetDlgItemTextA(emu, hwnd, item, buf, size):
     return GetWindowTextA(emu, GetDlgItem(emu, hwnd, item), buf, size)
 
 
+@api("SetDlgItemTextW", 3)
+def SetDlgItemTextW(emu, hwnd, item, text):
+    return SetWindowTextW(emu, GetDlgItem(emu, hwnd, item), text)
+
+
+@api("GetDlgItemTextW", 4)
+def GetDlgItemTextW(emu, hwnd, item, buf, size):
+    return GetWindowTextW(emu, GetDlgItem(emu, hwnd, item), buf, size)
+
+
 @api("SetDlgItemInt", 4)
 def SetDlgItemInt(emu, hwnd, item, value, signed):
     """The number as decimal text (with a minus sign if signed and negative), set by sending the control
@@ -2855,6 +2865,33 @@ HANDLERS["DrawFocusRect"] = (_draw("DrawFocusRect"), 2)
 @api("CharNextA", 1)
 def CharNextA(emu, p):
     return p + 1 if emu.read(p, 1) != b"\0" else p
+
+
+def _nonspacing(emu, p) -> bool:
+    import unicodedata
+
+    return unicodedata.combining(emu.read(p, 2).decode("utf-16-le", "replace")) != 0
+
+
+@api("CharNextW", 1)
+def CharNextW(emu, p):
+    """The next character, past any nonspacing marks that combine with this one, as Windows NT steps."""
+    if emu.read(p, 2) == b"\0\0":
+        return p
+    p += 2
+    while _nonspacing(emu, p):
+        p += 2
+    return p
+
+
+@api("CharPrevW", 2)
+def CharPrevW(emu, start, p):
+    if p <= start:
+        return start
+    p -= 2
+    while p > start and _nonspacing(emu, p):
+        p -= 2
+    return p
 
 
 @api("CharNextExA", 3)

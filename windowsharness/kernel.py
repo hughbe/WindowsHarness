@@ -64,10 +64,20 @@ def ini_path(emu, name: Optional[str]) -> str:
     return filesystem.full_path(emu, name)
 
 
+UTF16_BOM = b"\xff\xfe"
+
+
+def _is_unicode(data: bytes) -> bool:
+    """Whether an INI file is in UTF-16, as Windows NT tells: from its byte-order mark. Windows NT reads and writes
+    such a file in UTF-16, and any other as ANSI."""
+    return data[:2] == UTF16_BOM
+
+
 def _parse(data: bytes) -> List[Tuple[str, List[Tuple[str, str]]]]:
     sections: List[Tuple[str, List[Tuple[str, str]]]] = []
     current: Optional[List[Tuple[str, str]]] = None
-    for raw in data.decode("cp1252", "replace").splitlines():
+    text = data[2:].decode("utf-16-le", "replace") if _is_unicode(data) else data.decode("cp1252", "replace")
+    for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("["):
             name = line[1:].split("]", 1)[0].strip()
@@ -79,13 +89,19 @@ def _parse(data: bytes) -> List[Tuple[str, List[Tuple[str, str]]]]:
     return sections
 
 
-def _format(sections) -> bytes:
+def _format(sections, unicode: bool = False) -> bytes:
     lines = []
     for name, entries in sections:
         lines.append(f"[{name}]")
         lines.extend(f"{k}={v}" for k, v in entries)
         lines.append("")
-    return "\r\n".join(lines).encode("cp1252", "replace")
+    text = "\r\n".join(lines)
+    return UTF16_BOM + text.encode("utf-16-le") if unicode else text.encode("cp1252", "replace")
+
+
+def _write_ini(emu, path: str, sections) -> None:
+    """The sections written back in the file's own encoding: UTF-16 if it is in UTF-16."""
+    emu.files[path] = bytearray(_format(sections, _is_unicode(bytes(emu.files.get(path, b"")))))
 
 
 _PARSED: Dict[bytes, list] = {}  # INI files already parsed, by content: Outlook reads the same few thousands of times
@@ -144,7 +160,7 @@ def write_profile_string(emu, path, section, key, value) -> None:
             entries[found[0]] = (entries[found[0]][0], value)
         else:
             entries.append((key, value))
-    emu.files[path] = bytearray(_format(sections))
+    _write_ini(emu, path, sections)
 
 
 def _list_out(emu, buf, size, items: List[str], wide: bool) -> int:
@@ -238,7 +254,7 @@ def _write_section(wide: bool, private: bool):
             p += (len(_encode(item, wide)) + u)
         sections = [(n, e) for n, e in read_ini(emu, path) if n.lower() != section.lower()]
         sections.append((section, entries))
-        emu.files[path] = bytearray(_format(sections))
+        _write_ini(emu, path, sections)
         return 1
     return fn
 
@@ -444,6 +460,17 @@ def GlobalMemoryStatus(emu, p):
     return 0
 
 
+@api("GlobalMemoryStatusEx", 1)
+def GlobalMemoryStatusEx(emu, p):
+    """GlobalMemoryStatus's figures in MEMORYSTATUSEX, whose caller sets dwLength (64)."""
+    if emu.u32(p) != 64:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    mb = 1 << 20
+    emu.write(p + 4, struct.pack("<I7Q", 50, 32 * mb, 16 * mb, 64 * mb, 48 * mb, 0x7FFE0000, 0x7F000000, 0))
+    return 1
+
+
 @api("OutputDebugStringW", 1)
 def OutputDebugStringW(emu, p):
     emu.events.append(("OutputDebugString", _w(emu, p)))
@@ -460,6 +487,20 @@ def OutputDebugStringA(emu, p):
 def LoadLibraryW(emu, p):
     name = _w(emu, p) or ""
     return HANDLERS["LoadLibraryA"][0](emu, emu.alloc_bytes(name.encode("cp1252", "replace") + b"\0"))
+
+
+@api("LoadLibraryExW", 3)
+def LoadLibraryExW(emu, p, file, flags):
+    name = _w(emu, p) or ""
+    return HANDLERS["LoadLibraryExA"][0](emu, emu.alloc_bytes(name.encode("cp1252", "replace") + b"\0"), file, flags)
+
+
+@api("GetModuleHandleW", 1)
+def GetModuleHandleW(emu, p):
+    if not p:
+        return HANDLERS["GetModuleHandleA"][0](emu, 0)
+    name = _w(emu, p) or ""
+    return HANDLERS["GetModuleHandleA"][0](emu, emu.alloc_bytes(name.encode("cp1252", "replace") + b"\0"))
 
 
 @api("FormatMessageW", 7)

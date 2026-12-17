@@ -230,6 +230,11 @@ def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
     return WAIT_FAILED
 
 
+# No asynchronous procedure call is ever queued to a thread, so an alertable wait waits as a plain one.
+HANDLERS["WaitForMultipleObjectsEx"] = (
+    lambda emu, count, p_handles, wait_all, ms, alertable: WaitForMultipleObjects(emu, count, p_handles, wait_all, ms), 5)
+
+
 def close(emu, handle: int) -> bool:
     """CloseHandle's part for kernel objects. A named object's name goes when its last handle does."""
     obj = objects(emu).get(handle)
@@ -243,3 +248,20 @@ def close(emu, handle: int) -> bool:
     for key in [k for k, v in named.items() if v == handle]:
         del named[key]
     return True
+
+
+# ----- event tracing (ADVAPI32) ----------------------------------------------------------------------------------
+# A provider registers its control GUIDs; no trace session ever enables it, so its control callback never runs and
+# it logs nothing.
+_TRACE_REGISTRATION = 0x7E000001
+
+
+def _register_trace_guids(emu, _callback, _context, _guid, _count, _registrations, _mof_path, _mof_resource, p_handle):
+    if p_handle:
+        emu.write(p_handle, struct.pack("<Q", _TRACE_REGISTRATION))
+    return 0
+
+
+HANDLERS["RegisterTraceGuidsA"] = (_register_trace_guids, 8)
+HANDLERS["RegisterTraceGuidsW"] = (_register_trace_guids, 8)
+HANDLERS["UnregisterTraceGuids"] = (lambda emu, low, high: 0, 2)  # the handle is 64 bits, passed as two words

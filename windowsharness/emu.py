@@ -71,6 +71,7 @@ USER_SPACE_START = 0x10000  # the lowest address Windows NT gives out (MM_LOWEST
 USER_SPACE_END = 0x7FFE0000  # the end of a Windows NT process's own address space
 ALLOCATION_GRANULARITY = 0x10000  # Windows reserves address space on 64 KB boundaries
 TEB_BASE = 0x7FFD0000
+PEB_BASE = TEB_BASE + 0x1000  # the process's environment block, which every thread's TEB points to at +0x30
 MAIN_THREAD_ID = 0x104  # the first thread's ID, in its TEB at +0x24 as on Windows NT
 # Where Windows NT keeps a thread's last error and its thread-local storage in its TEB, which the program can read
 # itself through FS (as the C runtime's inlined GetLastError does)
@@ -351,6 +352,7 @@ class Emulator:
         from . import oleaut, typelib, ole32, comctl32, shell32, richedit, vbscript  # noqa: F401  (OLE Automation, storage, common controls, the shell, stand-ins for Office's own DLLs)
         from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (threads, waits, INI files, locale, NT security, processes, sockets, RPC)
         from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
+        from . import msi  # noqa: F401  (Windows Installer's lookups of installed files)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
@@ -509,7 +511,20 @@ class Emulator:
         struct.pack_into("<I", teb, 0x08, self.stack_base)  # stack limit
         struct.pack_into("<I", teb, 0x18, TEB_BASE)  # self pointer
         struct.pack_into("<I", teb, 0x24, MAIN_THREAD_ID)  # ClientId.UniqueThread: the first thread's ID
+        struct.pack_into("<I", teb, 0x30, PEB_BASE)
         self.uc.mem_write(TEB_BASE, bytes(teb))
+        # The PEB, with the fields that programs read themselves rather than through a call: the image's base, the
+        # process heap, one processor, no debugger and no global flags, and Windows NT 4.0's version, as GetVersionEx
+        # gives it.
+        from .winapi import PROCESS_HEAP
+
+        self.uc.mem_map(PEB_BASE, PAGE, UC_PROT_ALL)
+        peb = bytearray(PAGE)
+        struct.pack_into("<I", peb, 0x08, self.base)  # ImageBaseAddress
+        struct.pack_into("<I", peb, 0x18, PROCESS_HEAP)  # ProcessHeap
+        struct.pack_into("<I", peb, 0x64, 1)  # NumberOfProcessors
+        struct.pack_into("<IIHHI", peb, 0xA4, 4, 0, 1381, 0x0600, 2)  # OS version 4.0.1381, Service Pack 6, NT
+        self.uc.mem_write(PEB_BASE, bytes(peb))
 
         # In 32-bit mode FS can only get a base through a descriptor, so set
         # up a GDT whose entry 1 is a ring-3 data segment over the TEB.

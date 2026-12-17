@@ -245,9 +245,17 @@ def open_entry(emu, store: int, entry_id: bytes) -> int:
 
 
 def subfolders(emu, folder: int) -> List[Dict[int, object]]:
+    """Every row of the folder's hierarchy table, which is released once read."""
     out = emu.alloc(4)
     check("GetHierarchyTable", vcall(emu, folder, CONTAINER_GET_HIERARCHY_TABLE, 0, out))
-    return all_rows(emu, emu.u32(out))
+    return _rows_then_release(emu, emu.u32(out))
+
+
+def _rows_then_release(emu, table: int) -> List[Dict[int, object]]:
+    try:
+        return all_rows(emu, table)
+    finally:
+        vcall(emu, table, UNKNOWN_RELEASE)
 
 
 # ----- writing to the store, as another client would -----------------------------------------------------------
@@ -353,15 +361,20 @@ def ipm_subtree(emu, store: int) -> int:
 
 
 def contents(emu, folder: int) -> List[Dict[int, object]]:
-    """Every row of the folder's contents table, with its default columns."""
+    """Every row of the folder's contents table, with its default columns. The table is released once read."""
     out = emu.alloc(4)
     check("GetContentsTable", vcall(emu, folder, CONTAINER_GET_CONTENTS_TABLE, 0, out))
-    return all_rows(emu, emu.u32(out))
+    return _rows_then_release(emu, emu.u32(out))
 
 
 def folders_by_name(emu, store: int) -> Dict[str, int]:
-    """The folders at the top of the store's IPM subtree, opened, by name."""
-    return {r[PR_DISPLAY_NAME]: open_entry(emu, store, r[PR_ENTRYID]) for r in subfolders(emu, ipm_subtree(emu, store))}
+    """The folders at the top of the store's IPM subtree, opened, by name. The caller releases each."""
+    subtree = ipm_subtree(emu, store)
+    try:
+        rows = subfolders(emu, subtree)
+    finally:
+        vcall(emu, subtree, UNKNOWN_RELEASE)
+    return {r[PR_DISPLAY_NAME]: open_entry(emu, store, r[PR_ENTRYID]) for r in rows}
 
 
 def create_message(emu, folder: int, props: dict, recipients=()) -> int:

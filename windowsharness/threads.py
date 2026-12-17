@@ -517,6 +517,16 @@ def InitializeCriticalSection(emu, p):
     return 0
 
 
+@api("InitializeCriticalSectionAndSpinCount", 2)
+def InitializeCriticalSectionAndSpinCount(emu, p, spin_count):
+    """InitializeCriticalSection: with one processor, a critical section never spins. TRUE."""
+    InitializeCriticalSection(emu, p)
+    return 1
+
+
+HANDLERS["SetCriticalSectionSpinCount"] = (lambda emu, p, spin_count: 0, 2)  # the previous count
+
+
 @api("DeleteCriticalSection", 1)
 def DeleteCriticalSection(emu, p):
     return 0

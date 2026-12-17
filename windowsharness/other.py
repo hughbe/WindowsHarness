@@ -292,8 +292,8 @@ def CLSIDFromProgID(emu, progid, p_clsid):
 @api("CoCreateInstance", 5)
 def CoCreateInstance(emu, p_clsid, outer, context, p_iid, p_out):
     """Outlook.Application is the stand-in Automation object ("Application") when emu.state["outlook_application"]
-    is set. Otherwise a class some process has registered, or whose local server the run may start (com.py). A class
-    only an in-process server would give fails with E_FAIL and a NULL object, as no in-process COM server is run."""
+    is set. Otherwise a class some process has registered, or whose in-process server the run may load, or whose
+    local server it may start (com.py). A class none of those gives fails with E_FAIL and a NULL object."""
     from . import com
     from .mapi import Automation
 

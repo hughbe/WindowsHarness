@@ -272,6 +272,36 @@ def CopySid(emu, size, dest, src):
     return 1
 
 
+def _sid_string(emu, p: int):
+    """A SID as text, S-1-<authority>-<subauthority>..., as ConvertSidToStringSid writes it: the authority in
+    decimal, or in hexadecimal (0x and 12 digits) when it is 2**32 or more."""
+    sid = read_sid(emu, p)
+    if sid is None:
+        return None
+    authority, subauthorities = sid
+    text = f"S-1-{authority}" if authority < 1 << 32 else f"S-1-0x{authority:012X}"
+    return text + "".join(f"-{value}" for value in subauthorities)
+
+
+def _convert_sid_to_string(wide: bool):
+    def fn(emu, p_sid, p_out):
+        """The text in a LocalAlloc block, which the caller frees with LocalFree."""
+        text = _sid_string(emu, p_sid)
+        if text is None:
+            emu.last_error = 1337  # ERROR_INVALID_SID
+            return 0
+        data = text.encode("utf-16-le") + b"\0\0" if wide else text.encode("ascii") + b"\0"
+        block = HANDLERS["LocalAlloc"][0](emu, 0, len(data))
+        emu.write(block, data)
+        emu.put_u32(p_out, block)
+        return 1
+    return fn
+
+
+HANDLERS["ConvertSidToStringSidA"] = (_convert_sid_to_string(False), 2)
+HANDLERS["ConvertSidToStringSidW"] = (_convert_sid_to_string(True), 2)
+
+
 @api("GetSidLengthRequired", 1)
 def GetSidLengthRequired(emu, count):
     return 8 + 4 * (count & 0xFF)
@@ -385,6 +415,40 @@ def SetSecurityDescriptorOwner(emu, p, sid, defaulted):
 @api("SetSecurityDescriptorGroup", 3)
 def SetSecurityDescriptorGroup(emu, p, sid, defaulted):
     emu.put_u32(p + 8, sid)
+    return 1
+
+
+SE_OWNER_DEFAULTED, SE_GROUP_DEFAULTED, SE_SELF_RELATIVE = 0x0001, 0x0002, 0x8000
+
+
+def _descriptor_field(emu, p, offset: int) -> int:
+    """A pointer in a descriptor: in an absolute one the address, in a self-relative one an offset from it."""
+    value = emu.u32(p + offset)
+    control = struct.unpack("<H", emu.read(p + 2, 2))[0]
+    return p + value if control & SE_SELF_RELATIVE and value else value
+
+
+@api("GetSecurityDescriptorDacl", 4)
+def GetSecurityDescriptorDacl(emu, p, p_present, p_acl, p_defaulted):
+    control = struct.unpack("<H", emu.read(p + 2, 2))[0]
+    emu.put_u32(p_present, int(bool(control & SE_DACL_PRESENT)))
+    if control & SE_DACL_PRESENT:
+        emu.put_u32(p_acl, _descriptor_field(emu, p, 16))
+        emu.put_u32(p_defaulted, int(bool(control & SE_DACL_DEFAULTED)))
+    return 1
+
+
+@api("GetSecurityDescriptorOwner", 3)
+def GetSecurityDescriptorOwner(emu, p, p_sid, p_defaulted):
+    emu.put_u32(p_sid, _descriptor_field(emu, p, 4))
+    emu.put_u32(p_defaulted, int(bool(struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_OWNER_DEFAULTED)))
+    return 1
+
+
+@api("GetSecurityDescriptorGroup", 3)
+def GetSecurityDescriptorGroup(emu, p, p_sid, p_defaulted):
+    emu.put_u32(p_sid, _descriptor_field(emu, p, 8))
+    emu.put_u32(p_defaulted, int(bool(struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_GROUP_DEFAULTED)))
     return 1
 
 

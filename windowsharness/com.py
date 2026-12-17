@@ -5,6 +5,9 @@ A program registers a class object with CoRegisterClassObject; the registration 
 sees it (the SCM's table of running servers). CoGetClassObject and CoCreateInstance find a class this way:
 - registered in the calling process: the class object itself, for any context the registration allows;
 - registered in another process, with CLSCTX_LOCAL_SERVER: a proxy (below);
+- not registered, with CLSCTX_INPROC_SERVER: the DLL the registry names under HKEY_CLASSES_ROOT\\CLSID\\{clsid}\\
+  InprocServer32 is loaded into the calling process, as LoadLibrary loads it, and its DllGetClassObject gives the class
+  object. Only a DLL the run may load runs (emu.libraries, winapi.LoadLibraryA);
 - not registered, with CLSCTX_LOCAL_SERVER: the program the registry names under HKEY_CLASSES_ROOT\\CLSID\\{clsid}\\
   LocalServer32 is started with "-Embedding", as the SCM starts it, and the machine runs until that process has
   registered the class (or has ended, or has stopped without doing so). Only a program the run may start runs
@@ -24,6 +27,7 @@ from typing import Dict, Optional, Tuple
 
 S_OK, E_NOINTERFACE, E_FAIL = 0, 0x80004002, 0x80004005
 REGDB_E_CLASSNOTREG, CO_E_SERVER_EXEC_FAILURE, CLASS_E_CLASSNOTAVAILABLE = 0x80040154, 0x80080005, 0x80040111
+CO_E_DLLNOTFOUND = 0x800401F8
 DISP_E_TYPEMISMATCH = 0x80020005
 CLSCTX_INPROC_SERVER, CLSCTX_INPROC_HANDLER, CLSCTX_LOCAL_SERVER = 0x1, 0x2, 0x4
 HKEY_CLASSES_ROOT = 0x80000000
@@ -119,11 +123,42 @@ def local_server(emu, clsid: bytes) -> Optional[str]:
 # ----- getting a class object ------------------------------------------------------------------------------------
 
 
+IID_ICLASSFACTORY = bytes.fromhex("0100000000000000c000000000000046")  # {00000001-0000-0000-C000-000000000046}
+
+
+def inproc_server(emu, clsid: bytes) -> Optional[str]:
+    """The DLL named for the class under InprocServer32."""
+    text = _default_value(emu, "CLSID\\" + guid_text(clsid) + "\\InprocServer32")
+    return text.strip().strip('"') if text else None
+
+
+def _inproc_class_object(emu, clsid: bytes) -> Tuple[int, int]:
+    """The class object from the class's in-process server: LoadLibrary, then DllGetClassObject(clsid,
+    IID_IClassFactory), as COM gets it."""
+    from .winapi import HANDLERS
+
+    dll = inproc_server(emu, clsid)
+    if dll is None:
+        return REGDB_E_CLASSNOTREG, 0
+    module = HANDLERS["LoadLibraryA"][0](emu, emu.alloc_bytes(dll.encode("cp1252") + b"\0"))
+    loaded = emu.module(module) if module else None
+    entry = loaded.exports.get("DllGetClassObject") if loaded else None
+    if not entry:
+        emu.events.append(("COM", "in-process server not loaded", dll))
+        return CO_E_DLLNOTFOUND, 0
+    out = emu.alloc(4)
+    emu.put_u32(out, 0)
+    hr = emu.call(entry, emu.alloc_bytes(clsid), emu.alloc_bytes(IID_ICLASSFACTORY), out) & 0xFFFFFFFF
+    return hr, (emu.u32(out) if hr == S_OK else 0)
+
+
 def get_class_object(emu, clsid: bytes, context: int) -> Tuple[int, int]:
     """(HRESULT, an IClassFactory... in fact whatever the server registered, usable in this process)."""
     from . import processes
 
     entry = _registered(emu, clsid)
+    if entry is None and context & CLSCTX_INPROC_SERVER and inproc_server(emu, clsid):
+        return _inproc_class_object(emu, clsid)
     if entry is None and context & CLSCTX_LOCAL_SERVER:
         hr = _start_server(emu, clsid)
         if hr:

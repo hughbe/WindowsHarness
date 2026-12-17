@@ -880,8 +880,20 @@ const("GetACP", 0, 1252)
 const("GetOEMCP", 0, 437)
 const("SetEnvironmentVariableA", 2, 1)
 const("FreeLibrary", 1, 1)
+ERROR_PROC_NOT_FOUND = 127
+
+
 @api("GetProcAddress", 2)
 def GetProcAddress(emu, module, name):
+    """A function's address, or 0 with ERROR_PROC_NOT_FOUND, which programs check to tell a function that this
+    version of Windows doesn't have from a failure."""
+    address = _get_proc_address(emu, module, name)
+    if not address:
+        emu.last_error = ERROR_PROC_NOT_FOUND
+    return address
+
+
+def _get_proc_address(emu, module, name):
     """The program looks up its own exports (the layout handlers, for one), and the functions of fake modules."""
     for module_name in FAKE_MODULES:
         if module and module == _fake_module_handle(module_name):
@@ -1638,7 +1650,8 @@ HEAP_REALLOC_IN_PLACE_ONLY = 0x10
 
 const("HeapCreate", 3, 0x00B00000)  # one heap: every Heap* call uses the emulated heap
 const("HeapDestroy", 1, 1)
-const("GetProcessHeap", 0, 0x00B00000)
+PROCESS_HEAP = 0x00B00000  # its handle, which the PEB holds too
+const("GetProcessHeap", 0, PROCESS_HEAP)
 
 
 # The highest address a Windows NT 4.0 process can use (its 2 GB of user address space end at 0x7FFEFFFF): no
@@ -1771,6 +1784,22 @@ def InterlockedDecrement(emu, p):
 def InterlockedExchange(emu, p, value):
     old = emu.u32(p)
     emu.put_u32(p, value)
+    return old
+
+
+@api("InterlockedCompareExchange", 3)
+def InterlockedCompareExchange(emu, p, value, comparand):
+    """Stores value only if the variable holds comparand; returns what it held."""
+    old = emu.u32(p)
+    if old == comparand:
+        emu.put_u32(p, value)
+    return old
+
+
+@api("InterlockedExchangeAdd", 2)
+def InterlockedExchangeAdd(emu, p, value):
+    old = emu.u32(p)
+    emu.put_u32(p, (old + value) & 0xFFFFFFFF)
     return old
 
 
@@ -2062,6 +2091,23 @@ def FindResourceA(emu, module, name, kind):
     return found[0]
 
 
+def _resource_id_w(emu, value):
+    return value if value < 0x10000 else emu.read(value, 2 * lstrlenW(emu, value)).decode("utf-16-le").upper().lstrip("#")
+
+
+@api("FindResourceW", 3)
+def FindResourceW(emu, module, name, kind):
+    found = find_resource(emu, _resource_id_w(emu, kind), _resource_id_w(emu, name), module)
+    if found is None:
+        return 0
+    emu.state.setdefault("resource_sizes", {})[found[0]] = found[1]
+    return found[0]
+
+
+# The language isn't chosen: the first resource of the type and name is, as the files have one language each.
+HANDLERS["FindResourceExW"] = (lambda emu, module, kind, name, language: FindResourceW(emu, module, name, kind), 4)
+
+
 @api("LoadResource", 2)
 def LoadResource(emu, module, res):
     return res
@@ -2181,6 +2227,17 @@ def GetFileSize(emu, handle, p_high):
     if p_high:
         emu.put_u32(p_high, 0)
     return len(emu.files[emu.handles[handle][0]])
+
+
+@api("GetFileSizeEx", 2)
+def GetFileSizeEx(emu, handle, p_size):
+    """The file's size as a LARGE_INTEGER; FALSE for a handle that isn't an open file's."""
+    if handle not in emu.handles:
+        return 0
+    size = len(emu.files[emu.handles[handle][0]])
+    emu.put_u32(p_size, size & 0xFFFFFFFF)
+    emu.put_u32(p_size + 4, size >> 32)
+    return 1
 
 
 # ----- byte-range locks ----------------------------------------------------------------------------------------

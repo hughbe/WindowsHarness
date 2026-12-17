@@ -8,6 +8,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 98 | 5.5.2175.1 | `EN/OL98/MPINT.CAB`, `MPINT_2S.CAB` and `MPINT_3S.CAB`, which hold the cabinet set `mpint_1.cab` to `mpint_3.cab` | OUTLOOK98_ISO, or `OUTLOOK98.ISO` in the cache |
 | 2000 | 5.5.2817.0 | `PFILES/COMMON/SYSTEM/MAPI/1033` and its `NT` folder, uncompressed | OUTLOOK2000_ISO, or `OUTLOOK2000.ISO` in the cache |
 | 2002 | 10.0.2623 | `OFFICE1.CAB`, the cabinet `OUTLOOK.MSI` installs from, and `FILES/OSP/1033/OSP1.CAB` for the run-time library | OUTLOOK2002_ISO, or `OUTLOOK2002.ISO` in the cache |
+| 2003 | 11.0.5604 | `L2561403.CAB`, `O1561403.CAB` for MSO.DLL, and for the run-time library the merge module `MSDE/MSM/msvcrt.msm` in `MSDE2000/MSDE2KS3.EXE` | OUTLOOK2003_ISO, or `OUTLOOK2003.ISO` in the cache |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -19,6 +20,18 @@ Outlook 2002's MAPI is MSMAPI32.DLL 10.0.2625, which a later MAPI stub, MAPI32.D
 Internet Mail service or spooler program of its own, and its CD has the same SCANPST.EXE as Outlook 2000's. Its
 MSPST32.DLL, MSMAPI32.DLL and CONTAB32.DLL delay-load Office's MSO.DLL 10.0, which is installed with them.
 OUTLOOK2002_ISO may also name an MDF.
+
+Outlook 2003's MAPI is MSMAPI32.DLL 11.0.5601, which the same MAPI stub as Outlook 2002's loads, from the folder
+`COMMON FILES\SYSTEM\MSMAPI\1033`. Its MSPST32.DLL is the first to write Unicode PSTs as well as ANSI ones. Its Inbox
+Repair Tool is a new program, SCANPST.EXE 11.0.5510, which repairs ANSI files with SCNPST32.DLL and Unicode files with
+SCNPST64.DLL. Its MAPI, MSPST32.DLL and the repair DLLs delay-load Office's MSO.DLL 11.0. The DVD has no MSVCRT.DLL
+of its own for Office: the one in the SQL Server desktop engine's run-time merge module is the same file as Outlook
+2000's and 2002's, MSVCRT.DLL 6.00.8397.0. To copy a message, its MAPI loads Outlook's RTFHTML.DLL, from the folder
+that the App Paths key for OUTLOOK.EXE names.
+
+Outlook 2002 and 2003 need Internet Explorer 5.01 or later. Both get Internet Explorer 5.01's MLang and Outlook
+Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
+(`FILES/OSP/1033`), so both need OUTLOOK2002_ISO. MLang registers itself with its own DllRegisterServer.
 
 `emulator(version)` is a machine with only that version's Windows Messaging installed, as its setup installs it,
 without Outlook: its MAPI and Personal Folders provider, the CD's run-time library, and the MAPISVC.INF its setup
@@ -37,7 +50,7 @@ from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98", "2000", "2002")
+VERSIONS = ("97", "98", "2000", "2002", "2003")
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -93,8 +106,87 @@ OUTLOOK2002_FILES: Dict[str, Tuple[str, str, str]] = {
     # Office's shared library, which MSPST32.DLL, MSMAPI32.DLL and CONTAB32.DLL delay-load.
     "MSO.DLL": (_O2K2_OFFICE, "MSO.DLL", "14b7a79ad2cd96524671f8a63d63ed665253efcf02da74a814fec83f33225134"),
 }
-# Where Office XP's setup puts MSO.DLL.
-OFFICE_SHARED_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE10"
+
+OUTLOOK2003_ISO = os.environ.get("OUTLOOK2003_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2003.ISO"))
+# Outlook 2003's files: the name they're installed under, the cabinet on the DVD and the name in it, and their SHA-256.
+_O2K3_OUTLOOK, _O2K3_OFFICE = "L2561403.CAB", "O1561403.CAB"
+OUTLOOK2003_FILES: Dict[str, Tuple[str, str, str]] = {
+    "MAPI32.DLL": (_O2K3_OUTLOOK, "MAPI32.DLL_0002_1033",
+                   "f1e98d456adfcfec3fa4942d73aa2fa8ffe4c8bc43c66dffb3a05c172386aa51"),
+    "MSMAPI32.DLL": (_O2K3_OUTLOOK, "MSMAPI32.DLL_0001_1033",
+                     "cbedcb2facb4b304a6006ebc4e948e327a27890e29b6a36ca00df8f9a300cd53"),
+    "GAPI32.DLL": (_O2K3_OUTLOOK, "GAPI32.DLL_0001_1033",
+                   "9d0e7b948839e5be94f15f005a8527c4846b1be98dc608a21e1a949809a9b022"),
+    "MSPST32.DLL": (_O2K3_OUTLOOK, "MSPST32.DLL_0004_1033",
+                    "11c8ffe09024a51b6cdf05be33216dba6ab140bc19ced9dddeddc2174c3ad908"),
+    "CONTAB32.DLL": (_O2K3_OUTLOOK, "CONTAB32.DLL_1033",
+                     "4a908ec5d3ea88dfc3bec1977219deb2fd1e4f0e4626cb8719040120f41b6a96"),
+    "SCANPST.EXE": (_O2K3_OUTLOOK, "SCANPST.EXE_0002_1033",
+                    "67195face7a655833e4ab335a6a55928167da23015f82c0b3a9f392d1e426a69"),
+    "SCNPST32.DLL": (_O2K3_OUTLOOK, "SCNPST32.DLL_1033",
+                     "0263bb62ec641bfc4f720ff6e21449d84c950b05756edccac6fec007535cba16"),
+    "SCNPST64.DLL": (_O2K3_OUTLOOK, "SCNPST64.DLL_1033",
+                     "eaa5edd49145f092f68da7195bcd4b004223e41a7c2379bc417b56489be4f127"),
+    "MAPISVC.INF": (_O2K3_OUTLOOK, "MAPISVC.INF_0001_1033",
+                    "8b83ff4a7fd2a56896f18d0c4e3fe35afee98f9ff8f51fb3bcef77f757fb53da"),
+    "MSO.DLL": (_O2K3_OFFICE, "MSO.DLL", "3dedffbaa82c9e83565f689f352e9cae92c3cb8ed66179e4abf8a5385db2ef76"),
+    # MAPI's resources: its strings and dialogs.
+    "MAPIR.DLL": (_O2K3_OUTLOOK, "MAPIR.DLL_1033", "c18b7f8f99d7e0646508a71e159a7bb25ce97130e20f72f15334eb786365bcf8"),
+    # Outlook's converter between RTF and HTML, which MAPI loads from Outlook's folder to copy a message.
+    "RTFHTML.DLL": (_O2K3_OUTLOOK, "RTFHTML.DLL", "381afb2011307a72aa8cd846f3df6737e6c7c7f1d464160f2e0c10cdbd2be4cc"),
+}
+# Internet Explorer's files that Outlook 2002's and 2003's MAPI use. Both need Internet Explorer 5.01 or later, which
+# the Outlook 2002 CD carries in its Office System Pack and Office 2003 doesn't, so both get Internet Explorer 5.01's:
+# - MLang, the code page converter whose CMultiLanguage object Outlook 2003's RTFHTML.DLL uses, and its data;
+# - INETCOMM.DLL, Outlook Express's MIME library, whose MimeOleCreateVirtualStream MSMAPI32 uses for a temporary
+#   stream when it converts a large text value, with its resources (INETRES.DLL) and the libraries it needs
+#   (MSOERT2.DLL, SHLWAPI.DLL).
+# Each is (where it is on the CD, the cabinet member or None for a plain file, SHA-256). SHLWAPI.DLL is in IENT_1.CAB,
+# the first of a set of cabinets that IENT_S1.CAB to IENT_S5.CAB hold one each.
+_OSP_IE5 = "FILES/OSP/1033/IE5/EN/"
+IE5_FILES = {
+    "MLANG.DLL": ("FILES/OSP/1033/FILES/SYSTEM/MLANG.DLL", None,
+                  "8f1da09cf24150ce9f3adadb96107e5db090d37ccfbf47e63932ce466526c10f"),
+    "MLANG.DAT": ("FILES/OSP/1033/FILES/SYSTEM/MLANG.DAT", None,
+                  "798c32ee059756b20b8d7aafc17c752d5a1224757f6e688420e2c78fd60ae4cc"),
+    "INETCOMM.DLL": (_OSP_IE5 + "MAILNEWS.CAB", "inetcomm.dll",
+                     "841d9ae758f9e9c5d84dcaf6b2bb54fc4848ea2ccbc99cddbd1524cf98484672"),
+    "INETRES.DLL": (_OSP_IE5 + "MAILNEWS.CAB", "inetres.dll",
+                    "1352efa4fb439f03d676e0846bd834cdea3434f910933c7d7043b51cbfe5b11b"),
+    "MSOERT2.DLL": (_OSP_IE5 + "WAB.CAB", "msoert2.dll",
+                    "d59e531f70cd38a632e29f309e3986105cf381fac53c4c35f07a3689dde2dbfb"),
+    "SHLWAPI.DLL": (_OSP_IE5 + "IENT_S1.CAB", "SHLWAPI.DLL",
+                    "3eaa0431c0fc4a0c8c68d0f34e27a8eca01e4b63a4dcdb1cadc21927a9c56920"),
+}
+# Outlook 2003's folder, and the keys its setup writes that lead MAPI to it: App Paths' entry for OUTLOOK.EXE, whose
+# Path value is the folder.
+OUTLOOK2003_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE11"
+OUTLOOK2003_KEYS = """REGEDIT4
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OUTLOOK.EXE]
+@="<outlook folder>\\\\OUTLOOK.EXE"
+"Path"="<outlook folder>\\\\"
+"""
+# The components of the MAPI folder that Office 2003's package publishes (its PublishComponent table) whose files the
+# harness installs: category, qualifier and the component's key file. MAPI finds its files through Windows Installer.
+OUTLOOK2003_COMPONENTS = (
+    ("{FF1D0740-D227-11D1-A4B0-006008AF820E}", "1033\\NT", "MSMAPI32.DLL"),
+    ("{FF1D0740-D227-11D1-A4B0-006008AF820E}", "1033\\95", "MSMAPI32.DLL"),
+    ("{6485D262-C2AC-11D1-AD3E-10A0C911C9C0}", "1033\\NT", "MSPST32.DLL"),
+    ("{6485D262-C2AC-11D1-AD3E-10A0C911C9C0}", "1033\\95", "MSPST32.DLL"),
+    ("{6485D266-C2AC-11D1-AD3E-10A0C911C9C0}", "1033", "CONTAB32.DLL"),
+    ("{473FF9A0-D659-11D1-A4B2-006008AF820E}", "1033", "MAPISVC.INF"),
+    ("{6485D25E-C2AC-11D1-AD3E-00A0C911C9C0}", "1033", "SCANPST.EXE"),
+    ("{8185F2D0-5C71-4AB2-A9BF-CD5574A32255}", "1033", "MAPIR.DLL"),
+    ("{8185F2D0-5C71-4AB2-A9BF-CD5574A32255}", "1033\\mapir.dll", "MAPIR.DLL"),
+)
+# The run-time library: the installer, the merge module in it, the merge module's name for MSVCRT.DLL, and its SHA-256.
+OUTLOOK2003_RUNTIME = ("MSDE2000/MSDE2KS3.EXE", "MSDE/MSM/msvcrt.msm",
+                       "Global_VC_CRT_f0.51D569E0_8A28_11D2_B962_006097C4DE24",
+                       "2d5670881a6d13a100e37da297f6eeb876f68b63073a28eb5d650625c60f9bf7")
+# Where each version's setup puts MSO.DLL.
+OFFICE_SHARED_FOLDERS = {"2002": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE10",
+                         "2003": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE11"}
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -113,7 +205,9 @@ OUTLOOK2000_KEYS = """REGEDIT4
 # Outlook 2002's setup writes DLLPathEx itself, as its OutlookMapiFolder followed by msmapi32.dll. Its MAPI goes in this
 # folder here, with the same keys as Outlook 2000's.
 OUTLOOK2002_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MAPI\\1033"
-MAPI_FOLDERS = {"2000": OUTLOOK2000_MAPI_FOLDER, "2002": OUTLOOK2002_MAPI_FOLDER}
+# Outlook 2003's setup uses a folder of its own, MSMAPI rather than MAPI.
+OUTLOOK2003_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MSMAPI\\1033"
+MAPI_FOLDERS = {"2000": OUTLOOK2000_MAPI_FOLDER, "2002": OUTLOOK2002_MAPI_FOLDER, "2003": OUTLOOK2003_MAPI_FOLDER}
 
 # Outlook 97's Inbox Repair Tool, which binary.py doesn't list.
 OUTLOOK97_SCANPST = ("Office/WMS/WinNT/scanpst.exe", "292ee2b4bd46838ed4fc4e5e60acdcf24d4c558f021c65583626b010af9fd6e0")
@@ -127,11 +221,14 @@ MAPI_FILES = {
     "98": ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL", "WMSUI32.DLL", "EMSUIX32.DLL"),
     "2000": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"),
     "2002": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL"),
+    "2003": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MAPIR.DLL"),
 }
+# The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
+SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
-RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",)}
-# The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Outlook 2000's and 2002's CDs have the
-# file itself.
+RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
+           "2003": ("MSVCRT.DLL",)}
+# The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Later versions' CDs have the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
 
@@ -221,6 +318,43 @@ def _extract_outlook2002() -> None:
             shutil.move(extracted, os.path.join(target, name))
 
 
+def _cabinet_in(data: bytes) -> bytes:
+    """The cabinet a file holds, such as a merge module's stream: from its signature, for the size its header gives."""
+    at = data.find(b"MSCF\0\0\0\0")
+    if at < 0:
+        raise RuntimeError("no cabinet found")
+    return data[at:at + int.from_bytes(data[at + 8:at + 12], "little")]
+
+
+def _extract_outlook2003() -> None:
+    """Every file of Outlook 2003's that OUTLOOK2003_FILES lists, and its run-time library, into the cache."""
+    if not os.path.exists(OUTLOOK2003_ISO):
+        raise RuntimeError(f"The Outlook 2003 DVD image wasn't found at {OUTLOOK2003_ISO}: set OUTLOOK2003_ISO")
+    image = _plain_image(OUTLOOK2003_ISO, "outlook2003")
+    target = os.path.join(binary.CACHE_DIR, "outlook2003")
+    os.makedirs(target, exist_ok=True)
+    installer, module, member, sha256 = OUTLOOK2003_RUNTIME
+    with tempfile.TemporaryDirectory() as tmp:
+        cabinets = sorted({cabinet for cabinet, _, _ in OUTLOOK2003_FILES.values()})
+        subprocess.run(["bsdtar", "-xf", image, "-C", tmp, installer, *cabinets], check=True)
+        for name, (cabinet, inner, digest) in OUTLOOK2003_FILES.items():
+            subprocess.run(["cabextract", "-q", "-d", tmp, "-F", inner, os.path.join(tmp, cabinet)], check=True)
+            extracted = os.path.join(tmp, inner)
+            _check(extracted, digest, f"{inner} from {cabinet} in {OUTLOOK2003_ISO}")
+            shutil.move(extracted, os.path.join(target, name))
+        subprocess.run(["cabextract", "-q", "-d", tmp, "-F", module, os.path.join(tmp, installer)], check=True)
+        with open(os.path.join(tmp, module), "rb") as f:
+            cabinet = _cabinet_in(f.read())
+        with open(os.path.join(tmp, "msvcrt.cab"), "wb") as f:
+            f.write(cabinet)
+        # The module's cabinet ends with a file that isn't in it, so cabextract reports an error after extracting.
+        subprocess.run(["cabextract", "-q", "-d", tmp, "-F", member, os.path.join(tmp, "msvcrt.cab")],
+                       stderr=subprocess.DEVNULL)
+        extracted = os.path.join(tmp, member)
+        _check(extracted, sha256, f"MSVCRT.DLL from {module} in {installer} in {OUTLOOK2003_ISO}")
+        shutil.move(extracted, os.path.join(target, "MSVCRT.DLL"))
+
+
 def _extract_outlook97_scanpst(target: str) -> None:
     if not os.path.exists(binary.OUTLOOK97_ISO):
         raise RuntimeError(f"The Outlook 97 CD image wasn't found at {binary.OUTLOOK97_ISO}: set OUTLOOK97_ISO")
@@ -233,8 +367,41 @@ def _extract_outlook97_scanpst(target: str) -> None:
         shutil.move(extracted, target)
 
 
+def _extract_ie5() -> None:
+    """Internet Explorer's files (IE5_FILES), from the Outlook 2002 CD, into their own part of the cache."""
+    if not os.path.exists(OUTLOOK2002_ISO):
+        raise RuntimeError(f"The Outlook 2002 CD image, which has Internet Explorer 5.01, wasn't found at "
+                           f"{OUTLOOK2002_ISO}: set OUTLOOK2002_ISO")
+    image = _plain_image(OUTLOOK2002_ISO, "outlook2002")
+    target = os.path.join(binary.CACHE_DIR, "ie5")
+    os.makedirs(target, exist_ok=True)
+    nt_set = [f"{_OSP_IE5}IENT_S{n}.CAB" for n in range(1, 6)]
+    with tempfile.TemporaryDirectory() as tmp:
+        wanted = sorted({where for where, _, _ in IE5_FILES.values()} | set(nt_set))
+        subprocess.run(["bsdtar", "-xf", image, "-C", tmp, *wanted], check=True)
+        for part in nt_set:
+            subprocess.run(["cabextract", "-q", "-d", tmp, os.path.join(tmp, part)], check=True,
+                           stderr=subprocess.DEVNULL)
+        for name, (where, member, sha256) in IE5_FILES.items():
+            if member is None:
+                extracted = os.path.join(tmp, where)
+            else:
+                cabinet = os.path.join(tmp, "IENT_1.CAB") if where in nt_set else os.path.join(tmp, where)
+                subprocess.run(["cabextract", "-q", "-d", tmp, "-F", member, cabinet], check=True,
+                               stderr=subprocess.DEVNULL)
+                extracted = os.path.join(tmp, member)
+            _check(extracted, sha256, f"{member or where} from {OUTLOOK2002_ISO}")
+            shutil.move(extracted, os.path.join(target, name))
+
+
 def path(version: str, name: str) -> str:
-    """Where one of a version's files is, extracting it the first time."""
+    """Where one of a version's files is, extracting it the first time. Outlook 2002 and 2003 have Internet Explorer's
+    files (IE5_FILES) too."""
+    if version in ("2002", "2003") and name in IE5_FILES:
+        target = os.path.join(binary.CACHE_DIR, "ie5", name)
+        if not os.path.exists(target):
+            _extract_ie5()
+        return target
     if version == "97":
         if name == "SCANPST.EXE":
             target = os.path.join(binary.CACHE_DIR, "SCANPST.EXE")
@@ -263,6 +430,13 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_outlook2002()
         return target
+    if version == "2003":
+        if name not in OUTLOOK2003_FILES and name != "MSVCRT.DLL":
+            raise KeyError(f"Outlook 2003's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2003", name)
+        if not os.path.exists(target):
+            _extract_outlook2003()
+        return target
     raise ValueError(f"Outlook {version} isn't known: one of {', '.join(VERSIONS)}")
 
 
@@ -275,8 +449,10 @@ def install_mapi(emu, version: str = "97") -> None:
     """A version's MAPI in the system folder, as its setup installs it: MAPI32.DLL with its helper GAPI32.DLL, the
     Personal Folders store MSPST32.DLL, the Outlook Address Book CONTAB32.DLL, the Internet Mail service MINET32.DLL,
     MAPI's spooler MAPISP32.EXE, and for Outlook 97 and 98 the shared user interface WMSUI32.DLL with Exchange's
-    client extension EMSUIX32.DLL, which hold MAPI's dialogs. Outlook 2000's and 2002's MAPI is MSMAPI32.DLL, which
-    the stub MAPI32.DLL loads. Outlook 2002 has no Internet Mail service or spooler program. Once a DLL is loaded, every module's imports from it link to it."""
+    client extension EMSUIX32.DLL, which hold MAPI's dialogs. From Outlook 2000 on, MAPI is MSMAPI32.DLL, which the
+    stub MAPI32.DLL loads. Outlook 2002 and 2003 have no Internet Mail service or spooler program, their MAPI
+    delay-loads Office's MSO.DLL, and they get Internet Explorer's files (IE5_FILES). Once a DLL is loaded, every
+    module's imports from it link to it."""
     from .filesystem import system_directory
 
     folder = system_directory(emu).upper()
@@ -288,11 +464,11 @@ def install_mapi(emu, version: str = "97") -> None:
             emu.files[key] = bytearray(data)
         emu.files[folder + "\\" + name] = bytearray(data)
         libraries[name] = path(version, name)
-    if version != "2002":
+    if version not in OFFICE_SHARED_FOLDERS:
         emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
         emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
-    if version == "2002":
-        emu.files[OFFICE_SHARED_FOLDER + "\\MSO.DLL"] = bytearray(read(version, "MSO.DLL"))
+    if version in OFFICE_SHARED_FOLDERS:
+        emu.files[OFFICE_SHARED_FOLDERS[version] + "\\MSO.DLL"] = bytearray(read(version, "MSO.DLL"))
         libraries["MSO.DLL"] = path(version, "MSO.DLL")
     if version in MAPI_FOLDERS:
         from . import registry
@@ -300,6 +476,37 @@ def install_mapi(emu, version: str = "97") -> None:
         for name in MAPI_FILES[version][1:]:
             emu.files[MAPI_FOLDERS[version] + "\\" + name] = bytearray(read(version, name))
         registry.import_registration(emu, OUTLOOK2000_KEYS, {"<mapi folder>": MAPI_FOLDERS[version]})
+    if version == "2003":
+        from . import msi
+
+        for category, qualifier, name in OUTLOOK2003_COMPONENTS:
+            msi.publish(emu, category, qualifier, OUTLOOK2003_MAPI_FOLDER + "\\" + name)
+        for name in ("MAPISVC.INF", "SCANPST.EXE"):
+            emu.files[OUTLOOK2003_MAPI_FOLDER + "\\" + name] = bytearray(read(version, name))
+        emu.files[OUTLOOK2003_FOLDER + "\\RTFHTML.DLL"] = bytearray(read(version, "RTFHTML.DLL"))
+        libraries["RTFHTML.DLL"] = path(version, "RTFHTML.DLL")
+        registry.import_registration(emu, OUTLOOK2003_KEYS, {"<outlook folder>": OUTLOOK2003_FOLDER})
+    if version in ("2002", "2003"):
+        _install_ie5(emu, version)
+
+
+def _install_ie5(emu, version: str) -> None:
+    """Internet Explorer's files, as its setup installs them: in the system folder, then MLang's own
+    DllRegisterServer, which registers its classes under HKEY_CLASSES_ROOT\\CLSID."""
+    from .emu import EmuError
+    from .filesystem import system_directory
+    from .winapi import load_library_now
+
+    folder = system_directory(emu).upper()
+    libraries = emu.__dict__.setdefault("libraries", {})
+    for name in IE5_FILES:
+        emu.files[folder + "\\" + name] = bytearray(read(version, name))
+        libraries[name] = path(version, name)
+    if not emu.module_named("MLANG.DLL") and not load_library_now(emu, "MLANG.DLL", path(version, "MLANG.DLL")):
+        raise EmuError("dllmain", "MLANG.DLL's DllMain failed", 0)
+    hr = emu.call(emu.module_named("MLANG.DLL").exports["DllRegisterServer"]) & 0xFFFFFFFF
+    if hr:
+        raise EmuError("setup", f"MLANG.DLL's DllRegisterServer failed: {hr:#x}", 0)
 
 
 def emulator(version: str = "97"):
@@ -321,7 +528,7 @@ def emulator(version: str = "97"):
     emu.files[folder + "\\SCANPST.EXE"] = bytearray(program)
     registry.install_windows_keys(emu)
     libraries = emu.__dict__.setdefault("libraries", {})
-    for name in RUNTIME[version]:
+    for name in RUNTIME[version] + SCANPST_FILES.get(version, ()):
         emu.files[folder + "\\" + name] = bytearray(read(version, name))
         libraries[name] = path(version, name)
     if version in SETUP_TABLE:
