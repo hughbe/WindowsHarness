@@ -127,9 +127,11 @@ class ExchangeServer:
         values[exstore.PR_CREATION_TIME] = values[exstore.PR_LAST_MODIFICATION_TIME] = now
         message = store.add_message(inbox, values, recipients, attachments)
         done = store.run_rules(message, self.member_of)
+        made_now(done, message, now)
         self.send_for_rules(self.sender(mailbox), mailbox, store, message, done)
         kept = message in message.folder.messages
-        for session in self.sessions(mailbox):
+        # every session is told, not only the mailbox's: another user's may have a table open on its folders
+        for session in self.all_sessions():
             created = [m for _, _, m in done if m is not None and m is not message and hasattr(m, "mid")]
             for made in ([message] if kept else []) + created:
                 session.message_created(store, made, made is message)
@@ -161,6 +163,7 @@ class ExchangeServer:
             values[PR_ACTIVE_USER_ENTRYID] = permanent_entry_id(DT_MAILUSER, self.dn(poster))
         message = store.add_message(folder, values, recipients, attachments)
         done = store.run_rules(message, self.member_of)
+        made_now(done, message, now)
         entry = next(e for e in self.directory.objects
                      if e.props.get(PR_ENTRYID) == folder.props.get(PR_ADDRESS_BOOK_ENTRYID))
         self.send_for_rules({"ADDRTYPE": "EX", "EMAIL": entry.dn, "ENTRYID": entry.props[PR_ENTRYID],
@@ -406,6 +409,18 @@ class ExchangeServer:
             network.send_datagram(self.emu, address, port, context, (self.address, 0))
             session.unsignalled = False
 
+    def restart(self) -> None:
+        """The information store restarts (EMSMDB): every session context is destroyed, and with it everything held
+        on it, its Server objects (folders, messages, tables), logons, notification subscriptions, push
+        registration and queued notifications (MS-OXCRPC 3.1.1.1: "When the session context handle is destroyed
+        or the client connection is lost, the session context and all session context information is destroyed,
+        all open resources are closed"). The stores' contents are kept. A client's next call on an old session
+        context handle fails, as any call on a handle the server doesn't know (op2); MS-OXCRPC 3.2.4.5 has the
+        client then connect again with EcDoConnect and open its Server objects again. The address book (NSPI)
+        is another service and keeps its sessions."""
+        for wire in [wire for wire, state in self.handles.items() if isinstance(state, dict) and "session" in state]:
+            del self.handles[wire]
+
     def new_handle(self, state) -> bytes:
         wire = struct.pack("<I", 0) + uuid.uuid4().bytes_le
         self.handles[wire] = state
@@ -497,6 +512,17 @@ def install(emu, server: ExchangeServer, address: str = "10.0.0.2") -> ExchangeS
     rpcrt4.serve(emu, server.name, server)
     server.emu, server.address = emu, address
     return server
+
+
+def made_now(done: list, message, now: int) -> None:
+    """The messages the server's rules made for `message` (deferred action and deferred error messages, copies),
+    as run_rules lists them in `done`, made at `now`: their PidTagCreationTime and PidTagLastModificationTime, which
+    the server sets and clients only read (MS-OXCPRPT 2.2.1.4 and 2.2.1.6)."""
+    from . import exstore
+
+    for _rule, _action, made in done:
+        if isinstance(made, exstore.Message) and made is not message:
+            made.props[exstore.PR_CREATION_TIME] = made.props[exstore.PR_LAST_MODIFICATION_TIME] = now
 
 
 def snapshot(server: ExchangeServer) -> bytes:

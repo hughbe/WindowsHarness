@@ -66,7 +66,10 @@ STACK_BASE_LOW = 0x01000000  # for a program mapped over STACK_BASE (DLLs prefer
 STACK_SIZE = 0x100000
 HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000  # mapped at start-up; the heap grows past it on demand (Emulator.alloc)
-HEAP_LIMIT = 0x60000000  # how far it may grow: 1 GB, well inside a Windows process's 2 GB of address space
+HEAP_LIMIT = 0x60000000  # HEAP_BASE + how much heap there may be in all: 1 GB, well inside a Windows process's 2 GB
+USER_SPACE_START = 0x10000  # the lowest address Windows NT gives out (MM_LOWEST_USER_ADDRESS)
+USER_SPACE_END = 0x7FFE0000  # the end of a Windows NT process's own address space
+ALLOCATION_GRANULARITY = 0x10000  # Windows reserves address space on 64 KB boundaries
 TEB_BASE = 0x7FFD0000
 MAIN_THREAD_ID = 0x104  # the first thread's ID, in its TEB at +0x24 as on Windows NT
 # Where Windows NT keeps a thread's last error and its thread-local storage in its TEB, which the program can read
@@ -376,6 +379,10 @@ class Emulator:
 
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
+        self.heap_segment = HEAP_BASE  # where the segment heap_top is in starts (_new_heap_segment)
+        self.heap_full: List[Tuple[int, int, int]] = []  # earlier segments: (start, the top they were left at, end)
+        # every range the heap has mapped, (start, end), in this run or one a restore undid (which stays mapped)
+        self.heap_mappings: List[Tuple[int, int]] = [(HEAP_BASE, HEAP_BASE + HEAP_SIZE)]
         self.heap_sizes: Dict[int, int] = {}
         self.heap_capacity: Dict[int, int] = {}  # each live block's room, its size rounded up to 16 (alloc)
         self.heap_free: Dict[int, List[int]] = {}  # freed blocks by their room, most recently freed last (free)
@@ -830,18 +837,75 @@ class Emulator:
             fn(self.in_stub, src, dst, size)
 
     def _grow_heap(self, end: int) -> bool:
-        """Map more heap after the end, 64 MB at a time, as a Windows heap grows while the process has address space
-        left. It stops at HEAP_LIMIT or at anything already mapped there. Runs that stay inside the first 64 MB keep
-        the same mappings."""
-        new_end = (end + HEAP_SIZE - 1) & ~(HEAP_SIZE - 1)
-        if new_end > HEAP_LIMIT:
+        """Map more heap after the end, HEAP_SIZE (64 MB) at a time, as a Windows heap grows while the process has
+        address space left. Where something else is mapped there (a DLL at its preferred base, say), the heap goes
+        on in a new segment wherever the address space is free (_new_heap_segment). It stops once the heap would be
+        more than HEAP_LIMIT - HEAP_BASE in all. Runs that stay inside the first 64 MB keep the same mappings."""
+        new_end = self.heap_end + ((end - self.heap_end + HEAP_SIZE - 1) & ~(HEAP_SIZE - 1))
+        if self._heap_size() + new_end - self.heap_end > HEAP_LIMIT - HEAP_BASE:
             return False
-        if any(begin < new_end and self.heap_end <= last for begin, last, _ in self.uc.mem_regions()
-               if begin >= self.heap_end):
+        return self._extend(end) or self._new_heap_segment(end - self.heap_top)
+
+    def _extend(self, end: int) -> bool:
+        """Map more heap after the end of the segment the heap is in, HEAP_SIZE at a time, if the address space
+        there is free and the heap stays within HEAP_LIMIT - HEAP_BASE in all."""
+        new_end = self.heap_end + ((end - self.heap_end + HEAP_SIZE - 1) & ~(HEAP_SIZE - 1))
+        if self._heap_size() + new_end - self.heap_end > HEAP_LIMIT - HEAP_BASE or not self._take(self.heap_end, new_end):
             return False
-        self.uc.mem_map(self.heap_end, new_end - self.heap_end, UC_PROT_ALL)
         self.heap_end = new_end
         return True
+
+    def _in_use(self) -> List[Tuple[int, int]]:
+        """The ranges this run's heap holds: its segment and the earlier ones."""
+        return [(self.heap_segment, self.heap_end)] + [(start, seg_end) for start, _, seg_end in self.heap_full]
+
+    def _heap_size(self) -> int:
+        return sum(end - start for start, end in self._in_use())
+
+    def _spare(self, begin: int, last: int) -> bool:
+        """Whether [begin, last] lies in a range the heap mapped that this run's heap doesn't hold (a restore undid
+        the run that used it), and can be used again."""
+        return (any(start <= begin and last < end for start, end in self.heap_mappings)
+                and not any(begin < end and start <= last for start, end in self._in_use()))
+
+    def _take(self, begin: int, end: int) -> bool:
+        """Make [begin, end) heap: what is mapped there must be spare heap (_spare), and the rest is free address
+        space, which is mapped. Nothing is mapped unless the whole range can be had."""
+        if begin < USER_SPACE_START or end > USER_SPACE_END:
+            return False
+        mapped = sorted((b, last) for b, last, _ in self.uc.mem_regions() if b < end and begin <= last)
+        if not all(self._spare(max(b, begin), min(last, end - 1)) for b, last in mapped):
+            return False
+        at = begin
+        for b, last in mapped + [(end, end)]:
+            if b > at:
+                self.uc.mem_map(at, b - at, UC_PROT_ALL)
+                self.heap_mappings.append((at, b))
+            at = max(at, last + 1)
+        return True
+
+    def _new_heap_segment(self, room: int) -> bool:
+        """Go on in a new segment with room for `room` bytes, as a Windows heap does when it can't grow where it
+        is: RtlpExtendHeap reserves a new segment with NtAllocateVirtualMemory, and a block too big for a segment
+        gets its own reservation the same way. Without an address asked for, Windows NT reserves the lowest free
+        range on a 64 KB boundary (MiFindEmptyAddressRange). The segment is at least HEAP_SIZE; spare heap counts
+        as free (_take). The old segment is kept as it is, up to its top."""
+        size = max(HEAP_SIZE, (room + ALLOCATION_GRANULARITY - 1) & ~(ALLOCATION_GRANULARITY - 1))
+        if self._heap_size() + size > HEAP_LIMIT - HEAP_BASE:
+            return False
+        start = USER_SPACE_START
+        while start + size <= USER_SPACE_END:
+            clash = next((last for b, last, _ in sorted(self.uc.mem_regions())
+                          if b < start + size and start <= last and not self._spare(max(b, start), min(last, start + size - 1))),
+                         None)
+            if clash is None:
+                if not self._take(start, start + size):
+                    return False
+                self.heap_full.append((self.heap_segment, self.heap_top, self.heap_end))
+                self.heap_segment, self.heap_top, self.heap_end = start, start, start + size
+                return True
+            start = (clash + ALLOCATION_GRANULARITY) & ~(ALLOCATION_GRANULARITY - 1)
+        return False
 
     def alloc(self, size: int, zero: bool = True) -> int:
         """A block of at least `size` bytes, 16-aligned. A block freed earlier with the same room (the size rounded
@@ -856,10 +920,13 @@ class Emulator:
         else:
             addr = self.heap_top
             end = addr + room
-            if end > self.heap_end and not self._grow_heap(end):
-                # Nothing is taken, so a smaller request after this one can still succeed, as on Windows. The
-                # Windows allocators (winapi.heap_block) turn this into the NULL that Windows returns.
-                raise MemoryError("emulated heap exhausted")
+            if end > self.heap_end:
+                if not self._grow_heap(end):
+                    # Nothing is taken, so a smaller request after this one can still succeed, as on Windows. The
+                    # Windows allocators (winapi.heap_block) turn this into the NULL that Windows returns.
+                    raise MemoryError("emulated heap exhausted")
+                addr = self.heap_top  # a new segment's start, if the heap couldn't grow where it was
+                end = addr + room
             self.heap_top = end
         self.heap_capacity[addr] = room
         self.heap_sizes[addr] = size
@@ -875,8 +942,44 @@ class Emulator:
         if room is None:
             return False
         self.heap_sizes.pop(addr, None)
-        self.heap_free.setdefault(room, []).append(addr)
+        if addr + room == self.heap_top:
+            # The last block of the segment joins the space after it, as a Windows heap merges a freed block with
+            # the free space that follows (Wine's HEAP_MakeInUseBlockFree).
+            self.heap_top = addr
+        else:
+            self.heap_free.setdefault(room, []).append(addr)
         return True
+
+    def grow_in_place(self, addr: int, size: int) -> bool:
+        """Make a block alloc made hold `size` bytes without moving it, if it can be: a smaller size always can,
+        and a larger one when the block is the last of its segment and the space after it can be had, as a Windows
+        heap grows a block into the free space that follows it (Wine's HeapReAlloc). The added bytes are zeroed,
+        so a run doesn't depend on what an earlier, undone run left there."""
+        room = self.heap_capacity.get(addr)
+        if room is None:
+            return False
+        new_room = (max(size, 1) + 15) & ~15
+        if new_room > room:
+            end = addr + new_room
+            if addr + room != self.heap_top or (end > self.heap_end and not self._extend(end)):
+                return False
+            self.write(addr + room, bytes(new_room - room))
+            self.heap_top = end
+            self.heap_capacity[addr] = new_room
+        self.heap_sizes[addr] = size
+        return True
+
+    def resize(self, addr: int, size: int) -> int:
+        """A block alloc made, holding `size` bytes and the first of its old ones: where it is if it can stay
+        (grow_in_place), otherwise moved to a new block and the old one freed, as HeapReAlloc and realloc do.
+        Raises MemoryError, with the block left as it was, when the heap can't hold it."""
+        old = self.heap_sizes[addr]
+        if self.grow_in_place(addr, size):
+            return addr
+        new = self.alloc(size)
+        self.copy(addr, new, min(old, size))
+        self.free(addr)
+        return new
 
     def alloc_bytes(self, data: bytes) -> int:
         addr = self.alloc(len(data))
@@ -1248,8 +1351,13 @@ class Emulator:
         """The last address of the region [begin, end] that a snapshot or checkpoint keeps. The heap is kept only
         up to its top, and a restore zeroes what a later run wrote above it (zero_after). A region in region_ends
         likewise (the handle table up to its last handle)."""
-        if HEAP_BASE <= begin < self.heap_end:  # the first 64 MB, and any the heap grew by
+        if self.heap_segment <= begin < self.heap_end:  # the segment the heap is in, and any it grew by
             return min(end, self.heap_top - 1)
+        for start, top, seg_end in self.heap_full:
+            if start <= begin < seg_end:
+                return min(end, top - 1)
+        if self._spare(begin, begin):  # heap a later run mapped, which this run doesn't use
+            return begin - 1
         upto = self.region_ends.get(begin)
         return end if upto is None else min(end, upto() - 1)
 
@@ -1267,7 +1375,8 @@ class Emulator:
             py_state = copy.deepcopy(py_state)
         return Snapshot(self.uc.context_save(), regions, py_state)
 
-    _SAVED = ("heap_top", "heap_sizes", "heap_capacity", "heap_free", "files", "handles", "state")
+    _SAVED = ("heap_top", "heap_end", "heap_segment", "heap_full", "heap_sizes", "heap_capacity", "heap_free",
+              "files", "handles", "state")
 
     def _restore_region(self, begin: int, data: bytes) -> None:
         """Put back the pages of a region that differ from `data`. Pages left alone keep Unicorn's translations of

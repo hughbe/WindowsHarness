@@ -728,21 +728,21 @@ def _strdup(emu, s):
 
 @crt("realloc")
 def realloc(emu, block, size):
-    """As Windows' CRT does: no block allocates one, size 0 frees the block and returns NULL, a smaller size keeps the
-    block where it is (HeapReAlloc shrinks in place), and only a larger one moves it."""
+    """As Windows' CRT does: no block allocates one, size 0 frees the block and returns NULL, and otherwise the block
+    is resized with HeapReAlloc, which keeps it where it is when it can (Emulator.resize)."""
     if not block:
         return emu.alloc(size)
     if not size:
         free(emu, block)
         return 0
-    old = emu.heap_sizes.get(block, 0)
-    if size <= old:
-        emu.heap_sizes[block] = size
-        return block
-    new = emu.alloc(size)
-    emu.copy(block, new, old)
-    free(emu, block)
-    return new
+    if block not in emu.heap_sizes:
+        new = emu.alloc(size)
+        free(emu, block)
+        return new
+    try:
+        return emu.resize(block, size)
+    except MemoryError:
+        return 0  # NULL, with the block left as it was
 
 
 @crt("calloc")

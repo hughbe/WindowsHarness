@@ -748,6 +748,8 @@ class Case:
     profile_setup: Optional[Callable] = None
     # The rules Outlook's own copy should hold, when they differ from the export's (`expect`)
     expect_own: Optional[List[dict]] = None
+    # False: a check whose files are too big to keep (megabytes); it is run and checked, but no file is written
+    corpus: bool = True
 
 
 def _page_steps(elements: Sequence[Element]) -> List[Callable]:
@@ -1530,7 +1532,7 @@ def _server_cases() -> List[Case]:
 EXTRA_CASE_MODULES = ("o97corpus_bc", "o97corpus_df", "o97corpus_eg", "o97corpus_run", "o97corpus_fwd", "o97corpus_srv",
                       "o97corpus_file", "o97corpus_ui", "o97corpus_r3a", "o97corpus_r3b", "o97corpus_r3c",
                       "o97corpus_r3d", "o97corpus_r4x", "o97corpus_r4y",
-                      "o97corpus_r4e", "o97corpus_r4f")
+                      "o97corpus_r4e", "o97corpus_r4f", "o97corpus_r5a", "o97corpus_r5b", "o97corpus_r5c")
 
 
 def cases() -> List[Case]:
@@ -1593,6 +1595,9 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
     os.makedirs(folder_path, exist_ok=True)
     stem = f"Outlook97_{case.section}_{case.name}"
     problems = file_problems(case, built)
+    if not case.corpus:
+        print(f"{'FAIL' if problems else 'ok  '} {stem} (not kept)" + (f"  {problems}" if problems else ""), flush=True)
+        return stem, {"problems": problems, "corpus": False}
     if built.export is not None:
         open(os.path.join(folder_path, stem + ".rwz"), "wb").write(built.export)
     if built.own is not None:
@@ -1649,6 +1654,8 @@ def main(argv=None) -> int:
             stem, entry = _make(case, args.out, blocks)
             manifest[stem] = entry
     failed = [stem for stem, entry in manifest.items() if entry["problems"]]
+    manifest = {stem: entry for stem, entry in manifest.items() if entry.get("corpus", True)}
+    todo = [c for c in todo if c.corpus]
     if not args.only:
         with open(os.path.join(args.out, "Outlook97Corpus.json"), "w", encoding="utf-8") as out:
             json.dump(manifest, out, indent=1, ensure_ascii=False, sort_keys=True)
@@ -1658,7 +1665,7 @@ def main(argv=None) -> int:
     if blocks is not None:
         with open(args.coverage, "w") as out:
             json.dump({"blocks": {str(a): n for a, n in blocks.items()}}, out)
-    print(f"{len(todo) - len(failed)} of {len(todo)} cases made")
+    print(f"{len(names) - len(failed)} of {len(names)} cases made")
     return 1 if failed else 0
 
 

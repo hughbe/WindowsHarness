@@ -3218,3 +3218,181 @@ def test_the_server_packs_one_provider_s_deferred_actions_for_a_message_into_one
     packed = next(d for d in dams if d.props[exstore.PR_RULE_PROVIDER] == "RuleOrganizer")
     assert packed.props[exstore.PR_CLIENT_ACTIONS] == b"\x02\x00" + defer(b"one").raw[2:] + defer(b"two").raw[2:]
     assert packed.props[exstore.PR_RULE_IDS] == struct.pack("<QQ", 11, 11)
+
+
+def _bare_session():
+    """A server with Kim's mailbox in a bare emulator (no Outlook), and a session logged on to it as LogonId 0."""
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis", "kim@example.com")], connectors={"SMTP": []}))
+    store = server.store(server.mailboxes[0])
+    session = exstore.Session(server, server.mailboxes[0])
+    session.logons[0] = exstore.Logon(store, 0)
+    server.new_handle({"mailbox": server.mailboxes[0], "session": session})
+    return server, store, session
+
+
+def _notes(session):
+    """The RopNotify replies queued for the session, taken: (NotificationHandle, NotificationData) each."""
+    import struct
+
+    notes = [(struct.unpack_from("<I", n, 1)[0], n[6:]) for n in session.pending]
+    session.pending.clear()
+    return notes
+
+
+def test_table_notifications_follow_ms_oxcnotif():
+    """MS-OXCNOTIF 3.1.4.3 and 2.2.1.4.1.2: every contents and hierarchy table a client opens gets TableModified
+    notifications, no RopRegisterNotification needed (Exchange 2003 and 2007, its notes 12 and 17), except one
+    opened with NoNotifications (0x10, MS-OXCFOLD 2.2.1.14.1). They are informative where the server can make them:
+    TableRowAdded after the row before it, with the row's values in the table's columns; TableRowModified when a
+    row's values change; TableRowDeleted, also when a change takes a row out of the table's restriction. A
+    hierarchy table's name the folder alone (bit 0x8000 clear). A table with no columns, and a row whose RopNotify
+    wouldn't fit in the client's reply buffer, get the basic TableChanged."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, store, session = _bare_session()
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    first = store.add_message(inbox, {exstore.PR_SUBJECT: "first"})
+    handles = [session.add(inbox), 0, 0, 0, 0]
+
+    def call(*rops):  # the handle table comes back with the objects the ROPs made
+        buffer = b"".join(rops)
+        reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack(f"<{len(handles)}I", *handles))
+        handles[:] = struct.unpack_from(f"<{len(handles)}I", reply, struct.unpack_from("<H", reply)[0])
+
+    def columns(index, *tags):
+        return bytes([0x12, 0, index, 0]) + struct.pack(f"<H{len(tags)}I", len(tags), *tags)
+
+    # contents tables: 1 with Subject, 2 with NoNotifications, 3 with no columns; 4 the Top's hierarchy table
+    call(bytes([0x05, 0, 0, 1, 0]), bytes([0x05, 0, 0, 2, 0x10]), bytes([0x05, 0, 0, 3, 0]),
+         columns(1, exstore.PR_SUBJECT), columns(2, exstore.PR_SUBJECT))
+    contents, quiet, bare = handles[1], handles[2], handles[3]
+    session.pending.clear()
+
+    def row(subject):
+        return b"\0" + subject.encode() + b"\0"
+
+    second = store.add_message(inbox, {exstore.PR_SUBJECT: "second"})
+    session.tables_changed(inbox)
+    added = struct.pack("<HHQQIQQIH", 0x8100, 0x0003, inbox.fid, second.mid, 0, inbox.fid, first.mid, 0, 8)
+    assert _notes(session) == [(contents, added + row("second")), (bare, struct.pack("<HH", 0x0100, 0x0001))]
+    second.props[exstore.PR_SUBJECT] = "again"
+    session.tables_changed(inbox)
+    modified = struct.pack("<HHQQIQQIH", 0x8100, 0x0005, inbox.fid, second.mid, 0, inbox.fid, first.mid, 0, 7)
+    assert _notes(session) == [(contents, modified + row("again"))]
+    session.tables_changed(inbox)  # nothing changed since
+    assert _notes(session) == []
+
+    # a restriction on the subject: the row whose subject changes leaves the table
+    restriction = struct.pack("<BBII", 0x04, 0x04, exstore.PR_SUBJECT, exstore.PR_SUBJECT) + b"again\0"  # RELOP_EQ
+    call(bytes([0x14, 0, 1, 0]) + struct.pack("<H", len(restriction)) + restriction)
+    session.pending.clear()
+    second.props[exstore.PR_SUBJECT] = "other"
+    session.tables_changed(inbox)
+    assert _notes(session) == [(contents, struct.pack("<HHQQI", 0x8100, 0x0004, inbox.fid, second.mid, 0))]
+
+    # a row whose RopNotify can't fit in the client's buffer: TableChanged
+    call(bytes([0x14, 0, 1, 0]) + struct.pack("<H", 0))
+    session.pending.clear()
+    session.room = 64
+    first.props[exstore.PR_SUBJECT] = "x" * 40
+    session.tables_changed(inbox)
+    assert _notes(session) == [(contents, struct.pack("<HH", 0x0100, 0x0001))]
+    session.room = 0x8000
+
+    # the hierarchy table of the Top of Information Store: a folder made under it
+    top = store.special[exstore.SPECIAL.index("Top of Information Store")]
+    handles[0] = session.add(top)
+    call(bytes([0x04, 0, 0, 4, 0]), columns(4, exstore.PR_DISPLAY_NAME))
+    session.pending.clear()
+    other = exstore.Session(server, server.mailboxes[0])  # another client of the mailbox makes a folder
+    other.logons[0] = exstore.Logon(store, 0)
+    server.new_handle({"mailbox": server.mailboxes[0], "session": other})
+    buffer = bytes([0x1C, 0, 0, 0, 1, 0, 0, 0]) + b"Reports\0\0"
+    other.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", other.add(top)))
+    made = next(f for f in top.children if f.name == "Reports")
+    last = top.children[-2]
+    assert _notes(session) == [(handles[4], struct.pack("<HHQQH", 0x0100, 0x0003, made.fid, last.fid, 9)
+                                + row("Reports"))]
+    assert quiet not in [h for h, _ in session.pending]
+
+
+def test_a_restarted_information_store_forgets_its_sessions():
+    """MS-OXCRPC 3.1.1.1: when the information store restarts, every session context and what it holds is
+    destroyed; the mailbox's contents stay. A call on an old session context handle then fails, as on any handle
+    the server doesn't know (RPC_X_SS_CONTEXT_DAMAGED here), and the client connects again (3.2.4.5)."""
+    import pytest
+
+    from windowsharness import exchange, exstore, rpcrt4
+
+    server, store, session = _bare_session()
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    store.add_message(inbox, {exstore.PR_SUBJECT: "kept"})
+    nspi = server.new_handle({"nspi": True})
+    wire = next(w for w, s in server.handles.items() if isinstance(s, dict) and "session" in s)
+    server.restart()
+    assert server.all_sessions() == [] and nspi in server.handles
+    with pytest.raises(rpcrt4.RpcFault) as fault:
+        exchange.Emsmdb(server).call(2, wire, None)
+    assert fault.value.status == rpcrt4.RPC_X_SS_CONTEXT_DAMAGED
+    assert [m.props[exstore.PR_SUBJECT] for m in inbox.messages] == ["kept"]
+
+
+def test_a_deferred_action_message_is_made_when_the_mail_is_delivered():
+    """A message the server's rules make, here a deferred action message (OP_DEFER_ACTION), is a new object: its
+    PidTagCreationTime and PidTagLastModificationTime are the delivery time on the server's clock, which only the
+    server sets (MS-OXCPRPT 2.2.1.4, 2.2.1.6). Outlook 97's Rules Wizard deletes another RuleOrganizer provider's
+    deferred action message by its age."""
+    import struct
+
+    from windowsharness import clock, exstore, winapi
+
+    server, store, _session = _bare_session()
+    clock.advance(server.emu, 3 * 24 * 60 * 60 * 1000 * 1000)
+    raw = struct.pack("<H", 1) + struct.pack("<HBII", 9 + 4, exstore.OP_DEFER_ACTION, 0, 0) + b"data"
+    store.add_rules(store.special[exstore.SPECIAL.index("Inbox")], [
+        {exstore.PR_RULE_STATE: 1, exstore.PR_RULE_SEQUENCE: 10, exstore.PR_RULE_PROVIDER: "RuleOrganizer",
+         exstore.PR_RULE_ACTIONS: exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))}])
+    message = server.deliver("kim", {exstore.PR_SUBJECT: "Hello"})
+    (dam,) = store.special[exstore.SPECIAL.index("Deferred Action")].messages
+    now = winapi.now_filetime(server.emu)
+    assert message.props[exstore.PR_CREATION_TIME] == now
+    assert dam.props[exstore.PR_CREATION_TIME] == dam.props[exstore.PR_LAST_MODIFICATION_TIME] == now
+
+
+def test_a_read_flag_and_a_folder_rename_change_the_rows_of_open_tables():
+    """Another client's RopSetMessageReadFlag changes the message's PidTagMessageFlags in a contents table row,
+    and its RopSetProperties on a folder changes the folder's row in its parent's hierarchy table: each table
+    with that column gets TableRowModified (MS-OXCNOTIF 2.2.1.4.1.2, 3.1.4.3), after the row before it."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, store, session = _bare_session()
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    top = store.special[exstore.SPECIAL.index("Top of Information Store")]
+    mail = store.add_message(inbox, {exstore.PR_SUBJECT: "mail", exstore.PR_MESSAGE_FLAGS: 0})
+    handles = [session.add(inbox), session.add(top), 0, 0]
+    buffer = (bytes([0x05, 0, 0, 2, 0]) + bytes([0x12, 0, 2, 0]) + struct.pack("<HI", 1, exstore.PR_MESSAGE_FLAGS)
+              + bytes([0x04, 0, 1, 3, 0]) + bytes([0x12, 0, 3, 0]) + struct.pack("<HI", 1, exstore.PR_DISPLAY_NAME))
+    reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<4I", *handles))
+    handles = list(struct.unpack_from("<4I", reply, struct.unpack_from("<H", reply)[0]))
+    session.pending.clear()
+
+    other = exstore.Session(server, server.mailboxes[0])
+    other.logons[0] = exstore.Logon(store, 0)
+    server.new_handle({"mailbox": server.mailboxes[0], "session": other})
+    renamed = top.children[-1]
+    name = struct.pack("<HI", 1, exstore.PR_DISPLAY_NAME) + b"Renamed\0"
+    buffer = (bytes([0x11, 0, 0, 0, 0]) + bytes([0x0A, 0, 1]) + struct.pack("<H", len(name)) + name)
+    other.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<2I", other.add(mail), other.add(renamed)))
+    before = top.children[-2]
+    assert _notes(session) == [
+        (handles[2], struct.pack("<HHQQIQQIH", 0x8100, 0x0005, inbox.fid, mail.mid, 0, 0, 0, 0, 5)
+         + b"\0" + struct.pack("<I", 1)),
+        (handles[3], struct.pack("<HHQQH", 0x0100, 0x0005, renamed.fid, before.fid, 9) + b"\0Renamed\0")]

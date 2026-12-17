@@ -147,7 +147,9 @@ def test_crt_realloc_shrinks_in_place_and_frees_at_zero(emu):
     block = emu.alloc(64)
     emu.write(block, b"abcd")
     assert msvcrt.realloc(emu, block, 16) == block and msvcrt._msize(emu, block) == 16
-    grown = msvcrt.realloc(emu, block, 256)
+    assert msvcrt.realloc(emu, block, 128) == block  # the heap's last block grows where it is
+    emu.alloc(16)
+    grown = msvcrt.realloc(emu, block, 256)  # no longer last: it moves
     assert grown != block and emu.read(grown, 4) == b"abcd"
     assert msvcrt.realloc(emu, grown, 0) == 0
 
@@ -475,6 +477,79 @@ def test_write_watch_sees_the_program_and_its_stubs(emu):
 
 
 
+def test_the_heap_goes_on_in_a_new_segment_when_something_is_mapped_after_it():
+    """A Windows heap that can't grow where it is reserves a new segment at a free address (RtlpExtendHeap). The
+    emulated heap does the same when a DLL is mapped after it, keeps the old segment's blocks, and a snapshot taken
+    before the new segment gets it back: the chunk is used again rather than mapped twice."""
+    from unicorn import UC_PROT_ALL
+
+    from windowsharness import emu as emu_module
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    first_end = emu_module.HEAP_BASE + emu_module.HEAP_SIZE
+    emu.uc.mem_map(first_end, 0x10000, UC_PROT_ALL)  # a DLL's image right after the first 64 MB
+    old = emu.alloc(0x100)
+    emu.write(old, b"old block")
+    before = emu.snapshot()
+    emu.alloc(first_end - emu.heap_top - 0x100)
+    block = emu.alloc(0x1000)  # doesn't fit, and the heap can't grow over the image
+    assert emu.heap_segment <= block and block + 0x1000 <= emu.heap_end and emu.read(old, 9) == b"old block"
+    assert not any(b < block + 0x1000 and block <= last for b, last, _ in emu.uc.mem_regions()
+                   if not emu.heap_segment <= b < emu.heap_end)
+    emu.write(block, b"new segment")
+    after = emu.snapshot()
+    emu.restore(before)
+    assert emu.heap_top == old + 0x100
+    emu.restore(after)
+    assert emu.read(block, 11) == b"new segment" and emu.read(old, 9) == b"old block"
+    mapped = len(list(emu.uc.mem_regions()))
+    emu.restore(before)
+    emu.alloc(first_end - emu.heap_top - 0x100)
+    assert emu.alloc(0x1000) == block and len(list(emu.uc.mem_regions())) == mapped
+
+
+def test_a_block_too_big_for_the_heap_gets_the_lowest_free_range_that_holds_it():
+    """A block bigger than the room left gets a reservation of its own at the lowest 64 KB boundary where it fits,
+    as NtAllocateVirtualMemory gives one, wherever DLLs leave such a range: here only above two images that split
+    the low address space, at an address that isn't on a 64 MB boundary."""
+    from unicorn import UC_PROT_ALL
+
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    emu.uc.mem_map(0x08000000, 0x10000, UC_PROT_ALL)  # a DLL at 128 MB
+    image_end = 0x30A63000
+    emu.uc.mem_map(0x30000000, image_end - 0x30000000, UC_PROT_ALL)  # one ending off a 64 MB boundary
+    size = 0x10104800  # 257 MB: more than any range below 0x30000000 holds
+    block = emu.alloc(size)
+    assert block == (image_end + 0xFFFF) & ~0xFFFF
+    emu.write(block + size - 4, b"last")
+    assert emu.read(block + size - 4, 4) == b"last"
+
+
+def test_a_growing_block_at_the_top_stays_where_it_is():
+    """A Windows heap grows a block into the free space after it, and merges a freed block with the free space that
+    follows (Wine's HeapReAlloc and HEAP_MakeInUseBlockFree). A buffer grown a little at a time, as MFC's CMemFile
+    grows, so takes the heap it holds and not the sum of every size it had."""
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    top = emu.heap_top
+    block = emu.alloc(0x100)
+    emu.write(block, b"kept")
+    for size in range(0x200, 0x100000, 0x400):
+        assert emu.resize(block, size) == block
+    assert emu.read(block, 4) == b"kept" and emu.heap_top == block + 0xFFE00
+    other = emu.alloc(0x10)  # now the block isn't last, so growing it moves it
+    moved = emu.resize(block, 0x100000)
+    assert moved > other and emu.read(moved, 4) == b"kept"
+    emu.free(moved)  # the last block: the heap's top goes back to where it began
+    assert emu.heap_top == moved
+    emu.free(other)  # last now too
+    assert emu.heap_top == other and emu.alloc(0x40) == other and other > top
+
+
 def test_the_heap_grows_past_its_first_64_mb_and_snapshots_keep_it():
     """As a Windows heap grows while the process has address space, the emulated heap maps more after its first
     64 MB; a request past HEAP_LIMIT fails with nothing taken. A snapshot taken after growing restores the blocks."""
@@ -507,6 +582,7 @@ def test_freed_heap_blocks_are_reused_as_a_windows_heap_reuses_them(emu):
     from windowsharness import msvcrt, other, winapi
 
     a, b = emu.alloc(40), emu.alloc(40)
+    emu.alloc(16)  # so neither is the heap's last block, which would go back to the space after it instead
     emu.write(a, b"old data")
     top = emu.heap_top
     assert emu.free(a) and emu.free(b)
@@ -527,7 +603,7 @@ def test_freed_heap_blocks_are_reused_as_a_windows_heap_reuses_them(emu):
     assert reused(lambda p: winapi.HANDLERS["LocalFree"][0](emu, p))
     assert reused(lambda p: msvcrt.free(emu, p))
     assert reused(lambda p: other.CoTaskMemFree(emu, p))
-    assert reused(lambda p: winapi.HeapReAlloc(emu, 0, 0, p, 200))
+    assert reused(lambda p: (emu.alloc(16), winapi.HeapReAlloc(emu, 0, 0, p, 200)))  # not last, so it moves
     handle = winapi.GlobalAlloc(emu, winapi.GMEM_MOVEABLE, 100)
     memory = winapi.GlobalLock(emu, handle)
     winapi.GlobalUnlock(emu, handle)

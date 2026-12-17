@@ -1381,6 +1381,9 @@ class Table:
     # are this server's own (2.2.2.12.2): the number, 4 bytes. A sort or restriction frees them all (3.2.5.12).
     bookmarks: Dict[int, tuple] = field(default_factory=dict)
     next_bookmark: int = 1
+    # The rows as the client last had them, for table notifications: each row's key (Session.row_key) and its
+    # values in the columns set then. None until the server first looks (Session.look).
+    shown: Optional[List[tuple]] = None
 
 
 @dataclass
@@ -1751,6 +1754,7 @@ class Session:
             return
         table = Table(kind, folder, flags, logon_id=logon_id)
         handles[out_index] = self.add(table)
+        self.look(table)
         w.u32(ecNone)
         if kind not in ("rules", "permissions"):
             w.u32(len(self.table_rows(table)))
@@ -1779,6 +1783,7 @@ class Session:
         table = self.table_rop(0x12, index, w, handles)
         if table:
             table.columns = tags
+            self.look(table)
             w.u32(ecNone), w.u8(0)
 
     def rop_13(self, r: In, w: Out, handles: list) -> None:
@@ -1792,6 +1797,7 @@ class Session:
         if table:
             table.sort, table.position, table.anchor = orders, 0, None
             table.bookmarks.clear()
+            self.look(table)
             w.u32(ecNone), w.u8(0)
 
     def rop_14(self, r: In, w: Out, handles: list) -> None:
@@ -1805,6 +1811,7 @@ class Session:
         if table:
             table.restriction, table.position, table.anchor = restriction, 0, None
             table.bookmarks.clear()
+            self.look(table)
             w.u32(ecNone), w.u8(0)
 
     def rop_15(self, r: In, w: Out, handles: list) -> None:
@@ -2188,6 +2195,9 @@ class Session:
     def notify(self, logon_id: int, handle: int, data: bytes) -> None:
         self.pending.append(bytes([0x2A]) + struct.pack("<I", handle) + bytes([logon_id]) + data)
         self.unsignalled = True
+        table = self.objects.get(handle)
+        if isinstance(table, Table) and data == struct.pack("<HH", 0x0100, 0x0001):
+            self.look(table)  # TableChanged: the client reads the table again, and has it as it is now
 
     def message_gone(self, folder: Folder, mid: int, moved_to: Optional[Folder] = None) -> None:
         """ObjectDeleted for message `mid` of `folder`, or ObjectMoved when it moved to `moved_to` (a move keeps the
@@ -2209,8 +2219,8 @@ class Session:
 
     def message_created(self, store: MailboxStore, message: "Message", new_mail: bool) -> None:
         """The notifications a message new in `store` raises for this session: NewMail (when `new_mail`) and
-        ObjectCreated for the subscriptions whose scope has it, and TableRowAdded for the contents tables open on
-        its folder. Each carries the LogonId its subscription or table was made on."""
+        ObjectCreated for the subscriptions whose scope has it, and the table notifications of the tables that show
+        its folder (tables_changed). Each carries the LogonId its subscription or table was made on."""
         folder, flags = message.folder, message.props.get(PR_MESSAGE_FLAGS, 0)
         for handle, obj in list(self.objects.items()):
             if isinstance(obj, Subscription):
@@ -2226,7 +2236,7 @@ class Session:
                                 + cls.encode("cp1252") + b"\0")
                 if obj.types & 0x04:
                     self.notify(logon_id, handle, struct.pack("<HQQH", 0x8004, folder.fid, message.mid, 0))
-        self.row_added(message)
+        self.tables_changed(folder)
 
     def contents_tables(self, folder: Folder):
         """The contents tables open on `folder` that get table notifications: all but those opened with
@@ -2237,8 +2247,9 @@ class Session:
 
     def row_added(self, message: "Message", event: int = 0x0003) -> None:
         """TableRowAdded (MS-OXCNOTIF 2.2.1.4.1.2), or with `event` 0x0005 TableRowModified, for each contents
-        table open on the message's folder. A table with no columns set has no row data to send, so it gets the
-        basic TableChanged instead (MS-OXCNOTIF 3.1.4.3: informative where it can, basic where it can't)."""
+        table open on the message's folder, announcing that one row whatever else changed. A table with no columns
+        set has no row data to send, so it gets the basic TableChanged instead (MS-OXCNOTIF 3.1.4.3: informative
+        where it can, basic where it can't). The server's own changes are told with tables_changed."""
         for handle, table in self.contents_tables(message.folder):
             if not table.columns:
                 self.notify(table.logon_id, handle, struct.pack("<HH", 0x0100, 0x0001))
@@ -2253,12 +2264,124 @@ class Session:
             self.notify(table.logon_id, handle, struct.pack("<HHQQIQQIH", 0x8100, event, message.folder.fid, message.mid,
                                                       0, before.get(PR_FID, 0), before.get(PR_INST_ID, 0), 0,
                                                       len(row.data)) + bytes(row.data))
+            self.look(table)
 
     def row_deleted(self, folder: Folder, mid: int) -> None:
         """TableRowDeleted for each contents table open on `folder`: TableRowFolderID, TableRowMessageID and
-        TableRowInstance."""
+        TableRowInstance, announcing that one row."""
         for handle, table in self.contents_tables(folder):
             self.notify(table.logon_id, handle, struct.pack("<HHQQI", 0x8100, 0x0004, folder.fid, mid, 0))
+            self.look(table)
+
+    # ----- table notifications (MS-OXCNOTIF 3.1.4.3) ---------------------------------------------------------
+
+    @staticmethod
+    def row_key(table: Table, row: Dict[int, object]) -> tuple:
+        """What a table notification names a row by (MS-OXCNOTIF 2.2.1.4.1.2): a contents table's by its
+        message's Folder ID, Message ID and instance (TableRowFolderID, TableRowMessageID, TableRowInstance), a
+        hierarchy table's by its folder's Folder ID alone."""
+        if table.kind == "hierarchy":
+            return (row.get(PR_FID, 0),)
+        return row.get(PR_FID, 0), row.get(PR_MID, 0), row.get(PR_INSTANCE_NUM, 0)
+
+    def view(self, table: Table) -> List[tuple]:
+        """The table's rows now, each as (key, the row's values in its columns as a PropertyRow): as RopQueryRows
+        would give them, values cut to 510 bytes."""
+        shown = []
+        for row in self.table_rows(table):
+            data = Out()
+            if table.columns:
+                write_row(data, row, table.columns, True, cut=510)
+            shown.append((self.row_key(table, row), bytes(data.data)))
+        return shown
+
+    def look(self, table: Table) -> None:
+        """The table as the client has it now: a new table, or one whose columns, sort order or restriction the
+        client has just set, or reread."""
+        table.shown = self.view(table)
+
+    def notified_tables(self, folder: Folder) -> List[tuple]:
+        """The tables open in this session whose rows show `folder` or its messages and that get table
+        notifications, as (handle, table). MS-OXCNOTIF 3.1.4.3: every table but those opened with NoNotifications
+        (0x10, MS-OXCFOLD 2.2.1.13.1 and 2.2.1.14.1); Exchange 2003 and 2007, the oldest servers it describes,
+        need no RopRegisterNotification and no table view for them (its notes 12 and 17). They are the folder's
+        contents tables (its FAI table, flag 0x02, as well), a search folder's whose scope holds it, and the
+        hierarchy tables that list it: its parent's, and an ancestor's opened with Depth (0x04). A deleted folder
+        is still found through its parent."""
+        ancestors, up = [], folder.parent
+        while up is not None:
+            ancestors.append(up)
+            up = up.parent
+        found = []
+        for handle, table in list(self.objects.items()):
+            if not isinstance(table, Table) or table.flags & 0x10:
+                continue
+            if table.kind == "contents":
+                if table.folder is folder:
+                    found.append((handle, table))
+                elif table.folder.search is not None and not table.flags & 0x02:
+                    _restriction, folder_ids, flags = table.folder.search
+                    scope = [folder] + (ancestors if flags & 0x04 else [])  # RECURSIVE_SEARCH
+                    if any(f.fid in folder_ids for f in scope):
+                        found.append((handle, table))
+            elif table.kind == "hierarchy" and ancestors:
+                if table.folder is ancestors[0] or (table.flags & 0x04 and table.folder in ancestors):
+                    found.append((handle, table))
+        return found
+
+    def tables_changed(self, *folders: Folder) -> None:
+        """Tell this session's tables that show `folders` or their messages how they changed since the client
+        last had them (table_changed): after the server adds, changes, moves or deletes a message or a folder."""
+        done = set()
+        for folder in folders:
+            for handle, table in self.notified_tables(folder):
+                if handle not in done:
+                    done.add(handle)
+                    self.table_changed(handle, table)
+
+    def table_changed(self, handle: int, table: Table) -> None:
+        """The table's TableModified notifications (MS-OXCNOTIF 2.2.1.1.1, 2.2.1.4.1.2), from what the client
+        last had (Table.shown) to the rows now. MS-OXCNOTIF 3.1.4.3 has the server send informative notifications
+        whenever it can: TableRowDeleted for each row gone, then, in the table's order, TableRowAdded for a new
+        row and TableRowModified for a row whose values or place changed, each after the row before it now
+        (InsertAfterTableRowFolderID, InsertAfterTableRowID, InsertAfterTableRowInstance; all 0 for the first
+        row) and with its values in the table's columns. A contents table's notifications have bit 0x8000 (an
+        event on a message) and name the message; a hierarchy table's name the folder alone. When it can't, the
+        basic TableChanged goes instead, for the whole table: when no columns are set, so there is no row data to
+        send, and when a row's RopNotify wouldn't fit in the client's reply buffer (EcDoRpc's cbMax), so it could
+        never be fetched."""
+        now, before = self.view(table), table.shown
+        table.shown = now
+        if before is None or before == now:
+            return
+        if not table.columns:
+            self.notify(table.logon_id, handle, struct.pack("<HH", 0x0100, 0x0001))
+            return
+        message = table.kind != "hierarchy"
+        flags = 0x8100 if message else 0x0100
+
+        def key(k: tuple) -> bytes:
+            return struct.pack("<QQI", *k) if message else struct.pack("<Q", *k)
+
+        notes = []
+        gone = {k for k, _ in before} - {k for k, _ in now}
+        for k, _ in before:
+            if k in gone:
+                notes.append(struct.pack("<HH", flags, 0x0004) + key(k))
+        had = [(k, d) for k, d in before if k not in gone]
+        for i, (k, data) in enumerate(now):
+            if i < len(had) and had[i] == (k, data):
+                continue
+            event = 0x0005 if any(k == x for x, _ in had) else 0x0003
+            had = [(x, d) for x, d in had if x != k]
+            had.insert(i, (k, data))
+            after = now[i - 1][0] if i else ((0, 0, 0) if message else (0,))
+            notes.append(struct.pack("<HH", flags, event) + key(k) + key(after) + struct.pack("<H", len(data)) + data)
+        if any(1 + 4 + 1 + len(n) + 2 > self.room for n in notes):
+            self.notify(table.logon_id, handle, struct.pack("<HH", 0x0100, 0x0001))
+            return
+        for n in notes:
+            self.notify(table.logon_id, handle, n)
 
     def rop_4F(self, r: In, w: Out, handles: list) -> None:
         """RopFindRow: LogonId, InputHandleIndex, FindRowFlags (0x01 backwards), RestrictionDataSize, the
@@ -2315,6 +2438,9 @@ class Session:
         if existing is None and comment:
             folder.props[PR_COMMENT] = comment
         handles[out_index] = self.add(folder)
+        if existing is None:  # the hierarchy tables that list the new folder are told
+            for session in self.server.all_sessions():
+                session.tables_changed(folder)
         w.u32(ecNone), w.u64(folder.fid), w.u8(1 if existing else 0)
         if existing:
             w.u8(1 if folder.rules else 0), w.u8(0)
@@ -2351,6 +2477,8 @@ class Session:
             store.folders.pop(f.fid, None)
         remove(folder)
         parent.children.remove(folder)
+        for session in self.server.all_sessions():
+            session.tables_changed(folder)
         w.u32(ecNone), w.u8(0)
 
     def writable(self, handles: list, index: int):
@@ -2384,6 +2512,9 @@ class Session:
                 obj.name = value
             if isinstance(obj, Logon) and tag == PR_OOF_STATE:
                 obj.store.oof_history.clear()  # MS-OXCSTOR 2.2.2.1.2.4: set, whatever the value
+        if isinstance(obj, Folder):  # a folder's properties change at once: the tables listing it are told
+            for session in self.server.all_sessions():
+                session.tables_changed(obj)
         w.u32(ecNone), w.u16(0)
 
     def rop_79(self, r: In, w: Out, handles: list) -> None:
@@ -2404,6 +2535,9 @@ class Session:
         for tag in tags:
             for old in [t for t in props if t & 0xFFFF0000 == tag & 0xFFFF0000]:
                 del props[old]
+        if isinstance(obj, Folder):
+            for session in self.server.all_sessions():
+                session.tables_changed(obj)
         w.u32(ecNone), w.u16(0)
 
     def rop_7A(self, r: In, w: Out, handles: list) -> None:
@@ -2463,8 +2597,8 @@ class Session:
 
     def rop_0C(self, r: In, w: Out, handles: list) -> None:
         """RopSaveChangesMessage: LogonId, ResponseHandleIndex, InputHandleIndex, SaveFlags. Reply:
-        InputHandleIndex, MessageId. Each contents table open on the folder, in any session, gets TableRowAdded
-        for a new message or TableRowModified for a changed one (MS-OXCNOTIF 3.1.4.3)."""
+        InputHandleIndex, MessageId. Each table that shows the folder, in any session, is told of the change
+        (tables_changed, MS-OXCNOTIF 3.1.4.3): TableRowAdded for a new message, TableRowModified for a changed one."""
         r.u8()
         response_index, index, _flags = r.u8(), r.u8(), r.u8()
         w.u8(0x0C), w.u8(response_index)
@@ -2480,13 +2614,12 @@ class Session:
         if message.container is not None:  # an embedded message goes into its attachment (MS-OXCMSG 3.2.5.16)
             message.container.embedded, message.saved = message, True
         else:
-            event = 0x0005
             if not message.saved:
                 store = self.store_of(message)
-                message.mid, message.saved, event = store.next_id(), True, 0x0003
+                message.mid, message.saved = store.next_id(), True
                 message.folder.messages.append(message)
             for session in self.server.all_sessions():
-                session.row_added(message, event)
+                session.tables_changed(message.folder)
         w.u32(ecNone), w.u8(index), w.u64(message.mid)
 
     def rop_0D(self, r: In, w: Out, handles: list) -> None:
@@ -2571,12 +2704,12 @@ class Session:
             if target is not None:
                 copy = store.add_message(target, dict(message.props), [dict(x) for x in message.recipients],
                                          message.attachments)
-                for session in self.server.sessions(self.mailbox):
-                    session.row_added(copy)
+                for session in self.server.all_sessions():
+                    session.tables_changed(target)
         if message.props.get(PR_DELETE_AFTER_SUBMIT):
             message.folder.messages.remove(message)
-            for session in self.server.sessions(self.mailbox):
-                session.row_deleted(message.folder, message.mid)
+            for session in self.server.all_sessions():
+                session.tables_changed(message.folder)
         w.u32(ecNone)
 
     def rop_39(self, r: In, w: Out, handles: list) -> None:
@@ -2687,6 +2820,9 @@ class Session:
         old = message.props.get(PR_MESSAGE_FLAGS, 0)
         new = old & ~0x01 if flags & 0x04 else old | 0x01  # CLEAR_READ_FLAG, or MSGFLAG_READ
         message.props[PR_MESSAGE_FLAGS] = new
+        if message.saved and message.container is None:
+            for session in self.server.all_sessions():
+                session.tables_changed(message.folder)
         w.u32(ecNone)
         if public and new != old:
             w.u8(1), w.u8(logon_id), w.raw(client_data)
@@ -2720,11 +2856,10 @@ class Session:
                 source.messages.remove(message)
                 message.folder = dest
                 dest.messages.append(message)
-            for session in self.server.sessions(self.mailbox):
+            for session in self.server.all_sessions():
                 if not copy:
-                    session.row_deleted(source, mid)
                     session.message_gone(source, mid, dest)
-                session.row_added(message)
+                session.tables_changed(source, dest)
         w.u32(ecNone), w.u8(partial)
 
     def rop_1E(self, r: In, w: Out, handles: list) -> None:
@@ -2746,8 +2881,8 @@ class Session:
                 continue
             folder.messages.remove(message)
             for session in self.server.all_sessions():
-                session.row_deleted(folder, mid)
                 session.message_gone(folder, mid)
+                session.tables_changed(folder)
         w.u32(ecNone), w.u8(partial)
 
     def rop_4D(self, r: In, w: Out, handles: list) -> None:
@@ -3032,16 +3167,16 @@ class Session:
             if dam.props.get(PR_DAM_ORIGINAL_SERVER_ID) == server_entry_id:
                 dam.props[PR_DAM_ORIGINAL_SERVER_ID] = client_entry_id
                 dam.props[PR_DAM_BACK_PATCHED] = True
-                for session in self.server.sessions(self.mailbox):
-                    session.row_added(dam, 0x0005)
+                for session in self.server.all_sessions():
+                    session.tables_changed(daf)
         if len(server_entry_id) == 21 and server_entry_id[0] == 1:
             _ours, folder_id, message_id, _instance = struct.unpack("<BQQI", server_entry_id)
             folder = store.find_folder(folder_id)
             message = next((m for m in folder.messages if m.mid == message_id), None) if folder else None
             if message is not None:
                 folder.messages.remove(message)
-                for session in self.server.sessions(self.mailbox):
-                    session.row_deleted(folder, message_id)
+                for session in self.server.all_sessions():
+                    session.tables_changed(folder)
         w.u32(ecNone)
 
     def rop_49(self, r: In, w: Out, handles: list) -> None:

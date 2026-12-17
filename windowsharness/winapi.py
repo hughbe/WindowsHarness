@@ -171,23 +171,29 @@ def GlobalReAlloc(emu, handle, size, flags):
             # pointer to the group across a shrink and moves the group's line segments through it.
             _put(emu, handle, ptr, size, old_flags, locks)
             return handle
-        new = heap_block(emu, size)
-        if not new:
-            return 0
         if ptr:
-            emu.copy(ptr, new, min(old, size))
-            emu.free(ptr)
+            try:
+                new = emu.resize(ptr, size)
+            except MemoryError:
+                emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+                return 0
+        else:
+            new = heap_block(emu, size)
+            if not new:
+                return 0
         _put(emu, handle, new, size, old_flags, locks)
         return handle
     old = emu.heap_sizes.get(handle, 0)
     if handle and old and 0 < size <= old:
         emu.heap_sizes[handle] = size  # shrunk where it is, as above
         return handle
-    new = heap_block(emu, size)
-    if new and handle and old:
-        emu.copy(handle, new, min(old, size))
-        emu.free(handle)  # moved: the old block is freed, as GlobalReAlloc's documentation says of a moved block
-    return new
+    if not (handle and old):
+        return heap_block(emu, size)
+    try:
+        return emu.resize(handle, size)  # if it moves, the old block is freed, as GlobalReAlloc's documentation says
+    except MemoryError:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+        return 0
 
 
 @api("GlobalLock", 1)
@@ -1144,7 +1150,9 @@ def VirtualProtect(emu, addr, size, protect, p_old):
 # or unmapped. With SEC_RESERVE the view's pages start reserved, and VirtualAlloc commits them.
 FILE_MAP_WRITE = 0x2
 SEC_RESERVE, SEC_COMMIT = 0x4000000, 0x8000000
-VIEW_AREA = 0x40000000  # where views go when the program doesn't ask for an address
+# Where views go when the program doesn't ask for an address: the lowest free 64 KB boundary, as Windows NT puts a
+# view (MiFindEmptyAddressRange searches up from MM_LOWEST_USER_ADDRESS unless MEM_TOP_DOWN is asked for).
+VIEW_AREA = 0x10000
 
 
 def _section_buffer(emu, section):
@@ -1662,19 +1670,15 @@ def HeapSize(emu, heap, flags, block):
 
 @api("HeapReAlloc", 4)
 def HeapReAlloc(emu, heap, flags, block, size):
-    old = emu.heap_sizes.get(block)
-    if old is None:
+    if emu.heap_sizes.get(block) is None:
         return 0
-    if size <= old:
-        emu.heap_sizes[block] = size
-        return block
     if flags & HEAP_REALLOC_IN_PLACE_ONLY:
+        return block if emu.grow_in_place(block, size) else 0
+    try:
+        return emu.resize(block, size)
+    except MemoryError:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
         return 0
-    new = heap_block(emu, size)
-    if new:
-        emu.copy(block, new, old)
-        emu.free(block)
-    return new
 
 
 # LocalAlloc and friends behave as GlobalAlloc does (LMEM_ flags have the same values).
