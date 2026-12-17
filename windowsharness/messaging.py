@@ -15,10 +15,10 @@ Outlook 2000's MAPI is MSMAPI32.DLL 5.5.2814.0, which MSPST32.DLL imports. MAPI3
 which loads the mail client's MAPI named in the registry. Its SCANPST.EXE is 5.5.2174.0, as Outlook 98's is.
 OUTLOOK2000_ISO may name an image of raw sectors, such as an MDF, as well as an ISO.
 
-Outlook 2002's MAPI is MSMAPI32.DLL 10.0.2625, loaded by the same MAPI stub as Outlook 2000's, 1.0.2536.0. It has no
+Outlook 2002's MAPI is MSMAPI32.DLL 10.0.2625, which a later MAPI stub, MAPI32.DLL 1.0.2536.0, loads. It has no
 Internet Mail service or spooler program of its own, and its CD has the same SCANPST.EXE as Outlook 2000's. Its
-MSPST32.DLL and MSMAPI32.DLL delay-load Office's MSO.DLL, which isn't installed: `install_mso` stands in for the
-functions MSPST32.DLL uses. OUTLOOK2002_ISO may also name an MDF.
+MSPST32.DLL, MSMAPI32.DLL and CONTAB32.DLL delay-load Office's MSO.DLL 10.0, which is installed with them.
+OUTLOOK2002_ISO may also name an MDF.
 
 `emulator(version)` is a machine with only that version's Windows Messaging installed, as its setup installs it,
 without Outlook: its MAPI and Personal Folders provider, the CD's run-time library, and the MAPISVC.INF its setup
@@ -90,7 +90,11 @@ OUTLOOK2002_FILES: Dict[str, Tuple[str, str, str]] = {
     "SCANPST.EXE": (_O2K2_OFFICE, "SCANPST.EXE_0002", "3e305d13367a3cd81d186963e7f005f3fb127f2af192d2c430418c10e4ad6909"),
     "MAPISVC.INF": (_O2K2_OFFICE, "MAPISVC.INF_0001", "e8004b31217d0c32d420f6c26cf2759f7f78ffd0392c1dde35fab512ce70b713"),
     "MSVCRT.DLL": (_O2K2_OSP, "MSVCRT.DLL", "2d5670881a6d13a100e37da297f6eeb876f68b63073a28eb5d650625c60f9bf7"),
+    # Office's shared library, which MSPST32.DLL, MSMAPI32.DLL and CONTAB32.DLL delay-load.
+    "MSO.DLL": (_O2K2_OFFICE, "MSO.DLL", "14b7a79ad2cd96524671f8a63d63ed665253efcf02da74a814fec83f33225134"),
 }
+# Where Office XP's setup puts MSO.DLL.
+OFFICE_SHARED_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE10"
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -129,25 +133,6 @@ RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": 
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Outlook 2000's and 2002's CDs have the
 # file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
-
-
-def _forward(name: str):
-    def handler(emu, *args):
-        from .winapi import HANDLERS
-
-        return HANDLERS[name][0](emu, *args)
-
-    return handler
-
-
-def install_mso() -> None:
-    """Office's MSO.DLL, as far as Outlook 2002's MSPST32.DLL uses it. It delay-loads two of MSO's functions by
-    ordinal to compare folder names. On Windows NT, 298 passes its arguments to CompareStringA, and 299 resolves
-    LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT and calls CompareStringW, which CompareStringW does itself here."""
-    from .winapi import FAKE_MODULES
-
-    FAKE_MODULES.setdefault("MSO.DLL", {}).update({298: (_forward("CompareStringA"), 6),
-                                                   299: (_forward("CompareStringW"), 6)})
 
 
 def _check(path: str, sha256: str, what: str) -> None:
@@ -307,7 +292,8 @@ def install_mapi(emu, version: str = "97") -> None:
         emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
         emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
     if version == "2002":
-        install_mso()
+        emu.files[OFFICE_SHARED_FOLDER + "\\MSO.DLL"] = bytearray(read(version, "MSO.DLL"))
+        libraries["MSO.DLL"] = path(version, "MSO.DLL")
     if version in MAPI_FOLDERS:
         from . import registry
 

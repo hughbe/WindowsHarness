@@ -303,7 +303,10 @@ def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inh
         if options & DUPLICATE_CLOSE_SOURCE:
             winapi._close_file(source, handle)
     elif handle == 0xFFFFFFFE:  # the current thread: its real handle
-        new = threads.current(source).handle
+        thread = threads.current(source)
+        if thread.handle == 0xFFFFFFFE:  # the main thread, whose handle is made the first time it's asked for
+            thread.handle = system._create(emu, "thread", 0, signalled=False)
+        new = thread.handle
         system.objects(emu)[new]["refs"] += 1
     elif handle in system.objects(emu) or handle == 0xFFFFFFFF:
         new = handle
