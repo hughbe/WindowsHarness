@@ -2547,15 +2547,12 @@ def PpropFindProp(emu, p_props, count, tag):
 
 
 # ----- for WMSUI32.DLL: start-up and idle routines -----------------------------------------------------------
-_mapi(21, 1)(lambda emu, p_init: 0)  # MAPIInitialize
-_mapi(23, 0)(lambda emu: 0)  # MAPIUninitialize
 _mapi(49, 1)(lambda emu, p_reserved: 0)  # MAPIInitIdle
 _mapi(50, 0)(lambda emu: 0)  # MAPIDeinitIdle
 _mapi(51, 1)(lambda emu, flag: 1)  # InstallFilterHook
 _mapi(53, 2)(lambda emu, routine, enable: 0)  # EnableIdleRoutine
 _mapi(54, 1)(lambda emu, routine: 0)  # DeregisterIdleRoutine
 _mapi(55, 7)(lambda emu, routine, fn, pv, priority, ims, flags, mask: 0)  # ChangeIdleRoutine
-_mapi(239, 1)(lambda emu, flags: 0)  # HrDispatchNotifications
 
 
 @_mapi(52, 5)

@@ -205,7 +205,7 @@ def providers(emu, profile: str, service_uid: Optional[bytes] = None) -> List[Tu
 
 # A service's ServiceEntry, as Python: (emu, profile, service UID, context, props {tag: value}) -> HRESULT.
 # context is MSG_SERVICE_CREATE (2), MSG_SERVICE_CONFIGURE (3), MSG_SERVICE_DELETE (4), MSG_SERVICE_INSTALL (1).
-SERVICE_ENTRIES: Dict[str, Callable] = {}
+SERVICE_ENTRIES: Dict[str, Callable] = {"MSPST MS": mapisys._pst_entry}
 MSG_SERVICE_INSTALL, MSG_SERVICE_CREATE, MSG_SERVICE_CONFIGURE, MSG_SERVICE_DELETE = 1, 2, 3, 4
 
 

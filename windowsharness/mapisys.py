@@ -477,14 +477,6 @@ def _pst_entry(emu, profile, service_uid, context, props):
     return S_OK
 
 
-def _register_services():
-    from . import mapisvc
-
-    mapisvc.SERVICE_ENTRIES.setdefault("MSPST MS", _pst_entry)
-
-
-_register_services()
-
 
 def pst_files(emu) -> Dict[str, bytes]:
     """Personal Folders files that exist, by full path (upper case): the record key of the store each holds."""

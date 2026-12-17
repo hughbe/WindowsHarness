@@ -325,11 +325,12 @@ class Suspend(Exception):
 
 class Emulator:
     def __init__(self, exe_path: Optional[str] = None, data: Optional[bytes] = None):
-        # imported here because these modules import this one
+        # Imported here because these modules import this one. Each registers its own handlers, and no two register the
+        # same name (winapi.HANDLERS refuses a second), so the order doesn't matter.
         from . import gdi32, msvcrt, other, propsheet, registry, seh, system, user32, winapi  # noqa: F401
-        from . import filesystem  # noqa: F401  (after winapi: it replaces winapi's simpler file calls)
-        from . import oleaut, typelib, ole32, comctl32, shell32, richedit, vbscript  # noqa: F401  (after other: OLE Automation, storage, common controls, the shell, stand-ins for Office's own DLLs)
-        from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (after winapi, other and system: threads, waits, INI files, locale, NT security, processes, sockets, RPC)
+        from . import filesystem  # noqa: F401
+        from . import oleaut, typelib, ole32, comctl32, shell32, richedit, vbscript  # noqa: F401  (OLE Automation, storage, common controls, the shell, stand-ins for Office's own DLLs)
+        from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (threads, waits, INI files, locale, NT security, processes, sockets, RPC)
         from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
 
         if data is None:

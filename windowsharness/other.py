@@ -225,17 +225,6 @@ def UuidCreate(emu, p_uuid):
     return CoCreateGuid(emu, p_uuid)
 
 
-
-
-@api("MoveFileA", 2)
-def MoveFileA(emu, src, dst):
-    a, b = emu.cstr(src).decode("cp1252").upper(), emu.cstr(dst).decode("cp1252").upper()
-    if a not in emu.files or b in emu.files:
-        return 0
-    emu.files[b] = emu.files.pop(a)
-    return 1
-
-
 @api("ExitProcess", 1)
 def ExitProcess(emu, code):
     emu.exit_code = code
@@ -319,7 +308,6 @@ def CoCreateInstance(emu, p_clsid, outer, context, p_iid, p_out):
     if hr == com.REGDB_E_CLASSNOTREG:
         return E_FAIL
     return hr
-
 
 
 # ----- OLE Automation (OLEAUT32): BSTRs, variants and dates -----------------------------------------------
@@ -534,24 +522,9 @@ LOCALE_INFO = {
 }
 
 
-@api("GetLocaleInfoA", 4)
-def GetLocaleInfoA(emu, lcid, kind, buf, size):
-    value = LOCALE_INFO.get(kind & 0xFFFF)
-    if value is None:
-        return 0
-    data = value.encode("cp1252") + b"\0"
-    if size == 0:
-        return len(data)
-    if size < len(data):
-        return 0
-    emu.write(buf, data)
-    return len(data)
-
-
 const("DestroyIcon", 1, 1)
 const("DestroyCursor", 1, 1)
 const("CopyIcon", 1, 0x7F00)
-const("Sleep", 1, 0)
 const("GetDialogBaseUnits", 0, (16 << 16) | 8)
 
 

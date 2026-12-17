@@ -1758,9 +1758,6 @@ def GetCursor(emu):
     return _state(emu).get("current_cursor", 0)
 
 
-const("SetWindowsHookA", 2, 0x7000)
-
-
 @api("GetCursorPos", 1)
 def GetCursorPos(emu, p):
     x, y = emu.state.get("cursor", (0, 0))  # set by OrgPlusChartReader's orgharness.ui mouse actions, in screen coordinates
@@ -2082,18 +2079,6 @@ def GetSystemMenu(emu, hwnd, revert):
         items = [{"id": i, "text": text, "state": 0 if i else MF_SEPARATOR, "sub": 0} for i, text in SYSTEM_COMMANDS]
         system[hwnd] = _new_menu(emu, items)
     return 0 if revert else system[hwnd]
-
-
-@api("DeleteMenu", 3)
-def DeleteMenu(emu, menu, item, flags):
-    items = menus(emu).get(menu)
-    if items is None:
-        return 0
-    found = item if flags & MF_BYPOSITION else next((k for k, it in enumerate(items) if it["id"] == item), None)
-    if found is None or not 0 <= found < len(items):
-        return 0
-    del items[found]
-    return 1
 
 
 @api("LoadMenuA", 2)
@@ -4070,9 +4055,6 @@ def wsprintfW(emu, argp):
     return len(text)
 
 
-HANDLERS["wsprintfW"] = (wsprintfW, None)
-
-
 @api("wvsprintfW", 3)
 def wvsprintfW(emu, buf, fmt, args):
     text = _format_wide(emu, _wtext(emu, fmt), args)
@@ -4733,7 +4715,7 @@ def GetTabbedTextExtentA(emu, hdc, p_text, n, n_tabs, p_tabs):
     return ((height & 0xFFFF) << 16) | (width & 0xFFFF)
 
 
-@api("TabbedTextOutA", 8)
+@api("TabbedTextOutA", 9)  # the origin is the ninth argument
 def TabbedTextOutA(emu, hdc, x, y, p_text, n, n_tabs, p_tabs, origin):
     from . import gdi32
 
@@ -4744,9 +4726,6 @@ def TabbedTextOutA(emu, hdc, x, y, p_text, n, n_tabs, p_tabs, origin):
             gdi32._log(emu, "Text", hdc, (_signed(x) + px, _signed(y)), piece,
                        dict(gdi32._font(emu, hdc), colour=d.text_colour if d else 0, align=0))
     return ((height & 0xFFFF) << 16) | (width & 0xFFFF)
-
-
-HANDLERS["TabbedTextOutA"] = (TabbedTextOutA, 9)
 
 
 @api("GrayStringA", 9)

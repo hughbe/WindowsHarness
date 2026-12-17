@@ -19,7 +19,18 @@ from typing import Callable, Dict, Optional, Tuple
 
 from unicorn import UcError
 
-HANDLERS: Dict[str, Tuple[Callable, int]] = {}
+class _Handlers(dict):
+    """The handlers, by imported name. A name is registered once: a second registration raises, as which of two
+    would win depends on the order the modules are imported in. An emulator copies these into its own table
+    (emu.handlers), where a caller may replace one."""
+
+    def __setitem__(self, name: str, handler: Tuple[Callable, int]) -> None:
+        if name in self:
+            raise KeyError(f"{name} already has a handler")
+        super().__setitem__(name, handler)
+
+
+HANDLERS: Dict[str, Tuple[Callable, int]] = _Handlers()
 
 INVALID_HANDLE_VALUE = 0xFFFFFFFF
 HFILE_ERROR = 0xFFFFFFFF
@@ -710,21 +721,6 @@ def _open(emu, path: str) -> int:
     return handle
 
 
-@api("CreateFileA", 7)
-def CreateFileA(emu, name, access, share, security, disposition, flags, template):
-    path = emu.cstr(name).decode("cp1252").upper()
-    exists = path in emu.files
-    if disposition in (3, 5) and not exists:  # OPEN_EXISTING, TRUNCATE_EXISTING
-        emu.last_error = ERROR_FILE_NOT_FOUND
-        return INVALID_HANDLE_VALUE
-    if disposition == 1 and exists:  # CREATE_NEW
-        emu.last_error = 80
-        return INVALID_HANDLE_VALUE
-    if disposition in (1, 2, 5) or not exists:  # CREATE_NEW, CREATE_ALWAYS, TRUNCATE_EXISTING
-        emu.files[path] = bytearray()
-    return _open(emu, path)
-
-
 def _read(emu, handle, buf, count) -> int:
     path, pos = emu.handles[handle]
     data = emu.files[path][pos : pos + count]
@@ -824,11 +820,6 @@ def _llseek(emu, handle, offset, origin):
 @api("_lclose", 1)
 def _lclose(emu, handle):
     return 0 if _close_file(emu, handle) else HFILE_ERROR
-
-
-@api("DeleteFileA", 1)
-def DeleteFileA(emu, name):
-    return 1 if emu.files.pop(emu.cstr(name).decode("cp1252").upper(), None) is not None else 0
 
 
 # Each const() call's handler, argument count and value: install() gives each still registered an x86 routine
@@ -990,6 +981,8 @@ def GetStartupInfoA(emu, p):
 def GetModuleHandleA(emu, name):
     if name == 0:
         return emu.base
+    if emu.cstr(name).decode("cp1252", "replace").upper().split(".")[0] == "COMCTL32":
+        return COMCTL32_MODULE
     text = emu.cstr(name).decode("cp1252").upper()
     module = emu.module_named(text)
     if module:
@@ -1446,37 +1439,6 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
     return len(text)
 
 
-# ----- environment ----------------------------------------------------------
-
-
-@api("GetWindowsDirectoryA", 2)
-def GetWindowsDirectoryA(emu, buf, size):
-    return _copy_out(emu, buf, size, b"C:\\WINDOWS")
-
-
-@api("GetCurrentDirectoryA", 2)
-def GetCurrentDirectoryA(emu, size, buf):
-    return _copy_out(emu, buf, size, b"C:\\ORGCHART")
-
-
-@api("GetTempPathA", 2)
-def GetTempPathA(emu, size, buf):
-    return _copy_out(emu, buf, size, b"C:\\TEMP\\")
-
-
-@api("GetTempFileNameA", 4)
-def GetTempFileNameA(emu, path, prefix, unique, buf):
-    n = emu.state["temp_counter"] = emu.state.get("temp_counter", 0) + 1
-    name = emu.cstr(path).rstrip(b"\\") + b"\\" + emu.cstr(prefix)[:3] + b"%04X.TMP" % n
-    emu.write(buf, name + b"\0")
-    if unique == 0:  # Windows creates the file when it picks the number
-        emu.files[name.decode("cp1252").upper()] = bytearray()
-    return n
-
-
-const("GetDriveTypeA", 1, 3)  # DRIVE_FIXED
-
-
 # DLLs a program loads at run time: none can be, except the fake ones in FAKE_MODULES, whose functions are stubs.
 # Each is {function name: (handler, stdcall argument count)}; GetProcAddress gives a stub for each.
 FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
@@ -1765,11 +1727,6 @@ def TlsSetValue(emu, index, value):
     return 1
 
 
-# One thread, so critical sections never wait.
-for _name in ("InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection"):
-    const(_name, 1, 0)
-
-
 @api("InterlockedIncrement", 1)
 def InterlockedIncrement(emu, p):
     value = (emu.u32(p) + 1) & 0xFFFFFFFF
@@ -1796,8 +1753,6 @@ def SetLastError(emu, code):
     emu.last_error = code
 
 
-const("GetCurrentThreadId", 0, 1)
-const("GetCurrentProcessId", 0, 1)
 const("GetCurrentThread", 0, 0xFFFFFFFE)
 const("GetCurrentProcess", 0, 0xFFFFFFFF)
 const("GetProcessVersion", 1, 0x00040000)
@@ -1816,7 +1771,6 @@ const("IsDBCSLeadByte", 1, 0)
 const("IsDBCSLeadByteEx", 2, 0)
 const("FreeEnvironmentStringsA", 1, 1)
 const("FreeEnvironmentStringsW", 1, 1)
-const("TerminateProcess", 2, 0)
 def _readable(emu, p: int, size: int) -> bool:
     """Whether every byte from p for size bytes is mapped (the pointer checks' test)."""
     try:
@@ -2054,8 +2008,27 @@ def find_resource(emu, kind, name, module=0):
     return None
 
 
+# COMCTL32's own resources. MFC (AfxGetPropSheetFont) gives its property pages the font of COMCTL32's own sheet
+# templates: it finds COMCTL32.DLL with GetModuleHandleA and reads the font of dialog 1006 (IDD_PROPSHEET) or 1020
+# (IDD_WIZARD). Without them it uses a size it never set. Windows 95's COMCTL32 uses 8-point MS Sans Serif for both.
+COMCTL32_MODULE = 0x7FE00000  # a module handle; nothing is read from it
+COMCTL32_DIALOGS = {1006: "PROPSHEET", 1020: "WIZARD"}
+
+
+def _comctl32_dialog(emu, ident: int) -> int:
+    cache = emu.state.setdefault("comctl32_dialogs", {})  # kept with the heap, which snapshots restore together
+    if ident not in cache:
+        face = "MS Sans Serif".encode("utf-16-le") + b"\0\0"
+        data = struct.pack("<IIHhhhh", 0x80C800C0 | 0x40, 0, 0, 0, 0, 212, 188)  # DS_SETFONT
+        data += b"\0\0" + b"\0\0" + b"\0\0" + struct.pack("<H", 8) + face  # no menu, class or title
+        cache[ident] = (emu.alloc_bytes(data), len(data))
+    return cache[ident][0]
+
+
 @api("FindResourceA", 3)
 def FindResourceA(emu, module, name, kind):
+    if module == COMCTL32_MODULE:
+        return _comctl32_dialog(emu, name) if kind == 5 and name in COMCTL32_DIALOGS else 0
     found = find_resource(emu, _resource_id(emu, kind), _resource_id(emu, name), module)
     if found is None:
         return 0
@@ -2075,6 +2048,8 @@ def LockResource(emu, res):
 
 @api("SizeofResource", 2)
 def SizeofResource(emu, module, res):
+    if module == COMCTL32_MODULE:
+        return next((size for address, size in emu.state.get("comctl32_dialogs", {}).values() if address == res), 0)
     return emu.state.get("resource_sizes", {}).get(res, 0)
 
 
@@ -2170,15 +2145,6 @@ def CompareFileTime(emu, a, b):
     return 0xFFFFFFFF if x < y else 1 if x > y else 0
 
 
-@api("GetFileTime", 4)
-def GetFileTime(emu, handle, created, accessed, written):
-    stamp = struct.pack("<Q", _filetime_of(FIXED_SYSTEMTIME))
-    for p in (created, accessed, written):
-        if p:
-            emu.write(p, stamp)
-    return 1
-
-
 # ----- more files --------------------------------------------------------------
 
 
@@ -2191,43 +2157,6 @@ def GetFileSize(emu, handle, p_high):
     return len(emu.files[emu.handles[handle][0]])
 
 
-@api("GetFullPathNameA", 4)
-def GetFullPathNameA(emu, name, size, buf, p_part):
-    text = emu.cstr(name)
-    if not (len(text) > 1 and text[1:2] == b":") and not text.startswith(b"\\\\"):
-        text = b"C:\\" + text.lstrip(b"\\")
-    n = _copy_out(emu, buf, size, text)
-    if p_part and size > len(text):
-        emu.put_u32(p_part, buf + text.rfind(b"\\") + 1)
-    return n
-
-
-@api("GetFileAttributesA", 1)
-def GetFileAttributesA(emu, name):
-    path = emu.cstr(name).decode("cp1252").upper()
-    if path in emu.files:
-        return 0x80  # FILE_ATTRIBUTE_NORMAL
-    if any(f.startswith(path.rstrip("\\") + "\\") for f in emu.files):
-        return 0x10  # FILE_ATTRIBUTE_DIRECTORY
-    emu.last_error = ERROR_FILE_NOT_FOUND
-    return 0xFFFFFFFF
-
-
-@api("GetFileAttributesW", 1)
-def GetFileAttributesW(emu, name):
-    path = _wide(emu, name, 0xFFFFFFFF).upper()
-    return 0x80 if path in emu.files else 0xFFFFFFFF
-
-
-@api("FindFirstFileA", 2)
-def FindFirstFileA(emu, pattern, data):
-    emu.events.append(("FindFirstFileA", emu.cstr(pattern).decode("cp1252")))
-    emu.last_error = ERROR_FILE_NOT_FOUND
-    return INVALID_HANDLE_VALUE  # nothing is found: no directory is listed
-
-
-const("FindNextFileA", 2, 0)
-const("FindClose", 1, 1)
 # ----- byte-range locks ----------------------------------------------------------------------------------------
 # The machine's (processes.py shares them), by file: (process id, handle, first byte, byte after). A lock is the
 # handle's: no other lock may overlap it, even through the same handle, and it goes when the handle is closed or its
@@ -2327,8 +2256,6 @@ def _close_file(emu, handle) -> bool:
         return False
     release_locks(emu, process_id(emu), handle)
     return True
-
-
 
 
 @api("GetVolumeInformationA", 8)
@@ -2431,24 +2358,6 @@ def _date_picture(picture: str, d) -> str:
              "yyyy": f"{d.year:04d}", "yy": f"{d.year % 100:02d}", "y": str(d.year % 10)}
     return re.sub(r"dddd|ddd|dd|d|MMMM|MMM|MM|M|yyyy|yy|y|'[^']*'",
                   lambda m: m.group(0)[1:-1] if m.group(0).startswith("'") else names[m.group(0)], picture)
-
-
-OF_EXIST = 0x4000
-
-
-@api("OpenFile", 3)
-def OpenFile(emu, name, p_ofstruct, style):
-    """OpenFile on the virtual disk: OF_EXIST only checks that the file is there."""
-    path = emu.cstr(name).decode("cp1252").upper()
-    emu.events.append(("OpenFile", path, style))
-    if path not in emu.files:
-        emu.last_error = ERROR_FILE_NOT_FOUND
-        return HFILE_ERROR
-    if p_ofstruct:
-        emu.write(p_ofstruct + 8, path.encode("cp1252")[:127] + b"\0")  # OFSTRUCT.szPathName
-    if style & OF_EXIST:
-        return 1
-    return _open(emu, path)
 
 
 # ----- WinMM, loaded at run time to play sounds -----------------------------------------------------------

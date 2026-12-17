@@ -14,18 +14,6 @@ ERROR_ALREADY_EXISTS = 183
 WAIT_OBJECT_0 = 0
 
 
-# ----- security: descriptors and access checks are accepted -------------------------------------------------
-@api("InitializeSecurityDescriptor", 2)
-def InitializeSecurityDescriptor(emu, p_sd, revision):
-    emu.write(p_sd, struct.pack("<BBHIIII", revision, 0, 0, 0, 0, 0, 0))  # SECURITY_DESCRIPTOR, absolute
-    return 1
-
-
-const("SetSecurityDescriptorDacl", 4, 1)
-const("SetSecurityDescriptorOwner", 3, 1)
-const("SetSecurityDescriptorGroup", 3, 1)
-
-
 # ----- synchronisation ---------------------------------------------------------------------------------------------
 # Each kernel object keeps its state as Windows does: an event is signalled or not (and resets itself after a wait
 # when it is auto-reset), a mutex has an owner and a recursion count, a semaphore a count. Waiting on a signalled

@@ -470,7 +470,7 @@ def DosDateTimeToVariantTime(emu, date, time, p_out):
     return 1
 
 
-@api("VariantTimeToDosDateTime", 3)
+@api("VariantTimeToDosDateTime", 4)  # the double takes two argument slots
 def VariantTimeToDosDateTime(emu, low, high, p_date, p_time):
     value = struct.unpack("<d", struct.pack("<II", low, high))[0]
     try:
@@ -482,9 +482,6 @@ def VariantTimeToDosDateTime(emu, low, high, p_date, p_time):
     emu.write(p_date, struct.pack("<H", ((when.year - 1980) << 9) | (when.month << 5) | when.day))
     emu.write(p_time, struct.pack("<H", (when.hour << 11) | (when.minute << 5) | (when.second // 2)))
     return 1
-
-
-HANDLERS["VariantTimeToDosDateTime"] = (VariantTimeToDosDateTime, 4)  # the double takes two argument slots
 
 
 @api("SystemTimeToVariantTime", 2)
