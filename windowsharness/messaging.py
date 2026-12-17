@@ -17,7 +17,8 @@ OUTLOOK2000_ISO may name an image of raw sectors, such as an MDF, as well as an 
 
 Outlook 2002's MAPI is MSMAPI32.DLL 10.0.2625, loaded by the same MAPI stub as Outlook 2000's, 1.0.2536.0. It has no
 Internet Mail service or spooler program of its own, and its CD has the same SCANPST.EXE as Outlook 2000's. Its
-MSPST32.DLL and MSMAPI32.DLL delay-load Office's MSO.DLL, which isn't installed. OUTLOOK2002_ISO may also name an MDF.
+MSPST32.DLL and MSMAPI32.DLL delay-load Office's MSO.DLL, which isn't installed: `install_mso` stands in for the
+functions MSPST32.DLL uses. OUTLOOK2002_ISO may also name an MDF.
 
 `emulator(version)` is a machine with only that version's Windows Messaging installed, as its setup installs it,
 without Outlook: its MAPI and Personal Folders provider, the CD's run-time library, and the MAPISVC.INF its setup
@@ -128,6 +129,25 @@ RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": 
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Outlook 2000's and 2002's CDs have the
 # file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
+
+
+def _forward(name: str):
+    def handler(emu, *args):
+        from .winapi import HANDLERS
+
+        return HANDLERS[name][0](emu, *args)
+
+    return handler
+
+
+def install_mso() -> None:
+    """Office's MSO.DLL, as far as Outlook 2002's MSPST32.DLL uses it. It delay-loads two of MSO's functions by
+    ordinal to compare folder names. On Windows NT, 298 passes its arguments to CompareStringA, and 299 resolves
+    LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT and calls CompareStringW, which CompareStringW does itself here."""
+    from .winapi import FAKE_MODULES
+
+    FAKE_MODULES.setdefault("MSO.DLL", {}).update({298: (_forward("CompareStringA"), 6),
+                                                   299: (_forward("CompareStringW"), 6)})
 
 
 def _check(path: str, sha256: str, what: str) -> None:
@@ -286,6 +306,8 @@ def install_mapi(emu, version: str = "97") -> None:
     if version != "2002":
         emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
         emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
+    if version == "2002":
+        install_mso()
     if version in MAPI_FOLDERS:
         from . import registry
 
