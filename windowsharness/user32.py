@@ -768,9 +768,12 @@ def _wanted(emu, target: int, msg: int, hwnd: int, low: int, high: int) -> bool:
     return target == hwnd or _is_within(emu, target, hwnd)
 
 
-def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0) -> bool:
+def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> bool:
     """The next message the filter lets through, in Windows' order: posted messages and input as they came, then
-    WM_PAINT for a window with something to paint (which stays until it is painted), then WM_TIMER."""
+    WM_PAINT for a window with something to paint (which stays until it is painted), then WM_TIMER. What is in the
+    queue of the kinds `looks_at` (QS_ bits, all by default) is no longer new to the thread (_look_at_queue)."""
+    looks_at = _QS_ALL if looks_at is None else looks_at
+    _look_at_queue(emu, looks_at)
     queue = _state(emu)["queue"]
     for timers in (False, True):
         if timers:
@@ -780,6 +783,7 @@ def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0) -> bool:
                     emu.write(p, struct.pack("<7I", target, WM_PAINT, 0, 0, 0, 0, 0))
                     return True
             post_due_timers(emu)
+            _look_at_queue(emu, looks_at & QS_TIMER)  # timers that were due before the thread looked
         for i, entry in enumerate(queue):
             target, msg, wparam, lparam = entry[:4]
             if (msg == WM_TIMER) == timers and _mine(emu, entry) and _wanted(emu, target, msg, hwnd, low, high):
@@ -876,15 +880,30 @@ def PeekMessageA(emu, p, hwnd, low, high, flags):
         from . import threads
 
         threads.yield_turn(emu)
-    if _take_message(emu, p, bool(flags & 1), hwnd, low, high):
+    looks_at = _peek_looks_at(flags)
+    if _take_message(emu, p, bool(flags & 1), hwnd, low, high, looks_at):
         return 1
     from . import threads
 
     me = threads.current(emu)
     if any(threads._runnable(t, me) for t in threads.all_threads(emu)):
         threads.run_others(emu, lambda: has_message(emu, hwnd, low, high))
-        return 1 if _take_message(emu, p, bool(flags & 1), hwnd, low, high) else 0
+        return 1 if _take_message(emu, p, bool(flags & 1), hwnd, low, high, looks_at) else 0
     return 0
+
+
+def _peek_looks_at(flags: int) -> int:
+    """The kinds of input PeekMessage's PM_QS_ flags (its high word; none means all) make no longer new, as Wine's
+    get_message does: posted messages with timers and hot keys, all input together, and paint."""
+    kinds = (flags >> 16) or _QS_ALL
+    bits = 0
+    if kinds & QS_POSTMESSAGE:
+        bits |= QS_POSTMESSAGE | QS_TIMER | QS_HOTKEY
+    if kinds & QS_INPUT:
+        bits |= QS_INPUT
+    if kinds & QS_PAINT:
+        bits |= QS_PAINT
+    return bits
 
 
 @api("DispatchMessageA", 1)
@@ -4478,24 +4497,74 @@ def GetCaretPos(emu, p):
 QS_KEY, QS_MOUSEMOVE, QS_MOUSEBUTTON, QS_POSTMESSAGE, QS_TIMER, QS_PAINT, QS_SENDMESSAGE = 1, 2, 4, 8, 0x10, 0x20, 0x40
 
 
-def _queue_bits(emu) -> int:
+QS_HOTKEY, QS_INPUT, _QS_ALL = 0x80, QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON, 0xFF
+
+
+def _entry_bit(msg: int) -> int:
+    """The QS_ bit of a queued message."""
+    if 0x100 <= msg <= 0x109:
+        return QS_KEY
+    if msg == 0x200:
+        return QS_MOUSEMOVE
+    if 0x201 <= msg <= 0x20D:
+        return QS_MOUSEBUTTON
+    if msg == WM_TIMER:
+        return QS_TIMER
+    if msg == WM_PAINT:
+        return QS_PAINT
+    return QS_POSTMESSAGE
+
+
+def _paint_pending(emu) -> set:
+    """The running thread's windows that have something to paint."""
+    me = _thread_now(emu)
+    return {h for h, w in list(windows(emu).items())
+            if w.update is not None and _window_thread(emu, h) == me and not _draws_nothing(emu, w) and _shown(emu, w)}
+
+
+def _timers_pending(emu) -> set:
+    """The running thread's timers that are due, each with the time it fell due."""
+    from . import clock
+
+    now, me = clock.now(emu), _thread_now(emu)
+    return {(key, entry[0]) for key, entry in _timer_due(emu).items()
+            if entry[0] <= now and _timer_thread(emu, key, entry) == me}
+
+
+def _seen(emu) -> dict:
+    """What the running thread found in its queue when it last looked at it."""
+    return _state(emu).setdefault("seen", {}).setdefault(
+        _thread_now(emu), {"entries": [], "paint": set(), "timers": set()})
+
+
+def _look_at_queue(emu, bits: int) -> None:
+    """The running thread looks at its queue (PeekMessage, GetMessage, GetQueueStatus): what is in it of the kinds
+    `bits` is no longer new, so MsgWaitForMultipleObjects and WaitMessage don't wake for it (Windows' "changed"
+    queue bits, which Wine's get_message and get_queue_status clear)."""
+    seen = _seen(emu)
+    old = {id(e) for e in seen["entries"]}
+    seen["entries"] = [e for e in _state(emu)["queue"]
+                       if _mine(emu, e) and (id(e) in old or _entry_bit(e[1]) & bits)]
+    paint, timers = _paint_pending(emu), _timers_pending(emu)
+    seen["paint"] = paint if bits & QS_PAINT else seen["paint"] & paint
+    seen["timers"] = timers if bits & QS_TIMER else seen["timers"] & timers
+
+
+def _queue_bits(emu, changed: bool = False) -> int:
+    """The kinds of input in the running thread's queue (QS_ bits). With `changed`, only those that came after the
+    thread last looked at its queue (_look_at_queue)."""
+    seen = _seen(emu) if changed else None
+    old = {id(e) for e in seen["entries"]} if changed else ()
     bits = 0
     for entry in _state(emu)["queue"]:
-        if not _mine(emu, entry):
-            continue
-        msg = entry[1]
-        if 0x100 <= msg <= 0x109:
-            bits |= QS_KEY
-        elif msg == 0x200:
-            bits |= QS_MOUSEMOVE
-        elif 0x201 <= msg <= 0x20D:
-            bits |= QS_MOUSEBUTTON
-        elif msg == 0x113:
-            bits |= QS_TIMER
-        elif msg == 0x000F:
+        if _mine(emu, entry) and id(entry) not in old:
+            bits |= _entry_bit(entry[1])
+    if changed:
+        if _paint_pending(emu) - seen["paint"]:
             bits |= QS_PAINT
-        else:
-            bits |= QS_POSTMESSAGE
+        if _timers_pending(emu) - seen["timers"]:
+            bits |= QS_TIMER
+        return bits
     if _needs_paint(emu):
         bits |= QS_PAINT
     if _own_timer_due(emu):
@@ -4505,20 +4574,29 @@ def _queue_bits(emu) -> int:
 
 @api("GetQueueStatus", 1)
 def GetQueueStatus(emu, flags):
-    bits = _queue_bits(emu) & flags
-    return (bits << 16) | bits
+    """The high word: the kinds of input in the queue; the low word: those that came since the thread last looked at
+    its queue, which this call then counts as seen."""
+    now, new = _queue_bits(emu) & flags, _queue_bits(emu, changed=True) & flags
+    _look_at_queue(emu, flags)
+    return (now << 16) | new
 
 
 @api("WaitMessage", 0)
 def WaitMessage(emu):
-    while not _input_ready(emu):
+    """Until input comes that the thread hasn't seen when it last looked at its queue (Wine's WaitMessage is
+    MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0))."""
+    from . import threads
+
+    while not threads.until(emu, lambda: bool(_queue_bits(emu, changed=True))):
         wait_for_user(emu, resumable=True)
     return 1
 
 
 @api("MsgWaitForMultipleObjects", 5)
 def MsgWaitForMultipleObjects(emu, count, p_handles, wait_all, ms, mask):
-    """Signalled objects first (as WaitForMultipleObjects), then input; with neither, the program is idle."""
+    """Signalled objects first (as WaitForMultipleObjects), then input; with neither, the program is idle. Only
+    input that came after the thread last looked at its queue (PeekMessage, GetMessage, GetQueueStatus) ends the
+    wait, as the function's documentation says: what was already there when it looked doesn't."""
     from . import system, threads
 
     handles = [emu.u32(p_handles + 4 * k) for k in range(count)]
@@ -4530,7 +4608,7 @@ def MsgWaitForMultipleObjects(emu, count, p_handles, wait_all, ms, mask):
             for k, h in enumerate(handles):
                 if system.signalled(emu, h):
                     return k
-        if _queue_bits(emu) & mask:
+        if _queue_bits(emu, changed=True) & mask:
             return count
         return None
 

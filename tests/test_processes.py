@@ -122,6 +122,38 @@ def test_a_wait_that_does_not_wait_still_takes_what_it_finds(emu):
     assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 0x102  # WAIT_TIMEOUT
 
 
+def test_a_message_wait_wakes_only_for_input_that_came_after_the_queue_was_looked_at(emu):
+    """MsgWaitForMultipleObjects ends for input only when it came after the thread last looked at its queue
+    (PeekMessage, GetMessage, GetQueueStatus), as its documentation says: a message left in the queue doesn't
+    end it."""
+    event = system.CreateEventA(emu, 0, 0, 0, 0)
+    handles = emu.alloc_bytes(struct.pack("<I", event))
+    hwnd = user32.CreateWindowExA(emu, 0, _text(emu, "STATIC"), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
+    user32.PostMessageA(emu, hwnd, 0x400, 1, 0)
+    user32.PostMessageA(emu, hwnd, 0x400, 2, 0)
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 1  # new input
+    msg = emu.alloc(28)
+    assert user32.PeekMessageA(emu, msg, 0, 0, 0, 1) and emu.u32(msg + 8) == 1
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 0x102  # the second is no longer new
+    assert user32.GetQueueStatus(emu, user32.QS_POSTMESSAGE) == user32.QS_POSTMESSAGE << 16
+    user32.PostMessageA(emu, hwnd, 0x400, 3, 0)
+    assert user32.GetQueueStatus(emu, user32.QS_POSTMESSAGE) == (user32.QS_POSTMESSAGE << 16) | user32.QS_POSTMESSAGE
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 0x102  # GetQueueStatus looked
+    user32.PostMessageA(emu, hwnd, 0x400, 4, 0)
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, 0xFF) == 1
+
+
+def test_a_peek_for_some_kinds_leaves_the_others_new(emu):
+    """PeekMessage with PM_QS_PAINT looks only at paint: a posted message stays new for MsgWaitForMultipleObjects."""
+    event = system.CreateEventA(emu, 0, 0, 0, 0)
+    handles = emu.alloc_bytes(struct.pack("<I", event))
+    hwnd = user32.CreateWindowExA(emu, 0, _text(emu, "STATIC"), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
+    user32.PostMessageA(emu, hwnd, 0x400, 1, 0)
+    msg = emu.alloc(28)
+    user32.PeekMessageA(emu, msg, 0, 0, 0, user32.QS_PAINT << 16)  # PM_QS_PAINT, PM_NOREMOVE
+    assert user32.MsgWaitForMultipleObjects(emu, 1, handles, 0, 0, user32.QS_POSTMESSAGE) == 1
+
+
 def test_a_timer_wakes_only_its_window_s_thread(emu):
     from windowsharness import clock
 
