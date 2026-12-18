@@ -50,3 +50,39 @@ def test_free_space_is_reported_as_the_drive_has_it(emu):
     q = emu.alloc(24)
     HANDLERS["GetDiskFreeSpaceExA"][0](emu, _str(emu, "C:\\"), q, q + 8, q + 16)
     assert emu.read(q, 8) == (5 * filesystem.CLUSTER).to_bytes(8, "little")
+
+
+def test_a_locked_range_refuses_reads_and_writes_through_other_opens(emu):
+    """LockFile gives the locking process the range through the handle it locked with: a read or write that
+    overlaps it through another open, or by another process, fails with ERROR_LOCK_VIOLATION, as Microsoft's
+    documentation of LockFile, ReadFile and WriteFile says. A handle DuplicateHandle made shares the open file, and
+    the lock with it."""
+    from windowsharness import processes
+
+    emu.files["C:\\LOCKED.DAT"] = bytearray(b"0123456789")
+    name = _str(emu, "C:\\LOCKED.DAT")
+    mine = HANDLERS["CreateFileA"][0](emu, name, 0xC0000000, 3, 0, 3, 0x80, 0)
+    other = HANDLERS["CreateFileA"][0](emu, name, 0xC0000000, 3, 0, 3, 0x80, 0)
+    assert winapi.LockFile(emu, mine, 4, 0, 2, 0) == 1
+    buf, done = emu.alloc(16), emu.alloc(4)
+    assert winapi.ReadFile(emu, mine, buf, 10, done, 0) == 1 and emu.u32(done) == 10
+    assert winapi.ReadFile(emu, other, buf, 4, done, 0) == 1  # bytes 0-3: before the lock
+    assert winapi.ReadFile(emu, other, buf, 1, done, 0) == 0  # byte 4
+    assert emu.last_error == winapi.ERROR_LOCK_VIOLATION and emu.u32(done) == 0
+    winapi.SetFilePointer(emu, other, 5, 0, 0)
+    assert winapi.WriteFile(emu, other, buf, 1, done, 0) == 0 and emu.last_error == winapi.ERROR_LOCK_VIOLATION
+    assert emu.files["C:\\LOCKED.DAT"] == bytearray(b"0123456789")
+    assert HANDLERS["_lread"][0](emu, other, buf, 1) == winapi.HFILE_ERROR
+    winapi.SetFilePointer(emu, other, 6, 0, 0)
+    assert winapi.WriteFile(emu, other, buf, 4, done, 0) == 1  # bytes 6-9: after it
+    p = emu.alloc(4)
+    me = 0xFFFFFFFF  # GetCurrentProcess's pseudo-handle
+    assert processes.DuplicateHandle(emu, me, mine, me, p, 0, 0, 2) == 1
+    winapi.SetFilePointer(emu, emu.u32(p), 4, 0, 0)
+    assert winapi.ReadFile(emu, emu.u32(p), buf, 2, done, 0) == 1  # the same open file as the lock's
+    winapi.file_locks(emu)["C:\\LOCKED.DAT"].append((0x7777, 0, 0, 2))  # another program's lock
+    winapi.SetFilePointer(emu, mine, 0, 0, 0)
+    assert winapi.ReadFile(emu, mine, buf, 1, done, 0) == 0 and emu.last_error == winapi.ERROR_LOCK_VIOLATION
+    assert winapi.UnlockFile(emu, mine, 4, 0, 2, 0) == 1
+    winapi.SetFilePointer(emu, other, 4, 0, 0)
+    assert winapi.ReadFile(emu, other, buf, 2, done, 0) == 1

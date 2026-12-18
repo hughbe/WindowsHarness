@@ -433,11 +433,12 @@ class MailboxStore:
                     # for one message into one DAM. PidTagClientActions "MUST be packed according to the RuleAction
                     # structure" (2.2.6.6), so it stays one RuleAction: the rules' action blocks one after the other,
                     # with NoOfActions their total. PidTagRuleIds repeats the first contributing rule's PidTagRuleId
-                    # once for each rule (2.2.6.7).
+                    # (2.2.6.7), once for each action: EMSMDB32's IExchangeRuleAction gives each action a rule ID from
+                    # it, and refuses one that isn't 8 bytes for each action (0x6C0F257A-0x6C0F2589).
                     old = dam.props[PR_CLIENT_ACTIONS]
                     count = struct.unpack_from("<H", old)[0] + len(deferred)
                     dam.props[PR_CLIENT_ACTIONS] = struct.pack("<H", count) + old[2:] + blocks
-                    dam.props[PR_RULE_IDS] += dam.props[PR_RULE_IDS][:8]
+                    dam.props[PR_RULE_IDS] += dam.props[PR_RULE_IDS][:8] * len(deferred)
                 else:
                     daf = self.special[SPECIAL.index("Deferred Action")]
                     dam = dams[provider] = self.add_message(daf, {
@@ -446,7 +447,7 @@ class MailboxStore:
                         PR_RULE_PROVIDER: provider,
                         PR_RULE_FOLDER_ENTRYID: self.folder_entry_id(inbox),
                         PR_CLIENT_ACTIONS: actions,
-                        PR_RULE_IDS: struct.pack("<Q", rule[PR_RULE_ID])})
+                        PR_RULE_IDS: struct.pack("<Q", rule[PR_RULE_ID]) * len(deferred)})
                     # The ServerId of the message it is about: EMSMDB32's transport names the message so in
                     # RopUpdateDeferredActionMessages, which finds deferred action messages by this property
                     dam.props[PR_DAM_ORIGINAL_SERVER_ID] = server_id(message.folder.fid, message.mid)

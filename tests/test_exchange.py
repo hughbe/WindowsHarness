@@ -3220,6 +3220,43 @@ def test_the_server_packs_one_provider_s_deferred_actions_for_a_message_into_one
     assert packed.props[exstore.PR_RULE_IDS] == struct.pack("<QQ", 11, 11)
 
 
+def test_a_deferred_action_message_s_rule_ids_have_one_entry_for_each_action():
+    """A rule whose two actions the server can't take (an OP_DEFER_ACTION and an OP_MOVE to a folder outside the
+    mailbox, MS-OXORULE 2.2.5.1.2.1) leaves one DAM with both. Its PidTagRuleIds is the rule's PidTagRuleId (2.2.6.7)
+    once for each action, as EMSMDB32's IExchangeRuleAction reads it: 8 bytes for each action of PidTagClientActions,
+    or opening it fails (0x6C0F257A-0x6C0F2589). A second rule of the same provider adds its actions' entries."""
+    import struct
+
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    server = exchange.install(emu, exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis", "kim@example.com")], connectors={"SMTP": []}))
+    store = server.store(server.mailboxes[0])
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+
+    def block(kind: int, data: bytes) -> bytes:
+        return struct.pack("<HBII", 9 + len(data), kind, 0, 0) + data
+
+    def actions(*blocks: bytes) -> exstore.Encoded:
+        raw = struct.pack("<H", len(blocks)) + b"".join(blocks)
+        return exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))
+
+    outside = struct.pack("<BH", 0, 4) + b"pst!" + struct.pack("<H", 3) + b"fld"  # FolderInThisStore 0
+    inbox.rules.append({exstore.PR_RULE_ID: 21, exstore.PR_RULE_SEQUENCE: 1, exstore.PR_RULE_STATE: 1,
+                        exstore.PR_RULE_PROVIDER: "RuleOrganizer",
+                        exstore.PR_RULE_ACTIONS: actions(block(exstore.OP_DEFER_ACTION, b"1"),
+                                                         block(exstore.OP_MOVE, outside))})
+    inbox.rules.append({exstore.PR_RULE_ID: 22, exstore.PR_RULE_SEQUENCE: 2, exstore.PR_RULE_STATE: 1,
+                        exstore.PR_RULE_PROVIDER: "RuleOrganizer",
+                        exstore.PR_RULE_ACTIONS: actions(block(exstore.OP_DEFER_ACTION, b"2"))})
+    server.deliver("kim", {exstore.PR_SUBJECT: "x"})
+    dam, = store.special[exstore.SPECIAL.index("Deferred Action")].messages
+    assert struct.unpack_from("<H", dam.props[exstore.PR_CLIENT_ACTIONS])[0] == 3
+    assert dam.props[exstore.PR_RULE_IDS] == struct.pack("<QQQ", 21, 21, 21)
+
+
 def _bare_session():
     """A server with Kim's mailbox in a bare emulator (no Outlook), and a session logged on to it as LogonId 0."""
     from windowsharness import exchange, exstore

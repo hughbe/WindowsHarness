@@ -764,6 +764,10 @@ def ReadFile(emu, handle, buf, count, p_read, overlapped):
     if handle not in emu.handles:
         return 0
     _start_overlapped(emu, handle, overlapped)
+    if locked_against(emu, handle, count):
+        if p_read:
+            emu.put_u32(p_read, 0)
+        return 0
     n = _read(emu, handle, buf, count)
     if p_read:
         emu.put_u32(p_read, n)
@@ -777,7 +781,7 @@ def WriteFile(emu, handle, buf, count, p_written, overlapped):
     if handle not in emu.handles:
         return 0
     _start_overlapped(emu, handle, overlapped)
-    n = _write(emu, handle, buf, count)
+    n = None if locked_against(emu, handle, count) else _write(emu, handle, buf, count)
     if p_written:
         emu.put_u32(p_written, n or 0)
     if n is not None:
@@ -854,12 +858,14 @@ def CloseHandle(emu, handle):
 
 @api("_lread", 3)
 def _lread(emu, handle, buf, count):
-    return _read(emu, handle, buf, count) if handle in emu.handles else HFILE_ERROR
+    if handle not in emu.handles or locked_against(emu, handle, count):
+        return HFILE_ERROR
+    return _read(emu, handle, buf, count)
 
 
 @api("_lwrite", 3)
 def _lwrite(emu, handle, buf, count):
-    n = _write(emu, handle, buf, count) if handle in emu.handles else None
+    n = _write(emu, handle, buf, count) if handle in emu.handles and not locked_against(emu, handle, count) else None
     return HFILE_ERROR if n is None else n
 
 
@@ -2353,13 +2359,28 @@ def GetFileSizeEx(emu, handle, p_size):
 # ----- byte-range locks ----------------------------------------------------------------------------------------
 # The machine's (processes.py shares them), by file: (process id, handle, first byte, byte after). A lock is the
 # handle's: no other lock may overlap it, even through the same handle, and it goes when the handle is closed or its
-# process ends. [Inferred: reads and writes through other handles of a locked range aren't refused here, as Windows
-# refuses them.]
+# process ends. Only the locking process, through the open file it locked with, may read or write the range: a read
+# or write that overlaps it through any other open, of this process or another, fails with ERROR_LOCK_VIOLATION
+# (Microsoft's documentation of LockFile, ReadFile and WriteFile).
 ERROR_LOCK_VIOLATION, ERROR_NOT_LOCKED = 33, 158
 
 
 def file_locks(emu) -> dict:
     return emu.state.setdefault("file_locks", {})
+
+
+def locked_against(emu, handle: int, count: int) -> bool:
+    """Whether `count` bytes at the handle's position overlap a range locked other than by this process through this
+    open file (a handle DuplicateHandle made shares the open file); if so, emu.last_error is ERROR_LOCK_VIOLATION."""
+    from .processes import process_id
+
+    path, pos = emu.handles[handle]
+    for pid, held, start, end in file_locks(emu).get(path.upper(), []):
+        if count and start < pos + count and pos < end and not (
+                pid == process_id(emu) and emu.handles.get(held) is emu.handles[handle]):
+            emu.last_error = ERROR_LOCK_VIOLATION
+            return True
+    return False
 
 
 def _lock_range(emu, handle, low, high, count_low, count_high):

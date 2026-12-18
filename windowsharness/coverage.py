@@ -6,6 +6,7 @@ never starts a block was never taken. Those untaken sides are the program's path
 what a corpus is missing.
 
     cov = BranchCoverage(emu, start, end)   # hook the code in [start, end)
+    cov = of_module(emu, module)            # or a loaded module's .text; of_binary before it is loaded
     ... run things ...
     cov.stop()
     data = cov.data()                       # {"blocks": {start: size}} (JSON-able), to merge across runs
@@ -26,20 +27,28 @@ from . import disasm
 _md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 
 
+# The blocks each BranchCoverage has recorded, by its number. They are kept here, out of reach of the emulator, so
+# that a checkpoint (checkpoint.py), which puts back every object reachable from the emulator and its hooks, doesn't
+# put them back too: code that ran is still counted after the emulator is put back to an earlier state.
+_RECORDED: Dict[int, Dict[int, int]] = {}
+
+
 class BranchCoverage:
     """Records the blocks run in [start, end): their start addresses and sizes. With `module` (an emulator module
     that was loaded away from its preferred base), the addresses are recorded at its preferred base, as the binary
-    on disk and the report have them."""
+    on disk and the report have them. What is recorded outlives checkpoint restores of the emulator."""
 
     def __init__(self, emu, start: int, end: int, module=None):
-        self.emu, self.blocks = emu, {}
-        blocks = self.blocks
+        self.emu = emu
+        self.number = len(_RECORDED)
+        self.blocks = _RECORDED[self.number] = {}
+        number = self.number  # the hook holds only this number, which a checkpoint leaves as it is
         # A module moved by the loader has its parsed headers moved with it (pefile's relocate_image rewrites
         # ImageBase), so its preferred base is read from the file itself.
         shift = module.base - disasm._load(module.file_name)[1] if module is not None else 0
 
         def on_block(uc, address, size, _user):
-            blocks[address - shift] = size
+            _RECORDED[number][address - shift] = size
 
         self.handle = emu.uc.hook_add(UC_HOOK_BLOCK, on_block, begin=start, end=end - 1)
 
@@ -50,6 +59,22 @@ class BranchCoverage:
 
     def data(self) -> dict:
         return {"blocks": {str(a): s for a, s in self.blocks.items()}}
+
+
+def of_module(emu, module) -> BranchCoverage:
+    """Branch coverage of a loaded module's .text (an emu.Module), from now on, at its preferred base."""
+    text = next(s for s in module.pe.sections if s.Name.rstrip(b"\0") == b".text")
+    start = module.base + text.VirtualAddress
+    return BranchCoverage(emu, start, start + text.Misc_VirtualSize, module)
+
+
+def of_binary(emu, binary_name: str) -> BranchCoverage:
+    """Branch coverage of a binary's .text at its preferred base (a name binary.path knows), hooked now, before the
+    binary is loaded. Made with the emulator, before any checkpoint of it, the hook stays through every restore, so
+    code the binary runs after a restore is counted too, which a hook added on loading would miss. A copy loaded
+    elsewhere isn't counted: check where it loaded (emu.module_named) before using the result."""
+    start, size = disasm._load(binary_name)[5]
+    return BranchCoverage(emu, start, start + size)
 
 
 def merge(datas: Iterable[dict]) -> Dict[int, int]:
