@@ -1711,6 +1711,29 @@ def post_due_timers(emu) -> None:
             entry[3] = now
 
 
+def pump(emu, seconds: float) -> int:
+    """For a driver: run the first thread's message loop for `seconds` of machine time, as a program's GetMessage
+    and DispatchMessage loop would, while the other threads run and time passes to each timer or wait that is due.
+    Work that a DLL does from its own windows' messages, such as MAPI's idle routines, gets done. Returns the number
+    of messages dispatched."""
+    from . import clock, threads
+
+    msg = emu.alloc(28)
+    end = clock.now(emu) + int(seconds * 1_000_000)
+    dispatched = 0
+    while clock.now(emu) < end:
+        threads.run_others(emu)
+        while _take_message(emu, msg):
+            DispatchMessageA(emu, msg)
+            dispatched += 1
+        clock.allow_until(emu, end)
+        if not clock.jump(emu, end):
+            break
+        post_due_timers(emu)
+    emu.free(msg)
+    return dispatched
+
+
 def _register_timer_clock():
     from . import clock
 

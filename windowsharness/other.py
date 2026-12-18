@@ -239,6 +239,13 @@ def SetUnhandledExceptionFilter(emu, filter_):
     return previous
 
 
+@api("IsDebuggerPresent", 0)
+def IsDebuggerPresent(emu):
+    """No debugger is attached. Visual C++ 8's stack buffer check asks before it reports an overrun to
+    UnhandledExceptionFilter and ends the process with STATUS_STACK_BUFFER_OVERRUN."""
+    return 0
+
+
 EXCEPTION_EXECUTE_HANDLER, EXCEPTION_CONTINUE_SEARCH = 1, 0
 SEM_NOGPFAULTERRORBOX = 0x2
 
