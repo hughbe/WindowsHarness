@@ -26,6 +26,7 @@ FC_STRUCT, FC_PSTRUCT, FC_CSTRUCT, FC_CPSTRUCT, FC_CVSTRUCT, FC_BOGUS_STRUCT = 0
 FC_CARRAY, FC_CVARRAY, FC_SMFARRAY, FC_LGFARRAY, FC_SMVARRAY, FC_LGVARRAY, FC_BOGUS_ARRAY = (
     0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21)
 FC_C_CSTRING, FC_C_WSTRING = 0x22, 0x25
+FC_IP, FC_CONSTANT_IID = 0x2F, 0x5A  # an interface pointer, and the form whose IID follows it
 FC_CSTRING, FC_WSTRING = 0x26, 0x29
 FC_ENCAPSULATED_UNION, FC_NON_ENCAPSULATED_UNION = 0x2A, 0x2B
 FC_BIND_CONTEXT, FC_BIND_GENERIC, FC_BIND_PRIMITIVE, FC_AUTO_HANDLE, FC_CALLBACK_HANDLE = 0x30, 0x31, 0x32, 0x33, 0x34
@@ -46,6 +47,8 @@ FC_ALLOCATE_ALL_NODES, FC_DONT_FREE, FC_ALLOCED_ON_STACK, FC_SIMPLE_POINTER, FC_
 BASE = {FC_BYTE: "B", FC_CHAR: "B", FC_SMALL: "b", FC_USMALL: "B", FC_WCHAR: "H", FC_SHORT: "h", FC_USHORT: "H",
         FC_LONG: "i", FC_ULONG: "I", FC_FLOAT: "f", FC_HYPER: "q", FC_DOUBLE: "d", FC_ENUM16: "H", FC_ENUM32: "I",
         FC_ERROR_STATUS_T: "I"}
+
+IID_IUNKNOWN = bytes(8) + bytes.fromhex("c000000000000046")
 
 # the conformance kinds of a correlation descriptor's first byte
 FC_NORMAL_CONFORMANCE, FC_POINTER_CONFORMANCE, FC_TOP_LEVEL_CONFORMANCE, FC_CONSTANT_CONFORMANCE = 0, 0x10, 0x20, 0x40
@@ -173,6 +176,10 @@ class Engine:
         self.types = 0 if absolute else emu.u32(stub_desc + 0x20)  # MIDL_STUB_DESC.pFormatTypes
         self.allocate = emu.u32(stub_desc + 4)  # pfnAllocate (MIDL_user_allocate)
         self.deferred: List = []
+        # An interface pointer (FC_IP) is marshalled by OLE (ndrole.py): the call's `ole`, with marshal, unmarshal and
+        # size_max for the process. `sizing`: only the buffer's size is wanted (NdrInterfacePointerBufferSize).
+        self.ole = None
+        self.sizing = False
         # The struct that holds the pointer whose pointee is being marshalled: an FC_POINTER_CONFORMANCE
         # descriptor's offset is from it (Wine's ComputeConformance with pStubMsg->Memory).
         self.container: Optional[int] = None
@@ -322,7 +329,7 @@ class Engine:
         fc = self.fc(off)
         if fc in BASE:
             return size_of(fc)
-        if fc in (FC_RP, FC_UP, FC_OP, FC_FP, FC_BIND_CONTEXT):
+        if fc in (FC_RP, FC_UP, FC_OP, FC_FP, FC_BIND_CONTEXT, FC_IP):
             return 4
         if fc in (FC_STRUCT, FC_PSTRUCT, FC_CSTRUCT, FC_CPSTRUCT, FC_CVSTRUCT, FC_BOGUS_STRUCT, FC_SMFARRAY):
             return self.u16(off + 2)
@@ -491,6 +498,8 @@ class Engine:
             from . import rpcrt4
 
             w.context(rpcrt4.context_wire(emu, emu.u32(memory)))
+        elif fc == FC_IP:
+            self.marshal_ip(w, off, emu.u32(memory), container)
         else:
             raise NotImplementedError(f"marshalling format character {fc:#04x} at type offset {off:#x}")
 
@@ -546,7 +555,10 @@ class Engine:
         outer_container, self.container = self.container, container
         pointee = self.pointee_type(off)
         if self.fc(off + 1) & FC_POINTER_DEREF:
-            self.marshal_pointer(w, pointee, self.emu.u32(pointer)) if self.is_pointer(pointee) else None
+            if self.is_pointer(pointee):
+                self.marshal_pointer(w, pointee, self.emu.u32(pointer))
+            elif self.fc(pointee) == FC_IP:  # [out] IUnknown **: the interface pointer it points to
+                self.marshal_ip(w, pointee, self.emu.u32(pointer), container)
         else:
             self.marshal(w, pointee, pointer)
         self.flush(w)
@@ -628,6 +640,8 @@ class Engine:
             from . import rpcrt4
 
             emu.put_u32(memory, rpcrt4.context_from_wire(emu, r.context(), emu.u32(memory), self.bind))
+        elif fc == FC_IP:
+            self.unmarshal_ip(r, off, memory)
         else:
             raise NotImplementedError(f"unmarshalling format character {fc:#04x} at type offset {off:#x}")
 
@@ -695,6 +709,44 @@ class Engine:
             pointee_off, memory = self.deferred.pop(0)
             self.unmarshal_pointee(r, pointee_off, memory)
 
+    # ----- interface pointers -------------------------------------------------------------------------------------
+    # An interface pointer goes on the wire as DCOM's PMInterfacePointer, a [unique] pointer to MInterfacePointer
+    # ([MS-DCOM] 2.2.14 and 2.2.14.1): a referent ID (0 for NULL), then the conformant struct (its size as the
+    # conformance, ulCntData, and abData, the OBJREF that OLE's CoMarshalInterface writes). Which interface: the 16
+    # bytes after FC_IP FC_CONSTANT_IID, or the IID its correlation descriptor points to (iid_is), IUnknown for none
+    # (Microsoft's "Pointers" page of the MIDL type format strings; Wine's get_ip_iid).
+
+    def ip_iid(self, off: int, container: Optional[int]) -> bytes:
+        if self.fc(off + 1) == FC_CONSTANT_IID:
+            return bytes(self.emu.read(self.types + off + 2, 16))
+        p_iid = self.correlation(off + 2, container or 0) & 0xFFFFFFFF
+        return bytes(self.emu.read(p_iid, 16)) if p_iid else IID_IUNKNOWN
+
+    def marshal_ip(self, w: Writer, off: int, unknown: int, container: Optional[int] = None) -> None:
+        """NdrInterfacePointerMarshall (or, when `sizing`, NdrInterfacePointerBufferSize, which asks OLE for the
+        most the OBJREF can take: CoGetMarshalSizeMax)."""
+        iid = self.ip_iid(off, container)
+        if not w.pointer(unknown != 0):
+            return
+        data = bytes(self.ole.size_max(iid, unknown)) if self.sizing else self.ole.marshal(iid, unknown)
+        w.u32(len(data))
+        w.u32(len(data))
+        w.bytes(data)
+
+    def unmarshal_ip(self, r: Reader, off: int, memory: int) -> None:
+        """NdrInterfacePointerUnmarshall: the interface pointer at `memory`, from CoUnmarshalInterface for the
+        interface the format names. A client's pointer there already is released first, so an [in, out] pointer that
+        changes isn't leaked (Wine)."""
+        old = self.emu.u32(memory)
+        if old and self.ole.client:
+            self.ole.release(old)
+        self.emu.put_u32(memory, 0)
+        if not r.pointer():
+            return
+        r.u32()  # the conformance
+        data = r.bytes(r.u32())
+        self.emu.put_u32(memory, self.ole.unmarshal(self.ip_iid(off, None), data))
+
     def peek_size(self, r: Reader, off: int) -> int:
         """The memory the type at `off` needs, from the NDR about to be read (for an allocation)."""
         fc = self.fc(off)
@@ -748,6 +800,10 @@ def client_call(emu, argp: int) -> int:
     desc, proc = emu.u32(argp), emu.u32(argp + 4)
     stack = emu.u32(argp + 8)
     handle_type, flags = emu.read(proc, 2)
+    if flags & 0x04:  # Oi_OBJECT_PROC: a COM proxy's method, which goes through its channel (ndrole.py)
+        from . import ndrole
+
+        return ndrole.object_client_call(emu, desc, proc, stack)
     p = proc + 2 + (4 if flags & 0x08 else 0)
     opnum, stack_size = struct.unpack("<HH", emu.read(p, 4))
     p += 4

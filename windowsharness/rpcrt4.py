@@ -354,6 +354,19 @@ def RpcSsDestroyClientContext(emu, p):
     return RPC_S_OK
 
 
+@api("RpcSmDestroyClientContext", 1)
+def RpcSmDestroyClientContext(emu, p):
+    """The client's context handle let go of without a call to the server, and *p made NULL; a handle the run-time
+    doesn't have gives RPC_X_SS_CONTEXT_MISMATCH (Microsoft's RpcSmDestroyClientContext; Wine's ndr_contexthandle.c)."""
+    handle = emu.u32(p)
+    emu.put_u32(p, 0)
+    found = contexts(emu).pop(handle, None) if handle else None
+    if found is None:
+        return RPC_X_SS_CONTEXT_MISMATCH
+    _state(emu)["bindings"].pop(found[1], None)
+    return RPC_S_OK
+
+
 @api("NDRCContextBinding", 1)
 def NDRCContextBinding(emu, handle):
     try:
@@ -756,3 +769,4 @@ def I_RpcSsDontSerializeContext(emu):
 
 
 from . import ndr  # noqa: E402,F401  (registers NdrClientCall and the helpers inline stubs call)
+from . import ndrole  # noqa: E402,F401  (registers the COM proxy and stub engine)

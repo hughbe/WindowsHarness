@@ -680,11 +680,98 @@ WINDOWS_KEYS = r"""REGEDIT4
 "CommonFilesDir"="C:\\Program Files\\Common Files"
 """
 
+# OLE's own interfaces, as OLE32 registers them (Wine 1.0's dlls/ole32/regsvr.c, interface_list): (name, IID, method
+# count, the interface it is based on, local). Each gets Interface\{iid} with its name, NumMethods and BaseInterface; all
+# but the local ones (which are never marshalled) have ProxyStubClsid32 = PSFactoryBuffer, OLE32's own proxy/stub
+# class, which RPCRT4's proxy and stub engine serves (ndrole.py). The method counts are those of Wine's objidl.idl,
+# oleidl.idl, unknwn.idl and dcom.idl (sizeof the interface's vtable); for the 34 interfaces the Outlook 97 CD's
+# OLE32 has proxies for, they are the same as its stub tables' DispatchTableCount.
+PSFACTORYBUFFER = "{00000320-0000-0000-C000-000000000046}"
+OLE_INTERFACES = [
+    ("IUnknown", "00000000-0000-0000-C000-000000000046", 3, None, True),
+    ("IClassFactory", "00000001-0000-0000-C000-000000000046", 5, None, False),
+    ("IMalloc", "00000002-0000-0000-C000-000000000046", 9, None, True),
+    ("IMarshal", "00000003-0000-0000-C000-000000000046", 9, None, True),
+    ("ILockBytes", "0000000A-0000-0000-C000-000000000046", 10, None, False),
+    ("IStorage", "0000000B-0000-0000-C000-000000000046", 18, None, False),
+    ("IStream", "0000000C-0000-0000-C000-000000000046", 14, None, False),
+    ("IEnumSTATSTG", "0000000D-0000-0000-C000-000000000046", 7, None, False),
+    ("IBindCtx", "0000000E-0000-0000-C000-000000000046", 13, None, False),
+    ("IMoniker", "0000000F-0000-0000-C000-000000000046", 23, "IPersistStream", False),
+    ("IRunningObjectTable", "00000010-0000-0000-C000-000000000046", 10, None, False),
+    ("IRootStorage", "00000012-0000-0000-C000-000000000046", 4, None, False),
+    ("IMessageFilter", "00000016-0000-0000-C000-000000000046", 6, None, True),
+    ("IStdMarshalInfo", "00000018-0000-0000-C000-000000000046", 4, None, True),
+    ("IExternalConnection", "00000019-0000-0000-C000-000000000046", 5, None, True),
+    ("IMallocSpy", "0000001D-0000-0000-C000-000000000046", 15, None, True),
+    ("IMultiQI", "00000020-0000-0000-C000-000000000046", 4, None, True),
+    ("IEnumUnknown", "00000100-0000-0000-C000-000000000046", 7, None, False),
+    ("IEnumString", "00000101-0000-0000-C000-000000000046", 7, None, False),
+    ("IEnumMoniker", "00000102-0000-0000-C000-000000000046", 7, None, False),
+    ("IEnumFORMATETC", "00000103-0000-0000-C000-000000000046", 7, None, False),
+    ("IEnumOLEVERB", "00000104-0000-0000-C000-000000000046", 7, None, False),
+    ("IEnumSTATDATA", "00000105-0000-0000-C000-000000000046", 7, None, False),
+    ("IPersistStream", "00000109-0000-0000-C000-000000000046", 8, "IPersist", False),
+    ("IPersistStorage", "0000010A-0000-0000-C000-000000000046", 10, "IPersist", False),
+    ("IPersistFile", "0000010B-0000-0000-C000-000000000046", 9, "IPersist", False),
+    ("IPersist", "0000010C-0000-0000-C000-000000000046", 4, None, False),
+    ("IViewObject", "0000010D-0000-0000-C000-000000000046", 9, None, False),
+    ("IDataObject", "0000010E-0000-0000-C000-000000000046", 12, None, False),
+    ("IAdviseSink", "0000010F-0000-0000-C000-000000000046", 8, None, False),
+    ("IDataAdviseHolder", "00000110-0000-0000-C000-000000000046", 7, None, True),
+    ("IOleAdviseHolder", "00000111-0000-0000-C000-000000000046", 9, None, True),
+    ("IOleObject", "00000112-0000-0000-C000-000000000046", 24, None, False),
+    ("IOleInPlaceObject", "00000113-0000-0000-C000-000000000046", 9, "IOleWindow", False),
+    ("IOleWindow", "00000114-0000-0000-C000-000000000046", 5, None, False),
+    ("IOleInPlaceUIWindow", "00000115-0000-0000-C000-000000000046", 9, "IOleWindow", False),
+    ("IOleInPlaceFrame", "00000116-0000-0000-C000-000000000046", 15, None, False),
+    ("IOleInPlaceActiveObject", "00000117-0000-0000-C000-000000000046", 10, "IOleWindow", False),
+    ("IOleClientSite", "00000118-0000-0000-C000-000000000046", 9, None, False),
+    ("IOleInPlaceSite", "00000119-0000-0000-C000-000000000046", 15, "IOleWindow", False),
+    ("IParseDisplayName", "0000011A-0000-0000-C000-000000000046", 4, None, False),
+    ("IOleContainer", "0000011B-0000-0000-C000-000000000046", 6, "IParseDisplayName", False),
+    ("IOleItemContainer", "0000011C-0000-0000-C000-000000000046", 9, "IOleContainer", False),
+    ("IOleLink", "0000011D-0000-0000-C000-000000000046", 14, None, False),
+    ("IOleCache", "0000011E-0000-0000-C000-000000000046", 8, None, False),
+    ("IDropSource", "00000121-0000-0000-C000-000000000046", 5, None, True),
+    ("IDropTarget", "00000122-0000-0000-C000-000000000046", 7, None, False),
+    ("IAdviseSink2", "00000125-0000-0000-C000-000000000046", 9, "IAdviseSink", False),
+    ("IRunnableObject", "00000126-0000-0000-C000-000000000046", 8, None, False),
+    ("IViewObject2", "00000127-0000-0000-C000-000000000046", 10, "IViewObject", False),
+    ("IOleCache2", "00000128-0000-0000-C000-000000000046", 10, "IOleCache", False),
+    ("IOleCacheControl", "00000129-0000-0000-C000-000000000046", 5, None, False),
+    ("IRemUnknown", "00000131-0000-0000-C000-000000000046", 6, None, False),
+    ("IClientSecurity", "0000013D-0000-0000-C000-000000000046", 6, None, True),
+    ("IServerSecurity", "0000013E-0000-0000-C000-000000000046", 7, None, True),
+    ("ISequentialStream", "0C733A30-2A1C-11CE-ADE5-00AA0044773D", 5, None, False),
+]
+
+
+def ole_keys() -> str:
+    """OLE_INTERFACES and the PSFactoryBuffer class (Wine 1.0's coclass_list: "PSFactoryBuffer", InProcServer32
+    ole32.dll, ThreadingModel Both), as registration text."""
+    lines = ["REGEDIT4", "", f"[HKEY_CLASSES_ROOT\\CLSID\\{PSFACTORYBUFFER}]", '@="PSFactoryBuffer"',
+             f"[HKEY_CLASSES_ROOT\\CLSID\\{PSFACTORYBUFFER}\\InProcServer32]", '@="ole32.dll"',
+             '"ThreadingModel"="Both"']
+    iids = {name: iid for name, iid, _, _, _ in OLE_INTERFACES}
+    for name, iid, methods, base, local in OLE_INTERFACES:
+        key = f"HKEY_CLASSES_ROOT\\Interface\\{{{iid}}}"
+        lines += [f"[{key}]", f'@="{name}"']
+        if base:
+            lines += [f"[{key}\\BaseInterface]", f'@="{{{iids[base]}}}"']
+        lines += [f"[{key}\\NumMethods]", f'@="{methods}"']
+        if not local:
+            lines += [f"[{key}\\ProxyStubClsid32]", f'@="{PSFACTORYBUFFER}"']
+    return "\n".join(lines) + "\n"
+
+
 def install_windows_keys(emu) -> None:
-    """WINDOWS_KEYS, as Windows has them, and its time zones (winapi.install_time_zones)."""
+    """WINDOWS_KEYS and OLE's interfaces (ole_keys), as Windows has them, and its time zones
+    (winapi.install_time_zones)."""
     from .winapi import install_time_zones
 
     import_registration(emu, WINDOWS_KEYS)
+    import_registration(emu, ole_keys())
     install_time_zones(emu)
 
 _ROOT_NAMES = {name: root for root, name in ROOTS.items()}
