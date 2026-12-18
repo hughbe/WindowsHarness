@@ -527,6 +527,9 @@ WINDOWS_KEYS = r"""REGEDIT4
 @="PSTypeComp"
 [HKEY_CLASSES_ROOT\CLSID\{00020425-0000-0000-C000-000000000046}\InprocServer32]
 @="oleaut32.dll"
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion]
+"ProgramFilesDir"="C:\\Program Files"
+"CommonFilesDir"="C:\\Program Files\\Common Files"
 """
 
 

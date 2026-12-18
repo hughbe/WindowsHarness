@@ -119,6 +119,27 @@ def _relocate(pe: pefile.PE, base: int) -> None:
 _IMAGES: Dict[Tuple[bytes, Optional[int]], Tuple[pefile.PE, bytes, Dict[int, str]]] = {}
 
 
+def export_table(pe) -> List[Tuple[int, Optional[str], int, bool]]:
+    """Every export of a PE image, from its export address table: (ordinal, name or None, RVA, whether it forwards
+    to another DLL). pefile's own list leaves out entries after it has seen more than ten with the same address,
+    which Office's MSO.DLL has: hundreds of its ordinals share a few functions."""
+    directory = pe.OPTIONAL_HEADER.DATA_DIRECTORY[0]
+    if not directory.VirtualAddress or not directory.Size:
+        return []
+    header = pe.get_data(directory.VirtualAddress, 40)
+    base, count, name_count, functions, names, ordinals = struct.unpack_from("<6I", header, 16)
+    addresses = struct.unpack(f"<{count}I", pe.get_data(functions, 4 * count)) if count else ()
+    named: Dict[int, str] = {}
+    if name_count:
+        name_rvas = struct.unpack(f"<{name_count}I", pe.get_data(names, 4 * name_count))
+        indexes = struct.unpack(f"<{name_count}H", pe.get_data(ordinals, 2 * name_count))
+        for rva, index in zip(name_rvas, indexes):
+            named.setdefault(index, pe.get_string_at_rva(rva).decode("cp1252"))
+    end = directory.VirtualAddress + directory.Size
+    return [(base + index, named.get(index), rva, directory.VirtualAddress <= rva < end)
+            for index, rva in enumerate(addresses) if rva]
+
+
 def _image(data: bytes, base: Optional[int] = None):
     """(pe, memory-mapped image, its string table) for a file's bytes, moved to `base` if one is given."""
     import hashlib
@@ -515,7 +536,7 @@ class Emulator:
         self.uc.mem_write(TEB_BASE, bytes(teb))
         # The PEB, with the fields that programs read themselves rather than through a call: the image's base, the
         # process heap, one processor, no debugger and no global flags, and Windows NT 4.0's version, as GetVersionEx
-        # gives it.
+        # gives it until winapi.report_windows reports another.
         from .winapi import PROCESS_HEAP
 
         self.uc.mem_map(PEB_BASE, PAGE, UC_PROT_ALL)
@@ -751,12 +772,12 @@ class Emulator:
             return base
         self._bind_imports(pe)
         exports: Dict[object, int] = {}
-        for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):
-            if sym.forwarder:  # "OTHER.Name": not code in this DLL, so callers keep a stub
+        for ordinal, name, rva, forwards in export_table(pe):
+            if forwards:  # "OTHER.Name": not code in this DLL, so callers keep a stub
                 continue
-            exports[sym.ordinal] = base + sym.address
-            if sym.name:
-                exports[sym.name.decode()] = base + sym.address
+            exports[ordinal] = base + rva
+            if name:
+                exports[name] = base + rva
         self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
                                     dict(strings), exports, os.path.basename(path).upper())
         self._link_to(self.modules[base])

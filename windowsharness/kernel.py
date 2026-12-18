@@ -458,6 +458,65 @@ def GetSystemInfo(emu, p):
     return 0
 
 
+@api("IsProcessorFeaturePresent", 1)
+def IsProcessorFeaturePresent(emu, feature):
+    """The Pentium that GetSystemInfo describes: CMPXCHG8B (PF_COMPARE_EXCHANGE_DOUBLE) and RDTSC
+    (PF_RDTSC_INSTRUCTION_AVAILABLE), and no MMX, SSE or SSE2, so the C run-time library uses its plain x87 and
+    integer code."""
+    return 1 if feature in (2, 8) else 0
+
+
+@api("ProcessIdToSessionId", 2)
+def ProcessIdToSessionId(emu, pid, p_session):
+    """Session 0, the console's, which every process on the machine runs in. Windows 2000 and later."""
+    emu.write(p_session, struct.pack("<I", 0))
+    return 1
+
+
+def _get_long_path_name(wide: bool):
+    def handler(emu, p_short, buffer, size):
+        """The path as given: the machine's files have no short names. Returns the length, or the size needed with
+        its NUL when the buffer is too small. Windows 2000 and later."""
+        name = _text(wide)(emu, p_short) or ""
+        data = _encode(name, wide)
+        unit = 2 if wide else 1
+        if len(data) // unit + 1 > size:
+            return len(data) // unit + 1
+        emu.write(buffer, data + b"\0" * unit)
+        return len(data) // unit
+    return handler
+
+
+HANDLERS["GetLongPathNameA"] = (_get_long_path_name(False), 3)
+HANDLERS["GetLongPathNameW"] = (_get_long_path_name(True), 3)
+const("GetUserDefaultUILanguage", 0, LANG_ENGLISH_US)  # Windows 2000 and later
+
+
+@api("CreateMemoryResourceNotification", 1)
+def CreateMemoryResourceNotification(emu, kind):
+    """A handle that QueryMemoryResourceNotification reads. Windows XP and later."""
+    return 0x7A000 + kind
+
+
+@api("QueryMemoryResourceNotification", 2)
+def QueryMemoryResourceNotification(emu, handle, p_state):
+    """FALSE: memory is neither low nor high, on a machine with its memory half free (GlobalMemoryStatus)."""
+    emu.write(p_state, struct.pack("<I", 0))
+    return 1
+
+
+@api("GetProcessTimes", 5)
+def GetProcessTimes(emu, process, p_creation, p_exit, p_kernel, p_user):
+    """The process started when the machine's clock did (FIXED_SYSTEMTIME) and hasn't ended, and has used no time:
+    running code takes none on this machine (clock.py)."""
+    from .winapi import FIXED_SYSTEMTIME, _filetime_of
+
+    emu.write(p_creation, struct.pack("<Q", _filetime_of(FIXED_SYSTEMTIME)))
+    for p in (p_exit, p_kernel, p_user):
+        emu.write(p, struct.pack("<Q", 0))
+    return 1
+
+
 @api("GlobalMemoryStatus", 1)
 def GlobalMemoryStatus(emu, p):
     """32 MB of memory, half of it free, and a 2 GB address space."""
@@ -507,6 +566,37 @@ def GetModuleHandleW(emu, p):
         return HANDLERS["GetModuleHandleA"][0](emu, 0)
     name = _w(emu, p) or ""
     return HANDLERS["GetModuleHandleA"][0](emu, emu.alloc_bytes(name.encode("cp1252", "replace") + b"\0"))
+
+
+def _module_containing(emu, address: int) -> int:
+    """The handle (base) of the loaded image whose memory holds `address`, or 0."""
+    images = [(emu.base, emu.pe)] + [(module.base, module.pe) for module in emu.modules.values()]
+    for base, pe in images:
+        if pe is not None and base <= address < base + pe.OPTIONAL_HEADER.SizeOfImage:
+            return base
+    return 0
+
+
+def _get_module_handle_ex(wide: bool):
+    def handler(emu, flags, p_name, p_module):
+        """GetModuleHandle's handle, or with GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) the handle of the image
+        whose memory holds the address p_name gives. Reference counts aren't kept (FreeLibrary does nothing), so the
+        PIN (1) and UNCHANGED_REFCOUNT (2) flags change nothing. Windows XP and later."""
+        if flags & 4:
+            handle = _module_containing(emu, p_name)
+        else:
+            handle = HANDLERS["GetModuleHandleW" if wide else "GetModuleHandleA"][0](emu, p_name)
+        if p_module:
+            emu.put_u32(p_module, handle)
+        if not handle:
+            emu.last_error = 126  # ERROR_MOD_NOT_FOUND
+            return 0
+        return 1
+    return handler
+
+
+HANDLERS["GetModuleHandleExA"] = (_get_module_handle_ex(False), 3)
+HANDLERS["GetModuleHandleExW"] = (_get_module_handle_ex(True), 3)
 
 
 @api("FormatMessageW", 7)

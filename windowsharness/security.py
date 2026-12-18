@@ -325,6 +325,101 @@ def InitializeSid(emu, p, p_authority, count):
     return 1
 
 
+# WELL_KNOWN_SID_TYPE's values (winnt.h) from WinNullSid (0) to WinBuiltinNetworkConfigurationOperatorsSid (37):
+# each SID's identifier authority and subauthorities. The types after these are relative to a domain's SID, which
+# CreateWellKnownSid then needs; this machine is in no domain.
+WELL_KNOWN_SIDS = [(0, (0,)), (1, (0,)), (2, (0,)), (3, (0,)), (3, (1,)), (3, (2,)), (3, (3,)), (5, ()),
+                   (5, (1,)), (5, (2,)), (5, (3,)), (5, (4,)), (5, (6,)), (5, (7,)), (5, (8,)), (5, (9,)),
+                   (5, (10,)), (5, (11,)), (5, (12,)), (5, (13,)), (5, (14,)), (5, (5,)), (5, (18,)), (5, (19,)),
+                   (5, (20,)), (5, (32,))] + [(5, (32, rid)) for rid in range(544, 553)] \
+                  + [(5, (32, 554)), (5, (32, 555)), (5, (32, 556))]
+ERROR_INVALID_PARAMETER = 87
+
+
+@api("CreateWellKnownSid", 4)
+def CreateWellKnownSid(emu, kind, p_domain, p_sid, p_size):
+    """One of the SIDs WELL_KNOWN_SIDS lists, written to p_sid when *p_size holds it; *p_size becomes its size.
+    Windows XP and later."""
+    if kind >= len(WELL_KNOWN_SIDS):
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    data = sid_bytes(*WELL_KNOWN_SIDS[kind])
+    size = emu.u32(p_size)
+    emu.put_u32(p_size, len(data))
+    if not p_sid or size < len(data):
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(p_sid, data)
+    return 1
+
+
+# ----- the event log ---------------------------------------------------------------------------------------------
+# The machine's Application log: each ReportEvent is recorded as ("ReportEvent", source, type, category, event ID,
+# strings) and kept in emu.state["event_log"], so a run can show what a program logged.
+
+
+def _event_text(emu, p: int, wide: bool):
+    from .kernel import _a, _w
+
+    return (_w if wide else _a)(emu, p)
+
+
+def _register_event_source(wide: bool):
+    def handler(emu, p_server, p_source):
+        """A handle for the source, which ReportEvent names in what it records."""
+        source = _event_text(emu, p_source, wide) or ""
+        sources = emu.state.setdefault("event_sources", [])
+        sources.append(source)
+        return 0x7B000 + len(sources)
+    return handler
+
+
+def _report_event(wide: bool):
+    def handler(emu, handle, kind, category, event_id, p_user, count, data_size, p_strings, p_data):
+        sources = emu.state.get("event_sources", [])
+        index = handle - 0x7B001
+        source = sources[index] if 0 <= index < len(sources) else None
+        strings = []
+        for i in range(count & 0xFFFF):
+            p = emu.u32(p_strings + 4 * i)
+            strings.append(_event_text(emu, p, wide))
+        entry = ("ReportEvent", source, kind & 0xFFFF, category & 0xFFFF, event_id, tuple(strings))
+        emu.state.setdefault("event_log", []).append(entry)
+        emu.events.append(entry)
+        return 1
+    return handler
+
+
+HANDLERS["RegisterEventSourceA"] = (_register_event_source(False), 2)
+HANDLERS["RegisterEventSourceW"] = (_register_event_source(True), 2)
+HANDLERS["ReportEventA"] = (_report_event(False), 9)
+HANDLERS["ReportEventW"] = (_report_event(True), 9)
+HANDLERS["DeregisterEventSource"] = (lambda emu, handle: 1, 1)
+
+
+# ----- the Service Control Manager ------------------------------------------------------------------------------
+# The machine has no services that programs ask about: OpenSCManager gives a handle, and OpenService fails with
+# ERROR_SERVICE_DOES_NOT_EXIST, recording ("OpenService", name).
+SC_MANAGER_HANDLE = 0x7C000
+ERROR_SERVICE_DOES_NOT_EXIST = 1060
+
+HANDLERS["OpenSCManagerA"] = (lambda emu, p_machine, p_database, access: SC_MANAGER_HANDLE, 3)
+HANDLERS["OpenSCManagerW"] = (lambda emu, p_machine, p_database, access: SC_MANAGER_HANDLE, 3)
+
+
+def _open_service(wide: bool):
+    def handler(emu, manager, p_name, access):
+        emu.events.append(("OpenService", _event_text(emu, p_name, wide)))
+        emu.last_error = ERROR_SERVICE_DOES_NOT_EXIST
+        return 0
+    return handler
+
+
+HANDLERS["OpenServiceA"] = (_open_service(False), 3)
+HANDLERS["OpenServiceW"] = (_open_service(True), 3)
+HANDLERS["CloseServiceHandle"] = (lambda emu, handle: 1, 1)
+
+
 @api("GetSidSubAuthority", 2)
 def GetSidSubAuthority(emu, p, index):
     return p + 8 + 4 * index

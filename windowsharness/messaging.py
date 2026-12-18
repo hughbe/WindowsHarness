@@ -9,6 +9,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 2000 | 5.5.2817.0 | `PFILES/COMMON/SYSTEM/MAPI/1033` and its `NT` folder, uncompressed | OUTLOOK2000_ISO, or `OUTLOOK2000.ISO` in the cache |
 | 2002 | 10.0.2623 | `OFFICE1.CAB`, the cabinet `OUTLOOK.MSI` installs from, and `FILES/OSP/1033/OSP1.CAB` for the run-time library | OUTLOOK2002_ISO, or `OUTLOOK2002.ISO` in the cache |
 | 2003 | 11.0.5604 | `L2561403.CAB`, `O1561403.CAB` for MSO.DLL, and for the run-time library the merge module `MSDE/MSM/msvcrt.msm` in `MSDE2000/MSDE2KS3.EXE` | OUTLOOK2003_ISO, or `OUTLOOK2003.ISO` in the cache |
+| 2007 | 12.0.4518.1014 | `Ultimater.WW/UltrWW.cab`, `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `Office.en-us/msvcr80.dll` | OUTLOOK2007_ISO, or `OUTLOOK2007.ISO` in the cache |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -29,9 +30,19 @@ of its own for Office: the one in the SQL Server desktop engine's run-time merge
 2000's and 2002's, MSVCRT.DLL 6.00.8397.0. To copy a message, its MAPI loads Outlook's RTFHTML.DLL, from the folder
 that the App Paths key for OUTLOOK.EXE names.
 
-Outlook 2002 and 2003 need Internet Explorer 5.01 or later. Both get Internet Explorer 5.01's MLang and Outlook
+Outlook 2007's MAPI is OLMAPI32.DLL 12.0.4518.1014, in Office's own folder, `MICROSOFT OFFICE\OFFICE12`, with
+MSPST32.DLL and its new PSTPRX32.DLL. Its setup points the mail client's DLLPathEx at OLMAPI32.DLL, so the MAPI stub
+loads it directly; MSMAPI32.DLL in `COMMON FILES\SYSTEM\MSMAPI\1033` is a small loader for programs that load
+MSMAPI32.DLL by name. The DVD has no MAPI stub, which Windows XP has, so Outlook 2007 gets Outlook 2003's, the same
+MAPI32.DLL 1.0.2536.0 as Windows XP's, and needs OUTLOOK2003_ISO. Its files use the Visual C++ 2005 run-time library,
+MSVCR80.DLL 8.0.50727.42. Setup installs no MAPISVC.INF: OLMAPI32.DLL writes the services it knows into the file.
+
+Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
+have, so its machine reports that Windows (winapi.report_windows).
+
+Outlook 2002, 2003 and 2007 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
-(`FILES/OSP/1033`), so both need OUTLOOK2002_ISO. MLang registers itself with its own DllRegisterServer.
+(`FILES/OSP/1033`), so each needs OUTLOOK2002_ISO. MLang registers itself with its own DllRegisterServer.
 
 `emulator(version)` is a machine with only that version's Windows Messaging installed, as its setup installs it,
 without Outlook: its MAPI and Personal Folders provider, the CD's run-time library, and the MAPISVC.INF its setup
@@ -50,7 +61,7 @@ from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98", "2000", "2002", "2003")
+VERSIONS = ("97", "98", "2000", "2002", "2003", "2007")
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -135,8 +146,70 @@ OUTLOOK2003_FILES: Dict[str, Tuple[str, str, str]] = {
     # Outlook's converter between RTF and HTML, which MAPI loads from Outlook's folder to copy a message.
     "RTFHTML.DLL": (_O2K3_OUTLOOK, "RTFHTML.DLL", "381afb2011307a72aa8cd846f3df6737e6c7c7f1d464160f2e0c10cdbd2be4cc"),
 }
-# Internet Explorer's files that Outlook 2002's and 2003's MAPI use. Both need Internet Explorer 5.01 or later, which
-# the Outlook 2002 CD carries in its Office System Pack and Office 2003 doesn't, so both get Internet Explorer 5.01's:
+OUTLOOK2007_ISO = os.environ.get("OUTLOOK2007_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2007.ISO"))
+# Outlook 2007's files: the name they're installed under, where they are on the DVD, the cabinet member or None for a
+# plain file, and their SHA-256.
+_O2K7_OFFICE, _O2K7_ENGLISH = "Ultimater.WW/UltrWW.cab", "Outlook.en-us/OutlkLR.cab"
+OUTLOOK2007_FILES: Dict[str, Tuple[str, object, str]] = {
+    "OLMAPI32.DLL": (_O2K7_OFFICE, "OLMAPI32.DLL", "5e293a295020126536996ed8340f0be5605d38b3d9e8325069a6c087cf1c9b7d"),
+    "MSPST32.DLL": (_O2K7_OFFICE, "MSPST32.DLL_0004", "0f03321f3582b803271adbf2441212e6983d7e02d09257e870c912fca91a5003"),
+    "PSTPRX32.DLL": (_O2K7_OFFICE, "PSTPRX32.DLL", "0483f93d3264ade4bf90b9682ecf728dbb65d5b5c3c6570ccffe5abbd302a8b5"),
+    "CONTAB32.DLL": (_O2K7_OFFICE, "CONTAB32.DLL", "4663ef81495b10a27407a90eb99934011d81d686e90ecb89c3ea2145a75ca8c5"),
+    "SCANPST.EXE": (_O2K7_OFFICE, "SCANPST.EXE_0002", "55b58eedd0f7cb14c3e164769ea2221adf92f8fcc36761bfa5cde28b73849f6e"),
+    "SCNPST32.DLL": (_O2K7_OFFICE, "SCNPST32.DLL", "964cbd00cb1029a4297639c7a8db6a2514cc35609ec947b0f979a46b4262c64f"),
+    "SCNPST64.DLL": (_O2K7_OFFICE, "SCNPST64.DLL", "ff70ac48475103d8e533ea32e63426a1579ca6ddadcb97f4cf185e6ba16f1d56"),
+    "RTFHTML.DLL": (_O2K7_OFFICE, "RTFHTML.DLL", "bb349b4829bd0fe10fc668c353aef981d107be5abe9a17524edffd254d1d7852"),
+    # Outlook's security library, which MSPST32.DLL delay-loads.
+    "EXSEC32.DLL": (_O2K7_OFFICE, "EXSEC32.DLL_0001", "467e49430e9696b94739494b5cd5b5aa4d94e6941266598cffbc1029718c4810"),
+    "MSO.DLL": (_O2K7_OFFICE, "MSO.DLL", "8c20c23e968553a501edcb78d4c61e8d45febc0dee34eef53b00a7cbd43c29af"),
+    "MSMAPI32.DLL": (_O2K7_ENGLISH, "MSMAPI32.DLL_0001_1033",
+                     "be053d2653806ea97b5c8a35c8e6fe21de1c475036bb1ce76ed947438e58fe71"),
+    "MAPIR.DLL": (_O2K7_ENGLISH, "MAPIR.DLL_1033", "977f436417936a4f3eccc9061801d539f5fd8a48848015558840ea0105785d85"),
+    "MSVCR80.DLL": ("Office.en-us/msvcr80.dll", None, "120cd25f5d6002ffd9069cf9550bc16c682bcd3323053b95146e7cd3ba2215ac"),
+}
+# Office 2007's folder, and the keys its setup writes: App Paths' entry for OUTLOOK.EXE, and the mail client whose
+# MAPI is OLMAPI32.DLL.
+OUTLOOK2007_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE12"
+OUTLOOK2007_KEYS = """REGEDIT4
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OUTLOOK.EXE]
+@="<outlook folder>\\\\OUTLOOK.EXE"
+"Path"="<outlook folder>\\\\"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\Mail]
+@="Microsoft Outlook"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\Mail\\Microsoft Outlook]
+@="Microsoft Outlook"
+"DLLPath"="mapi32.dll"
+"DLLPathEx"="<outlook folder>\\\\OLMAPI32.DLL"
+"""
+# The components that Office 2007's packages publish whose files the harness installs: category, qualifier, and the
+# file's path. MAPI finds its files through Windows Installer.
+OUTLOOK2007_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MSMAPI\\1033"
+OUTLOOK2007_COMPONENTS = (
+    ("{CC29EA4B-7BC2-11D1-A921-00A0C91E2AA2}", "olmapi32.dll", OUTLOOK2007_FOLDER + "\\OLMAPI32.DLL"),
+    ("{CC29EA4B-7BC2-11D1-A921-00A0C91E2AA2}", "1033\\msmapi32.dll", OUTLOOK2007_MAPI_FOLDER + "\\MSMAPI32.DLL"),
+    ("{FF1D0740-D227-11D1-A4B0-006008AF820E}", "1033\\NT", OUTLOOK2007_MAPI_FOLDER + "\\MSMAPI32.DLL"),
+    ("{FF1D0740-D227-11D1-A4B0-006008AF820E}", "1033\\95", OUTLOOK2007_MAPI_FOLDER + "\\MSMAPI32.DLL"),
+    ("{6485D262-C2AC-11D1-AD3E-10A0C911C9C0}", "MSPST.DLL", OUTLOOK2007_FOLDER + "\\MSPST32.DLL"),
+    ("{6485D262-C2AC-11D1-AD3E-10A0C911C9C0}", "PSTPRX.DLL", OUTLOOK2007_FOLDER + "\\PSTPRX32.DLL"),
+    ("{6485D266-C2AC-11D1-AD3E-10A0C911C9C0}", "CONTAB.DLL", OUTLOOK2007_FOLDER + "\\CONTAB32.DLL"),
+    ("{6485D25E-C2AC-11D1-AD3E-00A0C911C9C0}", "MAPIUtilities", OUTLOOK2007_FOLDER + "\\SCANPST.EXE"),
+    ("{8185F2D0-5C71-4AB2-A9BF-CD5574A32255}", "1033", OUTLOOK2007_FOLDER + "\\1033\\MAPIR.DLL"),
+    ("{8185F2D0-5C71-4AB2-A9BF-CD5574A32255}", "1033\\mapir.dll", OUTLOOK2007_FOLDER + "\\1033\\MAPIR.DLL"),
+)
+# Where each of Outlook 2007's files goes. The MAPI stub comes from Outlook 2003's DVD.
+OUTLOOK2007_PLACES = {
+    "OLMAPI32.DLL": OUTLOOK2007_FOLDER, "MSPST32.DLL": OUTLOOK2007_FOLDER, "PSTPRX32.DLL": OUTLOOK2007_FOLDER,
+    "CONTAB32.DLL": OUTLOOK2007_FOLDER, "RTFHTML.DLL": OUTLOOK2007_FOLDER, "EXSEC32.DLL": OUTLOOK2007_FOLDER,
+    "SCNPST32.DLL": OUTLOOK2007_FOLDER, "SCNPST64.DLL": OUTLOOK2007_FOLDER,
+    "MSMAPI32.DLL": OUTLOOK2007_MAPI_FOLDER, "MAPIR.DLL": OUTLOOK2007_FOLDER + "\\1033",
+}
+
+# Internet Explorer's files that Outlook 2002's, 2003's and 2007's MAPI use. Each needs Internet Explorer 5.01 or later,
+# which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet
+# Explorer 5.01's:
 # - MLang, the code page converter whose CMultiLanguage object Outlook 2003's RTFHTML.DLL uses, and its data;
 # - INETCOMM.DLL, Outlook Express's MIME library, whose MimeOleCreateVirtualStream MSMAPI32 uses for a temporary
 #   stream when it converts a large text value, with its resources (INETRES.DLL) and the libraries it needs
@@ -186,7 +259,8 @@ OUTLOOK2003_RUNTIME = ("MSDE2000/MSDE2KS3.EXE", "MSDE/MSM/msvcrt.msm",
                        "2d5670881a6d13a100e37da297f6eeb876f68b63073a28eb5d650625c60f9bf7")
 # Where each version's setup puts MSO.DLL.
 OFFICE_SHARED_FOLDERS = {"2002": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE10",
-                         "2003": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE11"}
+                         "2003": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE11",
+                         "2007": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE12"}
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -222,12 +296,14 @@ MAPI_FILES = {
     "2000": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"),
     "2002": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL"),
     "2003": ("MAPI32.DLL", "MSMAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MAPIR.DLL"),
+    "2007": ("MAPI32.DLL", "OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL",
+             "EXSEC32.DLL", "RTFHTML.DLL"),
 }
 # The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
-SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL")}
+SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
-           "2003": ("MSVCRT.DLL",)}
+           "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",)}
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Later versions' CDs have the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
@@ -355,6 +431,28 @@ def _extract_outlook2003() -> None:
         shutil.move(extracted, os.path.join(target, "MSVCRT.DLL"))
 
 
+def _extract_outlook2007() -> None:
+    """Every file of Outlook 2007's that OUTLOOK2007_FILES lists, into the cache."""
+    if not os.path.exists(OUTLOOK2007_ISO):
+        raise RuntimeError(f"The Outlook 2007 DVD image wasn't found at {OUTLOOK2007_ISO}: set OUTLOOK2007_ISO")
+    image = _plain_image(OUTLOOK2007_ISO, "outlook2007")
+    target = os.path.join(binary.CACHE_DIR, "outlook2007")
+    os.makedirs(target, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        wanted = sorted({where for where, _, _ in OUTLOOK2007_FILES.values()})
+        subprocess.run(["bsdtar", "-xf", image, "-C", tmp, *wanted], check=True)
+        for name, (where, member, sha256) in OUTLOOK2007_FILES.items():
+            if member is None:
+                extracted = os.path.join(tmp, where)
+            else:
+                # The cabinets have padding after their last file, which cabextract warns about.
+                subprocess.run(["cabextract", "-q", "-d", tmp, "-F", member, os.path.join(tmp, where)], check=True,
+                               stderr=subprocess.DEVNULL)
+                extracted = os.path.join(tmp, member)
+            _check(extracted, sha256, f"{member or where} from {OUTLOOK2007_ISO}")
+            shutil.move(extracted, os.path.join(target, name))
+
+
 def _extract_outlook97_scanpst(target: str) -> None:
     if not os.path.exists(binary.OUTLOOK97_ISO):
         raise RuntimeError(f"The Outlook 97 CD image wasn't found at {binary.OUTLOOK97_ISO}: set OUTLOOK97_ISO")
@@ -395,9 +493,9 @@ def _extract_ie5() -> None:
 
 
 def path(version: str, name: str) -> str:
-    """Where one of a version's files is, extracting it the first time. Outlook 2002 and 2003 have Internet Explorer's
-    files (IE5_FILES) too."""
-    if version in ("2002", "2003") and name in IE5_FILES:
+    """Where one of a version's files is, extracting it the first time. Outlook 2002, 2003 and 2007 have Internet
+    Explorer's files (IE5_FILES) too, and Outlook 2007 has Outlook 2003's MAPI stub."""
+    if version in ("2002", "2003", "2007") and name in IE5_FILES:
         target = os.path.join(binary.CACHE_DIR, "ie5", name)
         if not os.path.exists(target):
             _extract_ie5()
@@ -437,6 +535,15 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_outlook2003()
         return target
+    if version == "2007":
+        if name == "MAPI32.DLL":
+            return path("2003", name)
+        if name not in OUTLOOK2007_FILES:
+            raise KeyError(f"Outlook 2007's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2007", name)
+        if not os.path.exists(target):
+            _extract_outlook2007()
+        return target
     raise ValueError(f"Outlook {version} isn't known: one of {', '.join(VERSIONS)}")
 
 
@@ -457,12 +564,13 @@ def install_mapi(emu, version: str = "97") -> None:
 
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
+    places = OUTLOOK2007_PLACES if version == "2007" else {}
     for name in MAPI_FILES[version]:
         data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
         for key in [key for key in emu.files if key.upper().endswith("\\" + name)]:
             emu.files[key] = bytearray(data)
-        emu.files[folder + "\\" + name] = bytearray(data)
+        emu.files[places.get(name, folder) + "\\" + name] = bytearray(data)
         libraries[name] = path(version, name)
     if version not in OFFICE_SHARED_FOLDERS:
         emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
@@ -486,7 +594,14 @@ def install_mapi(emu, version: str = "97") -> None:
         emu.files[OUTLOOK2003_FOLDER + "\\RTFHTML.DLL"] = bytearray(read(version, "RTFHTML.DLL"))
         libraries["RTFHTML.DLL"] = path(version, "RTFHTML.DLL")
         registry.import_registration(emu, OUTLOOK2003_KEYS, {"<outlook folder>": OUTLOOK2003_FOLDER})
-    if version in ("2002", "2003"):
+    if version == "2007":
+        from . import msi, registry
+
+        for category, qualifier, where in OUTLOOK2007_COMPONENTS:
+            msi.publish(emu, category, qualifier, where)
+        emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
+        registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2007_FOLDER})
+    if version in ("2002", "2003", "2007"):
         _install_ie5(emu, version)
 
 
@@ -520,6 +635,10 @@ def emulator(version: str = "97"):
     # After the machine: making it imports these modules in the order they depend on each other.
     from . import mapisvc, registry
     from .filesystem import system_directory
+    from .winapi import XP_SP2, report_windows
+
+    if version == "2007":
+        report_windows(emu, XP_SP2)  # Office 2007 needs Windows XP with Service Pack 2
 
     # MAPI's runs, of hundreds of millions of blocks, run uncounted, as Outlook's do (emu.BLOCKS_PER_STUB_CALL).
     emu.uncounted_over = 20_000_000
@@ -533,7 +652,7 @@ def emulator(version: str = "97"):
         libraries[name] = path(version, name)
     if version in SETUP_TABLE:
         mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))
-    else:
+    elif version != "2007":
         emu.files[mapisvc.inf_path(emu)] = bytearray(read(version, "MAPISVC.INF"))
     install_mapi(emu, version)
     emu.windows_fpu()

@@ -378,6 +378,24 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
     return t
 
 
+@api("OpenThread", 3)
+def OpenThread(emu, access, inherit, tid):
+    """A handle to the thread with this ID: the one it was made with, with one more reference, as DuplicateHandle
+    gives. When that handle is closed, or for the main thread, a new one, signalled once the thread has ended.
+    Windows 2000 and later."""
+    from . import system
+
+    t = _state(emu)["threads"].get(tid)
+    if t is None:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    if t.handle == 0xFFFFFFFE or t.handle not in system.objects(emu):
+        t.handle = system._create(emu, "thread", 0, signalled=t.state == "done")
+    else:
+        system.objects(emu)[t.handle]["refs"] += 1
+    return t.handle
+
+
 @api("CreateThread", 6)
 def CreateThread(emu, attributes, stack_size, start, param, flags, p_id):
     t = create(emu, start, param, flags, stack_size)

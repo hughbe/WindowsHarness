@@ -616,6 +616,7 @@ def Shell_NotifyIconA(emu, message, p_data):
 const("SHChangeNotify", 4, 0)
 const("SHELL32#65", 1, 0)  # InvalidateDriveType: forget a drive's cached type
 HANDLERS["InvalidateDriveType"] = HANDLERS["SHELL32#65"]
+const("SHELL32#66", 1, 0)  # IsNetDrive: 0, the drive isn't a network drive (the machine has none)
 
 
 @api("DllGetClassObject", 3)

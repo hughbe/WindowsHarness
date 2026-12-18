@@ -635,6 +635,16 @@ def destroy_window(emu, hwnd, hide: bool = True) -> int:
     return 1
 
 
+@api("GetLastInputInfo", 1)
+def GetLastInputInfo(emu, p_info):
+    """LASTINPUTINFO's dwTime: the tick count when the clock started (clock.START_US). No one types or moves the
+    mouse on this machine. Windows 2000 and later."""
+    from . import clock
+
+    emu.write(p_info + 4, struct.pack("<I", (clock.START_US // 1000) & 0xFFFFFFFF))
+    return 1
+
+
 @api("RegisterClassA", 1)
 def RegisterClassA(emu, p):
     # WNDCLASSA: style, lpfnWndProc, cbClsExtra, cbWndExtra, hInstance, hIcon, hCursor, hbrBackground, menu, class

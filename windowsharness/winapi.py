@@ -760,22 +760,55 @@ def _seek(emu, handle, offset, origin) -> int:
 
 @api("ReadFile", 5)
 def ReadFile(emu, handle, buf, count, p_read, overlapped):
+    """Reads at the file pointer, or with an OVERLAPPED at its offset (_start_overlapped)."""
     if handle not in emu.handles:
         return 0
+    _start_overlapped(emu, handle, overlapped)
     n = _read(emu, handle, buf, count)
     if p_read:
         emu.put_u32(p_read, n)
+    _finish_overlapped(emu, overlapped, n)
     return 1
 
 
 @api("WriteFile", 5)
 def WriteFile(emu, handle, buf, count, p_written, overlapped):
+    """Writes at the file pointer, or with an OVERLAPPED at its offset (_start_overlapped)."""
     if handle not in emu.handles:
         return 0
+    _start_overlapped(emu, handle, overlapped)
     n = _write(emu, handle, buf, count)
     if p_written:
         emu.put_u32(p_written, n or 0)
+    if n is not None:
+        _finish_overlapped(emu, overlapped, n)
     return 0 if n is None else 1
+
+
+# An OVERLAPPED: Internal (the status) at 0, InternalHigh (the bytes moved) at 4, Offset at 8, OffsetHigh at 12 and
+# hEvent at 16. A read or write with one starts at its offset and completes before the call returns, which Windows
+# allows for a handle opened with FILE_FLAG_OVERLAPPED too: the call returns TRUE rather than failing with
+# ERROR_IO_PENDING, the status is STATUS_SUCCESS and the event is signalled.
+
+
+def _start_overlapped(emu, handle: int, overlapped: int) -> None:
+    if overlapped:
+        emu.handles[handle][1] = emu.u32(overlapped + 8) | emu.u32(overlapped + 12) << 32
+
+
+def _finish_overlapped(emu, overlapped: int, moved: int) -> None:
+    if overlapped:
+        emu.write(overlapped, struct.pack("<II", 0, moved))
+        event = emu.u32(overlapped + 16)
+        if event:
+            HANDLERS["SetEvent"][0](emu, event)
+
+
+@api("GetOverlappedResult", 4)
+def GetOverlappedResult(emu, handle, overlapped, p_moved, wait):
+    """The bytes the read or write moved: every one has completed by the time it returns."""
+    emu.put_u32(p_moved, emu.u32(overlapped + 4))
+    return 1
 
 
 @api("SetFilePointer", 4)
@@ -873,7 +906,51 @@ def _copy_out(emu, buf, size, text: bytes) -> int:
 
 EXE_PATH = b"C:\\ORGCHART\\ORGCHART.EXE"
 
-const("GetVersion", 0, 0x05650004)  # Windows NT 4.0, build 1381
+# The Windows a machine reports: (major, minor, build, service pack, service pack number). Windows NT 4.0 with Service
+# Pack 6 unless the machine sets emu.windows_version, as Outlook 2007's does with Windows XP's Service Pack 2, the
+# first Windows that Office 2007 supports.
+NT4 = (4, 0, 1381, "Service Pack 6", 6)
+XP_SP2 = (5, 1, 2600, "Service Pack 2", 2)
+# The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
+# machine that reports that Windows or a later one.
+FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
+            "GetUserDefaultUILanguage": (5, 0), "QueueUserWorkItem": (5, 0),
+            "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1)}
+
+
+def windows_version(emu) -> tuple:
+    return emu.__dict__.get("windows_version", NT4)
+
+
+def report_windows(emu, version: tuple) -> None:
+    """Make the machine report `version`, such as XP_SP2: in GetVersion and GetVersionEx, and in the PEB's
+    OSMajorVersion, OSMinorVersion, OSBuildNumber and OSCSDVersion, which programs read themselves."""
+    from .emu import PEB_BASE
+
+    emu.windows_version = version
+    major, minor, build, _, number = version
+    emu.write(PEB_BASE + 0xA4, struct.pack("<IIHH", major, minor, build, number << 8))
+
+
+@api("GetVersion", 0)
+def GetVersion(emu):
+    """The version, minor version in the next byte, and build in the high word, as Windows NT gives them."""
+    major, minor, build = windows_version(emu)[:3]
+    return major | minor << 8 | build << 16
+
+
+def _version_info(emu, p, wide: bool) -> int:
+    """OSVERSIONINFO, or OSVERSIONINFOEX when dwOSVersionInfoSize says so (156 bytes, or 284 for the wide one):
+    the service pack's number, no suites, and VER_NT_WORKSTATION."""
+    major, minor, build, service_pack, number = windows_version(emu)
+    size = emu.u32(p)
+    emu.write(p + 4, struct.pack("<IIII", major, minor, build, 2))  # VER_PLATFORM_WIN32_NT
+    text = (service_pack.encode("utf-16-le") + b"\0\0") if wide else (service_pack.encode("cp1252") + b"\0")
+    emu.write(p + 20, text)
+    extra = 20 + (256 if wide else 128)
+    if size >= extra + 8:
+        emu.write(p + extra, struct.pack("<HHHBB", number, 0, 0, 1, 0))
+    return 1
 
 
 @api("SetErrorMode", 1)
@@ -886,7 +963,14 @@ def SetErrorMode(emu, mode):
     emu.events.append(("SetErrorMode", mode))
     return previous
 const("SetHandleCount", 1, 255)
-const("GetFileType", 1, 2)  # FILE_TYPE_CHAR
+
+
+@api("GetFileType", 1)
+def GetFileType(emu, handle):
+    """FILE_TYPE_DISK (1) for an open file, and FILE_TYPE_CHAR (2), a console, for the standard handles and any other
+    handle."""
+    return 1 if handle in emu.handles else 2
+
 const("SetStdHandle", 2, 1)
 const("GetACP", 0, 1252)
 const("GetOEMCP", 0, 437)
@@ -924,6 +1008,8 @@ def _get_proc_address(emu, module, name):
 
         key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
         handler = emu.handlers.get(key if isinstance(key, str) else ordinal_name(system, key))
+        if key in FIRST_IN and windows_version(emu)[:2] < FIRST_IN[key]:
+            handler = None
         stubs = emu.__dict__.setdefault("_system_stubs", {})
         if handler is None and key in real_exports(system):
             # The real DLL has it, so Windows gives its address; it is only an error if it is called.
@@ -948,11 +1034,12 @@ def _get_proc_address(emu, module, name):
     exports = emu.__dict__.setdefault("_exports", None)
     if exports is None:
         exports = emu._exports = {}
-        for sym in getattr(getattr(emu.pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):  # a program has none
-            address = emu.base + sym.address
-            exports[sym.ordinal] = address
-            if sym.name:
-                exports[sym.name.decode()] = address
+        from .emu import export_table
+
+        for ordinal, name, rva, _ in export_table(emu.pe):  # a program has none
+            exports[ordinal] = emu.base + rva
+            if name:
+                exports[name] = emu.base + rva
     key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
     address = exports.get(key, 0)
     emu.events.append(("GetProcAddress", key, address))
@@ -1342,9 +1429,12 @@ def UnmapViewOfFile(emu, base):
 
 @api("GetVersionExA", 1)
 def GetVersionExA(emu, p):
-    emu.write(p + 4, struct.pack("<IIII", 4, 0, 1381, 2))  # NT 4.0, VER_PLATFORM_WIN32_NT
-    emu.write(p + 20, b"Service Pack 6\0")
-    return 1
+    return _version_info(emu, p, False)
+
+
+@api("GetVersionExW", 1)
+def GetVersionExW(emu, p):
+    return _version_info(emu, p, True)
 
 
 @api("GetLocalTime", 1)
@@ -1450,8 +1540,13 @@ def _windows_code_page(cp: int) -> Optional[int]:
 
 @api("MultiByteToWideChar", 6)
 def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
+    """`src` in code page `cp` as UTF-16. With no source string, or a length of 0, Windows fails with
+    ERROR_INVALID_PARAMETER and returns 0."""
     from . import codepages
 
+    if not src or n == 0:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
     raw = emu.cstr(src) + b"\0" if _signed(n) == -1 else emu.read(src, n)
     table = _windows_code_page(cp)
     text = (codepages.decode(raw, table) if table else raw.decode(_codec(cp), "replace")).encode("utf-16-le")
@@ -1465,6 +1560,9 @@ def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
 
 @api("WideCharToMultiByte", 8)
 def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
+    if not src or n == 0:  # as MultiByteToWideChar
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
     if _signed(n) == -1:
         raw = bytearray()
         while True:
@@ -1528,10 +1626,10 @@ def real_exports(name: str) -> frozenset:
         return frozenset()
     import pefile
 
+    from .emu import export_table
+
     pe = pefile.PE(binary.path(name.upper()), fast_load=True)
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
-    symbols = getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", [])
-    return frozenset(s.name.decode() for s in symbols if s.name)
+    return frozenset(name for _, name, _, _ in export_table(pe) if name)
 
 
 def system_module_handle(name: str) -> int:
