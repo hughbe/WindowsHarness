@@ -91,6 +91,19 @@ def obj(emu, handle) -> Optional[GdiObject]:
     return _state(emu)["objects"].get(handle)
 
 
+def metafile_dcs(emu) -> set:
+    """The handles of the metafile DCs open now: made by CreateMetaFile or CreateEnhMetaFile and not yet closed, in
+    a 32-bit or a 16-bit program. A program may paint its windows while it records a metafile, so a hook on its
+    drawing code tells the two apart by the DC it draws into (is_metafile), not by when it runs."""
+    return {hdc for hdc, d in emu.state.get("gdi", {}).get("dcs", {}).items() if d.metafile}
+
+
+def is_metafile(emu, hdc) -> bool:
+    """Whether hdc is a metafile DC that is open now (metafile_dcs)."""
+    d = emu.state.get("gdi", {}).get("dcs", {}).get(hdc)
+    return d is not None and d.metafile
+
+
 def _log(emu, name, hdc, *args):
     """Record a drawing call: (name, hdc, args in logical units, transform).
 
@@ -115,14 +128,23 @@ def _log(emu, name, hdc, *args):
     return 1
 
 
+def _scale(n, num, den):
+    """n * num / den rounded to the nearest integer, a half rounded up, as GDI rounds a mapped point: Wine maps it
+    with floating point and rounds with GDI_ROUND, floor(value + 0.5). Worked in integers, so it is exact."""
+    if den < 0:
+        num, den = -num, -den
+    return (2 * n * num + den) // (2 * den)
+
+
 def to_device(transform, x, y):
-    """A logical point of a logged drawing call in device units."""
+    """A logical point in device units, rounded as LPtoDP rounds; transform is a logged call's, or a DC's mapping
+    as (map mode, window origin, window extent, viewport origin, viewport extent)."""
     if transform is None:
         return x, y
     mode, wo, we, vo, ve = transform[:5]
     if mode == MM_TEXT:
         return x - wo[0] + vo[0], y - wo[1] + vo[1]
-    return ((x - wo[0]) * ve[0] // (we[0] or 1) + vo[0], (y - wo[1]) * ve[1] // (we[1] or 1) + vo[1])
+    return _scale(x - wo[0], ve[0], we[0] or 1) + vo[0], _scale(y - wo[1], ve[1], we[1] or 1) + vo[1]
 
 
 def _clip_space(d) -> tuple:
@@ -134,13 +156,22 @@ def _clip_space(d) -> tuple:
 
 
 def from_device(transform, x, y):
-    """The logical point that to_device takes to device point (x, y)."""
+    """A device point in logical units, rounded as DPtoLP rounds. When a logical unit is smaller than a device
+    unit this is the nearest logical point, not the only one to_device takes to (x, y)."""
     if transform is None:
         return x, y
     mode, wo, we, vo, ve = transform[:5]
     if mode == MM_TEXT:
         return x - vo[0] + wo[0], y - vo[1] + wo[1]
-    return ((x - vo[0]) * (we[0] or 1) // (ve[0] or 1) + wo[0], (y - vo[1]) * (we[1] or 1) // (ve[1] or 1) + wo[1])
+    return _scale(x - vo[0], we[0] or 1, ve[0] or 1) + wo[0], _scale(y - vo[1], we[1] or 1, ve[1] or 1) + wo[1]
+
+
+# The 20 static colours of Windows' system palette, red, green, blue, flags: the first 10 and the last 10 of a
+# 256-colour palette, and DEFAULT_PALETTE's entries (Wine's PALETTE_Init).
+SYSTEM_COLOURS = [(0, 0, 0, 0), (128, 0, 0, 0), (0, 128, 0, 0), (128, 128, 0, 0), (0, 0, 128, 0), (128, 0, 128, 0),
+                  (0, 128, 128, 0), (192, 192, 192, 0), (192, 220, 192, 0), (166, 202, 240, 0),
+                  (255, 251, 240, 0), (160, 160, 164, 0), (128, 128, 128, 0), (255, 0, 0, 0), (0, 255, 0, 0),
+                  (255, 255, 0, 0), (0, 0, 255, 0), (255, 0, 255, 0), (0, 255, 255, 0), (255, 255, 255, 0)]
 
 
 STOCK = {
@@ -158,19 +189,22 @@ STOCK = {
     12: (OBJ_FONT, {"height": -13, "face": b"Arial"}),
     13: (OBJ_FONT, {"height": -13, "face": b"System"}),  # SYSTEM_FONT
     14: (OBJ_FONT, {"height": -13, "face": b"System"}),
-    15: (OBJ_PAL, {"entries": [(0, 0, 0, 0)] * 20}),
+    15: (OBJ_PAL, {"entries": SYSTEM_COLOURS}),  # DEFAULT_PALETTE
     16: (OBJ_FONT, {"height": -13, "face": b"System"}),
     17: (OBJ_FONT, {"height": -11, "face": b"MS Sans Serif"}),
     # Not one GetStockObject gives: the 1-by-1 monochrome bitmap a memory DC starts with (Wine's DEFAULT_BITMAP)
-    "default bitmap": (OBJ_BITMAP, {"width": 1, "height": 1, "bpp": 1}),
+    "default bitmap": (OBJ_BITMAP, {"width": 1, "height": 1, "depth": 1}),
 }
+
+
 
 
 def _stock(emu, index) -> int:
     st = _state(emu)
     if index not in st["stock"]:
         kind, data = STOCK.get(index, (OBJ_BRUSH, {"style": 0, "colour": 0}))
-        st["stock"][index] = _new(emu, GdiObject(kind, dict(data)))
+        st["stock"][index] = _new(emu, GdiObject(kind, {k: list(v) if isinstance(v, list) else v
+                                                        for k, v in data.items()}))
     return st["stock"][index]
 
 
@@ -290,8 +324,8 @@ def GetObjectA(emu, handle, size, p):
     elif o.kind == OBJ_FONT:
         data = o.data.get("logfont") or _logfont(o.data)
     elif o.kind == OBJ_BITMAP:
-        w, h = o.data["width"], o.data["height"]
-        data = struct.pack("<iiiiHHI", 0, w, h, ((w * 24 + 15) // 16) * 2, 1, 24, 0)
+        w, h, depth = o.data["width"], o.data["height"], _depth(o)
+        data = struct.pack("<iiiiHHI", 0, w, h, ((w * depth + 15) // 16) * 2, 1, depth, 0)
     elif o.kind == OBJ_PAL:
         data = struct.pack("<H", len(o.data["entries"]))
     else:
@@ -363,22 +397,19 @@ def GetMapMode(emu, hdc):
     return d.map_mode if d else 0
 
 
+def _mapping(d: DC) -> tuple:
+    return d.map_mode, d.window_org, d.window_ext, d.viewport_org, d.viewport_ext
+
+
 def _lp_to_dp(d: DC, x, y):
-    if d.map_mode == MM_TEXT:
-        return x - d.window_org[0] + d.viewport_org[0], y - d.window_org[1] + d.viewport_org[1]
-    return (
-        (x - d.window_org[0]) * d.viewport_ext[0] // (d.window_ext[0] or 1) + d.viewport_org[0],
-        (y - d.window_org[1]) * d.viewport_ext[1] // (d.window_ext[1] or 1) + d.viewport_org[1],
-    )
+    """LPtoDP for one point: in MM_TEXT a shift, in the other modes scaled and rounded to the nearest device unit
+    (to_device), so the distance between two points does not depend on where the window origin is."""
+    return to_device(_mapping(d), x, y)
 
 
 def _dp_to_lp(d: DC, x, y):
-    if d.map_mode == MM_TEXT:
-        return x - d.viewport_org[0] + d.window_org[0], y - d.viewport_org[1] + d.window_org[1]
-    return (
-        (x - d.viewport_org[0]) * d.window_ext[0] // (d.viewport_ext[0] or 1) + d.window_org[0],
-        (y - d.viewport_org[1]) * d.window_ext[1] // (d.viewport_ext[1] or 1) + d.window_org[1],
-    )
+    """DPtoLP for one point, rounded to the nearest logical unit (from_device)."""
+    return from_device(_mapping(d), x, y)
 
 
 def _convert(fn):
@@ -478,24 +509,295 @@ def CreatePatternBrush(emu, bitmap):
 
 @api("CreateCompatibleBitmap", 3)
 def CreateCompatibleBitmap(emu, hdc, w, h):
-    return _new(emu, GdiObject(OBJ_BITMAP, {"width": _signed(w), "height": _signed(h)}))
+    """A bitmap of the device's depth. A memory DC's device is the bitmap selected into it, so a memory DC that
+    still holds its first 1-by-1 bitmap makes a monochrome one, as on Windows."""
+    d = dc(emu, hdc)
+    selected = obj(emu, d.objects.get(OBJ_BITMAP, 0)) if d else None
+    depth = _depth(selected) if selected is not None else SCREEN_DEPTH
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": _signed(w), "height": _signed(h), "depth": depth}))
+
+
+CBM_INIT, DIB_RGB_COLORS, DIB_PAL_COLORS = 4, 0, 1
 
 
 @api("CreateDIBitmap", 6)
 def CreateDIBitmap(emu, hdc, p_header, init, bits, info, usage):
-    """A device-dependent bitmap the size BITMAPINFOHEADER gives (a negative height is top-down)."""
+    """A device-dependent bitmap the size BITMAPINFOHEADER gives (a negative height is top-down). With CBM_INIT
+    it holds the pixels of the DIB that info and bits describe."""
     width, height = struct.unpack("<ii", emu.read(p_header + 4, 8))
-    return _new(emu, GdiObject(OBJ_BITMAP, {"width": width, "height": abs(height)}))
+    data = {"width": width, "height": abs(height), "depth": SCREEN_DEPTH}
+    if init & CBM_INIT and bits and info:
+        header = _info_bytes(emu, info)
+        data["dib"] = header + emu.read(bits, _stride(header) * abs(_header(header)[2]))
+    return _new(emu, GdiObject(OBJ_BITMAP, data))
 
 
 @api("GetDIBits", 7)
 def GetDIBits(emu, hdc, bitmap, start, lines, bits, info, usage):
+    """The bitmap's pixels as a DIB of the format the BITMAPINFOHEADER at info asks for, scan line `start` (counted
+    from the bottom) and the `lines` above it, as dib_rows encodes them.
+
+    With biBitCount 0 it only describes the bitmap: its size, depth and image size. Otherwise it writes the colour
+    table, biSizeImage and, when bits isn't NULL, the rows. With DIB_RGB_COLORS a 1-bit table is black and white,
+    4-bit the 16 VGA colours, and 8-bit the palette selected into hdc, padded with black: a program selects and
+    realises a bitmap's palette before it asks, as Windows' documentation says to. (Wine gives its own default
+    table instead.) With DIB_PAL_COLORS the table is the indices 0, 1, 2 and so on."""
+    o = obj(emu, bitmap)
+    if o is None or o.kind != OBJ_BITMAP or not info:
+        return 0
+    size, width, height, _, bpp = struct.unpack("<IiiHH", emu.read(info, 16))
+    if bpp == 0:
+        depth = _depth(o)
+        stride = ((o.data["width"] * depth + 31) // 32) * 4
+        emu.write(info + 4, struct.pack("<iiHHIII", o.data["width"], o.data["height"], 1, depth, 0,
+                                        stride * o.data["height"], 0))
+        return o.data["height"]
+    if bpp not in (1, 4, 8, 16, 24, 32):
+        return 0
+    table = _colour_table(emu, hdc, bpp) if bpp <= 8 else []
+    if table:
+        if usage == DIB_PAL_COLORS:
+            emu.write(info + size, struct.pack(f"<{len(table)}H", *range(len(table))))
+        else:
+            emu.write(info + size, b"".join(bytes((b, g, r, 0)) for r, g, b, _ in table))
+    stride = ((abs(width) * bpp + 31) // 32) * 4
+    emu.write(info + 20, struct.pack("<I", stride * abs(height)))  # biSizeImage
+    emu.write(info + 32, struct.pack("<I", 0))  # biClrUsed: the whole table
+    if not bits:
+        return 1
+    total = abs(height)
+    lines = max(0, min(lines, total - start))
+    image = _image(emu, o)
+    # scan s is row total - 1 - s from the top; a bottom-up DIB holds its lowest scan first
+    tops = [total - 1 - s for s in range(start, start + lines)]
+    if height < 0:
+        tops.reverse()
+    rows = [image[t] if 0 <= t < len(image) else [] for t in tops]
+    emu.write(bits, encode_rows(rows, abs(width), bpp, table))
     return lines
 
 
 @api("SetDIBits", 7)
 def SetDIBits(emu, hdc, bitmap, start, lines, bits, info, usage):
+    """Set scan lines of the bitmap (`start` counted from the bottom) from a DIB's rows."""
+    o = obj(emu, bitmap)
+    if o is None or o.kind != OBJ_BITMAP or not bits or not info:
+        return 0
+    header = _info_bytes(emu, info)
+    height = _header(header)[2]
+    total = abs(height)
+    lines = max(0, min(lines, total - start))
+    rows = dib_rows(header + emu.read(bits, _stride(header) * lines), lines)
+    if height > 0:
+        rows.reverse()  # now from the highest scan down
+        tops = [total - 1 - s for s in range(start + lines - 1, start - 1, -1)]
+    else:
+        tops = [total - 1 - s for s in range(start, start + lines)]
+    image = _image(emu, o)
+    for top, row in zip(tops, rows):
+        if 0 <= top < len(image):
+            image[top] = row[:o.data["width"]] + image[top][len(row):]
+    if "bits" in o.data and "info" in o.data:  # a DIB section: write its memory
+        section = o.data["info"]
+        _, width, sheight, bpp, _, _ = _header(section)
+        table = [(r, g, b, 0) for r, g, b in _dib_table(section)]
+        stored = image if sheight < 0 else image[::-1]
+        emu.write(o.data["bits"], encode_rows(stored, abs(width), bpp, table))
+        return lines
+    o.data["image"] = image
+    o.data.pop("pixels", None)
     return lines
+
+
+# ----- bitmap pixels -------------------------------------------------------------------------------------------------
+# Nothing is drawn into a bitmap, but a bitmap keeps the pixels it was made with or given (a DIB, SetBitmapBits,
+# SetDIBits), and GetDIBits and GetBitmapBits give them back in the format asked for. Pixels are kept as rows of
+# (red, green, blue) from the top (data["image"]), worked out when first needed.
+
+SCREEN_DEPTH = DEVICE_CAPS[12]  # BITSPIXEL
+VGA_COLOURS = [(0, 0, 0, 0), (128, 0, 0, 0), (0, 128, 0, 0), (128, 128, 0, 0), (0, 0, 128, 0), (128, 0, 128, 0),
+               (0, 128, 128, 0), (128, 128, 128, 0), (192, 192, 192, 0), (255, 0, 0, 0), (0, 255, 0, 0),
+               (255, 255, 0, 0), (0, 0, 255, 0), (255, 0, 255, 0), (0, 255, 255, 0), (255, 255, 255, 0)]
+
+
+def _depth(o: GdiObject) -> int:
+    """A bitmap's bits per pixel as GetObject gives them. A bitmap made from a DIB (a bitmap resource) is the
+    screen's depth, or monochrome from a 1-bit DIB, as LoadBitmap makes it."""
+    if "depth" in o.data:
+        return o.data["depth"]
+    if "dib" in o.data:
+        return 1 if o.data.get("bpp") == 1 else SCREEN_DEPTH
+    return o.data.get("bpp", SCREEN_DEPTH)
+
+
+def _header(dib: bytes) -> tuple:
+    """(header size, width, height, bits per pixel, compression, colours in the table) of a packed DIB."""
+    size = struct.unpack_from("<I", dib, 0)[0]
+    if size == 12:  # BITMAPCOREHEADER
+        width, height, _, bpp = struct.unpack_from("<HHHH", dib, 4)
+        return size, width, height, bpp, 0, 1 << bpp if bpp <= 8 else 0
+    width, height, _, bpp, compression = struct.unpack_from("<iiHHI", dib, 4)
+    used = struct.unpack_from("<I", dib, 32)[0] if len(dib) >= 36 else 0
+    colours = used or (1 << bpp if bpp <= 8 else 0)
+    if compression == 3:  # BI_BITFIELDS: three masks
+        colours = 3
+    return size, width, height, bpp, compression, colours
+
+
+def _stride(dib: bytes) -> int:
+    _, width, _, bpp, _, _ = _header(dib)
+    return ((abs(width) * bpp + 31) // 32) * 4
+
+
+def _info_bytes(emu, info) -> bytes:
+    """A BITMAPINFO's header and colour table, read from memory."""
+    size = struct.unpack("<I", emu.read(info, 4))[0]
+    head = emu.read(info, size)
+    colours = _header(head)[5]
+    return head + emu.read(info + size, colours * (3 if size == 12 else 4))
+
+
+def dib_rows(dib: bytes, count: Optional[int] = None) -> list:
+    """The pixels of a packed DIB as rows of (red, green, blue), in the order they are stored (the bottom row first
+    unless the height is negative). count limits the rows read. Compressed DIBs (RLE) give no rows."""
+    size, width, height, bpp, compression, colours = _header(dib)
+    if compression not in (0, 3) or bpp not in (1, 4, 8, 16, 24, 32):
+        return []
+    table = _dib_table(dib)
+    entry = 3 if size == 12 else 4
+    stride = ((abs(width) * bpp + 31) // 32) * 4
+    at = size + entry * colours if compression == 0 else size + 12
+    rows = []
+    for y in range(abs(height) if count is None else count):
+        line = dib[at + y * stride:at + (y + 1) * stride]
+        if len(line) < stride:
+            break
+        rows.append(_decode(line, abs(width), bpp, table))
+    return rows
+
+
+def _dib_table(dib: bytes) -> list:
+    """A packed DIB's colour table as (red, green, blue)."""
+    size, _, _, _, compression, colours = _header(dib)
+    entry = 3 if size == 12 else 4
+    return [(dib[size + entry * i + 2], dib[size + entry * i + 1], dib[size + entry * i])
+            for i in range(colours if compression == 0 else 0)]
+
+
+def _decode(line: bytes, width: int, bpp: int, table: list) -> list:
+    if bpp == 24:
+        return [(line[3 * x + 2], line[3 * x + 1], line[3 * x]) for x in range(width)]
+    if bpp == 32:
+        return [(line[4 * x + 2], line[4 * x + 1], line[4 * x]) for x in range(width)]
+    if bpp == 16:  # 5-5-5
+        out = []
+        for x in range(width):
+            v = line[2 * x] | line[2 * x + 1] << 8
+            out.append((((v >> 10) & 31) * 255 // 31, ((v >> 5) & 31) * 255 // 31, (v & 31) * 255 // 31))
+        return out
+    per = 8 // bpp
+    out = []
+    for x in range(width):
+        index = (line[x // per] >> (8 - bpp * (x % per + 1))) & ((1 << bpp) - 1)
+        out.append(table[index] if index < len(table) else (0, 0, 0))
+    return out
+
+
+def encode_rows(rows: list, width: int, bpp: int, table: list) -> bytes:
+    """Rows of (red, green, blue) as DIB rows of bpp bits, each padded to 4 bytes. With 8 bits or fewer, a pixel
+    is the nearest colour of table (red, green, blue, flags). A row with too few pixels is filled with black."""
+    stride = ((width * bpp + 31) // 32) * 4
+    nearest = {}
+
+    def index(c):
+        if c not in nearest:
+            nearest[c] = min(range(len(table)), key=lambda k: sum((a - b) ** 2 for a, b in zip(table[k][:3], c)))
+        return nearest[c]
+
+    out = bytearray()
+    for row in rows:
+        row = list(row[:width]) + [(0, 0, 0)] * (width - len(row))
+        line = bytearray(stride)
+        if bpp == 24:
+            for x, (r, g, b) in enumerate(row):
+                line[3 * x:3 * x + 3] = bytes((b, g, r))
+        elif bpp == 32:
+            for x, (r, g, b) in enumerate(row):
+                line[4 * x:4 * x + 3] = bytes((b, g, r))
+        elif bpp == 16:
+            for x, (r, g, b) in enumerate(row):
+                struct.pack_into("<H", line, 2 * x, (r >> 3) << 10 | (g >> 3) << 5 | b >> 3)
+        else:
+            per = 8 // bpp
+            for x, c in enumerate(row):
+                line[x // per] |= index(c) << (8 - bpp * (x % per + 1))
+        out += line
+    return bytes(out)
+
+
+def _ddb_table(depth: int) -> list:
+    """The colours a device-dependent bitmap's pixel values stand for: black and white, the VGA colours, or the
+    system palette's static colours (at 0 to 9 and 246 to 255)."""
+    if depth == 1:
+        return [(0, 0, 0), (255, 255, 255)]
+    if depth == 4:
+        return [c[:3] for c in VGA_COLOURS]
+    if depth == 8:
+        return [c[:3] for c in SYSTEM_COLOURS[:10]] + [(0, 0, 0)] * 236 + [c[:3] for c in SYSTEM_COLOURS[10:]]
+    return []
+
+
+def _image(emu, o: GdiObject) -> list:
+    """A bitmap's pixels: rows of (red, green, blue) from the top. A bitmap with none given is black."""
+    data = o.data
+    width, height = data["width"], data["height"]
+    if "image" in data:
+        return data["image"]
+    rows = []
+    if "dib" in data:
+        rows = dib_rows(data["dib"])
+        if _header(data["dib"])[2] > 0:
+            rows.reverse()
+    elif "pixels" in data:
+        depth = _depth(o)
+        stride = ((width * depth + 15) // 16) * 2  # a DDB's rows are padded to 2 bytes, top first
+        rows = [_decode(data["pixels"][y * stride:(y + 1) * stride].ljust(stride, b"\0"), width, depth,
+                        _ddb_table(depth)) for y in range(height)]
+    elif "bits" in data and "info" in data:  # a DIB section: its memory, read now
+        header = data["info"]
+        rows = dib_rows(header + emu.read(data["bits"], _stride(header) * height))
+        if _header(header)[2] > 0:
+            rows.reverse()
+        rows = [r + [(0, 0, 0)] * (width - len(r)) for r in rows[:height]]
+        return rows + [[(0, 0, 0)] * width for _ in range(height - len(rows))]
+    rows = [r + [(0, 0, 0)] * (width - len(r)) for r in rows[:height]]
+    rows += [[(0, 0, 0)] * width for _ in range(height - len(rows))]
+    data["image"] = rows
+    return rows
+
+
+def _colour_table(emu, hdc, bpp: int) -> list:
+    if bpp == 1:
+        return [(0, 0, 0, 0), (255, 255, 255, 0)]
+    if bpp == 4:
+        return list(VGA_COLOURS)
+    d = dc(emu, hdc)
+    palette = obj(emu, d.objects.get(OBJ_PAL, 0)) if d else None
+    entries = list(palette.data["entries"])[:256] if palette is not None else list(SYSTEM_COLOURS)
+    return entries + [(0, 0, 0, 0)] * (256 - len(entries))
+
+
+def device_bitmap(emu, dib: bytes, depth: int = SCREEN_DEPTH) -> int:
+    """A device-dependent bitmap of `depth` bits holding a packed DIB's pixels, as a program that put CF_BITMAP
+    on the clipboard would have made it."""
+    _, width, height, _, _, _ = _header(dib)
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": abs(width), "height": abs(height), "depth": depth,
+                                            "dib": bytes(dib)}))
+
+
+def new_palette(emu, entries) -> int:
+    """A logical palette, as CreatePalette makes one: entries of (red, green, blue, flags)."""
+    return _new(emu, GdiObject(OBJ_PAL, {"entries": [tuple(e) for e in entries]}))
 
 
 # ----- fonts ---------------------------------------------------------------
@@ -1270,7 +1572,11 @@ const("RectVisible", 2, 1)
 
 @api("CreateBitmap", 5)
 def CreateBitmap(emu, w, h, planes, bits, data):
-    return _new(emu, GdiObject(OBJ_BITMAP, {"width": w, "height": h}))
+    """A bitmap of planes × bits bits per pixel, holding the rows at data (each padded to 2 bytes) if given."""
+    o = {"width": _signed(w), "height": _signed(h), "depth": (planes & 0xFFFF) * (bits & 0xFFFF)}
+    if data:
+        o["pixels"] = emu.read(data, ((o["width"] * o["depth"] + 15) // 16) * 2 * o["height"])
+    return _new(emu, GdiObject(OBJ_BITMAP, o))
 
 
 # ----- object queries ------------------------------------------------------------------------------------------------
@@ -1408,6 +1714,12 @@ def OffsetWindowOrgEx(emu, hdc, dx, dy, p_old):
     return 1
 
 
+def _cdiv(n, d):
+    """C's integer division, which truncates toward zero, as Wine's NtGdiScaleViewportExtEx divides."""
+    q = abs(n) // abs(d)
+    return q if (n < 0) == (d < 0) else -q
+
+
 def _scale_ext(attr):
     def fn(emu, hdc, xnum, xden, ynum, yden, p_old):
         d = dc(emu, hdc)
@@ -1417,7 +1729,7 @@ def _scale_ext(attr):
         if p_old:
             emu.write(p_old, struct.pack("<2i", *old))
         if d.map_mode in (7, 8):  # MM_ISOTROPIC, MM_ANISOTROPIC: other modes have fixed extents
-            setattr(d, attr, [old[0] * _signed(xnum) // _signed(xden), old[1] * _signed(ynum) // _signed(yden)])
+            setattr(d, attr, [_cdiv(old[0] * _signed(xnum), _signed(xden)), _cdiv(old[1] * _signed(ynum), _signed(yden))])
         return 1
     return fn
 
@@ -1798,7 +2110,8 @@ def CreateDIBSection(emu, hdc, p_info, usage, p_bits, section, offset):
     bits = emu.alloc(stride * abs(height))
     if p_bits:
         emu.put_u32(p_bits, bits)
-    return _new(emu, GdiObject(OBJ_BITMAP, {"width": width, "height": abs(height), "bpp": bpp, "bits": bits}))
+    return _new(emu, GdiObject(OBJ_BITMAP, {"width": width, "height": abs(height), "bpp": bpp, "bits": bits,
+                                            "info": _info_bytes(emu, p_info)}))
 
 
 @api("GetBitmapBits", 3)
@@ -1806,8 +2119,15 @@ def GetBitmapBits(emu, bitmap, size, p):
     o = obj(emu, bitmap)
     if o is None or o.kind != OBJ_BITMAP:
         return 0
-    data = o.data.get("pixels", b"")
-    total = ((o.data["width"] * o.data.get("bpp", 24) + 15) // 16) * 2 * o.data["height"]
+    depth = _depth(o)
+    if "pixels" in o.data:
+        data = o.data["pixels"]
+    else:  # the bitmap's rows as the device keeps them: top first, each padded to 2 bytes
+        width = o.data["width"]
+        packed = encode_rows(_image(emu, o), width, depth, [c + (0,) for c in _ddb_table(depth)])
+        dword, word = ((width * depth + 31) // 32) * 4, ((width * depth + 15) // 16) * 2
+        data = b"".join(packed[y * dword:y * dword + word] for y in range(o.data["height"]))
+    total = ((o.data["width"] * depth + 15) // 16) * 2 * o.data["height"]
     data = (data + bytes(total))[:min(size, total)]
     emu.write(p, data)
     return len(data)
@@ -1819,6 +2139,7 @@ def SetBitmapBits(emu, bitmap, size, p):
     if o is None:
         return 0
     o.data["pixels"] = emu.read(p, size)
+    o.data.pop("image", None)
     return size
 
 
@@ -1854,11 +2175,7 @@ def CreateHalftonePalette(emu, hdc):
             for b in range(6):
                 entries.append((r * 51, g * 51, b * 51, 0))
     entries = entries[:236]
-    system = [(0, 0, 0, 0), (128, 0, 0, 0), (0, 128, 0, 0), (128, 128, 0, 0), (0, 0, 128, 0), (128, 0, 128, 0),
-              (0, 128, 128, 0), (192, 192, 192, 0), (192, 220, 192, 0), (166, 202, 240, 0)]
-    top = [(255, 251, 240, 0), (160, 160, 164, 0), (128, 128, 128, 0), (255, 0, 0, 0), (0, 255, 0, 0),
-           (255, 255, 0, 0), (0, 0, 255, 0), (255, 0, 255, 0), (0, 255, 255, 0), (255, 255, 255, 0)]
-    return _new(emu, GdiObject(OBJ_PAL, {"entries": system + entries + top}))
+    return _new(emu, GdiObject(OBJ_PAL, {"entries": SYSTEM_COLOURS[:10] + entries + SYSTEM_COLOURS[10:]}))
 
 
 @api("SetPaletteEntries", 4)

@@ -2610,8 +2610,12 @@ def GetScrollInfo(emu, hwnd, bar, p):
 
 # The clipboard: emu.state["clipboard"] maps a format to its data (bytes). A driver
 # puts data there (ui.UI.set_clipboard), and the program reads it with GetClipboardData
-# as a fresh global block; what the program puts there is kept too.
-CF_BITMAP, CF_DIB = 2, 8
+# as a fresh global block; what the program puts there is kept too. The formats that are
+# GDI objects (CF_BITMAP, CF_PALETTE, CF_ENHMETAFILE) hold the object's handle (an int)
+# instead, made with gdi32.device_bitmap or gdi32.new_palette. Nothing is converted from
+# one format to another: a program finds only the formats put there.
+CF_BITMAP, CF_DIB, CF_PALETTE, CF_ENHMETAFILE = 2, 8, 9, 14
+HANDLE_FORMATS = (CF_BITMAP, CF_PALETTE, CF_ENHMETAFILE)
 
 
 def _clipboard(emu) -> dict:
@@ -2645,6 +2649,8 @@ def GetClipboardData(emu, fmt):
     if data is None:
         return 0
     emu.events.append(("GetClipboardData", fmt))
+    if isinstance(data, int):  # a GDI object's handle, owned by the clipboard
+        return data
     handle = HANDLERS["GlobalAlloc"][0](emu, 0x42, len(data))  # GMEM_MOVEABLE | GMEM_ZEROINIT
     emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
     HANDLERS["GlobalUnlock"][0](emu, handle)
@@ -2654,6 +2660,10 @@ def GetClipboardData(emu, fmt):
 @api("SetClipboardData", 2)
 def SetClipboardData(emu, fmt, handle):
     emu.events.append(("SetClipboardData", (fmt, handle)))
+    if fmt in HANDLE_FORMATS:
+        if handle:
+            _clipboard(emu)[fmt] = handle
+        return handle or 1
     size = HANDLERS["GlobalSize"][0](emu, handle) if handle else 0
     if size:
         ptr = HANDLERS["GlobalLock"][0](emu, handle)
