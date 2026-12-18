@@ -283,3 +283,50 @@ def test_the_clipboard_holds_a_bitmap_and_a_palette_as_handles(emu):
     assert call(emu, "IsClipboardFormatAvailable", 2) and not call(emu, "IsClipboardFormatAvailable", 8)
     assert call(emu, "GetClipboardData", 2) == bitmap and call(emu, "GetClipboardData", 9) == palette
     call(emu, "EmptyClipboard")
+
+
+# ----- font enumeration -----------------------------------------------------------------------------------------
+
+
+def enumerated(emu, monkeypatch, name, *args):
+    """(face, lfCharSet, script, tmCharSet) for each font a font enumeration passes its callback."""
+    seen = []
+
+    def callback(proc, elf, ntm, kind, lparam):
+        face = emu.cstr(elf + 28).decode()
+        script = emu.cstr(elf + 28 + 32 + 64 + 32).decode()
+        seen.append((face, emu.read(elf + 23, 1)[0], script, emu.read(ntm + 52, 1)[0]))
+        return 1
+
+    monkeypatch.setattr(emu, "call", callback)
+    call(emu, name, *args)
+    return seen
+
+
+def logfont(face=b"", charset=gdi32.DEFAULT_CHARSET):
+    return struct.pack("<5i8B", 0, 0, 0, 0, 0, 0, 0, 0, charset, 0, 0, 0, 0) + face.ljust(32, b"\0")
+
+
+def test_enum_font_families_ex_lists_a_font_once_per_character_set(emu, monkeypatch):
+    # Arial's OS/2 table sets the code-page bits for Western to Vietnamese; Windows lists one entry for each
+    seen = enumerated(emu, monkeypatch, "EnumFontFamiliesExA", 0, emu.alloc_bytes(logfont(b"Arial")), 0x1000, 0, 0)
+    assert [(c, s) for _, c, s, _ in seen] == [
+        (0, "Western"), (238, "Central European"), (204, "Cyrillic"), (161, "Greek"), (162, "Turkish"),
+        (177, "Hebrew"), (178, "Arabic"), (186, "Baltic"), (163, "Vietnamese")]
+    assert all(face == "Arial" and tm == lf for face, lf, _, tm in seen)
+
+
+def test_enum_font_families_ex_with_a_character_set_lists_the_fonts_that_cover_it(emu, monkeypatch):
+    greek = enumerated(emu, monkeypatch, "EnumFontFamiliesExA", 0, emu.alloc_bytes(logfont(charset=161)), 0x1000, 0, 0)
+    faces = [face for face, *_ in greek]
+    assert "Arial" in faces and "Wingdings" not in faces and len(faces) == len(set(faces))
+    assert {c for _, c, _, _ in greek} == {161}
+    symbol = enumerated(emu, monkeypatch, "EnumFontFamiliesExA", 0, emu.alloc_bytes(logfont(charset=2)), 0x1000, 0, 0)
+    assert [(face, c, s) for face, c, s, _ in symbol] == [("Wingdings", 2, "Symbol")]
+
+
+def test_enum_fonts_lists_each_face_once(emu, monkeypatch):
+    seen = enumerated(emu, monkeypatch, "EnumFontsA", 0, 0, 0x1000, 0)
+    faces = [face for face, *_ in seen]
+    assert len(faces) == len(set(faces)) and "Arial" in faces
+    assert {(face, c) for face, c, _, _ in seen if face in ("Arial", "Wingdings")} == {("Arial", 0), ("Wingdings", 2)}

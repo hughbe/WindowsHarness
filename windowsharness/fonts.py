@@ -169,3 +169,25 @@ def text_width(f: Face, m: Metrics, text: bytes, extra: int = 0) -> int:
 
 def families() -> List[str]:
     return [name for name in FAMILIES if _path(name, False, False)]
+
+
+# The character sets Windows maps the code-page bits of a font's OS/2 table (ulCodePageRange1) to, and the script
+# name EnumFontFamiliesEx reports for each: bit -> (lfCharSet, elfScript). Bits 29 and 30 (Macintosh, OEM) have none.
+CODE_PAGE_CHARSETS = {
+    0: (0, "Western"), 1: (238, "Central European"), 2: (204, "Cyrillic"), 3: (161, "Greek"), 4: (162, "Turkish"),
+    5: (177, "Hebrew"), 6: (178, "Arabic"), 7: (186, "Baltic"), 8: (163, "Vietnamese"), 16: (222, "Thai"),
+    17: (128, "Japanese"), 18: (134, "CHINESE_GB2312"), 19: (129, "Hangul"), 20: (136, "CHINESE_BIG5"),
+    21: (130, "Johab"), 31: (2, "Symbol"),
+}
+
+
+@lru_cache(maxsize=None)
+def charsets(family: str) -> List[Tuple[int, str]]:
+    """The character sets a family covers, as Windows lists them to EnumFontFamiliesEx with DEFAULT_CHARSET: one
+    for each code-page bit of its OS/2 table, lowest bit first (Wine's order). A font with none set is Western."""
+    from fontTools.ttLib import TTFont
+
+    path = _path(family, False, False)
+    bits = getattr(TTFont(path, lazy=True)["OS/2"], "ulCodePageRange1", 0) if path else 0
+    found = [CODE_PAGE_CHARSETS[b] for b in sorted(CODE_PAGE_CHARSETS) if bits >> b & 1]
+    return found or [(0, "Western")]

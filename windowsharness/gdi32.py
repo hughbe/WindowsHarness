@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .winapi import HANDLERS, api, const, _signed
 
@@ -800,6 +800,12 @@ def new_palette(emu, entries) -> int:
     return _new(emu, GdiObject(OBJ_PAL, {"entries": [tuple(e) for e in entries]}))
 
 
+def new_metafile(emu, bits: bytes) -> int:
+    """A metafile holding a standard WMF's bytes, as SetMetaFileBitsEx makes one. GetMetaFileBitsEx and
+    CopyMetaFileA give the bytes back unchanged."""
+    return _new(emu, GdiObject(OBJ_METAFILE, {"bits": bytes(bits), "records": []}))
+
+
 # ----- fonts ---------------------------------------------------------------
 
 
@@ -957,34 +963,47 @@ def GetCharWidthW(emu, hdc, first, last, p):
 HANDLERS["GetCharWidth32W"] = HANDLERS["GetCharWidthW"]
 
 
-def _enum_structs(emu, name: str):
-    """(ENUMLOGFONTEXA, NEWTEXTMETRICEXA) addresses for a family, as Windows passes them."""
+def _enum_structs(emu, name: str, charset: Optional[Tuple[int, str]] = None):
+    """(ENUMLOGFONTEXA, NEWTEXTMETRICEXA) addresses for a family, as Windows passes them: in one of the character
+    sets it covers, (lfCharSet, script name), or by default the first (Western, or Symbol for Wingdings)."""
     from . import fonts
 
     f = fonts.face(name)
     m = fonts.metrics(f, -16)
+    code, script = charset or fonts.charsets(name)[0]
     face = name.encode("cp1252")[:31]
-    logfont = struct.pack("<5i8B", -16, 0, 0, 0, 400, 0, 0, 0, 2 if name == "Wingdings" else 0, 3, 2, 1,
+    logfont = struct.pack("<5i8B", -16, 0, 0, 0, 400, 0, 0, 0, code, 3, 2, 1,
                           (0x31 if f.fixed else 0x22)) + face + bytes(32 - len(face))
     full = face + bytes(64 - len(face))
-    elf = emu.alloc_bytes(logfont + full + b"Regular".ljust(32, b"\0") + b"Western".ljust(32, b"\0"))
+    elf = emu.alloc_bytes(logfont + full + b"Regular".ljust(32, b"\0") + script.encode().ljust(32, b"\0"))
     tm = struct.pack("<11i", m.height, m.ascent, m.descent, m.internal_leading, 0, m.ave_width, m.max_width, 400,
-                     0, LOGPIXELS, LOGPIXELS) + bytes([0x20, 0xFF, 0x1F, 0x20, 0, 0, 0, 0x26, 0]) + bytes(3)
+                     0, LOGPIXELS, LOGPIXELS) + bytes([0x20, 0xFF, 0x1F, 0x20, 0, 0, 0, 0x26, code]) + bytes(3)
     ntm = emu.alloc_bytes(tm + struct.pack("<IIII", 0x40, 2048, 1, 1) + bytes(24))  # NTM_REGULAR, em 2048
     return elf, ntm
 
 
-def _enumerate(emu, proc, lparam, wanted: Optional[str]) -> int:
+DEFAULT_CHARSET = 1
+
+
+def _enumerate(emu, proc, lparam, wanted: Optional[str], charset: Optional[int] = None) -> int:
+    """Call proc for each family, or the one named. Without charset (EnumFonts, EnumFontFamilies) a family comes
+    once; with one (EnumFontFamiliesEx), once in each character set it covers for DEFAULT_CHARSET, and otherwise
+    once in that character set if it covers it."""
     from . import fonts
 
     result = 1
     for name in fonts.families():
         if wanted and name.upper() != wanted.upper():
             continue
-        elf, ntm = _enum_structs(emu, name)
-        result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
-        if result == 0:
-            break
+        if charset is None:
+            sets = [None]
+        else:
+            sets = [c for c in fonts.charsets(name) if charset == DEFAULT_CHARSET or c[0] == charset]
+        for c in sets:
+            elf, ntm = _enum_structs(emu, name, c)
+            result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
+            if result == 0:
+                return result
     return result
 
 
@@ -1023,7 +1042,8 @@ def EnumFontFamiliesW(emu, hdc, face, proc, lparam):
 @api("EnumFontFamiliesExA", 5)
 def EnumFontFamiliesExA(emu, hdc, p_logfont, proc, lparam, flags):
     wanted = emu.cstr(p_logfont + 28).decode("cp1252") if p_logfont else ""
-    return _enumerate(emu, proc, lparam, wanted or None)
+    charset = emu.read(p_logfont + 23, 1)[0] if p_logfont else DEFAULT_CHARSET
+    return _enumerate(emu, proc, lparam, wanted or None, charset)
 
 
 @api("EnumFontsA", 4)
