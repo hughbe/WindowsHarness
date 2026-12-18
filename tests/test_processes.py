@@ -182,3 +182,17 @@ def test_a_message_s_data_is_copied_to_the_other_process(emu):
     child.write(there, b"Hello\0")
     back(5)
     assert emu.cstr(buffer) == b"Hello"
+
+
+def test_a_process_started_on_a_japanese_machine_has_its_code_page(emu):
+    """The ANSI code page is the machine's system locale's, so a process another starts has it too: GetACP gives
+    932 in it, and IsDBCSLeadByte answers for 932 there (codepages.set_ansi_code_page)."""
+    from windowsharness import codepages
+    from windowsharness.winapi import HANDLERS
+
+    codepages.set_ansi_code_page(emu, 932)
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    assert HANDLERS["GetACP"][0](child) == 932
+    assert HANDLERS["IsDBCSLeadByte"][0](child, 0x8C) == 1
+    assert not any(name in child.fast_routes for name in codepages.DBCS_ROUTINES)

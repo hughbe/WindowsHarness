@@ -462,7 +462,8 @@ def test_mail_arriving_while_outlook_97_runs_is_forwarded_again_unless_the_rule_
     forwards = server.connectors["SMTP"]
     assert [[r[exstore.PR_EMAIL_ADDRESS] for r in f[2]] for f in forwards] == [["email@gmail.com"]] * (
         1 if uploaded_file else 2)
-    assert ("Kim Ellis" in [f[0].get(exstore.SENDER["NAME"]) for f in forwards]) == (not uploaded_file)
+    if not uploaded_file:  # Outlook's own forward, after the server's, submitted from Kim (MS-OXOMSG 3.3.5.1.3.2)
+        assert forwards[-1][0][exstore.SENDER["NAME"]] == "Kim Ellis"
 
 
 @pytest.mark.timeout(900)
@@ -484,7 +485,9 @@ def test_a_forward_rule_not_marked_as_uploaded_forwards_the_message_again():
     assert sending.count(0x32) == 1
     first, second = server.connectors["SMTP"]
     assert [[r[exstore.PR_EMAIL_ADDRESS] for r in sent[2]] for sent in (first, second)] == [["email@gmail.com"]] * 2
-    assert first[0][exstore.SENDER["NAME"]] == "Lee Park" and second[0][exstore.SENDER["NAME"]] == "Kim Ellis"
+    # The second is Outlook's, submitted from Kim (MS-OXOMSG 3.3.5.1.3.2). What sender the server's forward (flavor
+    # 0) has, no document says.
+    assert second[0][exstore.SENDER["NAME"]] == "Kim Ellis"
     store = server.store(server.mailboxes[0])
     (copy,) = store.special[exstore.SPECIAL.index("Sent Items")].messages
     assert copy.props[exstore.PR_SENTMAIL_SVREID] == exstore.server_id(store.special[exstore.SPECIAL.index(
@@ -2356,6 +2359,14 @@ def test_the_server_sends_the_inbox_assistant_s_reply_with_template():
     assert rule[exstore.PR_RULE_STATE] & exstore.ST_ERROR
 
 
+def _as_active_user(server, alias, props):
+    """`props` with PR_ACTIVE_USER_ENTRYID (`0x66520102`), the property the moderated folder's rules test, set to
+    mailbox `alias`'s entry ID. The tests set it: Outlook 97 doesn't send it when it posts in a folder, and no document
+    says the server sets it. Without it, what the rules do is undefined (MS-OXCDATA 2.12.9.1)."""
+    mailbox = next(m for m in server.mailboxes if m.alias == alias)
+    return {**props, 0x66520102: server.sender(mailbox)["ENTRYID"]}
+
+
 def _post_to_projects(server, alias, props):
     """`alias` sends `props` to the Projects public folder, from the mailbox (its PidTagSender* as the server's
     transport sets them)."""
@@ -2491,13 +2502,15 @@ def test_the_server_runs_the_moderated_folder_s_rules():
     folder from Sam fails "Sent by a moderator": the server forwards it to Kim (OP_FORWARD), replies to Sam with
     the reply template (OP_REPLY), on behalf of the folder and with no actual sender, and deletes it (OP_DELETE).
     Mail from Kim passes, so it stays in the folder with PR_INTERNET_APPROVED (`0x1030001E`) set to the forward
-    address's SMTP address, Kim's (OP_TAG)."""
+    address's SMTP address, Kim's (OP_TAG). Each post carries the sender's PR_ACTIVE_USER_ENTRYID, set by the test
+    (`_as_active_user`); with it, what the rules do is MS-OXORULE 3.2.5.1's for each action."""
     from windowsharness import exstore
 
     def post(seen):
         def step(emu):
-            _post_to_projects(seen["server"], "sam", {0x0037001E: "From Sam"})
-            _post_to_projects(seen["server"], "kim", {0x0037001E: "From Kim"})
+            server = seen["server"]
+            _post_to_projects(server, "sam", _as_active_user(server, "sam", {0x0037001E: "From Sam"}))
+            _post_to_projects(server, "kim", _as_active_user(server, "kim", {0x0037001E: "From Kim"}))
         return step
     post.wants_seen = True
     projects, server, seen = _public(exstore.RIGHTS_OWNER, PROJECTS_PROPERTIES + [
@@ -2520,7 +2533,8 @@ def test_a_distribution_list_moderates_a_folder_by_its_membership():
     against the list's entry ID, as it does for a moderator whose PR_OBJECT_TYPE is MAPI_DISTLIST (8). The server
     answers it from the list's PidTagAddressBookMember (MS-OXCDATA 2.12.5.1): Lee's post stays, and Sam's is
     forwarded to Sam and deleted. OP_TAG sets PR_INTERNET_APPROVED to the forward address's SMTP address
-    (sam@example.com), not a moderator's."""
+    (sam@example.com), not a moderator's. Each post carries the sender's PR_ACTIVE_USER_ENTRYID, set by the test
+    (`_as_active_user`)."""
     from windowsharness import exchange, exstore
 
     def moderators(seen):
@@ -2533,8 +2547,9 @@ def test_a_distribution_list_moderates_a_folder_by_its_membership():
 
     def post(seen):
         def step(emu):
-            _post_to_projects(seen["server"], "sam", {0x0037001E: "From Sam"})
-            _post_to_projects(seen["server"], "lee", {0x0037001E: "From Lee"})
+            server = seen["server"]
+            _post_to_projects(server, "sam", _as_active_user(server, "sam", {0x0037001E: "From Sam"}))
+            _post_to_projects(server, "lee", _as_active_user(server, "lee", {0x0037001E: "From Lee"}))
         return step
     post.wants_seen = True
     projects, server, seen = _public(exstore.RIGHTS_OWNER, [moderators] + PROJECTS_PROPERTIES + [
@@ -3257,6 +3272,38 @@ def test_a_deferred_action_message_s_rule_ids_have_one_entry_for_each_action():
     assert dam.props[exstore.PR_RULE_IDS] == struct.pack("<QQQ", 21, 21, 21)
 
 
+@pytest.mark.parametrize("flavor", [0, 1, 2, 3])
+def test_a_forward_with_the_pr_flavor_is_marked_as_automatically_forwarded(flavor):
+    """An OP_FORWARD rule to an SMTP address. The flavor's PR (0x1) "preserves the sender information and indicates
+    that the message was autoforwarded" (MS-OXORULE 2.2.5.1.1): the forward has PidTagAutoForwarded true (MS-OXCMSG
+    2.2.1.20) and the message's sender. Without PR it doesn't have PidTagAutoForwarded. With NC (0x2) the message is
+    forwarded "without making any changes", so it has the sender too. No Outlook: the server model alone."""
+    import struct
+
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis", "kim@example.com")], connectors={"SMTP": []}))
+    inbox = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Inbox")]
+    w = exstore.Out()
+    w.u16(1)  # RecipientCount, then one RecipientBlockData (2.2.5.1.2.4)
+    w.u8(0)
+    w.u16(3)
+    for tag, value in ((0x3002001E, "SMTP"), (0x3003001E, "lee@gmail.com"), (0x0C150003, 1)):
+        w.u32(tag)
+        w.value(tag & 0xFFFF, value)
+    data = bytes(w.data)
+    raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_FORWARD, flavor, 0) + data
+    inbox.rules.append({exstore.PR_RULE_ID: 1, exstore.PR_RULE_SEQUENCE: 1, exstore.PR_RULE_STATE: 1,
+                        exstore.PR_RULE_ACTIONS: exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))})
+    server.deliver("kim", {exstore.PR_SUBJECT: "x", exstore.SENDER["NAME"]: "Sam Hill"})
+    (forward,) = server.connectors["SMTP"]
+    assert forward[0].get(exchange.PR_AUTO_FORWARDED) is (True if flavor & 0x1 else None)
+    if flavor:
+        assert forward[0][exstore.SENDER["NAME"]] == "Sam Hill"
+
+
 def _bare_session():
     """A server with Kim's mailbox in a bare emulator (no Outlook), and a session logged on to it as LogonId 0."""
     from windowsharness import exchange, exstore
@@ -3452,3 +3499,66 @@ def test_a_read_flag_and_a_folder_rename_change_the_rows_of_open_tables():
         (handles[2], struct.pack("<HHQQIQQIH", 0x8100, 0x0005, inbox.fid, mail.mid, 0, 0, 0, 0, 5)
          + b"\0" + struct.pack("<I", 1)),
         (handles[3], struct.pack("<HHQQH", 0x0100, 0x0005, renamed.fid, before.fid, 9) + b"\0Renamed\0")]
+
+
+def test_a_message_submitted_for_a_client_spooler_waits_in_the_spooler_queue():
+    """RopSubmitMessage with NeedsSpooler (0x02) puts the message in the spooler queue folder (MS-OXOMSG
+    3.3.5.1.2), for a client spooler to lock and send (3.2.4.8): the server doesn't send it, and makes no
+    PidTagSentMailSvrEID copy, until then. EMSMDB32 submits so when the mailbox isn't the profile's default store,
+    as with Outlook 97 handling a deferred action message's forward in the mailbox while Personal Folders is
+    the default store."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, store, session = _bare_session()
+    outbox = store.special[exstore.SPECIAL.index("Outbox")]
+    sent_items = store.special[exstore.SPECIAL.index("Sent Items")]
+    queue = store.special[exstore.SPECIAL.index("Spooler Queue")]
+    message = store.add_message(outbox, {exstore.PR_SUBJECT: "FW: Hello",
+                                         exstore.PR_SENTMAIL_SVREID: exstore.server_id(sent_items.fid)})
+    buffer = bytes([0x32, 0, 0, 0x02])
+    reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", session.add(message)))
+    assert reply[2:8] == bytes([0x32, 0]) + struct.pack("<I", 0)
+    assert queue.messages == [message] and message in outbox.messages
+    assert sent_items.messages == []
+    assert exstore.PR_CLIENT_SUBMIT_TIME in message.props
+
+
+def test_a_session_s_string8_values_are_in_the_code_page_its_client_connected_with():
+    """EcDoConnect's ulCpid is "the code page in which text data is sent" (MS-OXCRPC 3.1.4.1): a PtypString8 value
+    a client on code page 932 sets is Shift-JIS, kept as text, and given back in 932 to it (MS-OXCDATA 2.11.1.2,
+    MS-OXCPRPT 3.2.5.1), and in 1252 to a client on 1252, where a character 1252 lacks is '?'. A rule's
+    restriction made in 932 matches the text of mail delivered to the mailbox."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, store, session = _bare_session()
+    session.code_page = 932
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    message = store.add_message(inbox, {})
+    subject = "予算報告".encode("cp932")
+    assert set(subject) & {0x81, 0x8D, 0x8F, 0x90, 0x9D}  # bytes 1252 leaves undefined
+    values = struct.pack("<HI", 1, exstore.PR_SUBJECT) + subject + b"\0"
+    buffer = bytes([0x0A, 0, 0]) + struct.pack("<H", len(values)) + values
+    handle = session.add(message)
+    session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", handle))
+    assert message.props[exstore.PR_SUBJECT] == "予算報告"
+
+    def subject_seen(session):
+        buffer = bytes([0x07, 0, 0]) + struct.pack("<HHHI", 0, 0, 1, exstore.PR_SUBJECT)
+        reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", handle))
+        return reply[2 + 6 + 1:reply.index(b"\0", 9)]  # RopId, index, ReturnValue, the row's flag, the string
+
+    assert subject_seen(session) == subject
+    other = exstore.Session(server, server.mailboxes[0])
+    other.logons[0] = exstore.Logon(store, 0)
+    handle = other.add(message)
+    assert subject_seen(other) == b"????"
+
+    restriction = (bytes([0x03]) + struct.pack("<II", 0x00010001, exstore.PR_SUBJECT)  # RES_CONTENT, FL_SUBSTRING
+                   + struct.pack("<I", exstore.PR_SUBJECT) + "報告".encode("cp932") + b"\0")
+    decoded = exstore.read_restriction(exstore.In(restriction, code_page=932))
+    mail = store.add_message(inbox, {exstore.PR_SUBJECT: "予算報告について"})
+    assert exstore.matches(decoded, mail.props)

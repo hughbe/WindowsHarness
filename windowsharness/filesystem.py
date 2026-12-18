@@ -104,7 +104,11 @@ def _text(emu, p, wide: bool) -> str:
         from .winapi import lstrlenW
 
         return emu.read(p, 2 * lstrlenW(emu, p)).decode("utf-16-le", "replace")
-    return emu.cstr(p).decode("cp1252", "replace")
+    # NT keeps names in Unicode and converts an A call's in the machine's ANSI code page, so a double-byte
+    # character's trail byte is never a backslash
+    from .user32 import ansi_text
+
+    return ansi_text(emu, emu.cstr(p))
 
 
 def _out(emu, buf, size, text: str, wide: bool) -> int:
@@ -114,7 +118,9 @@ def _out(emu, buf, size, text: str, wide: bool) -> int:
             return len(text) + 1
         emu.write(buf, text.encode("utf-16-le") + b"\0\0")
         return len(text)
-    return _copy_out(emu, buf, size, text.encode("cp1252", "replace"))
+    from .user32 import ansi_bytes
+
+    return _copy_out(emu, buf, size, ansi_bytes(emu, text))
 
 
 def _display(emu, path: str) -> str:
@@ -578,6 +584,13 @@ def room_to_grow(emu, path: str, old_size: int, new_size: int) -> bool:
     return False
 
 
+def size_that_fits(emu, path: str, old_size: int) -> int:
+    """The size the file at `path`, now `old_size` bytes, can grow to: its own clusters and the drive's free ones."""
+    if path[:1].upper() not in _capacities(emu):
+        return 1 << 62
+    return _clusters(old_size) * CLUSTER + free_space(emu, path[:1])[0]
+
+
 def _drive_of(emu, root, wide: bool) -> str:
     text = _text(emu, root, wide) if root else cwd(emu)
     return (text[:1] if text[1:2] == ":" else cwd(emu)[:1]).upper()
@@ -749,8 +762,10 @@ def _find_data(emu, p, name: str, path: str, directory: bool, wide: bool) -> Non
         full = shown.encode("utf-16-le")[:518].ljust(520, b"\0")
         alt = shown.encode("utf-16-le")[:26].ljust(28, b"\0") if len(shown) <= 12 else bytes(28)
     else:
-        full = shown.encode("cp1252", "replace")[:259].ljust(260, b"\0")
-        alt = shown.encode("cp1252", "replace")[:13].ljust(14, b"\0") if len(shown) <= 12 else bytes(14)
+        from .user32 import ansi_bytes
+
+        full = ansi_bytes(emu, shown)[:259].ljust(260, b"\0")
+        alt = ansi_bytes(emu, shown)[:13].ljust(14, b"\0") if len(shown) <= 12 else bytes(14)
     emu.write(p, head + full + alt)
 
 

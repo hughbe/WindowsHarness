@@ -477,6 +477,20 @@ def DrawStatusTextA(emu, hdc, p_rect, p_text, flags):
 HANDLERS["DrawStatusTextA"] = HANDLERS["COMCTL32#5"]
 
 
+@api("COMCTL32#6", 4)
+def CreateStatusWindowA(emu, style, p_text, parent, ident):
+    """A status bar (msctls_statusbar32) child of `parent` with control ID `ident`, as Wine's CreateStatusWindowA
+    makes it: CreateWindow with the class, the text and the style, CW_USEDEFAULT for its place and size."""
+    from . import user32
+
+    name = emu.alloc_bytes(b"msctls_statusbar32\0")
+    default = user32.CW_USEDEFAULT
+    return user32.create_window(emu, 0, name, p_text, style, default, default, default, default, parent, ident, 0, 0)
+
+
+HANDLERS["CreateStatusWindowA"] = HANDLERS["COMCTL32#6"]
+
+
 @api("COMCTL32#8", 5)
 def CreateMappedBitmap(emu, inst, ident, flags, p_map, n_maps):
     """The bitmap resource with some of its colours replaced; the colours are kept in the bitmap's data."""

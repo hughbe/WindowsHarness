@@ -129,10 +129,11 @@ def _state(emu):
         # a list box hears a double click as WM_LBUTTONDBLCLK (CS_DBLCLKS), which it tells its parent as LBN_DBLCLK
         st["classes"]["LISTBOX"].style |= 0x0008
         for name in ("SCROLLBAR", "#32770",
-                     "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32", "MSCTLS_UPDOWN32",
+                     "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32",
                      "MSCTLS_PROGRESS32", "MSCTLS_TRACKBAR32", "MSCTLS_HOTKEY32",
                      "SYSHEADER32", "SYSTABCONTROL32", "SYSANIMATE32", "RICHEDIT"):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_control_proc)
+        st["classes"]["MSCTLS_UPDOWN32"] = WindowClass("MSCTLS_UPDOWN32", 0, 64, python_proc=_updown_proc)
         from . import listview, tooltips, treeview
 
         st["classes"][tooltips.CLASS] = WindowClass(tooltips.CLASS, 0, 64, python_proc=tooltips.tooltip_proc,
@@ -248,6 +249,11 @@ def default_proc(emu, hwnd, msg, wparam, lparam) -> int:
         return send(emu, root_window(emu, hwnd), 0x0112, SC_KEYMENU, 0)
     if msg == 0x0106 and wparam != 0x20:  # WM_SYSCHAR: Alt+letter opens the menu that letter names
         return send(emu, root_window(emu, hwnd), 0x0112, SC_KEYMENU, wparam)
+    if msg == WM_NCLBUTTONDOWN and wparam == HTMENU:  # a click on the menu bar (Wine's NC_HandleNCLButtonDown)
+        return send(emu, hwnd, 0x0112, SC_MOUSEMENU + HTMENU, lparam)
+    if msg == 0x0112 and wparam & 0xFFF0 == SC_MOUSEMENU and "menu_bar_choice" in _state(emu):
+        _state(emu)["menu_bar_chosen"] = _track_menu_bar(emu, hwnd, _state(emu).pop("menu_bar_choice"))
+        return 0
     if msg == 0x0112 and wparam & 0xFFF0 == SC_CLOSE:  # WM_SYSCOMMAND
         return send(emu, hwnd, 0x0010, 0, 0)  # WM_CLOSE
     if msg == 0x0010:  # WM_CLOSE
@@ -260,6 +266,18 @@ def default_proc(emu, hwnd, msg, wparam, lparam) -> int:
         return 1
     if msg == WM_NCACTIVATE:
         return 1
+    if msg == WM_IME_CHAR:
+        # Microsoft's WM_IME_CHAR: a double-byte character passed to DefWindowProc becomes two WM_CHAR messages,
+        # one byte each, the lead byte first (Wine's DefWindowProcA posts HIBYTE, then LOBYTE). A Unicode window
+        # gets the character as one WM_CHAR.
+        win = windows(emu).get(hwnd)
+        if win is not None and (getattr(win, "unicode", False) or getattr(win.cls, "unicode", False)):
+            PostMessageA(emu, hwnd, WM_CHAR, wparam, lparam)
+        else:
+            if wparam >> 8 & 0xFF:
+                PostMessageA(emu, hwnd, WM_CHAR, wparam >> 8 & 0xFF, lparam)
+            PostMessageA(emu, hwnd, WM_CHAR, wparam & 0xFF, lparam)
+        return 0
     if msg == 0x0047 and hwnd in windows(emu):  # WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE, for what changed
         win = windows(emu)[hwnd]
         flags = emu.u32(lparam + 24)
@@ -548,6 +566,23 @@ def _standard_control_proc(emu, win: Window, msg, wparam, lparam):
 
 def _control_proc(emu, win: Window, msg, wparam, lparam):
     """A control of the emulator's own: it draws nothing, and leaves the rest to DefWindowProc."""
+    return default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+
+UDS_HORZ, UDS_DEFAULT_WIDTH = 0x0040, 16
+
+
+def _updown_proc(emu, win: Window, msg, wparam, lparam):
+    """An up-down control (msctls_updown32). At WM_CREATE it drops WS_BORDER and a vertical one (no UDS_HORZ) takes
+    its default width, 16 pixels, keeping the height it was given, as Wine's UpDownWindowProc does
+    (dlls/comctl32/updown.c, DEFAULT_WIDTH): a program that makes one as wide as its buddy and then measures it, as
+    Outlook's date box (MLVIEW_DATE) does, gets the narrow control. The rest is DefWindowProc's."""
+    if msg == WM_CREATE:
+        cy = emu.u32(lparam + 0x10)
+        win.style &= ~WS_BORDER
+        if not win.style & UDS_HORZ:
+            set_window_pos(emu, win.hwnd, 0, 0, 0, UDS_DEFAULT_WIDTH, cy, SWP_NOZORDER | SWP_NOMOVE)
+        return 0
     return default_proc(emu, win.hwnd, msg, wparam, lparam)
 
 
@@ -1986,6 +2021,67 @@ def TranslateAcceleratorA(emu, hwnd, table, p):
 HANDLERS["TranslateAcceleratorW"] = (TranslateAcceleratorA, 3)
 
 
+def _menu_path(emu, menu: int, cmd: int):
+    """[(popup, its position in its parent menu)...] from the menu bar down to the popup that holds the command,
+    [] when the menu itself holds it, None when nothing does."""
+    for i, it in enumerate(menus(emu).get(menu, [])):
+        if it["sub"]:
+            below = _menu_path(emu, it["sub"], cmd)
+            if below is not None:
+                return [(it["sub"], i)] + below
+        elif it["id"] == cmd:
+            return []
+    return None
+
+
+WM_NCLBUTTONDOWN, HTMENU, SC_MOUSEMENU = 0x00A1, 5, 0xF090
+
+
+def choose_from_menu(emu, hwnd: int, cmd: int) -> None:
+    """For a driver: the user clicks a top-level window's menu bar and then the item with command `cmd`. The click
+    goes through the window thread's queue as WM_NCLBUTTONDOWN on HTMENU; DefWindowProc turns it into WM_SYSCOMMAND
+    SC_MOUSEMENU (Wine's NC_HandleNCLButtonDown), whose menu loop runs in that thread (_track_menu_bar), so a window
+    procedure that waits there waits in its own thread. Whether the item was chosen is kept in the process's
+    user32 state as "menu_bar_chosen"."""
+    st = _state(emu)
+    st["menu_bar_choice"] = cmd
+    st.pop("menu_bar_chosen", None)
+    PostMessageA(emu, hwnd, WM_NCLBUTTONDOWN, HTMENU, 0)
+
+
+def _track_menu_bar(emu, hwnd: int, cmd: int) -> bool:
+    """The menu loop for a choice from the menu bar. As Wine's menu loop (MENU_TrackMenu) does, the window is sent
+    WM_ENTERMENULOOP and WM_INITMENU, then for each popup opened on the way WM_MENUSELECT and WM_INITMENUPOPUP,
+    WM_MENUSELECT for the item, and on leaving WM_MENUSELECT with 0xFFFF (closed) and WM_EXITMENULOOP; the item's
+    WM_COMMAND is posted (MENU_ExecFocusedItem). A disabled window, an item the menu doesn't hold, or a greyed or
+    disabled one (as the program left it after WM_INITMENUPOPUP) gives no command, and the result is False."""
+    WM_INITMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_ENTERMENULOOP, WM_EXITMENULOOP = 0x116, 0x117, 0x11F, 0x211, 0x212
+    win = windows(emu).get(hwnd)
+    if win is None or not win.enabled or not win.menu:
+        return False
+    menu = win.menu
+    path = _menu_path(emu, menu, cmd)
+    if path is None:
+        return False
+    send(emu, hwnd, WM_ENTERMENULOOP, 0, 0)
+    send(emu, hwnd, WM_INITMENU, menu, 0)
+    parent = menu
+    for popup, position in path:
+        send(emu, hwnd, WM_MENUSELECT, (MF_POPUP << 16) | position, parent)
+        send(emu, hwnd, WM_INITMENUPOPUP, popup, position)
+        parent = popup
+    state = GetMenuState(emu, parent, cmd, 0) if hwnd in windows(emu) else 0xFFFFFFFF
+    chosen = state != 0xFFFFFFFF and not state & (MF_GRAYED | MF_DISABLED)
+    if chosen:
+        send(emu, hwnd, WM_MENUSELECT, cmd & 0xFFFF, parent)
+    if hwnd in windows(emu):
+        send(emu, hwnd, WM_MENUSELECT, 0xFFFF << 16, 0)
+        send(emu, hwnd, WM_EXITMENULOOP, 0, 0)
+    if chosen and hwnd in windows(emu):
+        PostMessageA(emu, hwnd, WM_COMMAND, cmd & 0xFFFF, 0)
+    return chosen
+
+
 def _accelerator_command(emu, hwnd: int, cmd: int) -> None:
     win = windows(emu)[hwnd]
     blocked = bool(_state(emu).get("capture")) or not win.enabled
@@ -2655,8 +2751,24 @@ def _clipboard(emu) -> dict:
     return emu.state.setdefault("clipboard", {})
 
 
-const("OpenClipboard", 1, 1)
-const("CloseClipboard", 0, 1)
+@api("OpenClipboard", 1)
+def OpenClipboard(emu, hwnd):
+    """The clipboard is open, for `hwnd` (which may be NULL), until CloseClipboard."""
+    emu.state["clipboard_open"] = hwnd
+    return 1
+
+
+@api("CloseClipboard", 0)
+def CloseClipboard(emu):
+    emu.state.pop("clipboard_open", None)
+    return 1
+
+
+@api("GetOpenClipboardWindow", 0)
+def GetOpenClipboardWindow(emu):
+    """The window that has the clipboard open, or NULL when it isn't open or was opened with no window (Microsoft's
+    GetOpenClipboardWindow). The CD's OLE32 (Windows 95's) asks before it opens the clipboard itself."""
+    return emu.state.get("clipboard_open", 0)
 
 
 @api("EmptyClipboard", 0)
@@ -2905,9 +3017,22 @@ HANDLERS["DrawFocusRect"] = (_draw("DrawFocusRect"), 2)
 # ----- characters ----------------------------------------------------------
 
 
+@api("CharNextExA", 3)
+def CharNextExA(emu, code_page, p, flags):
+    """The next character: at the terminating zero the same place; past a lead byte and its trail byte in a
+    double-byte code page (CP_ACP the machine's), unless the trail byte is the terminating zero (Wine's
+    kernelbase)."""
+    from .winapi import IsDBCSLeadByteEx
+
+    first, second = emu.read(p, 2)
+    if not first:
+        return p
+    return p + 2 if IsDBCSLeadByteEx(emu, code_page, first) and second else p + 1
+
+
 @api("CharNextA", 1)
 def CharNextA(emu, p):
-    return p + 1 if emu.read(p, 1) != b"\0" else p
+    return CharNextExA(emu, 0, p, 0)
 
 
 def _nonspacing(emu, p) -> bool:
@@ -2937,12 +3062,6 @@ def CharPrevW(emu, start, p):
     return p
 
 
-@api("CharNextExA", 3)
-def CharNextExA(emu, code_page, p, flags):
-    """As CharNextA: the code pages the harness's programs use have no lead bytes."""
-    return CharNextA(emu, p)
-
-
 @api("CharToOemA", 2)
 def CharToOemA(emu, src, dst):
     """The ANSI text as OEM text, a character 437 lacks as its best fit (codepages)."""
@@ -2969,8 +3088,8 @@ def IsCharUpperA(emu, ch):
 
 
 def _format(emu, fmt: bytes, argp: int, crt: bool = False) -> bytes:
-    """wsprintfA: %[-][0][width][.prec][l|h]{d,i,u,x,X,s,c,%}. With crt, also the C runtime's e, f and g, whose
-    exponent has three digits, as Microsoft's C runtime writes it."""
+    """wsprintfA: %[-][0][width][.prec][l|h|w]{d,i,u,x,X,s,c,%}; %ls and %ws are wide strings. With crt, also the C
+    runtime's e, f and g, whose exponent has three digits, as Microsoft's C runtime writes it."""
     out = bytearray()
     i = 0
     while i < len(fmt):
@@ -2994,7 +3113,9 @@ def _format(emu, fmt: bytes, argp: int, crt: bool = False) -> bytes:
             while j < len(fmt) and fmt[j:j + 1].isdigit():
                 prec += fmt[j:j + 1]
                 j += 1
-        while fmt[j:j + 1] in (b"l", b"h"):
+        wide = False
+        while fmt[j:j + 1] in (b"l", b"h", b"w"):
+            wide = fmt[j:j + 1] in (b"l", b"w") or (wide and fmt[j:j + 1] != b"h")
             j += 1
         conv = fmt[j:j + 1]
         i = j + 1
@@ -3019,12 +3140,18 @@ def _format(emu, fmt: bytes, argp: int, crt: bool = False) -> bytes:
             text = b"%X" % value
         elif conv == b"c":
             text = bytes([value & 0xFF])
+        elif conv == b"s" and wide:  # %ls and %ws: a wide string, in the ANSI code page (Wine's wsprintf.c)
+            text = _wtext(emu, value).encode("cp1252", "replace") if value else b"(null)"
         elif conv == b"s":
             text = emu.cstr(value) if value else b"(null)"
             if prec:
                 text = text[: int(prec)]
         else:
             text = b""
+        if conv in (b"d", b"i", b"u", b"x", b"X") and prec and len(text.lstrip(b"-")) < int(prec):
+            # a number's precision is the fewest digits it has, made up with zeros (Wine's wsprintf.c)
+            sign = text[:1] if text[:1] == b"-" else b""
+            text = sign + text[len(sign):].rjust(int(prec), b"0")
         w = int(width or 0)
         if len(text) < w:
             pad = (b"0" if b"0" in flags and b"-" not in flags and conv not in (b"s", b"c") else b" ")
@@ -3159,6 +3286,33 @@ def GetDesktopWindow(emu):
     return DESKTOP_WINDOW
 
 
+@api("InSendMessage", 0)
+def InSendMessage(emu):
+    """Whether the thread is processing a message another thread sent it (Microsoft's InSendMessage): one another
+    process sent (processes.send, which counts them); a message the thread sent itself, or one posted, is not."""
+    from . import threads
+
+    thread = _thread_now(emu)
+    sent = emu.state.get("sent_from_other_thread", {})
+    return 1 if sent.get(thread, 0) or (thread == threads.MAIN_THREAD_ID and sent.get(0, 0)) else 0
+
+
+@api("ReplyMessage", 1)
+def ReplyMessage(emu, result):
+    """Answers a message another thread sent before the procedure returns. TRUE when the thread is processing one
+    (InSendMessage), FALSE otherwise, as Microsoft documents. The sender here still waits until the procedure
+    returns and takes the value the procedure returns: `result` isn't passed on early."""
+    return InSendMessage(emu)
+
+
+@api("GetShellWindow", 0)
+def GetShellWindow(emu):
+    """The shell's desktop window (Explorer's), or NULL "if no shell window is present" (Microsoft's GetShellWindow):
+    the emulated machine runs no shell, so NULL. Windows 95's OLE32 (the Outlook 97 CD's) asks for it in
+    OleInitialize, and posts the shell a message only when there is one."""
+    return 0
+
+
 @api("GetLastActivePopup", 1)
 def GetLastActivePopup(emu, hwnd):
     """"Determines which pop-up window owned by the specified window was most recently active": the window last
@@ -3273,13 +3427,13 @@ def dialog_units(rect, units) -> List[int]:
 DS_ABSALIGN, DS_MODALFRAME, DS_CENTER = 0x01, 0x80, 0x800
 
 
-def dialog_window_rect(emu, tmpl, parent: int, exstyle: int) -> List[int]:
+def dialog_window_rect(emu, tmpl, parent: int, exstyle: int, menu: bool = False) -> List[int]:
     """Where a dialog goes and how big its window is: the template gives the client area, to which the frame and
-    caption are added. DS_CENTER centres it in the screen's work area; otherwise its position is from the owner's
-    client area (from the screen with DS_ABSALIGN, or the parent's client area for a child). A top-level dialog is
-    kept on the screen."""
+    caption (and the menu bar, when the dialog has a menu) are added. DS_CENTER centres it in the screen's work
+    area; otherwise its position is from the owner's client area (from the screen with DS_ABSALIGN, or the parent's
+    client area for a child). A top-level dialog is kept on the screen."""
     x, y, cw, ch = dialog_units(tmpl.rect, dialog_base_units(tmpl))
-    l, t, r, b = frame_insets(tmpl.style, exstyle, False)
+    l, t, r, b = frame_insets(tmpl.style, exstyle, menu)
     w, h = cw + l + r, ch + t + b
     child = tmpl.style & WS_CHILD
     work = (SCREEN[0], SCREEN[1] - 28)  # the taskbar takes the bottom 28 pixels
@@ -3297,24 +3451,31 @@ def dialog_window_rect(emu, tmpl, parent: int, exstyle: int) -> List[int]:
 def _create_dialog(emu, inst, tmpl, parent, proc, param) -> int:
     """A modeless dialog: the dialog window, a window for each control, then WM_INITDIALOG through the dialog's
     window procedure (which the program may have subclassed). A template that names a registered class makes a
-    window of that class, whose window procedure gets the dialog's messages (and may pass them to DefDlgProcA)."""
+    window of that class, whose window procedure gets the dialog's messages (and may pass them to DefDlgProcA).
+    A template that names a menu gives the dialog's window that menu, loaded from the template's module, with its
+    menu bar above the client area, as Wine's DIALOG_CreateIndirect does (LoadMenuW, AdjustWindowRectEx with the
+    menu, and the menu passed to CreateWindowEx)."""
     from . import dialogs
 
     st = _state(emu)
+    menu = 0
+    if getattr(tmpl, "menu", None) and not tmpl.style & WS_CHILD:
+        name = tmpl.menu if isinstance(tmpl.menu, int) else emu.alloc_bytes(tmpl.menu.encode("cp1252") + b"\0")
+        menu = LoadMenuA(emu, inst, name)
     hwnd = st["next_hwnd"]
     st["next_hwnd"] += 4
     own = st["classes"].get(tmpl.cls) if tmpl.cls else None
     exstyle = getattr(tmpl, "exstyle", 0) | (WS_EX_DLGMODALFRAME if tmpl.style & DS_MODALFRAME else 0)
-    rect = dialog_window_rect(emu, tmpl, parent, exstyle)
+    rect = dialog_window_rect(emu, tmpl, parent, exstyle, bool(menu))
     units = dialog_base_units(tmpl)
     if own is not None:
         win = Window(hwnd, own, own.wndproc, parent, tmpl.style, exstyle, rect,
-                     tmpl.title.encode("cp1252", "replace"), 0, bytearray(max(own.extra, 64)))
+                     tmpl.title.encode("cp1252", "replace"), menu, bytearray(max(own.extra, 64)))
     else:
         dialog_cls = WindowClass("#DIALOG", 0, 64, python_proc=dialogs._dialog_proc)
         win = Window(hwnd, dialog_cls, 0, parent, tmpl.style, exstyle, rect,
-                     tmpl.title.encode("cp1252", "replace"), 0, bytearray(64))
-    win.nc = frame_insets(tmpl.style, exstyle, False)
+                     tmpl.title.encode("cp1252", "replace"), menu, bytearray(64))
+    win.nc = frame_insets(tmpl.style, exstyle, bool(menu))
     win.thread = _thread_now(emu)
     win.process = emu.__dict__.get("process_id", 1)
     win.visible = False  # shown once WM_INITDIALOG is done
@@ -3327,7 +3488,7 @@ def _create_dialog(emu, inst, tmpl, parent, proc, param) -> int:
     if parent in st["windows"]:
         st["windows"][parent].children.append(hwnd)
     cs = emu.alloc(48)
-    emu.write(cs, struct.pack("<12I", param, inst, 0, parent, 0, 0, 0, 0, tmpl.style, 0, 0, 0))
+    emu.write(cs, struct.pack("<12I", param, inst, menu, parent, 0, 0, 0, 0, tmpl.style, 0, 0, 0))
     call_cbt_hooks(emu, hwnd, cs)
     # CreateWindowEx's WM_NCCREATE and WM_CREATE, through the window procedure the CBT hook may have subclassed
     # (MFC's, whose dialogs can handle WM_CREATE). The dialog procedure is set once the window exists.
@@ -3837,7 +3998,23 @@ def _ansi(emu, p_wide: int) -> int:
     """A wide string's ANSI copy, for passing a W call on to its A twin. Ids (< 0x10000) pass through."""
     if p_wide < 0x10000:
         return p_wide
-    return emu.alloc_bytes(_wtext(emu, p_wide).encode("cp1252", "replace") + b"\0")
+    return emu.alloc_bytes(ansi_bytes(emu, _wtext(emu, p_wide)) + b"\0")
+
+
+def ansi_bytes(emu, text: str) -> bytes:
+    """Text in the machine's ANSI code page, as WideCharToMultiByte(CP_ACP) gives it."""
+    from . import codepages
+
+    cp = codepages.ansi(emu)
+    return text.encode("cp1252", "replace") if cp == 1252 else codepages.encode(text, cp)[0]
+
+
+def ansi_text(emu, data: bytes) -> str:
+    """ANSI bytes in the machine's code page as text, as MultiByteToWideChar(CP_ACP) gives it."""
+    from . import codepages
+
+    cp = codepages.ansi(emu)
+    return data.decode("cp1252", "replace") if cp == 1252 else codepages.decode(data, cp)
 
 
 def _matches(emu, win: Window, cls: Optional[str], title: Optional[bytes]) -> bool:
@@ -4098,7 +4275,7 @@ def GetWindowTextW(emu, hwnd, buf, size):
         return 0
     ansi = emu.alloc(size * 2 + 1)
     GetWindowTextA(emu, hwnd, ansi, size * 2 + 1)
-    text = emu.cstr(ansi).decode("cp1252", "replace")[: size - 1]
+    text = ansi_text(emu, emu.cstr(ansi))[: size - 1]
     emu.write(buf, text.encode("utf-16-le") + b"\0\0")
     return len(text)
 
@@ -4192,9 +4369,35 @@ def _cp(ch: int) -> str:
     return bytes([ch & 0xFF]).decode("cp1252", "replace")
 
 
+@api("CharPrevExA", 4)
+def CharPrevExA(emu, code_page, start, p, flags):
+    """The character before `p`, found by stepping with CharNextExA from `start`, since a trail byte can have a lead
+    byte's value (as Windows NT's user32 and ReactOS do); `start` itself when `p` is at or before it, or the text
+    ends first."""
+    if p <= start:
+        return start
+    if not codepages_lead(emu, code_page):
+        return p - 1
+    at = start
+    while at < p and emu.read(at, 1) != b"\0":
+        nxt = CharNextExA(emu, code_page, at, 0)
+        if nxt >= p:
+            break
+        at = nxt
+    return at
+
+
+def codepages_lead(emu, code_page: int) -> bool:
+    """Whether the code page (CP_ACP the machine's) has lead bytes."""
+    from . import codepages
+    from .winapi import code_page as named
+
+    return named(emu, code_page) in codepages.LEAD_BYTES
+
+
 @api("CharPrevA", 2)
 def CharPrevA(emu, start, p):
-    return p - 1 if p > start else start
+    return CharPrevExA(emu, 0, start, p, 0)
 
 
 def _case_buffer(upper: bool, wide: bool):
@@ -4342,6 +4545,7 @@ def ToAscii(emu, vk, scan, p_state, p_char, flags):
 
 VK_SHIFT, VK_CONTROL, VK_MENU, VK_F10, VK_NUMPAD0 = 0x10, 0x11, 0x12, 0x79, 0x60
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_SYSCHAR = 0x100, 0x101, 0x102, 0x104, 0x105, 0x106
+WM_IME_CHAR = 0x0286
 
 
 def key_event(emu, vk: int, up: bool, scan: int = 0) -> None:
@@ -4505,8 +4709,27 @@ def click(emu, hwnd: int, x: int, y: int, double: bool = False) -> None:
 def type_text(emu, text: str) -> None:
     """For a driver: type text as a user does, with Shift held for the characters that need it (VkKeyScan). A
     character no key types is typed as its Windows-1252 code with Alt held, on the numeric keypad (Alt+0232 for
-    "è"), as a user with a US keyboard does."""
-    for ch in text.encode("cp1252"):
+    "è"), as a user with a US keyboard does. On a machine whose ANSI code page is double-byte (932), a character
+    no key types is entered with the input method editor: when its conversion is chosen, the focus window gets
+    WM_IME_CHAR with the character's bytes, the lead byte in the high byte (Microsoft's WM_IME_CHAR)."""
+    from . import codepages
+
+    cp = codepages.ansi(emu)
+    if cp in codepages.LEAD_BYTES:
+        for ch in text:
+            raw = codepages.encode(ch, cp)[0]
+            if len(raw) == 1 and VkKeyScanA(emu, raw[0]) != 0xFFFF:
+                _type_keys(emu, raw)
+                continue
+            st = _state(emu)
+            PostMessageA(emu, st["focus"] or st.get("active") or 0, WM_IME_CHAR,
+                         raw[0] << 8 | raw[1] if len(raw) == 2 else raw[0], 1)
+        return
+    _type_keys(emu, text.encode("cp1252"))
+
+
+def _type_keys(emu, data: bytes) -> None:
+    for ch in data:
         code = VkKeyScanA(emu, ch)
         if code == 0xFFFF:
             key_event(emu, VK_MENU, False)

@@ -167,15 +167,102 @@ BEST_FIT: Dict[int, Dict[int, int]] = {
 _ENCODE: Dict[int, Dict[int, int]] = {cp: {ord(c): b for b, c in enumerate(table)} for cp, table in DECODE.items()}
 
 
+# ----- the machine's code pages ---------------------------------------------------------------------------------
+#
+# A Windows NT 4.0 installation's ANSI and OEM code pages come from its system locale: 1252 and 437 for US English,
+# 932 for both on Japanese Windows (Microsoft's "Code Page Identifiers"; Wine's dlls/kernelbase/locale.c). The ANSI
+# code page is the machine's: emu.state["ansi_code_page"] when the machine is made with another
+# (set_ansi_code_page; outlook97.emulator's ansi_code_page, which processes.create gives each process), else 1252.
+
+SYSTEM_LOCALES = {1252: 0x0409, 932: 0x0411}  # the system locale whose ANSI code page each is
+OEM_CODE_PAGES = {1252: 437, 932: 932}
+
+# Double-byte code pages: the ranges of lead bytes (CPINFO.LeadByte), as Windows' c_932.nls has them and Wine's
+# dlls/kernelbase/locale.c reads them: 0x81-0x9F and 0xE0-0xFC for 932
+LEAD_BYTES: Dict[int, Tuple[Tuple[int, int], ...]] = {932: ((0x81, 0x9F), (0xE0, 0xFC))}
+# The character MultiByteToWideChar gives for a byte sequence the code page doesn't map (the .nls file's
+# UnicodeDefaultChar): KATAKANA MIDDLE DOT for 932, as in Wine's c_932 table
+UNICODE_DEFAULT = {932: "\u30FB"}
+
+
+def ansi(emu) -> int:
+    """The machine's ANSI code page (CP_ACP)."""
+    return emu.state.get("ansi_code_page", 1252)
+
+
+def oem(emu) -> int:
+    """The machine's OEM code page (CP_OEMCP)."""
+    return OEM_CODE_PAGES.get(ansi(emu), 437)
+
+
+def set_ansi_code_page(emu, cp: int) -> None:
+    """Make the machine's ANSI code page `cp` (1252 or 932), as its system locale does; before any program runs."""
+    if cp not in OEM_CODE_PAGES:
+        raise ValueError(f"code page {cp} isn't modelled")
+    emu.state["ansi_code_page"] = cp
+    if cp in LEAD_BYTES:  # IsDBCSLeadByte's x86 routines answer for a single-byte code page only
+        for name in DBCS_ROUTINES:
+            emu.fast_routes.pop(name, None)
+
+
+def codec(emu) -> str:
+    """The Python codec of the machine's ANSI code page, for the harness's own conversions of a program's A text."""
+    return f"cp{ansi(emu)}"
+
+
+def is_lead(cp: int, byte: int) -> bool:
+    """Whether `byte` starts a two-byte character in code page `cp` (IsDBCSLeadByteEx)."""
+    return any(lo <= byte <= hi for lo, hi in LEAD_BYTES.get(cp, ()))
+
+
+def max_char_size(cp: int) -> int:
+    return 2 if cp in LEAD_BYTES else 1
+
+
+def installed(emu, cp: int) -> bool:
+    """Whether the machine converts code page `cp` with this module's tables: the single-byte ones always, a
+    double-byte one when it is the machine's ANSI code page. A US English installation has no East Asian code page
+    (the harness takes one as 1252, winapi._codec)."""
+    return cp in DECODE or (cp in LEAD_BYTES and cp == ansi(emu))
+
+
+# The calls whose x86 routines (winapi._leaf_routines) answer FALSE for every byte, right only on a machine whose
+# code pages have no lead bytes
+DBCS_ROUTINES = ("IsDBCSLeadByte", "IsDBCSLeadByteEx")
+
+
 def decode(data: bytes, cp: int) -> str:
-    """The characters of bytes in a code page (MultiByteToWideChar)."""
+    """The characters of bytes in a code page (MultiByteToWideChar). In a double-byte code page a lead byte and
+    the byte after it are one character; a pair the code page doesn't map, or a lead byte at the end, gives the
+    code page's Unicode default character."""
+    if cp in LEAD_BYTES:
+        out, i = [], 0
+        while i < len(data):
+            n = 2 if is_lead(cp, data[i]) else 1
+            try:
+                out.append(data[i:i + n].decode(f"cp{cp}") if i + n <= len(data) else UNICODE_DEFAULT[cp])
+            except UnicodeDecodeError:
+                out.append(UNICODE_DEFAULT[cp])
+            i += n
+        return "".join(out)
     table = DECODE[cp]
     return "".join(table[b] for b in data)
 
 
 def encode(text: str, cp: int, best_fit: bool = True, default: Optional[int] = None) -> Tuple[bytes, bool]:
     """Bytes in a code page for text (WideCharToMultiByte), and whether any character took the default character.
-    Without `best_fit` a character the code page lacks takes the default; `default` replaces '?'."""
+    Without `best_fit` a character the code page lacks takes the default; `default` replaces '?'. For 932 the
+    exact mapping is Python's cp932 codec (Microsoft's table); Microsoft's best-fit table for 932 isn't modelled,
+    so a character 932 lacks takes the default."""
+    if cp in LEAD_BYTES:
+        out, used = bytearray(), False
+        for ch in text:
+            try:
+                out += ch.encode(f"cp{cp}")
+            except UnicodeEncodeError:
+                out.append(DEFAULT_CHAR if default is None else default)
+                used = True
+        return bytes(out), used
     exact, fit = _ENCODE[cp], BEST_FIT[cp]
     out = bytearray()
     used = False

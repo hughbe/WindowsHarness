@@ -233,6 +233,69 @@ def test_an_overlapped_window_with_a_menu_has_a_smaller_client_area(emu):
     assert struct.unpack("<2i", emu.read(p, 8)) == (10 + 4, 20 + 4 + 19 + 19)
 
 
+def _module_with_menu(emu, ident: int) -> int:
+    """A loaded module whose one resource is menu `ident` (a File popup with Close, command 1); returns its handle."""
+    from types import SimpleNamespace
+
+    from windowsharness.emu import Module
+
+    text = lambda t: t.encode("utf-16-le") + b"\0\0"  # noqa: E731
+    data = struct.pack("<HH", 0, 0) + struct.pack("<H", 0x10 | 0x80) + text("&File") + struct.pack("<HH", 0x80, 1) \
+        + text("&Close")
+    base = emu.alloc(0x1000)
+    emu.write(base + 0x100, data)
+    entry = lambda **kw: SimpleNamespace(name=None, **kw)  # noqa: E731
+    lang = entry(id=0x409, data=SimpleNamespace(struct=SimpleNamespace(OffsetToData=0x100, Size=len(data))))
+    menus = entry(id=4, directory=SimpleNamespace(entries=[entry(id=ident, directory=SimpleNamespace(entries=[lang]))]))
+    pe = SimpleNamespace(DIRECTORY_ENTRY_RESOURCE=SimpleNamespace(entries=[menus]))
+    emu.modules[base] = Module(("MENUS",), base, pe, b"", {}, {}, "MENUS.DLL")
+    return base
+
+
+def test_a_dialog_whose_template_names_a_menu_has_that_menu_above_its_client_area(emu):
+    # As Wine's DIALOG_CreateIndirect: the template's menu is loaded from the dialog's module (LoadMenuW), given to the
+    # window (CreateWindowEx's hMenu), and the window is made taller by the menu bar (AdjustWindowRectEx with bMenu).
+    inst = _module_with_menu(emu, 1500)
+    popup = 0x80000000 | 0x00C00000 | 0x00080000  # WS_POPUP | WS_CAPTION | WS_SYSMENU, no DS_SETFONT
+    named = struct.pack("<IIHhhhh", popup, 0, 0, 0, 0, 100, 50) + struct.pack("<HH", 0xFFFF, 1500) \
+        + "REC".encode("utf-16-le") + b"\0\0" + b"\0\0"
+    plain = struct.pack("<IIHhhhh", popup, 0, 0, 0, 0, 100, 50) + b"\0\0" + "REC".encode("utf-16-le") + b"\0\0" \
+        + b"\0\0"
+    with_menu = user32.CreateDialogIndirectParamA(emu, inst, emu.alloc_bytes(named), 0, 0, 0)
+    without = user32.CreateDialogIndirectParamA(emu, inst, emu.alloc_bytes(plain), 0, 0, 0)
+    menu = user32.GetMenu(emu, with_menu)
+    assert user32.GetMenu(emu, without) == 0 and menu != 0
+    assert user32.GetMenuItemCount(emu, menu) == 1 and user32.GetMenuItemID(emu, user32.GetSubMenu(emu, menu, 0), 0) == 1
+    p = emu.alloc(16)
+    sizes = []
+    for hwnd in (with_menu, without):
+        user32.GetClientRect(emu, hwnd, p)
+        client = struct.unpack("<4i", emu.read(p, 16))
+        user32.GetWindowRect(emu, hwnd, p)
+        window = struct.unpack("<4i", emu.read(p, 16))
+        sizes.append((client[2:], window[2] - window[0], window[3] - window[1]))
+    # the same client area from the template; the window with the menu is a menu bar (19) taller
+    assert sizes[0][0] == sizes[1][0] and sizes[0][1] == sizes[1][1] and sizes[0][2] == sizes[1][2] + 19
+
+
+def test_a_vertical_up_down_control_takes_its_default_width(emu):
+    # As Wine's UpDownWindowProc at WM_CREATE: a vertical up-down is made DEFAULT_WIDTH (16) wide, keeping its height,
+    # whatever width it was created with; one with UDS_HORZ keeps its width. Outlook's date box makes one as wide as
+    # itself (CreateUpDownControl) and divides by what is left of its width after the up-down.
+    from windowsharness import comctl32
+
+    top = user32.create_window(emu, 0, emu.alloc_bytes(b"REC\0"), 0, 0x00C00000, 0, 0, 300, 200, 0, 0, 0, 0)
+    vertical = comctl32.CreateUpDownControl(emu, WS_CHILD | 0x10000000 | 0x20, 0, 0, 117, 20, top, 0, 0, top, 2, 0, 1)
+    horizontal = comctl32.CreateUpDownControl(emu, WS_CHILD | 0x40, 0, 30, 117, 20, top, 0, 0, 0, 2, 0, 1)
+    p = emu.alloc(16)
+    sizes = []
+    for hwnd in (vertical, horizontal):
+        user32.GetWindowRect(emu, hwnd, p)
+        left, top_, right, bottom = struct.unpack("<4i", emu.read(p, 16))
+        sizes.append((right - left, bottom - top_))
+    assert sizes == [(16, 20), (117, 20)]
+
+
 def test_adjust_window_rect_is_the_inverse(emu):
     p = emu.alloc(16)
     emu.write(p, struct.pack("<4i", 0, 0, 200, 100))

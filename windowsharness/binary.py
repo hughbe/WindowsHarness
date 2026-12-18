@@ -129,6 +129,17 @@ OUTLOOK97_FILES = {
     # Exchange's client extension for NT, which setup installs on NT whatever is chosen (OUTLOOK.STF line 3109).
     "EMSUIX32NT.DLL": ("Office/WMS/WinNT/emsuix32.dll", "1c874e6aa4363212e223296c926a080b816ade9f4da502deb55a2de40e619c13"),
     "MAPISP32.EXE": ("Office/WMS/WinNT/mapisp32.exe", "f0519455036a5b464e1c6f536bcabd777e2de4572ff28882b87972ef636fd406"),
+    # Windows Messaging's own mail program, the Exchange client (Inbox): a small program that loads WMSUI32.DLL and
+    # runs the viewer there (its ordinal 49). Setup copies it with Windows Messaging (OUTLOOK.STF line 1515).
+    "EXCHNG32.EXE": ("Office/WMS/Common/exchng32.exe", "c8be399925c0cf18e3bb2ad7c4e0ef9b532ca87f35c68984a3fe022628679ca4"),
+    # Windows Messaging for Windows 95, which setup installs there (Outlook.inf's [RMapi95 MAPI] and [RMapi95
+    # SystemFiles]), for outlook97.emulator(windows95=True). EMSUIX32.DLL and WMSUI32.DLL above are the Windows 95
+    # copies already.
+    "MAPI3295.DLL": ("Office/WMS/Win95/mapi32.dll", "a2f0f5b8307ad755f60c26bdd284f91be9f5f2b0c815cfdaa719ba36b9a32091"),
+    "GAPI3295.DLL": ("Office/WMS/Win95/gapi32.dll", "09d23fc5dbe315ac596b992794b82946cbf929b860507a9652778f915e101738"),
+    "MSPST3295.DLL": ("Office/WMS/Win95/mspst32.dll", "96747f879fa143e3a255c23294bbbb45f89fc526243f7055b025ba2961d741a5"),
+    "MAPISP3295.EXE": ("Office/WMS/Win95/mapisp32.exe", "27876135034dbe75c7282a4e63cca516c616dbaac8a1e7de7d26483bbdbee3d9"),
+    "RICHED3295.DLL": ("Office/WMS/Win95/riched32.dll", "5e338d60668e79be962fcd1a94225025ab8a17563bb7096c96d4dcc529071bed"),
     # Windows Messaging's Internet Mail service: a POP3 and SMTP transport, with its address template.
     "MINET32.DLL": ("Office/WMS/Common/minet32.dll", "6831250545606ed7757144bf3b591cdb54872537a20d8f4fca5852c125e073e8"),
     "CONTAB32.DLL": ("OS/System/contab32.dll", "df86c55d2a432a5425370010a3b5dd64e1a090cd99f678655e0dfe3d6ad82d20"),

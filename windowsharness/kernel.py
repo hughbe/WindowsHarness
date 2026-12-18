@@ -322,6 +322,9 @@ HANDLERS["GetLocaleInfoA"] = (_locale_info(False), 4)
 HANDLERS["GetLocaleInfoW"] = (_locale_info(True), 4)
 const("GetSystemDefaultLangID", 0, LANG_ENGLISH_US)
 const("GetUserDefaultLangID", 0, LANG_ENGLISH_US)
+# The file functions take names in the ANSI code page until SetFileApisToOEM, which nothing here calls (Microsoft's
+# AreFileApisANSI: nonzero for ANSI). The CD's OLE32 asks before converting a storage's file name.
+const("AreFileApisANSI", 0, 1)
 
 
 def _systemtime(emu, p):

@@ -13,6 +13,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from . import codepages
+
 PT_SHORT, PT_LONG, PT_ERROR, PT_BOOLEAN, PT_OBJECT, PT_I8 = 0x0002, 0x0003, 0x000A, 0x000B, 0x000D, 0x0014
 PT_STRING8, PT_UNICODE, PT_SYSTIME, PT_CLSID, PT_BINARY, PT_NULL = 0x001E, 0x001F, 0x0040, 0x0048, 0x0102, 0x0001
 PT_UNSPECIFIED, MV_FLAG = 0x0000, 0x1000
@@ -411,7 +413,7 @@ class MailboxStore:
                         message.folder.messages.remove(message)
                     done.append((rule, action, None))
                 elif kind == OP_TAG:
-                    tag, value = In(action["data"]).tagged()
+                    tag, value = In(action["data"], code_page=action.get("code_page", 1252)).tagged()
                     message.props[tag] = value
                     done.append((rule, action, message))
                 elif kind == OP_MARK_AS_READ:
@@ -559,13 +561,35 @@ class PublicStore(MailboxStore):
 
 
 # ----- the buffer ------------------------------------------------------------------------------------------------
+#
+# A PtypString8 value is in the code page the client gave EcDoConnect (ulCpid, "the code page in which text data is
+# sent", MS-OXCRPC 3.1.4.1): MS-OXCDATA 2.11.1.2 has the strings of requests to a message store in that code page,
+# MS-OXCPRPT 3.2.5.1 has the server use the Logon object's code page for strings in MBCS format, and MS-OXCDATA
+# 2.8.3.1 has a RecipientRow's strings without its U flag in it. The server keeps strings as text and converts them
+# with that code page each way (codepages: MultiByteToWideChar and WideCharToMultiByte's tables).
+
+
+def string8(text: str, code_page: int) -> bytes:
+    """A PtypString8 value's bytes in `code_page`, without its terminating NUL."""
+    return codepages.encode(text, code_page)[0]
+
+
+def text8(data: bytes, code_page: int) -> str:
+    """The text of a PtypString8 value's bytes in `code_page`."""
+    return codepages.decode(data, code_page)
+
 
 
 class In:
-    """A ROP request: little-endian fields, no alignment."""
+    """A ROP request: little-endian fields, no alignment. Its PtypString8 values are in `code_page`, the session's
+    (string8)."""
 
-    def __init__(self, data: bytes, at: int = 0):
-        self.data, self.at = data, at
+    def __init__(self, data: bytes, at: int = 0, code_page: int = 1252):
+        self.data, self.at, self.code_page = data, at, code_page
+
+    def part(self, data: bytes) -> "In":
+        """A buffer inside this one (a restriction's or an action block's), its strings in the same code page."""
+        return In(data, code_page=self.code_page)
 
     def take(self, n: int) -> bytes:
         if self.at + n > len(self.data):
@@ -581,7 +605,7 @@ class In:
 
     def cstring(self) -> str:
         end = self.data.index(b"\0", self.at)
-        text = self.data[self.at:end].decode("cp1252")
+        text = text8(self.data[self.at:end], self.code_page)
         self.at = end + 1
         return text
 
@@ -637,8 +661,11 @@ class In:
 
 
 class Out:
-    def __init__(self):
+    """A ROP response: its PtypString8 values are written in `code_page`, the session's (string8)."""
+
+    def __init__(self, code_page: int = 1252):
         self.data = bytearray()
+        self.code_page = code_page
 
     def u8(self, v): self.data += bytes([v & 0xFF])
     def u16(self, v): self.data += struct.pack("<H", v & 0xFFFF)
@@ -671,7 +698,7 @@ class Out:
         elif kind in FLOATING:
             self.data += struct.pack(FLOATING[kind], value)
         elif kind == PT_STRING8:
-            self.raw(value.encode("cp1252") + b"\0")
+            self.raw(string8(value, self.code_page) + b"\0")
         elif kind == PT_UNICODE:
             self.raw(value.encode("utf-16-le") + b"\0\0")
         elif kind == PT_CLSID:
@@ -716,13 +743,13 @@ def write_recipient_row(w: Out, recipient: Dict[int, object], columns: List[int]
         flags |= (0x8000 if kind else 0) | (0x0008 if address is not None else 0)
     w.u16(flags)
     if kind == "EX":
-        w.u8(0), w.u8(0), w.raw((address or "").encode("cp1252") + b"\0")
+        w.u8(0), w.u8(0), w.raw(string8(address or "", w.code_page) + b"\0")
     elif kind and kind != "SMTP":
-        w.raw(kind.encode("cp1252") + b"\0")
+        w.raw(string8(kind, w.code_page) + b"\0")
     if flags & 0x0008:
-        w.raw(address.encode("cp1252") + b"\0")
+        w.raw(string8(address, w.code_page) + b"\0")
     if flags & 0x0010:
-        w.raw(name.encode("cp1252") + b"\0")
+        w.raw(string8(name, w.code_page) + b"\0")
     w.u16(len(columns))
     write_row(w, recipient, columns)
 
@@ -802,11 +829,11 @@ def sender_key(props: Dict[int, object]) -> Optional[bytes]:
     return f"{props.get(SENDER['ADDRTYPE'], '')}:{address}".upper().encode("cp1252") + b"\0"
 
 
-def forward_recipients(data: bytes) -> List[Dict[int, object]]:
+def forward_recipients(data: bytes, code_page: int = 1252) -> List[Dict[int, object]]:
     """The recipients of an OP_FORWARD or OP_DELEGATE action of a standard rule (MS-OXORULE 2.2.5.1.2.4):
     RecipientCount, then each RecipientBlockData: Reserved, NoOfProperties and the TaggedPropertyValues (the
-    counts are 2 bytes in a standard rule's actions)."""
-    r = In(data)
+    counts are 2 bytes in a standard rule's actions), their strings in `code_page`."""
+    r = In(data, code_page=code_page)
     recipients = []
     for _ in range(r.u16()):
         r.u8()
@@ -865,8 +892,8 @@ def write_row(w: Out, props: Dict[int, object], tags: List[int], unicode: bool =
         elif kind != have and not (kind in (PT_STRING8, PT_UNICODE) and have in (PT_STRING8, PT_UNICODE)):
             found.append(None)  # stored with another type: not there as the type asked for
             continue
-        if cut and kind == PT_STRING8 and len(value.encode("cp1252")) > cut:
-            value = value.encode("cp1252")[:cut].decode("cp1252")
+        if cut and kind == PT_STRING8 and len(string8(value, w.code_page)) > cut:
+            value = text8(string8(value, w.code_page)[:cut], w.code_page)
         elif cut and kind == PT_UNICODE and len(value) > cut // 2:
             value = value[:cut // 2]
         elif cut and kind in (PT_BINARY, PT_OBJECT) and len(value) > cut:
@@ -876,7 +903,7 @@ def write_row(w: Out, props: Dict[int, object], tags: List[int], unicode: bool =
     if room is not None or size_limit:
         sizes = []
         for item in found:
-            out = Out()
+            out = Out(w.code_page)
             if item is not None:
                 out.value(*item)
             sizes.append(len(out.data))
@@ -1006,9 +1033,10 @@ def read_actions(r: In) -> List[dict]:
     ActionFlavor, ActionFlags and ActionData, kept raw and, for the folder actions, read."""
     actions = []
     for _ in range(r.u16()):
-        block = In(r.take(r.u16()))
+        block = r.part(r.take(r.u16()))
         action = {"type": block.u8(), "flavor": block.u32(), "flags": block.u32()}
         action["data"] = block.data[block.at:]
+        action["code_page"] = block.code_page  # the code page of the strings in its data
         if action["type"] in (OP_MOVE, OP_COPY):
             in_this_store = block.u8()
             store_eid = block.take(block.u16())
@@ -1119,8 +1147,9 @@ class FastTransferStream:
     """A FastTransfer stream as its atoms (MS-OXCFXICS 2.2.4.1): each (bytes, splittable). A buffer may end
     between two atoms or inside a varSizeValue, never inside another atom."""
 
-    def __init__(self, names: Dict[tuple, int], send_options: int):
+    def __init__(self, names: Dict[tuple, int], send_options: int, code_page: int = 1252):
         self.atoms: List[tuple] = []
+        self.code_page = code_page  # the connection's, for PtypString8 values
         self.by_id = {ident: name for name, ident in names.items()}
         self.unicode = send_options & 0x09  # Unicode or ForceUnicode; with neither, strings go as PtypString8
         self.force = send_options & 0x08
@@ -1161,7 +1190,7 @@ class FastTransferStream:
                     else struct.pack({2: "<h", 4: "<I", 8: "<Q"}[FIXED_SIZES[kind]], value))
             self.atoms.append((data, False))
             return
-        data = (value.encode("cp1252") + b"\0" if kind == PT_STRING8
+        data = (string8(value, self.code_page) + b"\0" if kind == PT_STRING8
                 else value.encode("utf-16-le") + b"\0\0" if kind == PT_UNICODE
                 else bytes(value))
         self.atoms.append((struct.pack("<I", len(data)), False))
@@ -1224,11 +1253,12 @@ class Stream:
     tag: int
     data: bytearray
     position: int = 0
+    code_page: int = 1252  # the code page of a PtypString8 property's bytes: the session's (MS-OXCPRPT 3.2.5.1)
 
     def encode(self, value) -> bytearray:
         kind = self.tag & 0xFFFF
         if kind == PT_STRING8:
-            return bytearray(value.encode("cp1252"))
+            return bytearray(string8(value, self.code_page))
         if kind == PT_UNICODE:
             return bytearray(value.encode("utf-16-le"))
         return bytearray(value)
@@ -1236,7 +1266,7 @@ class Stream:
     def store(self, props: Dict[int, object]) -> None:
         kind = self.tag & 0xFFFF
         data = bytes(self.data)
-        value = (data.decode("cp1252") if kind == PT_STRING8 else data.decode("utf-16-le") if kind == PT_UNICODE
+        value = (text8(data, self.code_page) if kind == PT_STRING8 else data.decode("utf-16-le") if kind == PT_UNICODE
                  else data)
         for old in [t for t in props if t & 0xFFFF0000 == self.tag & 0xFFFF0000]:
             del props[old]
@@ -1260,8 +1290,9 @@ class FastTransferUpload:
 
     MARKERS = {FX_START_RECIP, FX_END_TO_RECIP, FX_NEW_ATTACH, FX_END_ATTACH, FX_START_EMBED, FX_END_EMBED}
 
-    def __init__(self, target, operation: int, names: Dict[tuple, int], new_id, now):
+    def __init__(self, target, operation: int, names: Dict[tuple, int], new_id, now, code_page: int = 1252):
         self.stack: list = [target]
+        self.code_page = code_page  # the connection's, for PtypString8 values
         self.operation = operation
         self.names, self.new_id, self.now = names, new_id, now
         self.pending = bytearray()
@@ -1269,7 +1300,7 @@ class FastTransferUpload:
     def put(self, data: bytes) -> None:
         self.pending += data
         while self.pending:
-            r = In(bytes(self.pending))
+            r = In(bytes(self.pending), code_page=self.code_page)
             try:
                 self.element(r)
             except ValueError:  # the atom goes on in the next buffer
@@ -1330,7 +1361,7 @@ class FastTransferUpload:
                     else struct.unpack({2: "<h", 4: "<I", 8: "<Q"}[FIXED_SIZES[kind]], r.take(FIXED_SIZES[kind]))[0])
         data = r.take(r.u32())
         if kind == PT_STRING8:
-            return data.decode("cp1252").rstrip("\0")
+            return text8(data, r.code_page).rstrip("\0")
         if kind == PT_UNICODE:
             return data.decode("utf-16-le").rstrip("\0")
         return data
@@ -1407,6 +1438,9 @@ class Session:
         self.pending: List[bytes] = []  # RopNotify replies not yet sent
         self.unsignalled = False  # notifications queued since its last push datagram
         self.room = 0x8000  # the size of the client's reply buffer (EcDoRpc's cbMax)
+        # EcDoConnect's ulCpid: the code page of the session's PtypString8 values (MS-OXCRPC 3.1.4.1, MS-OXCDATA
+        # 2.11.1.2), the Logon object's and so every object's here (MS-OXCPRPT 3.2.5.1, MS-OXCROPS 3.1.5.4)
+        self.code_page = 1252
 
     def add(self, obj) -> int:
         handle = self.next_handle
@@ -1418,7 +1452,7 @@ class Session:
         """One EcDoRpc buffer: RopSize, the ROPs, then the handle table. The reply has the same layout."""
         size = struct.unpack_from("<H", buffer)[0]
         handles = list(struct.unpack_from(f"<{(len(buffer) - size) // 4}I", buffer, size))
-        r, w = In(buffer[:size], 2), Out()
+        r, w = In(buffer[:size], 2, self.code_page), Out(self.code_page)
         while r.at < size:
             rop = r.u8()
             self.server.rops.append((self.mailbox.alias, rop))
@@ -1807,7 +1841,7 @@ class Session:
         r.u8()
         index, _flags = r.u8(), r.u8()
         size = r.u16()
-        restriction = read_restriction(In(r.take(size))) if size else None
+        restriction = read_restriction(r.part(r.take(size))) if size else None
         table = self.table_rop(0x14, index, w, handles)
         if table:
             table.restriction, table.position, table.anchor = restriction, 0, None
@@ -1831,7 +1865,7 @@ class Session:
         # the handle table and RopSize are counted
         room, fitted = self.room - len(w.data) - 7 - 4 * len(handles) - 2, []
         for row in chosen:
-            one = Out()
+            one = Out(w.code_page)
             write_row(one, row, table.columns, True, cut=510)  # MS-OXCTABL: a row's values are cut to 510 bytes
             if len(one.data) > room:
                 break
@@ -1977,7 +2011,7 @@ class Session:
         receive = logon.store.receive
         explicit = max((c for c in receive if c == "" or wanted.lower() == c or wanted.lower().startswith(c + ".")),
                        key=len)
-        w.u32(ecNone), w.u64(receive[explicit]), w.raw(explicit.encode("cp1252") + b"\0")
+        w.u32(ecNone), w.u64(receive[explicit]), w.raw(string8(explicit, self.code_page) + b"\0")
 
     def permission_rows(self, folder: Folder) -> List[Dict[int, object]]:
         """The folder's permissions list (MS-OXCPERM 2.2.4): the two reserved entries, the default user (member
@@ -2234,7 +2268,7 @@ class Session:
                 if obj.types & 0x02 and new_mail:
                     cls = message.props.get(PR_MESSAGE_CLASS, "IPM.Note")
                     self.notify(logon_id, handle, struct.pack("<HQQIB", 0x8002, folder.fid, message.mid, flags, 0)
-                                + cls.encode("cp1252") + b"\0")
+                                + string8(cls, self.code_page) + b"\0")
                 if obj.types & 0x04:
                     self.notify(logon_id, handle, struct.pack("<HQQH", 0x8004, folder.fid, message.mid, 0))
         self.tables_changed(folder)
@@ -2260,7 +2294,7 @@ class Session:
             if at is None:
                 continue
             before = rows[at - 1] if at else {}
-            row = Out()
+            row = Out(self.code_page)
             write_row(row, rows[at], table.columns, True)
             self.notify(table.logon_id, handle, struct.pack("<HHQQIQQIH", 0x8100, event, message.folder.fid, message.mid,
                                                       0, before.get(PR_FID, 0), before.get(PR_INST_ID, 0), 0,
@@ -2290,7 +2324,7 @@ class Session:
         would give them, values cut to 510 bytes."""
         shown = []
         for row in self.table_rows(table):
-            data = Out()
+            data = Out(self.code_page)
             if table.columns:
                 write_row(data, row, table.columns, True, cut=510)
             shown.append((self.row_key(table, row), bytes(data.data)))
@@ -2390,7 +2424,7 @@ class Session:
         is left at the row."""
         r.u8()
         index, flags = r.u8(), r.u8()
-        restriction = read_restriction(In(r.take(r.u16())))
+        restriction = read_restriction(r.part(r.take(r.u16())))
         origin = r.u8()
         r.take(r.u16())
         table = self.table_rop(0x4F, index, w, handles)
@@ -2497,7 +2531,7 @@ class Session:
         Reply: PropertyProblemCount (0)."""
         r.u8()
         index = r.u8()
-        body = In(r.take(r.u16()))
+        body = r.part(r.take(r.u16()))
         values = [body.tagged() for _ in range(body.u16())]
         w.u8(rop), w.u8(index)
         obj = self.writable(handles, index)
@@ -2646,7 +2680,7 @@ class Session:
         rows = []
         for _ in range(r.u16()):
             row_id, kind, size = r.u32(), r.u8(), r.u16()
-            rows.append((row_id, kind, read_recipient_row(In(r.take(size)), columns, self.server.directory.server_dn)
+            rows.append((row_id, kind, read_recipient_row(r.part(r.take(size)), columns, self.server.directory.server_dn)
                          if size else None))
         w.u8(0x0E), w.u8(index)
         message = self.objects.get(handles[index]) if index < len(handles) else None
@@ -2665,8 +2699,9 @@ class Session:
         """RopSubmitMessage: LogonId, InputHandleIndex, SubmitFlags. MS-OXOMSG 3.3.5.1: pending changes are saved;
         an FAI message is AccessDenied, and a public logon NotSupported. PidTagClientSubmitTime is set to now, the
         represented sender properties to the mailbox owner when they aren't there, and the actual sender's always.
-        Without NeedsSpooler (0x02) the server's transport sends it (ExchangeServer.send) and sets
-        PR_RESPONSIBILITY on each recipient it could send to. Then the message is copied to the folder named by
+        With NeedsSpooler (0x02) it is placed in the spooler queue folder and nothing more is done (3.3.5.1.2).
+        Without it the server's transport sends it (ExchangeServer.send) and sets PR_RESPONSIBILITY on each
+        recipient it could send to. Then the message is copied to the folder named by
         PidTagSentMailSvrEID, and deleted when PidTagDeleteAfterSubmit is set."""
         from . import winapi
 
@@ -2680,8 +2715,6 @@ class Session:
         if message.props.get(PR_ASSOCIATED):
             w.u32(0x80070005)
             return
-        if flags & 0x02:
-            raise NotImplementedError("RopSubmitMessage with NeedsSpooler")
         saved(message, message.last_saved)
         store = logon.store
         if not message.saved:
@@ -2696,6 +2729,18 @@ class Session:
             for old in [t for t in message.props if t & 0xFFFF0000 == tag & 0xFFFF0000]:
                 del message.props[old]
             message.props[tag] = sender[key]
+        if flags & 0x02:
+            # NeedsSpooler: MS-OXOMSG 3.3.5.1.2, the server places the message in the spooler queue folder, for a
+            # client spooler (a logon that sent RopSetSpooler) to lock and send (3.2.4.8). The message stays where it
+            # was saved, and the queue lists it.
+            # Sending it, and the PidTagSentMailSvrEID copy, wait for that spooler (RopSpoolerLockMessage).
+            queue = store.special[SPECIAL.index("Spooler Queue")]
+            if message not in queue.messages:
+                queue.messages.append(message)
+            for session in self.server.all_sessions():
+                session.tables_changed(queue)
+            w.u32(ecNone)
+            return
         for recipient in self.server.send(self.mailbox, message.props, message.recipients,
                                           attachments=message.attachments, source=self.store_of(message)):
             recipient[PR_RESPONSIBILITY] = True
@@ -2799,7 +2844,7 @@ class Session:
             w.u8(recipient.get(PR_RECIPIENT_TYPE, 1))
             w.u16(0x0FFF)  # [Inferred] the code page
             w.u16(0)
-            body = Out()
+            body = Out(w.code_page)
             write_recipient_row(body, recipient, columns)
             w.u16(len(body.data)), w.raw(bytes(body.data))
 
@@ -2903,7 +2948,7 @@ class Session:
             return
         if level:
             excluded |= {PR_MESSAGE_RECIPIENTS, PR_MESSAGE_ATTACHMENTS}
-        stream = FastTransferStream(logon.store.names, send_options)
+        stream = FastTransferStream(logon.store.names, send_options, self.code_page)
         stream.message_content(obj, excluded)
         handles[out_index] = self.add(FastTransferSource(stream, sum(len(a) for a, _ in stream.atoms)))
         w.u32(ecNone)
@@ -2929,7 +2974,7 @@ class Session:
             return
         props = self.props_of(obj)
         value = next((v for t, v in props.items() if t & 0xFFFF0000 == tag & 0xFFFF0000), None)
-        stream = Stream(obj, tag, bytearray())
+        stream = Stream(obj, tag, bytearray(), code_page=self.code_page)
         if mode == 0x02:
             stream.store(props)
         elif value is None:
@@ -3104,7 +3149,7 @@ class Session:
         message = obj if isinstance(obj, Message) else obj.message
         store = self.store_of(message)
         upload = FastTransferUpload(obj, operation, store.names, store.next_id,
-                                    lambda: winapi.now_filetime(self.server.emu))
+                                    lambda: winapi.now_filetime(self.server.emu), self.code_page)
         handles[out_index] = self.add(upload)
         w.u32(ecNone)
 
@@ -3259,7 +3304,7 @@ class Session:
         r.u8()
         index = r.u8()
         raw = r.take(r.u16())
-        restriction = Encoded(raw, read_restriction(In(raw))) if raw else None
+        restriction = Encoded(raw, read_restriction(r.part(raw))) if raw else None
         folder_ids = [r.u64() for _ in range(r.u16())]
         flags = r.u32()
         w.u8(0x30), w.u8(index)

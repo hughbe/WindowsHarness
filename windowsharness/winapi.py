@@ -523,7 +523,9 @@ def _leaf_routines() -> Dict[str, Callable]:
     return {
         "GetLastError": _plain("64a134000000c3"),  # mov eax, fs:[0x34]; ret
         "SetLastError": _plain("8b44240464a334000000b800000000c20400"),  # mov fs:[0x34], [esp+4]; eax = 0; ret 4
-        "IsDBCSLeadByte": _plain("b800000000c20400"),  # code page 1252 has no lead bytes: 0
+        # a single-byte ANSI code page has no lead bytes: 0 (install leaves it out for a double-byte one)
+        "IsDBCSLeadByte": _plain("b800000000c20400"),
+        "IsDBCSLeadByteEx": _plain("b800000000c20800"),  # nor has any code page installed on that machine
         "TlsGetValue": _leaf(4, _tls_get),
         "TlsSetValue": _leaf(8, _tls_set),
         "MulDiv": _leaf(12, _mul_div),
@@ -549,7 +551,11 @@ def install(emu) -> None:
     from . import security, threads
 
     security.make_pool(emu)
+    from . import codepages
+
     for name, build in {**_leaf_routines(), **security._routines(emu), **threads._routines()}.items():
+        if name in codepages.DBCS_ROUTINES and codepages.ansi(emu) in codepages.LEAD_BYTES:
+            continue
         emu.add_routine(name, HANDLERS[name][0], build)
     for name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
         emu.add_routine(name, _bad_block, _bad_block_routine(emu))
@@ -737,13 +743,18 @@ def _read(emu, handle, buf, count) -> int:
 
 def _write(emu, handle, buf, count) -> Optional[int]:
     """Write `count` bytes at the handle's position: the number written, or None when the disk has no room for the
-    file to grow (emu.last_error is then ERROR_DISK_FULL, and nothing is written)."""
+    file to grow (emu.last_error is then ERROR_DISK_FULL, and nothing is written). Windows 95 instead writes what fits
+    and succeeds with the shorter count, as MS-DOS's write (INT 21h AH=40h) does: "The usual cause for AX < CX on
+    return is a full disk" (Ralf Brown's Interrupt List). MFC's CFile::Write and the CRT's _write check for it."""
     from . import filesystem
 
     path, pos = emu.handles[handle]
-    file = emu.files[path]
+    file, error = emu.files[path], emu.last_error
     if not filesystem.room_to_grow(emu, path, len(file), max(len(file), pos + count)):
-        return None
+        if not is_windows95(emu):
+            return None
+        count = max(0, min(count, filesystem.size_that_fits(emu, path, len(file)) - pos))
+        emu.last_error = error  # a call that succeeds leaves the last error alone
     if pos > len(file):
         file.extend(bytes(pos - len(file)))
     file[pos : pos + count] = emu.read(buf, count)
@@ -917,6 +928,11 @@ EXE_PATH = b"C:\\ORGCHART\\ORGCHART.EXE"
 # first Windows that Office 2007 supports.
 NT4 = (4, 0, 1381, "Service Pack 6", 6)
 XP_SP2 = (5, 1, 2600, "Service Pack 2", 2)
+# Windows 95 (4.00.950), with no service pack ("", as Wine's ntdll version table gives the first release). Its platform
+# is VER_PLATFORM_WIN32_WINDOWS (1), not VER_PLATFORM_WIN32_NT (2).
+WIN95 = (4, 0, 950, "", 0)
+VER_PLATFORM_WIN32_WINDOWS, VER_PLATFORM_WIN32_NT = 1, 2
+WINDOWS_9X = (WIN95,)
 # The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
 # machine that reports that Windows or a later one.
 FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
@@ -924,33 +940,107 @@ FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLong
             "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1)}
 
 
+# What Windows 95 doesn't have that Windows NT 4.0 does: GetProcAddress gives none of these there. GetFileAttributesEx
+# and IsDebuggerPresent came with Windows 98 and NT 4.0, MonitorFromWindow with Windows 98 and 2000 (Microsoft's
+# requirements for each).
+NOT_IN_WINDOWS_95 = {"GetFileAttributesExA", "GetFileAttributesExW", "IsDebuggerPresent", "MonitorFromWindow"}
+# The Unicode functions Windows 95 implements (Microsoft's KB Q125671, "Unicode Functions Supported by Windows 95"):
+# the rest of KERNEL32's, USER32's, GDI32's and ADVAPI32's W functions are there, but "implemented as stubs that simply
+# return an error value" (the Win32 SDK's "Windows 95 General Limitations"): the C run-time's __crtGetLocaleInfoA and
+# __crtGetEnvironmentStrings, for one, take ERROR_CALL_NOT_IMPLEMENTED from them as the sign to use the A functions.
+WINDOWS95_UNICODE = {"EnumResourceLanguagesW", "EnumResourceNamesW", "EnumResourceTypesW", "ExtTextOutW",
+                     "FindResourceW", "FindResourceExW", "GetCharWidthW", "GetCommandLineW", "GetTextExtentExPointW",
+                     "GetTextExtentPoint32W", "GetTextExtentPointW", "lstrlenW", "MessageBoxExW", "MessageBoxW",
+                     "TextOutW"}
+# The modules whose handlers stand in for KERNEL32, USER32, GDI32 and ADVAPI32
+SYSTEM_HANDLER_MODULES = ("winapi", "kernel", "filesystem", "system", "threads", "processes", "user32", "gdi32",
+                          "registry", "security")
+ERROR_CALL_NOT_IMPLEMENTED = 120
+# The error value of the stubs whose function doesn't fail with 0: a handle that is INVALID_HANDLE_VALUE, a file's
+# attributes, and the registry's, which return the error itself
+_STUB_ERROR_VALUES = {"CreateFileW": 0xFFFFFFFF, "FindFirstFileW": 0xFFFFFFFF,
+                      "FindFirstChangeNotificationW": 0xFFFFFFFF, "GetFileAttributesW": 0xFFFFFFFF}
+
+
+def _windows95_unicode_stubs(emu) -> None:
+    """Make every W function of KERNEL32, USER32, GDI32 and ADVAPI32 that Windows 95 doesn't implement
+    (WINDOWS95_UNICODE) its stub there: it does nothing and fails with ERROR_CALL_NOT_IMPLEMENTED, returning 0,
+    INVALID_HANDLE_VALUE or the error itself (a registry function's)."""
+    import re
+
+    for name, (handler, nargs) in list(emu.handlers.items()):
+        module = getattr(handler, "__module__", "").rsplit(".", 1)[-1]
+        if (not re.search(r"[a-z0-9]W$", name) or name in WINDOWS95_UNICODE or module not in SYSTEM_HANDLER_MODULES
+                or getattr(handler, "windows95_stub", False)):
+            continue
+        value = ERROR_CALL_NOT_IMPLEMENTED if name.startswith("Reg") else _STUB_ERROR_VALUES.get(name, 0)
+
+        def stub(emu, *args, _name=name, _value=value):
+            emu.last_error = ERROR_CALL_NOT_IMPLEMENTED
+            emu.events.append(("Windows95Stub", _name))
+            return _value
+        stub.windows95_stub = True
+        emu.handlers[name] = (stub, nargs)
+
+
 def windows_version(emu) -> tuple:
     return emu.__dict__.get("windows_version", NT4)
 
 
+def windows_platform(emu) -> int:
+    """VER_PLATFORM_WIN32_WINDOWS for Windows 95, VER_PLATFORM_WIN32_NT for the others."""
+    return VER_PLATFORM_WIN32_WINDOWS if windows_version(emu) in WINDOWS_9X else VER_PLATFORM_WIN32_NT
+
+
+def is_windows95(emu) -> bool:
+    return windows_platform(emu) == VER_PLATFORM_WIN32_WINDOWS
+
+
 def report_windows(emu, version: tuple) -> None:
     """Make the machine report `version`, such as XP_SP2: in GetVersion and GetVersionEx, and in the PEB's
-    OSMajorVersion, OSMinorVersion, OSBuildNumber and OSCSDVersion, which programs read themselves."""
+    OSMajorVersion, OSMinorVersion, OSBuildNumber and OSCSDVersion, which programs read themselves. On Windows 95
+    (WIN95) the W functions it doesn't implement become its stubs (_windows95_unicode_stubs) and GetProcAddress
+    finds none of NOT_IN_WINDOWS_95. Windows 95 has no PEB of NT's kind, but the fields are written there too, as
+    nothing on it reads them."""
     from .emu import PEB_BASE
 
     emu.windows_version = version
     major, minor, build, _, number = version
     emu.write(PEB_BASE + 0xA4, struct.pack("<IIHH", major, minor, build, number << 8))
+    if version in WINDOWS_9X:
+        _windows95_unicode_stubs(emu)
 
 
 @api("GetVersion", 0)
 def GetVersion(emu):
-    """The version, minor version in the next byte, and build in the high word, as Windows NT gives them."""
+    """The version, minor version in the next byte, and build in the high word, as Windows NT gives them. Windows 95
+    gives no build: the high word's top two bits are set instead (0xC0000004), as Wine's GetVersion makes it from the
+    platform, (dwPlatformId ^ 2) << 14."""
     major, minor, build = windows_version(emu)[:3]
+    if is_windows95(emu):
+        return major | minor << 8 | (VER_PLATFORM_WIN32_WINDOWS ^ 2) << 30
     return major | minor << 8 | build << 16
+
+
+ERROR_INSUFFICIENT_BUFFER = 122
 
 
 def _version_info(emu, p, wide: bool) -> int:
     """OSVERSIONINFO, or OSVERSIONINFOEX when dwOSVersionInfoSize says so (156 bytes, or 284 for the wide one):
-    the service pack's number, no suites, and VER_NT_WORKSTATION."""
+    the service pack's number, no suites, and VER_NT_WORKSTATION. Windows 95 has only OSVERSIONINFO (Microsoft's
+    OSVERSIONINFOEX needs Windows NT 4.0 with Service Pack 6), so another size fails there with
+    ERROR_INSUFFICIENT_BUFFER, as Wine's GetVersionExA fails a size it doesn't know; its dwBuildNumber holds the major
+    and minor versions in the high word (0x040003B6 for 4.00.950, as in Wine's table), and its platform is
+    VER_PLATFORM_WIN32_WINDOWS."""
     major, minor, build, service_pack, number = windows_version(emu)
     size = emu.u32(p)
-    emu.write(p + 4, struct.pack("<IIII", major, minor, build, 2))  # VER_PLATFORM_WIN32_NT
+    platform = windows_platform(emu)
+    if platform == VER_PLATFORM_WIN32_WINDOWS:
+        if size != (276 if wide else 148):
+            emu.last_error = ERROR_INSUFFICIENT_BUFFER
+            return 0
+        build |= major << 24 | minor << 16
+    emu.write(p + 4, struct.pack("<IIII", major, minor, build, platform))
     text = (service_pack.encode("utf-16-le") + b"\0\0") if wide else (service_pack.encode("cp1252") + b"\0")
     emu.write(p + 20, text)
     extra = 20 + (256 if wide else 128)
@@ -978,8 +1068,22 @@ def GetFileType(emu, handle):
     return 1 if handle in emu.handles else 2
 
 const("SetStdHandle", 2, 1)
-const("GetACP", 0, 1252)
-const("GetOEMCP", 0, 437)
+@api("GetACP", 0)
+def GetACP(emu):
+    """The machine's ANSI code page: 1252 on US English Windows, 932 on Japanese (codepages.ansi)."""
+    from . import codepages
+
+    return codepages.ansi(emu)
+
+
+@api("GetOEMCP", 0)
+def GetOEMCP(emu):
+    """The machine's OEM code page: 437 on US English Windows, 932 on Japanese (codepages.oem)."""
+    from . import codepages
+
+    return codepages.oem(emu)
+
+
 const("SetEnvironmentVariableA", 2, 1)
 const("FreeLibrary", 1, 1)
 ERROR_PROC_NOT_FOUND = 127
@@ -1015,6 +1119,8 @@ def _get_proc_address(emu, module, name):
         key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
         handler = emu.handlers.get(key if isinstance(key, str) else ordinal_name(system, key))
         if key in FIRST_IN and windows_version(emu)[:2] < FIRST_IN[key]:
+            handler = None
+        if key in NOT_IN_WINDOWS_95 and is_windows95(emu):
             handler = None
         stubs = emu.__dict__.setdefault("_system_stubs", {})
         if handler is None and key in real_exports(system):
@@ -1150,9 +1256,24 @@ def GetModuleFileNameW(emu, module, buf, size):
     return len(text)
 
 
+def code_page(emu, cp: int) -> int:
+    """The code page a code page argument names: CP_ACP (0) and CP_THREAD_ACP (3) are the machine's ANSI code
+    page, CP_OEMCP (1) its OEM code page, CP_MACCP (2) 10000 (Mac Roman)."""
+    from . import codepages
+
+    return {0: codepages.ansi(emu), 3: codepages.ansi(emu), 1: codepages.oem(emu), 2: 10000}.get(cp, cp)
+
+
 @api("GetCPInfo", 2)
 def GetCPInfo(emu, codepage, p):
-    emu.write(p, struct.pack("<I", 1) + b"?\0" + bytes(12))  # MaxCharSize 1, default '?', no lead bytes
+    """CPINFO: MaxCharSize, DefaultChar ('?' in each code page modelled) and LeadByte, the lead byte ranges as
+    (first, last) pairs ended by two zero bytes (Microsoft's CPINFO; 0x81-0x9F and 0xE0-0xFC for 932). A single-byte
+    code page has MaxCharSize 1 and no lead bytes."""
+    from . import codepages
+
+    cp = code_page(emu, codepage)
+    ranges = b"".join(bytes(r) for r in codepages.LEAD_BYTES.get(cp, ())) if codepages.installed(emu, cp) else b""
+    emu.write(p, struct.pack("<I", codepages.max_char_size(cp)) + b"?\0" + ranges.ljust(12, b"\0"))
     return 1
 
 
@@ -1465,6 +1586,14 @@ def GetLocalTime(emu, p):
 
 MINUTE = 60 * 10_000_000  # in FILETIME's 100 ns units
 TIME_ZONES = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones"
+# Windows 95 keeps them under Windows' own key (Outlook 97's OUTLLIB.DLL names both keys).
+TIME_ZONES_95 = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Time Zones"
+
+
+def time_zones_key(emu) -> str:
+    return TIME_ZONES_95 if is_windows95(emu) else TIME_ZONES
+
+
 UTC_ZONE = ("UTC", "(UTC) Coordinated Universal Time", "Coordinated Universal Time")
 
 
@@ -1480,7 +1609,7 @@ def register_time_zone(emu, key: str, display: str, info: bytes) -> None:
     bias, standard_bias, daylight_bias = (struct.unpack_from("<i", info, at)[0] for at in (0, 84, 168))
     names = [info[at:at + 64].decode("utf-16-le").split("\0")[0] for at in (4, 88)]
     tzi = struct.pack("<iii", bias, standard_bias, daylight_bias) + info[68:84] + info[152:168]
-    registry.table(emu)[(0x80000002, TIME_ZONES + "\\" + key)] = {
+    registry.table(emu)[(0x80000002, time_zones_key(emu) + "\\" + key)] = {
         "Display": (registry.REG_SZ, (display + "\0").encode("cp1252", "replace")),
         "Std": (registry.REG_SZ, (names[0] + "\0").encode("cp1252", "replace")),
         "Dlt": (registry.REG_SZ, (names[1] + "\0").encode("cp1252", "replace")),
@@ -1518,14 +1647,13 @@ def GetTimeZoneInformation(emu, p):
     return 1 if struct.unpack_from("<H", info, 70)[0] else 0  # TIME_ZONE_ID_STANDARD with a StandardDate, else _UNKNOWN
 
 
-def _codec(cp: int) -> str:
-    """The Python codec for a code page argument: CP_ACP (0) and CP_THREAD_ACP (3) are the system's ANSI code page,
-    1252; CP_OEMCP (1) its OEM code page, 437; CP_MACCP (2) its Macintosh code page, 10000 (Mac Roman); CP_UTF7 and
-    CP_UTF8 (65000, 65001); any other single-byte code page Python knows is itself. Others (the double-byte East
-    Asian code pages, which a US system doesn't have) are taken as 1252, as before."""
+def _codec(emu, cp: int) -> str:
+    """The Python codec for a code page argument (code_page): its Macintosh code page, 10000 (Mac Roman); CP_UTF7 and
+    CP_UTF8 (65000, 65001); any other single-byte code page Python knows is itself. The double-byte East Asian code
+    pages that the machine doesn't have (codepages.known) are taken as 1252."""
     import codecs
 
-    cp = {0: 1252, 3: 1252, 1: 437, 2: 10000}.get(cp, cp)
+    cp = code_page(emu, cp)
     name = {10000: "mac_roman", 65000: "utf-7", 65001: "utf-8"}.get(cp, f"cp{cp}")
     try:
         codecs.lookup(name)
@@ -1536,12 +1664,12 @@ def _codec(cp: int) -> str:
     return name
 
 
-def _windows_code_page(cp: int) -> Optional[int]:
-    """The code page an argument names when Windows's own tables for it are in codepages (1252 and 437), or None."""
+def _windows_code_page(emu, cp: int) -> Optional[int]:
+    """The code page an argument names when codepages converts it as Windows does (1252, 437, 932), or None."""
     from . import codepages
 
-    cp = {0: 1252, 3: 1252, 1: 437}.get(cp, cp)
-    return cp if cp in codepages.DECODE else None
+    cp = code_page(emu, cp)
+    return cp if codepages.installed(emu, cp) else None
 
 
 @api("MultiByteToWideChar", 6)
@@ -1554,8 +1682,8 @@ def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
     raw = emu.cstr(src) + b"\0" if _signed(n) == -1 else emu.read(src, n)
-    table = _windows_code_page(cp)
-    text = (codepages.decode(raw, table) if table else raw.decode(_codec(cp), "replace")).encode("utf-16-le")
+    table = _windows_code_page(emu, cp)
+    text = (codepages.decode(raw, table) if table else raw.decode(_codec(emu, cp), "replace")).encode("utf-16-le")
     count = len(text) // 2
     if size == 0:
         return count
@@ -1579,7 +1707,7 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
     else:
         raw = emu.read(src, 2 * n)
     wide = bytes(raw).decode("utf-16-le", "replace")
-    table = _windows_code_page(cp)
+    table = _windows_code_page(emu, cp)
     if table:
         # A character the code page lacks takes its best fit, unless WC_NO_BEST_FIT_CHARS (0x400), then the default.
         from . import codepages
@@ -1589,7 +1717,7 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
         if used:
             emu.write(used, struct.pack("<I", int(defaulted)))
     else:
-        text = wide.encode(_codec(cp), "replace")
+        text = wide.encode(_codec(emu, cp), "replace")
     if size == 0:
         return len(text)
     text = text[:size]
@@ -1764,10 +1892,76 @@ HEAP_ZERO_MEMORY = 0x8
 HEAP_REALLOC_IN_PLACE_ONLY = 0x10
 
 
-const("HeapCreate", 3, 0x00B00000)  # one heap: every Heap* call uses the emulated heap
 const("HeapDestroy", 1, 1)
 PROCESS_HEAP = 0x00B00000  # its handle, which the PEB holds too
 const("GetProcessHeap", 0, PROCESS_HEAP)
+# Windows 95's shared heap: HeapCreate with HEAP_SHARED (0x04000000, a Windows 95 flag) gives a heap in the shared
+# arena above 2 GB, which every process sees at the same address. Wine makes it as its "system heap": a section
+# named "__wine_system_heap" mapped at 0x80000000, 16 MB (Wine 4.0's kernel32/heap.c, HEAP_CreateSystemHeap).
+# Windows 95's MAPI32 and MSPST32 keep what their processes share (MAPI's spooler among them) in it.
+HEAP_SHARED = 0x04000000
+SYSTEM_HEAP, SYSTEM_HEAP_SIZE = 0x80000000, 0x1000000
+
+
+@api("HeapCreate", 3)
+def HeapCreate(emu, flags, initial, maximum):
+    """One heap: every Heap* call uses the emulated heap (PROCESS_HEAP), except Windows 95's shared heap
+    (HEAP_SHARED), which is system_heap's."""
+    if flags & HEAP_SHARED and is_windows95(emu):
+        return system_heap(emu)
+    return PROCESS_HEAP
+
+
+def _system_heap_state(emu) -> dict:
+    """The shared heap's blocks, which every process shares: {"top": the next unused offset, "sizes": {block:
+    size}, "free": [(block, room)]}."""
+    from . import processes
+
+    return processes.machine(emu).setdefault("system_heap", {"top": 0, "sizes": {}, "free": []})
+
+
+def system_heap(emu) -> int:
+    """SYSTEM_HEAP, mapped (from the section "__wine_system_heap", as Wine maps it) in every process of the machine
+    that hasn't mapped it yet: Windows 95's shared arena is in every process's address space, so a process can
+    read a block of the shared heap before it calls HeapCreate itself. processes.create maps it in new processes."""
+    from . import processes
+
+    _system_heap_state(emu)
+    for process in processes.processes(emu).values():
+        if SYSTEM_HEAP not in _views(process):
+            error = process.last_error
+            section = _create_mapping(process, INVALID_HANDLE_VALUE, 4, 0, SYSTEM_HEAP_SIZE,
+                                      process.alloc_bytes(b"__wine_system_heap\0"), False)  # PAGE_READWRITE
+            MapViewOfFileEx(process, section, FILE_MAP_WRITE, 0, 0, SYSTEM_HEAP_SIZE, SYSTEM_HEAP)
+            process.last_error = error
+    return SYSTEM_HEAP
+
+
+def _system_heap_alloc(emu, size: int) -> int:
+    """A zeroed block of the shared heap: the first freed block with room, else the next at the top (8-byte
+    aligned); 0 with ERROR_NOT_ENOUGH_MEMORY when the heap is full."""
+    state = _system_heap_state(emu)
+    room = max(8, (size + 7) & ~7)
+    block = next((b for b, n in state["free"] if n >= room), None)
+    if block is not None:
+        state["free"] = [(b, n) for b, n in state["free"] if b != block]
+    elif state["top"] + room > SYSTEM_HEAP_SIZE:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+        return 0
+    else:
+        block, state["top"] = SYSTEM_HEAP + state["top"], state["top"] + room
+    state["sizes"][block] = size
+    state.setdefault("room", {})[block] = max(room, state.get("room", {}).get(block, 0))
+    emu.write(block, bytes(room))
+    return block
+
+
+def _system_heap_free(emu, block: int) -> bool:
+    state = _system_heap_state(emu)
+    if state["sizes"].pop(block, None) is None:
+        return False
+    state["free"].append((block, state["room"][block]))
+    return True
 
 
 # The highest address a Windows NT 4.0 process can use (its 2 GB of user address space end at 0x7FFEFFFF): no
@@ -1783,22 +1977,44 @@ def HeapAlloc(emu, heap, flags, size):
         if flags & 0x4:
             raise NotImplementedError("HeapAlloc: HEAP_GENERATE_EXCEPTIONS for a block that can't be allocated")
         return 0
+    if heap == SYSTEM_HEAP and is_windows95(emu):
+        return _system_heap_alloc(emu, size)
     return heap_block(emu, size)
 
 
 @api("HeapFree", 3)
 def HeapFree(emu, heap, flags, block):
+    if heap == SYSTEM_HEAP and is_windows95(emu):
+        return 1 if _system_heap_free(emu, block) else 0
     emu.free(block)
     return 1
 
 
 @api("HeapSize", 3)
 def HeapSize(emu, heap, flags, block):
+    if heap == SYSTEM_HEAP and is_windows95(emu):
+        return _system_heap_state(emu)["sizes"].get(block, 0xFFFFFFFF)
     return emu.heap_sizes.get(block, 0xFFFFFFFF)
 
 
 @api("HeapReAlloc", 4)
 def HeapReAlloc(emu, heap, flags, block, size):
+    if heap == SYSTEM_HEAP and is_windows95(emu):
+        state = _system_heap_state(emu)
+        old = state["sizes"].get(block)
+        if old is None:
+            return 0
+        if size <= state["room"][block]:  # it fits where it is: the bytes past the old size are zero
+            emu.write(block + min(old, size), bytes(state["room"][block] - min(old, size)))
+            state["sizes"][block] = size
+            return block
+        if flags & HEAP_REALLOC_IN_PLACE_ONLY:
+            return 0
+        moved = _system_heap_alloc(emu, size)
+        if moved:
+            emu.write(moved, emu.read(block, old))
+            _system_heap_free(emu, block)
+        return moved
     if emu.heap_sizes.get(block) is None:
         return 0
     if flags & HEAP_REALLOC_IN_PLACE_ONLY:
@@ -1938,8 +2154,23 @@ def IsValidLocale(emu, lcid, flags):
     """Only US English is installed (GetUserDefaultLCID): TRUE for it, LOCALE_SYSTEM_DEFAULT (0x800) and
     LOCALE_USER_DEFAULT (0x400), FALSE for any other locale, whether LCID_INSTALLED or LCID_SUPPORTED is asked."""
     return int(lcid in (0x409, 0x400, 0x800))
-const("IsDBCSLeadByte", 1, 0)
-const("IsDBCSLeadByteEx", 2, 0)
+@api("IsDBCSLeadByteEx", 2)
+def IsDBCSLeadByteEx(emu, codepage, ch):
+    """Whether the byte is a lead byte in the code page (CP_ACP and CP_OEMCP the machine's): never in a
+    single-byte code page; 0x81-0x9F and 0xE0-0xFC in 932. A code page the machine has no table for is FALSE, as in
+    Wine's kernelbase: a double-byte code page is installed only as the machine's own (codepages.installed)."""
+    from . import codepages
+
+    cp = code_page(emu, codepage)
+    return int(codepages.installed(emu, cp) and codepages.is_lead(cp, ch & 0xFF))
+
+
+@api("IsDBCSLeadByte", 1)
+def IsDBCSLeadByte(emu, ch):
+    """IsDBCSLeadByteEx in the machine's ANSI code page."""
+    return IsDBCSLeadByteEx(emu, 0, ch)
+
+
 const("FreeEnvironmentStringsA", 1, 1)
 const("FreeEnvironmentStringsW", 1, 1)
 def _readable(emu, p: int, size: int) -> bool:
@@ -2030,8 +2261,10 @@ def _wide(emu, p, n) -> str:
 
 
 def _narrow(emu, p, n) -> str:
+    from . import codepages
+
     raw = emu.cstr(p) if _signed(n) == -1 else emu.read(p, n)
-    return raw.decode("cp1252", "replace")
+    return codepages.decode(raw, codepages.ansi(emu)) if codepages.ansi(emu) != 1252 else raw.decode("cp1252", "replace")
 
 
 C1_UPPER, C1_LOWER, C1_DIGIT, C1_SPACE, C1_PUNCT, C1_CNTRL, C1_BLANK, C1_ALPHA = 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x100
@@ -2113,7 +2346,10 @@ def LCMapStringW(emu, lcid, flags, src, n, dst, size):
 
 @api("LCMapStringA", 6)
 def LCMapStringA(emu, lcid, flags, src, n, dst, size):
-    out = _map_case(flags, _narrow(emu, src, n)).encode("cp1252", "replace")
+    from . import codepages
+
+    text = _map_case(flags, _narrow(emu, src, n))
+    out = codepages.encode(text, codepages.ansi(emu))[0] if codepages.ansi(emu) != 1252 else text.encode("cp1252", "replace")
     if _signed(n) == -1:
         out += b"\0"
     if size:

@@ -374,6 +374,7 @@ class Emulator:
         from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (threads, waits, INI files, locale, NT security, processes, sockets, RPC)
         from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
         from . import msi  # noqa: F401  (Windows Installer's lookups of installed files)
+        from . import mpr  # noqa: F401  (Windows 95's password cache)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
@@ -767,6 +768,8 @@ class Emulator:
                 raise ValueError(f"{path} at 0x{base:08X} overlaps memory already mapped at 0x{begin:08X}")
         self.uc.mem_map(base, size, UC_PROT_ALL)
         self.uc.mem_write(base, image[:size])
+        if not data_only:
+            self._share_sections(pe, base, image, data)
         if data_only:
             self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
                                         dict(strings), {}, os.path.basename(path).upper())
@@ -783,6 +786,33 @@ class Emulator:
                                     dict(strings), exports, os.path.basename(path).upper())
         self._link_to(self.modules[base])
         return base
+
+    def _share_sections(self, pe, base: int, image: bytes, data: bytes) -> None:
+        """Give the image's IMAGE_SCN_MEM_SHARED (0x10000000) sections the same memory in every process that maps
+        the DLL at the same base, as Windows does ("The section can be shared in memory", the PE format's section
+        flags; Wine's server builds one shared mapping for them, mapping.c's build_shared_mapping). The first process
+        to map it gives the section its initial bytes. Done on Windows 95 only for now, so that the Windows NT runs
+        are unchanged: Windows 95's MAPI32 and MSPST32 keep their list of the processes using MAPI there."""
+        from . import processes, winapi
+
+        if not winapi.is_windows95(self):
+            return
+        import ctypes
+        import hashlib
+
+        shared = processes.machine(self).setdefault("shared_sections", {})
+        for section in pe.sections:
+            if not section.Characteristics & 0x10000000:
+                continue
+            begin = base + section.VirtualAddress
+            size = _align(max(section.Misc_VirtualSize, section.SizeOfRawData))
+            key = (hashlib.sha1(data).digest(), begin)
+            if key not in shared:
+                shared[key] = (ctypes.c_char * size)()
+                initial = image[section.VirtualAddress : section.VirtualAddress + size]
+                ctypes.memmove(shared[key], initial, len(initial))
+            self.uc.mem_unmap(begin, size)
+            self.uc.mem_map_ptr(begin, size, UC_PROT_ALL, ctypes.addressof(shared[key]))
 
     def module(self, handle: int) -> Optional["Module"]:
         """The loaded DLL whose handle (base) this is, or None for the program itself."""

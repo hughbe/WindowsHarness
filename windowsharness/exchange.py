@@ -139,17 +139,16 @@ class ExchangeServer:
         self.log.append(["deliver", alias, message, done])
         return message
 
-    def post(self, folder, props: dict, recipients=(), poster: Optional[Mailbox] = None, attachments=()) -> object:
+    def post(self, folder, props: dict, recipients=(), attachments=()) -> object:
         """Mail for a public folder arriving at the server, sent to the folder's directory object (its
         PidTagAddressBookEntryId, MS-OXCFOLD 2.2.2.2.1.4): a message in the folder, as `deliver` makes one, and
         the folder's rules run on it (MS-OXORULE 3.2.5.1: "delivered to a private mailbox folder or posted to a
         public folder"). What the rules send goes as the folder (`send_for_rules`).
 
-        The message gets the sending mailbox's directory entry ID in PR_ACTIVE_USER_ENTRYID (`0x66520102`), the
-        property the moderated folder's rules test (named in Exchange's headers, as MFCMAPI and OpenChange give
-        them; MS-OXPROPS doesn't list it). EMSUIX32 tests it against a moderator's PR_ENTRYID, with RELOP_MEMBER_OF_DL when the
-        moderator is a distribution list, and MS-OXCDATA 2.12.5.1 says that relop's property MUST be the entry ID
-        of a mail-enabled object in the address book. **[Inferred]** That object is the sender."""
+        The server sets nothing else on the message. The moderated folder's rules test PR_ACTIVE_USER_ENTRYID
+        (`0x66520102`), but no document says the server sets it, and Outlook 97 doesn't send it when it posts in a
+        folder (RopSetProperties then RopSaveChangesMessage, with the sender and represented sender only). A rule
+        on a property the message doesn't have has an undefined result (MS-OXCDATA 2.12.9.1)."""
         from . import exstore, winapi
 
         store = self.public_store()
@@ -159,8 +158,6 @@ class ExchangeServer:
         values.update(props)
         # A new Message object: created, and so last modified, now (MS-OXCMSG 3.2.5.2's table)
         values[exstore.PR_CREATION_TIME] = values[exstore.PR_LAST_MODIFICATION_TIME] = now
-        if poster is not None:
-            values[PR_ACTIVE_USER_ENTRYID] = permanent_entry_id(DT_MAILUSER, self.dn(poster))
         message = store.add_message(folder, values, recipients, attachments)
         done = store.run_rules(message, self.member_of)
         made_now(done, message, now)
@@ -180,12 +177,21 @@ class ExchangeServer:
 
         for rule, action, _made in done:
             kind = action["type"] if isinstance(action, dict) else None
+            if kind in (exstore.OP_FORWARD, exstore.OP_DELEGATE):
+                recipients = exstore.forward_recipients(action["data"], action.get("code_page", 1252))
             if kind == exstore.OP_FORWARD:
-                # **[Inferred]** The forward, as this model sends it: the message's properties as delivered.
-                self.send(mailbox, dict(message.props), exstore.forward_recipients(action["data"]),
+                # MS-OXORULE 3.2.5.1: the server forwards the message to the action's recipients, whatever the
+                # flavor. NC (0x2) forwards it "without making any changes", and PR (0x1) keeps the sender and marks
+                # it as automatically forwarded (2.2.5.1.1), which is PidTagAutoForwarded (MS-OXCMSG 2.2.1.20). No
+                # section names a change for a flavor without NC, so the model makes none: the copy is the message
+                # as delivered. Tests and cases check only that a forward without NC arrives, and who it goes to.
+                props = dict(message.props)
+                if action["flavor"] & 0x1:
+                    props[PR_AUTO_FORWARDED] = True
+                self.send(mailbox, props, recipients,
                           attachments=message.attachments, source=store)
             elif kind == exstore.OP_DELEGATE and mailbox is not None:
-                self.delegate(mailbox, message, exstore.forward_recipients(action["data"]))
+                self.delegate(mailbox, message, recipients)
             elif kind in (exstore.OP_REPLY, exstore.OP_OOF_REPLY):
                 template = store.reply_template(action)
                 if template is not None:
@@ -322,11 +328,18 @@ class ExchangeServer:
 
     def send(self, sender: Optional[Mailbox], props: dict, recipients: list, table: Optional[list] = None,
              attachments=(), source=None) -> list:
-        """**[Inferred]** The server's transport, as this model does it (MS-OXOMSG 3.3.5.1.2 says only that it tries
-        to send to the recipients): a recipient in the directory (an EX address that is a mailbox's DN, or an SMTP
-        address that is a mailbox's) gets the message delivered to that mailbox (`deliver`); an EX address that is
-        a public folder's directory object gets it posted to the folder (`post`), from `sender`; another goes to the
-        connector for its address type; the rest are recorded in `undeliverable`. The copies leave out what is
+        """The server's transport: it tries to send the message to each recipient (MS-OXOMSG 3.3.5.1.2) and returns
+        those it could send to, which RopSubmitMessage marks with the R flag.
+        * A recipient whose address is a mailbox's goes to that mailbox (`deliver`): type EX and the mailbox user's
+          PidTagEmailAddress, the DN (MS-OXOABK 2.2.3.14), or type SMTP and its PidTagSmtpAddress (2.2.3.21).
+        * Type EX and the DN of a public folder's directory object, the object its PidTagAddressBookEntryId names
+          (MS-OXCFOLD 2.2.2.2.1.4), goes to that folder (`post`).
+        * Another address type goes to the server's connector for it, if the server has one (`connectors`, where
+          the tests read what left the server).
+        * The rest can't be sent to, and are listed in `undeliverable`. MS-OXOMSG 1.3.2.4 says a client or the server
+          sends the sender a non-delivery report; this model doesn't make one, and no test or case reads
+          `undeliverable`.
+        The copies leave out what is
         about the sender's copy: its flags, PidTagHasDeferredActionMessages, the Sent Items folder, delete after
         submit. The copies' recipient table is `table`, else `recipients`; each copy has copies of `attachments`.
         `source` is the store whose named property IDs the message has (by default `sender`'s); each copy has its
@@ -354,7 +367,7 @@ class ExchangeServer:
             if local is not None:
                 self.deliver(local.alias, theirs, rows, attached)
             elif forum is not None:
-                self.post(forum, theirs, rows, sender, attached)
+                self.post(forum, theirs, rows, attached)
             elif kind in self.connectors:
                 routed.setdefault(kind, []).append(recipient)
             else:
@@ -692,13 +705,12 @@ PR_DISPLAY_TO, PR_DISPLAY_CC, PR_DISPLAY_BCC = 0x0E04001E, 0x0E03001E, 0x0E02001
 PR_NORMALIZED_SUBJECT, PR_CONVERSATION_TOPIC = 0x0E1D001E, 0x0070001E
 PR_REPORT_TAG = 0x00310102
 PR_NDR_REASON_CODE, PR_NDR_DIAG_CODE, PR_REPORT_TIME = 0x0C040003, 0x0C050003, 0x00320040
-# A non-delivery report's subject prefix and sender, as MAPI32 writes them (its strings 35 and 36)
+# A non-delivery report's subject prefix and sender, as MAPI32 writes them (its strings 35 and 36); MS-OXOMSG 2.2.1.60
+# gives the same prefix
 NDR_PREFIX, NDR_SENDER = "Undeliverable: ", "System Administrator"
 PR_ATTACH_FILENAME = 0x3704001E
+PR_AUTO_FORWARDED = 0x0005000B  # PidTagAutoForwarded (MS-OXCMSG 2.2.1.20)
 MAPI_ONE_OFF_UID = bytes.fromhex("812b1fa4bea310199d6e00dd010f5402")
-# The posting user's directory entry ID on a message delivered to a public folder, which the moderated folder's rules
-# test. Named in Exchange's headers (MFCMAPI, OpenChange); MS-OXPROPS doesn't list it.
-PR_ACTIVE_USER_ENTRYID = 0x66520102
 # OP_BOUNCE's BounceCode values and their meanings (MS-OXORULE 2.2.5.1.2.5)
 BOUNCE_CODES = {0x0D: "The message was rejected because it was too large.",
                 0x1F: "The message was rejected because it cannot be displayed to the user.",
@@ -1454,11 +1466,14 @@ class Emsmdb(Interface):
         from . import exstore
 
         self.sessions += 1
-        w.context(server.new_handle({"mailbox": mailbox, "code_page": code_page,
-                                     "session": exstore.Session(server, mailbox)}))
+        # ulCpid, "the code page in which text data is sent" (EcDoConnectEx's, MS-OXCRPC 3.1.4.1, whose parameters
+        # this older call has too): the session's PtypString8 values are in it (exstore.Session.code_page)
+        session = exstore.Session(server, mailbox)
+        session.code_page = code_page
+        w.context(server.new_handle({"mailbox": mailbox, "code_page": code_page, "session": session}))
         w.u32(60000), w.u32(6), w.u32(10000), w.u16(self.sessions)
         w.pointer(True), w.cstring(server.directory.server_dn.encode("cp1252"))
-        w.pointer(True), w.cstring(mailbox.display_name.encode("cp1252"))
+        w.pointer(True), w.cstring(exstore.string8(mailbox.display_name, code_page))
         for value in (*self.VERSION, *client_version):
             w.u16(value)
         w.u32(self.sessions)

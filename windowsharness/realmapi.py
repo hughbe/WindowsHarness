@@ -68,7 +68,20 @@ def check(what: str, hr: int) -> None:
 
 
 def _text(emu, text: str) -> int:
-    return emu.alloc_bytes(text.encode("cp1252") + b"\0")
+    """A string for an ANSI MAPI call: in the machine's ANSI code page (user32.ansi_bytes), as the program's text."""
+    return emu.alloc_bytes(_ansi(emu, text) + b"\0")
+
+
+def _ansi(emu, text: str) -> bytes:
+    from .user32 import ansi_bytes
+
+    return ansi_bytes(emu, text)
+
+
+def _unansi(emu, data: bytes) -> str:
+    from .user32 import ansi_text
+
+    return ansi_text(emu, data)
 
 
 def read_value(emu, p: int):
@@ -76,7 +89,7 @@ def read_value(emu, p: int):
     tag = emu.u32(p)
     kind = tag & 0xFFFF
     if kind == 0x001E:
-        return emu.cstr(emu.u32(p + 8)).decode("cp1252")
+        return _unansi(emu, emu.cstr(emu.u32(p + 8)))
     if kind == 0x0102:
         return emu.read(emu.u32(p + 12), emu.u32(p + 8))
     if kind in (0x0003, 0x000A):
@@ -87,7 +100,7 @@ def read_value(emu, p: int):
         return struct.unpack("<Q", emu.read(p + 8, 8))[0]
     if kind == 0x101E:
         count, items = emu.u32(p + 8), emu.u32(p + 12)
-        return [emu.cstr(emu.u32(items + 4 * i)).decode("cp1252") for i in range(count)]
+        return [_unansi(emu, emu.cstr(emu.u32(items + 4 * i))) for i in range(count)]
     return emu.read(p + 8, 8)
 
 
@@ -275,7 +288,7 @@ def prop_values(emu, props: dict) -> int:
     for tag, value in props.items():
         kind = tag & 0xFFFF
         if kind == 0x001E:
-            body = struct.pack("<I", emu.alloc_bytes(value.encode("cp1252") + b"\0")) + bytes(4)
+            body = struct.pack("<I", emu.alloc_bytes(_ansi(emu, value) + b"\0")) + bytes(4)
         elif kind == 0x0102:
             body = struct.pack("<II", len(value), emu.alloc_bytes(bytes(value) or b"\0"))
         elif kind == 0x0003:
@@ -287,7 +300,7 @@ def prop_values(emu, props: dict) -> int:
         elif kind == 0x1003:
             body = struct.pack("<II", len(value), emu.alloc_bytes(struct.pack(f"<{len(value)}I", *value) or bytes(4)))
         elif kind == 0x101E:
-            items = [emu.alloc_bytes(v.encode("cp1252") + b"\0") for v in value]
+            items = [emu.alloc_bytes(_ansi(emu, v) + b"\0") for v in value]
             body = struct.pack("<II", len(items), emu.alloc_bytes(struct.pack(f"<{len(items)}I", *items) or bytes(4)))
         else:
             raise ValueError(f"type 0x{kind:04X}")
@@ -424,7 +437,8 @@ def create_contact(emu, folder: int, name: str, address: str, address_type: str 
 
     shown = name
     tags = named_tags(emu, folder, PSETID_ADDRESS, [lid for lid, _ in EMAIL1])
-    values = ([0], 0x1, shown, address_type, address, address, one_off_entry_id(name, address_type, address))
+    values = ([0], 0x1, shown, address_type, address, address,
+              one_off_entry_id(name, address_type, address, encode=lambda t: _ansi(emu, t)))
     named = {(tag & 0xFFFF0000) | kind: value for tag, (_, kind), value in zip(tags, EMAIL1, values)}
     return create_message(emu, folder, {0x001A001E: "IPM.Contact", 0x3001001E: name, 0x0037001E: name,
                                         0x3A06001E: name.split()[0], 0x3A11001E: name.split()[-1], **named})

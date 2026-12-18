@@ -517,6 +517,13 @@ def CreateCompatibleBitmap(emu, hdc, w, h):
     return _new(emu, GdiObject(OBJ_BITMAP, {"width": _signed(w), "height": _signed(h), "depth": depth}))
 
 
+@api("CreateDiscardableBitmap", 3)
+def CreateDiscardableBitmap(emu, hdc, w, h):
+    """On Win32 the same as CreateCompatibleBitmap (Wine's CreateDiscardableBitmap calls it): discarding was Windows
+    3.x's."""
+    return CreateCompatibleBitmap(emu, hdc, w, h)
+
+
 CBM_INIT, DIB_RGB_COLORS, DIB_PAL_COLORS = 4, 0, 1
 
 

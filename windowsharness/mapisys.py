@@ -226,11 +226,13 @@ MAPI_ONE_OFF_UID = bytes.fromhex("812b1fa4bea310199d6e00dd010f5402")
 MAPI_ONE_OFF_UNICODE, MAPI_ONE_OFF_NO_RICH_INFO = 0x8000, 0x0001
 
 
-def one_off_entry_id(name: str, addrtype: str, address: str, rich: bool = True) -> bytes:
+def one_off_entry_id(name: str, addrtype: str, address: str, rich: bool = True, encode=None) -> bytes:
     """A one-off entry ID, as MAPI's CreateOneOff makes one: flags, MAPI_ONE_OFF_UID, a version of 0, its own
-    flags, then the display name, address type and address, each ending in a null."""
+    flags, then the display name, address type and address, each ending in a null: ANSI strings, in code page 1252
+    unless `encode` gives the machine's (user32.ansi_bytes)."""
+    encode = encode or (lambda t: t.encode("cp1252"))
     return (b"\0\0\0\0" + MAPI_ONE_OFF_UID + struct.pack("<HH", 0, 0 if rich else MAPI_ONE_OFF_NO_RICH_INFO)
-            + b"".join(t.encode("cp1252") + b"\0" for t in (name, addrtype, address)))
+            + b"".join(encode(t) + b"\0" for t in (name, addrtype, address)))
 
 
 def parse_one_off(entry_id: bytes):

@@ -63,12 +63,30 @@ SETUP_REGISTRY = r"""REGEDIT4
 """
 
 
-def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False) -> Emulator:
+def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, windows95: bool = False,
+             ansi_code_page: Optional[int] = None) -> Emulator:
     """An emulator holding OUTLOOK.EXE, with MSO97.DLL and OUTLLIB.DLL mapped and their DllMains run, and the
     Exchange extension installed, as setup always installs it (install_exchange_extension). With `real_mapi`, Windows
     Messaging's own MAPI is installed and run (install_mapi, realmapi.py) in place of the Python stand-ins, and the
-    profile is made with it, as the profile wizard would make it before Outlook starts."""
+    profile is made with it, as the profile wizard would make it before Outlook starts.
+
+    With `windows95`, the machine is Windows 95 (4.00.950, winapi.WIN95) rather than Windows NT 4.0, with its system
+    folder C:\\WINDOWS\\SYSTEM, and Outlook is installed as setup installs it there: Windows Messaging's Windows 95
+    copies (WINDOWS95_FILES) and the CD's OLE32.DLL, with MSVCRT20.DLL, which it links to (install_cd_libraries).
+
+    With `ansi_code_page`, the machine's system locale has that ANSI code page (932 for Japanese Windows NT 4.0)
+    instead of 1252: set before any of its code runs, as the C runtimes and MAPI read it as they start
+    (codepages.set_ansi_code_page)."""
     emu = Emulator(binary.path("OUTLOOK.EXE"))
+    if ansi_code_page is not None:
+        from . import codepages
+
+        codepages.set_ansi_code_page(emu, ansi_code_page)
+    if windows95:
+        from .winapi import WIN95, report_windows
+
+        report_windows(emu, WIN95)
+        emu.system_directory = WINDOWS95_SYSTEM
     # Outlook's runs, with budgets of hundreds of millions, run uncounted (emu.BLOCKS_PER_STUB_CALL): counting
     # costs a third of the time. A small budget a test gives is still counted exactly.
     emu.uncounted_over = 20_000_000
@@ -85,7 +103,7 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False) -> Emu
                           OFFICE + "\\MSOUTL8.OLB": binary.path("MSOUTL8.OLB")}
     for path, host in emu.type_libraries.items():  # on the disk, where setup copies them and OLEAUT32 opens them
         emu.files[path.upper()] = bytearray(open(host, "rb").read())
-    if "OLEAUT32.DLL" in CD_LIBRARIES:
+    if "OLEAUT32.DLL" in cd_libraries(emu):
         register_automation(emu)
     for name in SRG_FILES + ("OUTLSPEC.INI",):
         emu.files[OFFICE + "\\" + name] = bytearray(_read(name))
@@ -171,7 +189,30 @@ CD_LIBRARIES = {"MSVCRT40.DLL": None, "MSVCRT.DLL": None, "RICHED20.DLL": None, 
 # The CD's OLE32.DLL (Office/WMS/Common) isn't among them: setup installs it, with OLETHK32 and COMPOBJ, only on
 # Windows 95 (OUTLOOK.STF line 740, "Depend 9", line 9 being OSEqual Win95). On the Windows NT 4.0 the harness reports,
 # NT's own OLE32 runs, so ole32.py stands in for it. MSVCRT20.DLL is copied on every system (line 3802), but only that
-# OLE32 links to it, so nothing loads it here.
+# OLE32 links to it, so nothing loads it on NT. On Windows 95 (emulator(windows95=True)) both run (WINDOWS95_LIBRARIES);
+# OLETHK32 and COMPOBJ, OLE's 16-bit side, aren't installed, as nothing 16-bit runs.
+WINDOWS95_LIBRARIES = {"OLE32.DLL": None, "MSVCRT20.DLL": None}
+WINDOWS95_SYSTEM = "C:\\WINDOWS\\SYSTEM"
+# Windows Messaging's copies setup installs on Windows 95 (Outlook.inf's [RMapi95 MAPI], [RMapi95 SystemFiles] and
+# [RMapi95 Main Files], and OUTLOOK.STF line 3108's emsuix32.dll from Office\WMS\Win95), and on NT (the WinNT folder's):
+# {module name: the name binary.py caches it under}. Any other module is the same file on both.
+WINDOWS95_FILES = {"MAPI32.DLL": "MAPI3295.DLL", "GAPI32.DLL": "GAPI3295.DLL", "MSPST32.DLL": "MSPST3295.DLL",
+                   "MAPISP32.EXE": "MAPISP3295.EXE", "RICHED32.DLL": "RICHED3295.DLL",
+                   "EMSUIX32.DLL": "EMSUIX32.DLL", "WMSUI32.DLL": "WMSUI32.DLL"}
+WINDOWS_NT_FILES = {"EMSUIX32.DLL": "EMSUIX32NT.DLL", "WMSUI32.DLL": "WMSUI32NT.DLL"}
+
+
+def installed_copy(emu: Emulator, name: str) -> str:
+    """The cached file setup installs as `name` on the Windows the machine reports."""
+    from .winapi import is_windows95
+
+    return (WINDOWS95_FILES if is_windows95(emu) else WINDOWS_NT_FILES).get(name, name)
+
+
+def cd_libraries(emu: Emulator) -> Dict[str, Optional[str]]:
+    from .winapi import is_windows95
+
+    return {**CD_LIBRARIES, **WINDOWS95_LIBRARIES} if is_windows95(emu) else CD_LIBRARIES
 
 
 def install_cd_libraries(emu: Emulator, names=None) -> None:
@@ -179,9 +220,11 @@ def install_cd_libraries(emu: Emulator, names=None) -> None:
     load and run them: a module that imports from one loads it first, as Windows' loader does."""
     from .filesystem import system_directory
 
-    for name in names or CD_LIBRARIES:
-        emu.files[(CD_LIBRARIES.get(name) or system_directory(emu)).upper() + "\\" + name] = bytearray(_read(name))
-        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
+    libraries = cd_libraries(emu)
+    for name in names or libraries:
+        cached = installed_copy(emu, name)
+        emu.files[(libraries.get(name) or system_directory(emu)).upper() + "\\" + name] = bytearray(_read(cached))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(cached)
 
 
 def register_automation(emu: Emulator) -> None:
@@ -221,8 +264,9 @@ def install_exchange_extension(emu: Emulator) -> None:
     Outlook (SETUP_REGISTRY's "Exchange Extensions"), so Outlook loads it in every profile; it gives Outlook's Tools
     menu the Inbox Assistant and Out of Office Assistant. It is also MAPI's forms registry
     provider (line 3111), so MAPI's form chooser is its dialog. ETEXCH32.DLL, which line 3112 also installs, is
-    not here."""
-    for name, cached in (("EMSUIX32.DLL", "EMSUIX32NT.DLL"), ("WMSUI32.DLL", "WMSUI32NT.DLL")):
+    not here. On Windows 95 they are the Win95 folder's copies (installed_copy)."""
+    for name in ("EMSUIX32.DLL", "WMSUI32.DLL"):
+        cached = installed_copy(emu, name)
         emu.files[SYSTEM + "\\" + name] = bytearray(_read(cached))
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(cached)
 
@@ -233,8 +277,8 @@ def install_gapi(emu: Emulator) -> None:
     (EMSUIX32.DLL), which Outlook loads in every profile, calls it."""
     from .filesystem import system_directory
 
-    emu.files[system_directory(emu).upper() + "\\GAPI32.DLL"] = bytearray(_read("GAPI32.DLL"))
-    emu.__dict__.setdefault("libraries", {})["GAPI32.DLL"] = binary.path("GAPI32.DLL")
+    emu.files[system_directory(emu).upper() + "\\GAPI32.DLL"] = bytearray(_read(installed_copy(emu, "GAPI32.DLL")))
+    emu.__dict__.setdefault("libraries", {})["GAPI32.DLL"] = binary.path(installed_copy(emu, "GAPI32.DLL"))
 
 
 def install_mapi(emu: Emulator) -> None:
@@ -249,10 +293,29 @@ def install_mapi(emu: Emulator) -> None:
 
     folder = system_directory(emu).upper()
     for name in ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"):
-        emu.files[folder + "\\" + name] = bytearray(_read(name))
-        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
-    emu.files[folder + "\\MAPISP32.EXE"] = bytearray(_read("MAPISP32.EXE"))
+        emu.files[folder + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
+    emu.files[folder + "\\MAPISP32.EXE"] = bytearray(_read(installed_copy(emu, "MAPISP32.EXE")))
     emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
+
+
+WINDOWS_MESSAGING = "C:\\Program Files\\Windows Messaging"
+
+
+def install_windows_messaging_client(emu: Emulator) -> str:
+    """Windows Messaging's mail program, EXCHNG32.EXE (the Exchange client, which the desktop calls Inbox), where
+    setup copies it (OUTLOOK.STF line 1515, into the folder line 1502 picks: Windows Messaging under Program Files),
+    with its App Paths key (lines 1598 and 1599). It loads WMSUI32.DLL, whose viewer is the client, and the Exchange
+    client extensions registered under Software\\Microsoft\\Exchange\\Client\\Extensions, EMSUIX32.DLL among them.
+    The run may start it (processes.py). Returns its path."""
+    path = WINDOWS_MESSAGING + "\\EXCHNG32.EXE"
+    emu.files[path.upper()] = bytearray(_read("EXCHNG32.EXE"))
+    emu.state.setdefault("file_spelling", {})[path.upper()] = path
+    emu.__dict__.setdefault("programs", set()).add("EXCHNG32.EXE")
+    registry.import_registration(emu, "REGEDIT4\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion"
+                                      "\\App Paths\\EXCHNG32.EXE]\n@=\"" + path.replace("\\", "\\\\") + "\"\n"
+                                      "\"Path\"=\"" + WINDOWS_MESSAGING.replace("\\", "\\\\") + ";\"\n")
+    return path
 
 
 FORMS = OFFICE + "\\Forms"

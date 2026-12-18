@@ -8,6 +8,16 @@ is in the table or is an ancestor of one that is. A run fills the table to give 
 and reads it afterwards to see what the program wrote.
 
 The W calls see the same keys, with names and string data converted to and from UTF-16.
+
+Key security: every key gives the user full access unless a run makes it read-only for the user (read_only, as an
+administrator's ACL that grants the user KEY_READ only). Each handle keeps the access it was opened with. Opening or
+creating a key checks the access asked for against the key's security, and each call checks the right it needs
+against the handle, as "Registry Key Security and Access Rights" (Microsoft Learn) and Wine's server/registry.c
+describe: RegOpenKeyEx and RegCreateKeyEx fail with ERROR_ACCESS_DENIED when a right asked for isn't granted;
+RegOpenKey and RegCreateKey ask for MAXIMUM_ALLOWED (Wine's advapi32), so they open a read-only key with what it
+grants; creating a subkey needs KEY_CREATE_SUB_KEY on its parent; RegSetValueEx and RegDeleteValue need
+KEY_SET_VALUE, RegQueryValueEx, RegEnumValue and RegQueryInfoKey KEY_QUERY_VALUE, RegEnumKey(Ex)
+KEY_ENUMERATE_SUB_KEYS, RegNotifyChangeKeyValue KEY_NOTIFY, and RegDeleteKey DELETE on the key it deletes.
 """
 
 from __future__ import annotations
@@ -27,6 +37,15 @@ ROOTS = {0x80000000: "HKEY_CLASSES_ROOT", 0x80000001: "HKEY_CURRENT_USER", 0x800
 HANDLE_BASE = 0x80002000
 
 Key = Tuple[int, str]
+
+# Access rights for keys (winnt.h; "Registry Key Security and Access Rights")
+KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS = 0x1, 0x2, 0x4, 0x8
+KEY_NOTIFY, KEY_CREATE_LINK, DELETE = 0x10, 0x20, 0x10000
+KEY_READ, KEY_WRITE, KEY_ALL_ACCESS = 0x20019, 0x20006, 0xF003F
+MAXIMUM_ALLOWED = 0x02000000
+GENERIC_READ, GENERIC_WRITE, GENERIC_EXECUTE, GENERIC_ALL = 0x80000000, 0x40000000, 0x20000000, 0x10000000
+# What a key's own security can grant (KEY_ALL_ACCESS and the standard rights WRITE_DAC, WRITE_OWNER)
+FULL = KEY_ALL_ACCESS
 
 
 class Table(dict):
@@ -130,6 +149,46 @@ def _handles(emu) -> Dict[int, Key]:
     return emu.state.setdefault("registry_handles", {})
 
 
+def read_only(emu, root: int, path: str, subkeys: bool = True) -> None:
+    """Makes the key at `path` under `root` read-only for the user, as an administrator's ACL granting the user
+    KEY_READ only, and with `subkeys` every key under it too (the ACL applied to "this key and subkeys", which keys
+    created later inherit)."""
+    emu.state.setdefault("registry_read_only", []).append(((root, _norm(path).lower()), subkeys))
+
+
+def granted(emu, key: Key) -> int:
+    """The access the key's security grants the user: KEY_READ for a read-only key (read_only), else all."""
+    root, path = key[0], _norm(key[1]).lower()
+    for (r, p), subkeys in emu.state.get("registry_read_only", ()):
+        if r == root and (path == p or subkeys and (not p or path.startswith(p + "\\"))):
+            return KEY_READ
+    return FULL
+
+
+def _wanted(emu, key: Key, access: int) -> Optional[int]:
+    """The access a handle to the key gets when `access` is asked for, generic rights mapped to the key's
+    (GENERIC_READ to KEY_READ and so on), or None if the key's security doesn't grant all of it."""
+    allowed = granted(emu, key)
+    mapped = access & 0x0FFFFFFF & ~MAXIMUM_ALLOWED
+    for generic, specific in ((GENERIC_READ, KEY_READ), (GENERIC_WRITE, KEY_WRITE), (GENERIC_EXECUTE, KEY_READ),
+                              (GENERIC_ALL, KEY_ALL_ACCESS)):
+        if access & generic:
+            mapped |= specific
+    mapped &= ~0x300  # KEY_WOW64_64KEY and KEY_WOW64_32KEY choose a view, not a right
+    if mapped & ~allowed:
+        return None
+    return allowed if access & MAXIMUM_ALLOWED else mapped
+
+
+def _access(emu, handle: int) -> int:
+    """The access a handle was opened with: a predefined root has all of it."""
+    return FULL if handle in ROOTS else emu.state.setdefault("registry_access", {}).get(handle, FULL)
+
+
+def _lacks(emu, handle: int, right: int) -> bool:
+    return not _access(emu, handle) & right
+
+
 def _norm(path: str) -> str:
     return "\\".join(p for p in path.replace("/", "\\").split("\\") if p)
 
@@ -175,11 +234,12 @@ def _subkeys(emu, key: Key):
     return names
 
 
-def _new_handle(emu, key: Key) -> int:
+def _new_handle(emu, key: Key, access: Optional[int] = None) -> int:
     handles = _handles(emu)
     handle = HANDLE_BASE + 4 * (emu.state.get("registry_next", 0) + 1)
     emu.state["registry_next"] = emu.state.get("registry_next", 0) + 1
     handles[handle] = key
+    emu.state.setdefault("registry_access", {})[handle] = granted(emu, key) if access is None else access
     return handle
 
 
@@ -218,7 +278,7 @@ def log(emu, *entry) -> None:
     emu.state.setdefault("registry_log", []).append(entry)
 
 
-def open_key(emu, handle, p_sub, p_out, wide=False):
+def open_key(emu, handle, p_sub, p_out, wide=False, access=MAXIMUM_ALLOWED):
     key = _resolve(emu, handle, _text(emu, p_sub, wide))
     if key is None:
         return ERROR_INVALID_HANDLE
@@ -226,23 +286,39 @@ def open_key(emu, handle, p_sub, p_out, wide=False):
     log(emu, "open", key, found is not None)
     if found is None:
         return ERROR_FILE_NOT_FOUND
-    emu.put_u32(p_out, _new_handle(emu, found))
+    given = _wanted(emu, found, access)
+    if given is None:
+        log(emu, "denied", found, access)
+        return ERROR_ACCESS_DENIED
+    emu.put_u32(p_out, _new_handle(emu, found, given))
     return ERROR_SUCCESS
 
 
-def create_key(emu, handle, p_sub, p_out, p_disposition=0, wide=False):
+def create_key(emu, handle, p_sub, p_out, p_disposition=0, wide=False, access=MAXIMUM_ALLOWED):
     key = _resolve(emu, handle, _text(emu, p_sub, wide))
     if key is None:
         return ERROR_INVALID_HANDLE
     found = _find(emu, key)
     if found is None:
+        # each new key is made under its parent, which must grant KEY_CREATE_SUB_KEY; the closest key that exists
+        # is the first parent
+        parent = key
+        while parent[1] and _find(emu, parent) is None:
+            parent = (parent[0], parent[1].rsplit("\\", 1)[0] if "\\" in parent[1] else "")
+        existing = _find(emu, parent) or parent
+        if not granted(emu, existing) & KEY_CREATE_SUB_KEY or _wanted(emu, key, access) is None:
+            log(emu, "denied", key, access)
+            return ERROR_ACCESS_DENIED
         table(emu)[key] = {}
         found = key
         disposition = REG_CREATED_NEW_KEY
     else:
+        if _wanted(emu, found, access) is None:
+            log(emu, "denied", found, access)
+            return ERROR_ACCESS_DENIED
         table(emu).setdefault(found, {})
         disposition = REG_OPENED_EXISTING_KEY
-    emu.put_u32(p_out, _new_handle(emu, found))
+    emu.put_u32(p_out, _new_handle(emu, found, _wanted(emu, found, access)))
     if p_disposition:
         emu.put_u32(p_disposition, disposition)
     return ERROR_SUCCESS
@@ -251,16 +327,17 @@ def create_key(emu, handle, p_sub, p_out, p_disposition=0, wide=False):
 for _w in (False, True):
     _s = "W" if _w else "A"
     HANDLERS["RegOpenKey" + _s] = ((lambda w: lambda emu, h, s, p: open_key(emu, h, s, p, w))(_w), 3)
-    HANDLERS["RegOpenKeyEx" + _s] = ((lambda w: lambda emu, h, s, o, a, p: open_key(emu, h, s, p, w))(_w), 5)
+    HANDLERS["RegOpenKeyEx" + _s] = ((lambda w: lambda emu, h, s, o, a, p: open_key(emu, h, s, p, w, a))(_w), 5)
     HANDLERS["RegCreateKey" + _s] = ((lambda w: lambda emu, h, s, p: create_key(emu, h, s, p, 0, w))(_w), 3)
     HANDLERS["RegCreateKeyEx" + _s] = (
-        (lambda w: lambda emu, h, s, r, c, o, a, sec, p, d: create_key(emu, h, s, p, d, w))(_w), 9)
+        (lambda w: lambda emu, h, s, r, c, o, a, sec, p, d: create_key(emu, h, s, p, d, w, a))(_w), 9)
 
 
 @api("RegCloseKey", 1)
 def RegCloseKey(emu, handle):
     if handle in ROOTS:
         return ERROR_SUCCESS
+    emu.state.setdefault("registry_access", {}).pop(handle, None)
     return ERROR_SUCCESS if _handles(emu).pop(handle, None) is not None else ERROR_INVALID_HANDLE
 
 
@@ -268,15 +345,25 @@ const("RegFlushKey", 1, ERROR_SUCCESS)
 
 
 def delete_key(emu, handle, p_sub, wide=False):
-    """Deletes a key that has no subkeys, as Windows NT does."""
+    """Deletes a key that has no subkeys, as Windows NT does. Windows 95 deletes the key with all its subkeys and
+    their values (RegDeleteKey in the Win32 SDK: "Windows 95: The RegDeleteKey function deletes a subkey and all its
+    descendants")."""
+    from .winapi import is_windows95
+
     key = _resolve(emu, handle, _text(emu, p_sub, wide))
     if key is None:
         return ERROR_INVALID_HANDLE
     found = _find(emu, key)
     if found is None:
         return ERROR_FILE_NOT_FOUND
-    if _subkeys(emu, found):
+    if not granted(emu, found) & DELETE:
         return ERROR_ACCESS_DENIED
+    if _subkeys(emu, found):
+        if not is_windows95(emu):
+            return ERROR_ACCESS_DENIED
+        below = found[1].lower() + "\\"
+        for k in [k for k in table(emu) if k[0] == found[0] and k[1].lower().startswith(below)]:
+            table(emu).pop(k, None)
     table(emu).pop(found, None)
     return ERROR_SUCCESS
 
@@ -309,6 +396,8 @@ def query_value(emu, handle, p_name, p_type, p_data, p_size, wide=False):
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_QUERY_VALUE):
+        return ERROR_ACCESS_DENIED
     if _find(emu, key) is None:
         return ERROR_FILE_NOT_FOUND
     name, found = _value(_values(emu, key), _text(emu, p_name, wide))
@@ -329,6 +418,8 @@ def query_default(emu, handle, p_sub, p_data, p_size, wide=False):
         return ERROR_INVALID_HANDLE
     if _find(emu, key) is None:
         return ERROR_FILE_NOT_FOUND
+    if not granted(emu, _find(emu, key)) & KEY_QUERY_VALUE:
+        return ERROR_ACCESS_DENIED
     _, found = _value(_values(emu, key), "")
     kind, data = found if found else (REG_SZ, b"\0")
     return _give(emu, kind, data, 0, p_data, p_size, wide)
@@ -342,6 +433,9 @@ def set_value(emu, handle, name: str, kind: int, data: bytes):
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_SET_VALUE):
+        log(emu, "denied set", key, name)
+        return ERROR_ACCESS_DENIED
     found = _find(emu, key)
     if found is None:
         return ERROR_FILE_NOT_FOUND
@@ -369,7 +463,7 @@ def set_default(emu, handle, p_sub, kind, p_data, wide):
     if kind != REG_SZ:
         return ERROR_INVALID_PARAMETER
     sub = emu.alloc(4)
-    err = create_key(emu, handle, p_sub, sub, 0, wide) if p_sub else ERROR_SUCCESS
+    err = create_key(emu, handle, p_sub, sub, 0, wide, KEY_SET_VALUE) if p_sub else ERROR_SUCCESS
     if err:
         return err
     target = emu.u32(sub) if p_sub else handle
@@ -388,6 +482,8 @@ def delete_value(emu, handle, p_name, wide):
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_SET_VALUE):
+        return ERROR_ACCESS_DENIED
     found = _find(emu, key)
     values = table(emu).get(found, {}) if found else {}
     name, value = _value(values, _text(emu, p_name, wide))
@@ -416,6 +512,8 @@ def enum_key(emu, handle, index, p_name, p_name_size, p_class, p_class_size, p_t
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_ENUMERATE_SUB_KEYS):
+        return ERROR_ACCESS_DENIED
     names = _subkeys(emu, key)
     if index >= len(names):
         return ERROR_NO_MORE_ITEMS
@@ -442,6 +540,8 @@ def enum_value(emu, handle, index, p_name, p_name_size, p_type, p_data, p_data_s
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_QUERY_VALUE):
+        return ERROR_ACCESS_DENIED
     items = list(_values(emu, key).items())
     if index >= len(items):
         return ERROR_NO_MORE_ITEMS
@@ -462,6 +562,8 @@ def query_info(emu, handle, p_class, p_class_size, p_subkeys, p_max_subkey, p_ma
     key = _resolve(emu, handle, "")
     if key is None:
         return ERROR_INVALID_HANDLE
+    if _lacks(emu, handle, KEY_QUERY_VALUE):
+        return ERROR_ACCESS_DENIED
     if _find(emu, key) is None:
         return ERROR_FILE_NOT_FOUND
     subkeys = _subkeys(emu, key)
@@ -489,7 +591,9 @@ HANDLERS["RegQueryInfoKeyW"] = ((lambda emu, *a: query_info(emu, *a[:1], *a[1:3]
 @api("RegNotifyChangeKeyValue", 5)
 def RegNotifyChangeKeyValue(emu, handle, subtree, flags, event, asynchronous):
     """Nothing else changes the registry while the program runs, so the event is never signalled."""
-    return ERROR_SUCCESS if _resolve(emu, handle, "") is not None else ERROR_INVALID_HANDLE
+    if _resolve(emu, handle, "") is None:
+        return ERROR_INVALID_HANDLE
+    return ERROR_ACCESS_DENIED if _lacks(emu, handle, KEY_NOTIFY) else ERROR_SUCCESS
 
 
 # ----- registration files -------------------------------------------------------------------------------------------
@@ -497,7 +601,11 @@ def RegNotifyChangeKeyValue(emu, handle, subtree, flags, event, asynchronous):
 # Keys every Windows installation has before any program is set up: OLE's class, interface and type library roots,
 # and OLE Automation's six proxy classes, which OLEAUT32 serves. Programs that register COM objects open them rather
 # than create them; OLEAUT32's own DllRegisterServer opens the six classes' InprocServer32 keys and fails without
-# them. [Inferred: the six classes' names and InprocServer32 value, as Windows NT 4.0 registers them.]
+# them. The six classes' names and InprocServer32 value are those of Wine's oleaut32 regsvr.c coclass_list. The OLE
+# Automation interfaces IDispatch, ITypeInfo, ITypeLib, ITypeComp and IEnumVARIANT are there too, each with its
+# method count and the proxy class that marshals it (the CD's OLEAUT32 registers only the version 2 interfaces); OLE
+# reads ProxyStubClsid32 to marshal an interface to another process. Values from Wine's oleaut32 regsvr.c
+# interface_list.
 WINDOWS_KEYS = r"""REGEDIT4
 
 [HKEY_CLASSES_ROOT\CLSID]
@@ -508,7 +616,7 @@ WINDOWS_KEYS = r"""REGEDIT4
 [HKEY_CLASSES_ROOT\CLSID\{00020420-0000-0000-C000-000000000046}\InprocServer32]
 @="oleaut32.dll"
 [HKEY_CLASSES_ROOT\CLSID\{00020421-0000-0000-C000-000000000046}]
-@="PSEnumVARIANT"
+@="PSEnumVariant"
 [HKEY_CLASSES_ROOT\CLSID\{00020421-0000-0000-C000-000000000046}\InprocServer32]
 @="oleaut32.dll"
 [HKEY_CLASSES_ROOT\CLSID\{00020422-0000-0000-C000-000000000046}]
@@ -527,11 +635,50 @@ WINDOWS_KEYS = r"""REGEDIT4
 @="PSTypeComp"
 [HKEY_CLASSES_ROOT\CLSID\{00020425-0000-0000-C000-000000000046}\InprocServer32]
 @="oleaut32.dll"
+[HKEY_CLASSES_ROOT\Interface\{00020400-0000-0000-C000-000000000046}]
+@="IDispatch"
+[HKEY_CLASSES_ROOT\Interface\{00020400-0000-0000-C000-000000000046}\NumMethods]
+@="7"
+[HKEY_CLASSES_ROOT\Interface\{00020400-0000-0000-C000-000000000046}\ProxyStubClsid]
+@="{00020420-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020400-0000-0000-C000-000000000046}\ProxyStubClsid32]
+@="{00020420-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020401-0000-0000-C000-000000000046}]
+@="ITypeInfo"
+[HKEY_CLASSES_ROOT\Interface\{00020401-0000-0000-C000-000000000046}\NumMethods]
+@="22"
+[HKEY_CLASSES_ROOT\Interface\{00020401-0000-0000-C000-000000000046}\ProxyStubClsid]
+@="{00020422-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020401-0000-0000-C000-000000000046}\ProxyStubClsid32]
+@="{00020422-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020402-0000-0000-C000-000000000046}]
+@="ITypeLib"
+[HKEY_CLASSES_ROOT\Interface\{00020402-0000-0000-C000-000000000046}\NumMethods]
+@="13"
+[HKEY_CLASSES_ROOT\Interface\{00020402-0000-0000-C000-000000000046}\ProxyStubClsid]
+@="{00020423-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020402-0000-0000-C000-000000000046}\ProxyStubClsid32]
+@="{00020423-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020403-0000-0000-C000-000000000046}]
+@="ITypeComp"
+[HKEY_CLASSES_ROOT\Interface\{00020403-0000-0000-C000-000000000046}\NumMethods]
+@="5"
+[HKEY_CLASSES_ROOT\Interface\{00020403-0000-0000-C000-000000000046}\ProxyStubClsid]
+@="{00020425-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020403-0000-0000-C000-000000000046}\ProxyStubClsid32]
+@="{00020425-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020404-0000-0000-C000-000000000046}]
+@="IEnumVARIANT"
+[HKEY_CLASSES_ROOT\Interface\{00020404-0000-0000-C000-000000000046}\NumMethods]
+@="15"
+[HKEY_CLASSES_ROOT\Interface\{00020404-0000-0000-C000-000000000046}\ProxyStubClsid]
+@="{00020421-0000-0000-C000-000000000046}"
+[HKEY_CLASSES_ROOT\Interface\{00020404-0000-0000-C000-000000000046}\ProxyStubClsid32]
+@="{00020421-0000-0000-C000-000000000046}"
 [HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion]
 "ProgramFilesDir"="C:\\Program Files"
 "CommonFilesDir"="C:\\Program Files\\Common Files"
 """
-
 
 def install_windows_keys(emu) -> None:
     """WINDOWS_KEYS, as Windows has them, and its time zones (winapi.install_time_zones)."""

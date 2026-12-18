@@ -33,7 +33,7 @@ import struct
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import exchange, user32
@@ -64,13 +64,16 @@ ANSWERS = {"Is this correct?": IDYES, "Continue anyway?": IDYES, "Changing the e
            "Are you sure": IDYES, "Delete rule": IDYES}
 
 
-def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = True):
+def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = True, windows95: bool = False,
+               ansi_code_page: Optional[int] = None):
     """Outlook 97 as a user's machine has it, up to the profile; returns the emulator and the server. With
     `server` (one that a world made before, from exchange.restore), the machine is made against it as it is.
-    Without `mailbox`, the profile has no Exchange mailbox: Personal Folders is its only store."""
+    Without `mailbox`, the profile has no Exchange mailbox: Personal Folders is its only store. With `windows95`, the
+    machine is Windows 95, with Outlook as setup installs it there; with `ansi_code_page`, the machine's ANSI code
+    page is that (outlook97.emulator)."""
     from . import exstore, outlook97, realmapi as rm
 
-    emu = outlook97.emulator(profile=None, real_mapi=True)
+    emu = outlook97.emulator(profile=None, real_mapi=True, windows95=windows95, ansi_code_page=ansi_code_page)
     outlook97.install_exchange_client(emu)
     if server is not None:
         exchange.install(emu, server)
@@ -127,13 +130,17 @@ def _count_from_load(emu, started: dict) -> None:
     emu.load_module = load_module
 
 
-def world():
+def world(windows95: Optional[bool] = None):
     """The emulator, the server, and a checkpoint of Outlook idle at its Inbox with the world made: made once per
-    process, and put back before each case."""
+    process, and put back before each case. A world on the other Windows (`windows95`) is made afresh in its place;
+    None takes the world there is, or makes one on Windows NT."""
     from . import checkpoint, outlook97
 
+    if _WORLD and windows95 is not None and _WORLD["windows95"] != windows95:
+        _WORLD.clear()
+    windows95 = bool(windows95)
     if not _WORLD:
-        emu, server = _new_world()
+        emu, server = _new_world(windows95=windows95)
         emu.message_answers = dict(ANSWERS)
         outlook97.drive(emu, [_contact])
         started: dict = {}
@@ -145,7 +152,7 @@ def world():
         if "cov" in started:
             started["cov"].stop()
             emu.__dict__.pop("load_module", None)
-        _WORLD.update(emu=emu, server=server, saved=checkpoint.Checkpoint(emu, server),
+        _WORLD.update(emu=emu, server=server, saved=checkpoint.Checkpoint(emu, server), windows95=windows95,
                       startup=dict(started["cov"].blocks) if "cov" in started else None)
     return _WORLD["emu"], _WORLD["server"], _WORLD["saved"]
 
@@ -586,7 +593,7 @@ def describe_rules(emu) -> None:
         user32.send(emu, rules, 0x0186, index)  # LB_SETCURSEL
         user32.send(emu, window, 0x0111, (1 << 16) | RULE_LIST, rules)  # WM_COMMAND, LBN_SELCHANGE
         lines = line_texts(emu, description, every=True)
-        found.append([b"".join(runs).decode("cp1252") for _i, runs in sorted(lines.items())])
+        found.append([user32.ansi_text(emu, b"".join(runs)) for _i, runs in sorted(lines.items())])
     if 0 <= selected < len(found):  # the selection as it was
         user32.send(emu, rules, 0x0186, selected)
         user32.send(emu, window, 0x0111, (1 << 16) | RULE_LIST, rules)
@@ -751,8 +758,12 @@ class Case:
     profile_setup: Optional[Callable] = None
     # The rules Outlook's own copy should hold, when they differ from the export's (`expect`)
     expect_own: Optional[List[dict]] = None
+    windows95: bool = False  # True: on Windows 95, with Outlook as setup installs it there (outlook97.emulator)
     # False: a check whose files are too big to keep (megabytes); it is run and checked, but no file is written
     corpus: bool = True
+    # The machine's ANSI code page, its system locale's, when not 1252 (932: Japanese Windows NT 4.0); Outlook is
+    # started afresh on such a machine for the case
+    ansi_code_page: Optional[int] = None
 
 
 def _page_steps(elements: Sequence[Element]) -> List[Callable]:
@@ -855,16 +866,27 @@ def _later(ended: Optional[int]) -> Optional[int]:
     return None if ended is None else ended + LATER_SESSION_US
 
 
-def _left_by(source: str, start_after: Optional[int] = None):
+# The machine and server of the last case Outlook was started afresh for
+_FRESH: dict = {}
+
+
+def _fresh(case: Case) -> bool:
+    """Whether Outlook is started afresh for the case, on a machine of its own, rather than in world()."""
+    return (case.starts_with is not None or not case.mailbox or case.profile_setup is not None
+            or case.ansi_code_page is not None)
+
+
+def _left_by(source: str, start_after: Optional[int] = None, windows95: bool = False):
     """Case `source` made as usual (its steps taken after `start_after` on the machine's clock, if given), and what
     it left: Outlook's own copy of the rules, the profile's registry keys, a copy of the server
     (exchange.snapshot), and the clock when its steps were done."""
     from . import registry
 
-    built = build(next(c for c in cases() if c.name == source), start_after=start_after)
+    case = replace(next(c for c in cases() if c.name == source), windows95=windows95)
+    built = build(case, start_after=start_after)
     if built.own is None:
         raise RuntimeError(f"{source} saved no rules to start with")
-    emu, server, _saved = world()
+    emu, server = (_FRESH["emu"], _FRESH["server"]) if _fresh(case) else world(windows95)[:2]
     profiles = "Windows Messaging Subsystem\\Profiles\\"
     profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
     return built.own, profile, exchange.snapshot(server), built.ended
@@ -880,14 +902,17 @@ def _started_with(case: Case, coverage: Optional[dict]):
     (the emulator, the coverage)."""
     from . import clock, outlook97, registry
 
-    own, profile, server, ended = _left_by(case.starts_with) if case.starts_with else (None, {}, None, None)
+    own, profile, server, ended = (_left_by(case.starts_with, windows95=case.windows95) if case.starts_with
+                                   else (None, {}, None, None))
     if case.server_from is not None:
         # the server's rules were saved in a session of their own, the day after the one that left the profile
         if case.server_from:
-            server, ended = _left_by(case.server_from, start_after=_later(ended))[2:]
+            server, ended = _left_by(case.server_from, start_after=_later(ended), windows95=case.windows95)[2:]
         else:
             server = None
-    emu, made = _new_world(exchange.restore(server) if server is not None else None, case.mailbox)
+    emu, made = _new_world(exchange.restore(server) if server is not None else None, case.mailbox, case.windows95,
+                           case.ansi_code_page)
+    _FRESH.update(emu=emu, server=made)
     if ended is not None:  # this session follows the ones whose leftovers it starts with, the next day
         clock.advance_to(emu, _later(ended))
     emu.message_answers = dict(ANSWERS)
@@ -916,14 +941,13 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
     from . import clock, outlook97
 
     cov = None
-    # Outlook started afresh for the case
-    fresh = case.starts_with is not None or not case.mailbox or case.profile_setup is not None
+    fresh = _fresh(case)
     if coverage is not None:
         COUNT_STARTUP[0] = True
     if fresh:
         emu, cov = _started_with(case, coverage)
     else:
-        emu, server, saved = world()
+        emu, server, saved = world(case.windows95)
         if coverage is not None:  # Outlook's start, which world() made it at
             for address, n in (_WORLD["startup"] or {}).items():
                 coverage[address] = max(coverage.get(address, 0), n)
@@ -1537,7 +1561,7 @@ EXTRA_CASE_MODULES = ("o97corpus_bc", "o97corpus_df", "o97corpus_eg", "o97corpus
                       "o97corpus_r3d", "o97corpus_r4x", "o97corpus_r4y",
                       "o97corpus_r4e", "o97corpus_r4f", "o97corpus_r5a", "o97corpus_r5b", "o97corpus_r5c",
                       "o97corpus_r6a", "o97corpus_r6b", "o97corpus_r6c", "o97corpus_r6d",
-                      "o97corpus_r7e", "o97corpus_r7f", "o97corpus_r7g")
+                      "o97corpus_r7e", "o97corpus_r7f", "o97corpus_r7g", "o97corpus_r7w")
 
 
 def cases() -> List[Case]:
@@ -1617,6 +1641,8 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
         entry["ownRules"] = case.expect_own
     if built.descriptions is not None:
         entry["descriptions"] = built.descriptions
+    if case.ansi_code_page is not None:  # the code page of the files' strings
+        entry["ansiCodePage"] = case.ansi_code_page
     print(f"{'FAIL' if problems else 'ok  '} {stem}" + (f"  {problems} messages {built.messages[-3:]}"
                                                         if problems else ""), flush=True)
     return stem, entry

@@ -567,15 +567,20 @@ class Dispatch:
 
 def create_object(emu, progid: str) -> Dispatch:
     """CreateObject(progid), as a script's host does it: the class from the registry, then CoCreateInstance with
-    CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER for IDispatch, through the program's own ole32 stand-in."""
+    CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER for IDispatch, through the program's own OLE32: the real one when the
+    program has loaded it (the CD's, on Windows 95), else the ole32 stand-in."""
     from .other import CoCreateInstance
 
     clsid = clsid_from_progid(emu, progid)
     if clsid is None:
         raise AutomationError(progid, 0x800401F3)
     out = emu.alloc(4)
-    hr = CoCreateInstance(emu, emu.alloc_bytes(clsid), 0, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                          emu.alloc_bytes(IID_IDISPATCH), out)
+    args = (emu.alloc_bytes(clsid), 0, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER, emu.alloc_bytes(IID_IDISPATCH), out)
+    ole32 = emu.module_named("OLE32.DLL")
+    if ole32 is not None and "CoCreateInstance" in ole32.exports:
+        hr = emu.call(ole32.exports["CoCreateInstance"], *args)
+    else:
+        hr = CoCreateInstance(emu, *args)
     if hr:
         raise AutomationError(progid, hr)
     return Dispatch(emu, emu.u32(out))

@@ -41,8 +41,19 @@ RPC_X_NULL_REF_POINTER = 1780
 RPC_X_BAD_STUB_DATA = 1783
 
 SUPPORTED = ("ncacn_ip_tcp", "ncacn_np", "ncadg_ip_udp", "ncalrpc")
-KNOWN = SUPPORTED + ("ncacn_spx", "ncadg_ipx", "ncacn_nb_tcp", "ncacn_nb_nb", "ncacn_nb_ipx", "ncacn_dnet_nsp",
-                     "ncacn_vns_spp", "ncacn_at_dsp", "ncadg_dnet_nsp", "ncacn_http", "ncadg_mq")
+# mswmsg, local RPC over window messages, is Windows 95's: its OLE32 (the Outlook 97 CD's) binds to OLE's service
+# control manager with "mswmsg:[SCM]" and listens on "mswmsg:[OLE<number>]". It reaches only servers on this machine.
+WINDOWS95_ONLY = ("mswmsg",)
+KNOWN = SUPPORTED + WINDOWS95_ONLY + ("ncacn_spx", "ncadg_ipx", "ncacn_nb_tcp", "ncacn_nb_nb", "ncacn_nb_ipx",
+                                      "ncacn_dnet_nsp", "ncacn_vns_spp", "ncacn_at_dsp", "ncadg_dnet_nsp", "ncacn_http",
+                                      "ncadg_mq")
+
+
+def supported(emu) -> tuple:
+    """The protocol sequences the machine's RPC has: SUPPORTED, and mswmsg on Windows 95."""
+    from .winapi import is_windows95
+
+    return SUPPORTED + WINDOWS95_ONLY if is_windows95(emu) else SUPPORTED
 
 
 class RpcFault(Exception):
@@ -90,9 +101,9 @@ def _server_for(emu, binding: Binding):
     from . import network
 
     name = binding.host.lstrip("\\").lower() or network.LOCAL_HOST.lower()  # \\SERVER for named pipes
-    if binding.protseq not in SUPPORTED:
+    if binding.protseq not in supported(emu):
         return None
-    if binding.protseq == "ncalrpc" and name not in (network.LOCAL_HOST.lower(), "localhost", ""):
+    if binding.protseq in ("ncalrpc",) + WINDOWS95_ONLY and name not in (network.LOCAL_HOST.lower(), "localhost", ""):
         return None
     servers = _servers(emu)
     if name in servers:
@@ -112,20 +123,52 @@ def _new_string(emu, text: str) -> int:
     return emu.alloc_bytes(text.encode("cp1252") + b"\0")
 
 
+def _wstr(emu, p) -> str:
+    from .mapi import _wstr as read_wide
+
+    return read_wide(emu, p) if p else ""
+
+
+def _new_wstring(emu, text: str) -> int:
+    return emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0")
+
+
+def compose(object_uuid: str, protseq: str, address: str, endpoint: str, options: str) -> str:
+    """`[uuid@]protseq:address[endpoint,options]`, of the parts that are given."""
+    text = (object_uuid + "@" if object_uuid else "") + (protseq + ":" if protseq else "") + address
+    if endpoint or options:
+        text += "[" + endpoint + ("," + options if options else "") + "]"
+    return text
+
+
 @api("RpcStringBindingComposeA", 6)
 def RpcStringBindingComposeA(emu, p_uuid, p_protseq, p_address, p_endpoint, p_options, out):
     """`[uuid@]protseq:address[endpoint,options]`, the parts that are given, in a new string."""
-    text = ""
-    if _cstr(emu, p_uuid):
-        text += _cstr(emu, p_uuid) + "@"
-    if _cstr(emu, p_protseq):
-        text += _cstr(emu, p_protseq) + ":"
-    text += _cstr(emu, p_address)
-    endpoint, options = _cstr(emu, p_endpoint), _cstr(emu, p_options)
-    if endpoint or options:
-        text += "[" + endpoint + ("," + options if options else "") + "]"
+    text = compose(*(_cstr(emu, p) for p in (p_uuid, p_protseq, p_address, p_endpoint, p_options)))
     if out:
         emu.put_u32(out, _new_string(emu, text))
+    return RPC_S_OK
+
+
+@api("RpcStringBindingComposeW", 6)
+def RpcStringBindingComposeW(emu, p_uuid, p_protseq, p_address, p_endpoint, p_options, out):
+    text = compose(*(_wstr(emu, p) for p in (p_uuid, p_protseq, p_address, p_endpoint, p_options)))
+    if out:
+        emu.put_u32(out, _new_wstring(emu, text))
+    return RPC_S_OK
+
+
+@api("RpcStringBindingParseW", 6)
+def RpcStringBindingParseW(emu, p_text, p_uuid, p_protseq, p_address, p_endpoint, p_options):
+    """The parts of a string binding, each in a new string (an empty one for a part it doesn't have), for each
+    pointer given."""
+    binding = parse_string_binding(_wstr(emu, p_text))
+    if binding is None:
+        return RPC_S_INVALID_STRING_BINDING
+    for p, part in ((p_uuid, binding.object_uuid), (p_protseq, binding.protseq), (p_address, binding.host),
+                    (p_endpoint, binding.endpoint), (p_options, binding.options)):
+        if p:
+            emu.put_u32(p, _new_wstring(emu, part))
     return RPC_S_OK
 
 
@@ -148,12 +191,21 @@ def parse_string_binding(text: str) -> Optional[Binding]:
 
 @api("RpcBindingFromStringBindingA", 2)
 def RpcBindingFromStringBindingA(emu, p_text, out):
-    binding = parse_string_binding(_cstr(emu, p_text))
+    return _binding_from_string(emu, _cstr(emu, p_text), out)
+
+
+@api("RpcBindingFromStringBindingW", 2)
+def RpcBindingFromStringBindingW(emu, p_text, out):
+    return _binding_from_string(emu, _wstr(emu, p_text), out)
+
+
+def _binding_from_string(emu, text: str, out) -> int:
+    binding = parse_string_binding(text)
     if binding is None:
         return RPC_S_INVALID_STRING_BINDING
     if binding.protseq not in KNOWN:
         return RPC_S_INVALID_RPC_PROTSEQ
-    if binding.protseq not in SUPPORTED:
+    if binding.protseq not in supported(emu):
         return RPC_S_PROTSEQ_NOT_SUPPORTED
     handle = emu.alloc(16)
     _state(emu)["bindings"][handle] = binding
@@ -173,6 +225,20 @@ def binding(emu, handle: int) -> Binding:
 def RpcStringFreeA(emu, p):
     if p:
         emu.put_u32(p, 0)
+    return RPC_S_OK
+
+
+HANDLERS["RpcStringFreeW"] = (RpcStringFreeA, 1)
+
+
+@api("RpcBindingToStringBindingW", 2)
+def RpcBindingToStringBindingW(emu, handle, out):
+    """The binding as a string binding, in a new string."""
+    found = _state(emu)["bindings"].get(handle)
+    if found is None:
+        return RPC_S_INVALID_BINDING
+    emu.put_u32(out, _new_wstring(emu, compose(found.object_uuid, found.protseq, found.host, found.endpoint,
+                                               found.options)))
     return RPC_S_OK
 
 
@@ -310,6 +376,9 @@ def transact(emu, bind: int, p_interface: int, opnum: int, request: bytes) -> by
     found = binding(emu, bind)
     server = _server_for(emu, found)
     if server is None:
+        listener = _program_server(emu, found)
+        if listener is not None:
+            return _call_program(emu, listener, found, p_interface, opnum, request)
         emu.events.append(("RpcUnavailable", found.protseq, found.host))
         raise RpcFault(RPC_S_SERVER_UNAVAILABLE)
     ident = interface_id(emu, p_interface)
@@ -333,5 +402,357 @@ def raise_status(emu, status: int):
 
 
 HANDLERS["RpcRaiseException"] = (raise_status, 1)
+
+# ----- a server in the program ---------------------------------------------------------------------------------
+# A program serves RPC itself as Microsoft's RpcServerUseProtseqEp, RpcServerRegisterIf and RpcServerListen describe:
+# the endpoints it listens on, the interfaces it offers (their RPC_SERVER_INTERFACE), and whether it listens. The
+# endpoints are the machine's (the network's "rpc_endpoints", {(protseq, endpoint in lower case): process id}), so two
+# programs can't both have one. Statuses are those Microsoft documents for each call.
+
+RPC_S_ALREADY_LISTENING = 1713
+RPC_S_NO_PROTSEQS_REGISTERED = 1714
+RPC_S_NOT_LISTENING = 1715
+RPC_S_ALREADY_REGISTERED = 1711
+RPC_S_UNKNOWN_IF_SERVER = 1717
+RPC_S_DUPLICATE_ENDPOINT = 1740
+
+
+def _server(emu) -> dict:
+    return _state(emu).setdefault("server", {"endpoints": [], "interfaces": {}, "listening": False})
+
+
+def _endpoints(emu) -> dict:
+    from . import network
+
+    return network.network(emu).setdefault("rpc_endpoints", {})
+
+
+@api("RpcServerUseProtseqEpW", 4)
+def RpcServerUseProtseqEpW(emu, p_protseq, max_calls, p_endpoint, security):
+    """Listen on the protocol sequence at the endpoint. RPC_S_DUPLICATE_ENDPOINT when another program of the machine
+    has it."""
+    from .processes import process_id
+
+    protseq, endpoint = _wstr(emu, p_protseq).lower(), _wstr(emu, p_endpoint)
+    if protseq not in KNOWN:
+        return RPC_S_INVALID_RPC_PROTSEQ
+    if protseq not in supported(emu):
+        return RPC_S_PROTSEQ_NOT_SUPPORTED
+    key = (protseq, endpoint.lower())
+    owner = _endpoints(emu).get(key)
+    if owner is not None and owner != process_id(emu):
+        return RPC_S_DUPLICATE_ENDPOINT
+    _endpoints(emu)[key] = process_id(emu)
+    from . import threads
+
+    _server(emu).setdefault("endpoint_threads", {})[key] = threads.current(emu).id  # mswmsg: whose window serves it
+    if (protseq, endpoint) not in _server(emu)["endpoints"]:
+        _server(emu)["endpoints"].append((protseq, endpoint))
+    emu.events.append(("RpcServerUseProtseqEp", protseq, endpoint))
+    return RPC_S_OK
+
+
+@api("I_RpcServerUnregisterEndpointW", 2)
+def I_RpcServerUnregisterEndpointW(emu, p_protseq, p_endpoint):
+    """Stop listening at the endpoint (RPC's internal counterpart of RpcServerUseProtseqEp, which OLE32 calls)."""
+    protseq, endpoint = _wstr(emu, p_protseq).lower(), _wstr(emu, p_endpoint)
+    _endpoints(emu).pop((protseq, endpoint.lower()), None)
+    if (protseq, endpoint) in _server(emu)["endpoints"]:
+        _server(emu)["endpoints"].remove((protseq, endpoint))
+    return RPC_S_OK
+
+
+@api("RpcServerRegisterIf", 3)
+def RpcServerRegisterIf(emu, p_interface, p_type, p_epv):
+    """Offer an interface (an RPC_SERVER_INTERFACE: its UUID and version at +4) with the manager entry points."""
+    ident = interface_id(emu, p_interface)
+    _server(emu)["interfaces"][ident] = (p_interface, p_epv)
+    emu.events.append(("RpcServerRegisterIf", ident[0], ident[1]))
+    return RPC_S_OK
+
+
+@api("RpcServerUnregisterIf", 3)
+def RpcServerUnregisterIf(emu, p_interface, p_type, wait):
+    """Stop offering an interface, or every interface when p_interface is NULL."""
+    interfaces = _server(emu)["interfaces"]
+    if not p_interface:
+        interfaces.clear()
+        return RPC_S_OK
+    return RPC_S_OK if interfaces.pop(interface_id(emu, p_interface), None) else RPC_S_UNKNOWN_IF_SERVER
+
+
+@api("RpcServerListen", 3)
+def RpcServerListen(emu, min_threads, max_calls, dont_wait):
+    """Start listening: RPC_S_NO_PROTSEQS_REGISTERED with no endpoint, RPC_S_ALREADY_LISTENING when it listens
+    already. With dont_wait it returns at once, as OLE32 asks; a program that waits here is not modelled."""
+    server = _server(emu)
+    if not server["endpoints"]:
+        return RPC_S_NO_PROTSEQS_REGISTERED
+    if server["listening"]:
+        return RPC_S_ALREADY_LISTENING
+    if not dont_wait:
+        raise EmuError("rpc", "RpcServerListen waiting until listening stops isn't modelled", 0)
+    server["listening"] = True
+    return RPC_S_OK
+
+
+@api("RpcMgmtIsServerListening", 1)
+def RpcMgmtIsServerListening(emu, handle):
+    """Whether this program listens (handle NULL): RPC_S_OK or RPC_S_NOT_LISTENING. A binding to another server is
+    asked of that server [not modelled]."""
+    if handle:
+        raise EmuError("rpc", "RpcMgmtIsServerListening on another server isn't modelled", 0)
+    return RPC_S_OK if _server(emu)["listening"] else RPC_S_NOT_LISTENING
+
+
+@api("RpcMgmtStopServerListening", 1)
+def RpcMgmtStopServerListening(emu, handle):
+    if handle:
+        raise EmuError("rpc", "RpcMgmtStopServerListening on another server isn't modelled", 0)
+    if not _server(emu)["listening"]:
+        return RPC_S_NOT_LISTENING
+    _server(emu)["listening"] = False
+    return RPC_S_OK
+
+
+@api("RpcMgmtWaitServerListen", 0)
+def RpcMgmtWaitServerListen(emu):
+    """Returns once the program has stopped listening: at once, as no call is ever in progress when it is asked."""
+    return RPC_S_OK if not _server(emu)["listening"] else RPC_S_ALREADY_LISTENING
+
+
+@api("RpcServerInqBindings", 1)
+def RpcServerInqBindings(emu, out):
+    """An RPC_BINDING_VECTOR (Count, then the handles) of a binding to each endpoint the program listens on."""
+    endpoints = _server(emu)["endpoints"]
+    if not endpoints:
+        return RPC_S_NO_BINDINGS
+    vector = emu.alloc(4 + 4 * len(endpoints))
+    emu.put_u32(vector, len(endpoints))
+    for index, (protseq, endpoint) in enumerate(endpoints):
+        handle = emu.alloc(16)
+        _state(emu)["bindings"][handle] = Binding(protseq, "", endpoint)
+        emu.put_u32(vector + 4 + 4 * index, handle)
+    emu.put_u32(out, vector)
+    return RPC_S_OK
+
+
+RPC_S_NO_BINDINGS = 1718
+
+
+# ----- calls to a server in a program --------------------------------------------------------------------------
+# A call on Windows 95's mswmsg to an endpoint that a program of the machine listens on runs that program's server
+# stub. The window-message transport posts the call to the RPC window of the server thread, whose message loop
+# dispatches it to RPC's window procedure, which calls the stub (US patent 6,226,689, Microsoft's description of
+# this transport: "the server 40 keeps track of a window handle per server thread", and the server thread "picks up
+# and dispatches the windows message" to the server stub). The CD's OLE32 gives each thread its own endpoint,
+# OLE%-08.8X with a number kept in that thread's OLE data (0x19E0284D), and calls RpcServerUseProtseqEpW for it on
+# that thread, so the server thread is the one that made the endpoint. Here the stub runs at once as that thread: RPC
+# fills an RPC_MESSAGE with the request (Buffer, BufferLength, ProcNum, the interface) and calls the stub its
+# RPC_SERVER_INTERFACE's DispatchTable has for the procedure; the stub leaves the reply in the message's Buffer
+# (I_RpcGetBuffer).
+# RPC_SERVER_INTERFACE: Length 0x00, InterfaceId 0x04, TransferSyntax 0x18, DispatchTable 0x2C. RPC_DISPATCH_TABLE:
+# DispatchTableCount 0x00, DispatchTable 0x04.
+
+
+def _program_server(emu, found: Binding):
+    """(the process, its server state) listening at the binding's endpoint on this machine, or None."""
+    from . import network, processes
+
+    if found.protseq != "mswmsg" or found.protseq not in supported(emu) or not found.endpoint:
+        return None
+    if found.host.lstrip("\\").lower() not in (network.LOCAL_HOST.lower(), "localhost", ""):
+        return None
+    pid = _endpoints(emu).get((found.protseq, found.endpoint.lower()))
+    process = processes.processes(emu).get(pid) if pid is not None else None
+    if process is None or not _server(process)["listening"]:
+        return None
+    return process, _server(process)
+
+
+def _call_program(emu, listener, found: Binding, p_client_interface: int, opnum: int, request: bytes) -> bytes:
+    from . import com
+
+    process, server = listener
+    ident = interface_id(emu, p_client_interface)
+    if ident not in server["interfaces"]:
+        raise RpcFault(RPC_S_UNKNOWN_IF)
+    p_interface = server["interfaces"][ident][0]
+    table = process.u32(p_interface + 0x2C)
+    if opnum >= process.u32(table):
+        raise RpcFault(RPC_S_PROCNUM_OUT_OF_RANGE)
+    stub = process.u32(process.u32(table + 4) + 4 * opnum)
+    emu.events.append(("RpcCall", ident[0], opnum, found.protseq, found.host))
+
+    def run() -> bytes:
+        handle = process.alloc(16)
+        _state(process)["bindings"][handle] = dataclasses.replace(found)
+        buf = process.alloc(len(request) + 8)
+        process.write(buf, request)
+        message = process.alloc(0x2C)
+        process.write(message, struct.pack("<11I", handle, 0x10, buf, len(request), opnum, p_interface + 0x18,
+                                           p_interface, 0, 0, 0, 0))
+        process.call(stub, message)
+        return process.read(process.u32(message + 8), process.u32(message + 0x0C))
+
+    log = emu.state.setdefault("rpc_log", [])
+    log.append((ident, opnum, bytes(request)))
+    thread = server.get("endpoint_threads", {}).get((found.protseq, found.endpoint.lower()), 0)
+    reply = com._call_as(process, thread, run)
+    log.append((ident, opnum, bytes(reply)))
+    return reply
+
+
+@api("I_RpcGetBuffer", 1)
+def I_RpcGetBuffer(emu, message):
+    """A buffer of the message's BufferLength, for a server stub's reply (or a client's request)."""
+    length = emu.u32(message + 0x0C)
+    buf = emu.alloc(length + 8)
+    emu.write(buf, bytes(length + 8))
+    emu.put_u32(message + 8, buf)
+    return RPC_S_OK
+
+
+# A server's context handles: an NDR_SCONTEXT for each, whose user context (offset 8) the manager routine sets, by the
+# UUID it has on the wire. A nil UUID is a new context; a context the manager leaves NULL is closed when the reply
+# is marshalled (Wine's NDRSContextUnmarshall2 and NDRSContextMarshall2).
+SCONTEXT_USER = 8
+RPC_X_SS_CONTEXT_MISMATCH = 6
+
+
+def _server_contexts(emu) -> dict:
+    """{UUID: NDR_SCONTEXT address}, and the reverse under "by_address"."""
+    return _state(emu).setdefault("server_contexts", {"by_uuid": {}, "by_address": {}, "count": 0})
+
+
+def server_context_from_wire(emu, wire: bytes) -> int:
+    table = _server_contexts(emu)
+    if wire[4:20] == bytes(16):
+        context = emu.alloc(12)
+        emu.write(context, bytes(12))
+        return context
+    context = table["by_uuid"].get(bytes(wire[4:20]))
+    if context is None:
+        raise RpcFault(RPC_X_SS_CONTEXT_MISMATCH)
+    return context
+
+
+def server_context_wire(emu, context: int) -> bytes:
+    """The 20 bytes for the context: its UUID (a new one the first time), or a nil one once the user context is NULL,
+    which closes it."""
+    table = _server_contexts(emu)
+    known = table["by_address"].get(context)
+    if not emu.u32(context + SCONTEXT_USER):
+        if known is not None:
+            del table["by_uuid"][known], table["by_address"][context]
+        return bytes(20)
+    if known is None:
+        table["count"] += 1
+        known = struct.pack("<IHH", table["count"], 0, 0x4000) + b"\x80\x00HARNES"  # deterministic, as CoCreateGuid
+        table["by_uuid"][known], table["by_address"][context] = context, known
+    return bytes(4) + known
+
+
+@api("NDRSContextUnmarshall", 2)
+def NDRSContextUnmarshall(emu, p_wire, representation):
+    """The context the 20 bytes at p_wire name; with p_wire NULL a new one, for an [out] context handle (as a MIDL
+    server stub asks for one)."""
+    try:
+        return server_context_from_wire(emu, emu.read(p_wire, 20) if p_wire else bytes(20))
+    except RpcFault as fault:
+        return raise_status(emu, fault.status)
+
+
+@api("NDRSContextMarshall", 3)
+def NDRSContextMarshall(emu, context, p_wire, rundown):
+    emu.write(p_wire, server_context_wire(emu, context))
+    return 0
+
+
+@api("I_RpcBindingSetAsync", 2)
+def I_RpcBindingSetAsync(emu, handle, blocking_fn):
+    """Make calls on the binding asynchronous: RPC calls `blocking_fn` (OLE's modal loop) while a call waits. Kept
+    with the binding (Wine's I_RpcBindingSetAsync keeps it too)."""
+    if handle not in _state(emu)["bindings"]:
+        return RPC_S_INVALID_BINDING
+    _state(emu).setdefault("blocking", {})[handle] = blocking_fn
+    return RPC_S_OK
+
+
+RPC_FLAGS_VALID_BIT = 0x8000
+
+
+@api("I_RpcAsyncSendReceive", 2)
+def I_RpcAsyncSendReceive(emu, message, context):
+    """Send the RPC_MESSAGE's request (Buffer, BufferLength) and put the reply in its place. The call is made at
+    once, so it never waits and the binding's blocking function isn't called [the harness's calls finish at once]."""
+    request = emu.read(emu.u32(message + 8), emu.u32(message + 0x0C))
+    try:
+        reply = transact(emu, emu.u32(message), emu.u32(message + 0x18), emu.u32(message + 0x10) & ~RPC_FLAGS_VALID_BIT,
+                         request)
+    except RpcFault as fault:
+        return fault.status
+    buf = emu.alloc(len(reply) + 8)
+    emu.write(buf, reply)
+    emu.put_u32(message + 4, 0x10)  # NDR_LOCAL_DATA_REPRESENTATION
+    emu.put_u32(message + 8, buf)
+    emu.put_u32(message + 0x0C, len(reply))
+    return RPC_S_OK
+
+
+@api("I_RpcFreeBuffer", 1)
+def I_RpcFreeBuffer(emu, message):
+    emu.put_u32(message + 8, 0)
+    return RPC_S_OK
+
+
+@api("RpcBindingVectorFree", 1)
+def RpcBindingVectorFree(emu, p):
+    """Free the vector's bindings and the vector, and set *p to NULL."""
+    vector = emu.u32(p)
+    for index in range(emu.u32(vector)):
+        _state(emu)["bindings"].pop(emu.u32(vector + 4 + 4 * index), None)
+    emu.put_u32(p, 0)
+    return RPC_S_OK
+
+
+# Windows 95's mswmsg transport carries calls in window messages: each thread that serves or calls through it has a
+# hidden window of RPC's own, which I_RpcGetThreadWindowHandle gives. The CD's OLE32 asks for it when it sets up a
+# thread's channel (0x19E26F3A, 0x19E2CF19) and only takes that window's messages from WM_USER to 0x7FFF with
+# PeekMessage; nothing reads the window's class or style (OLE32's one GetClassNameA, at 0x19E4674D, looks for its own
+# "SrvrWndClass" windows). So the window here is made from a class with no name and has no style; messages that would
+# carry calls aren't modelled (calls are made at once, by transact).
+RPC_WINDOW_CLASS = ""
+
+
+def _rpc_window_proc(emu, win, msg, wparam, lparam):
+    from . import user32
+
+    return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+
+@api("I_RpcGetThreadWindowHandle", 1)
+def I_RpcGetThreadWindowHandle(emu, out):
+    from . import threads, user32
+
+    windows = _state(emu).setdefault("thread_windows", {})
+    thread = threads.current_id(emu)
+    hwnd = windows.get(thread)
+    if hwnd not in user32.windows(emu):
+        classes = user32._state(emu)["classes"]
+        if RPC_WINDOW_CLASS.upper() not in classes:
+            classes[RPC_WINDOW_CLASS.upper()] = user32.WindowClass(RPC_WINDOW_CLASS, 0, 0,
+                                                                   python_proc=_rpc_window_proc)
+        hwnd = windows[thread] = user32.create_window(emu, 0, emu.alloc_bytes(RPC_WINDOW_CLASS.encode() + b"\0"), 0,
+                                                      0, 0, 0, 0, 0, 0, 0, 0, 0)  # never shown
+    emu.put_u32(out, hwnd)
+    return RPC_S_OK if hwnd else 14  # ERROR_OUTOFMEMORY
+
+
+@api("I_RpcSsDontSerializeContext", 0)
+def I_RpcSsDontSerializeContext(emu):
+    """Let the server's context handles be used by several calls at once; nothing the model keeps."""
+    return 0
+
 
 from . import ndr  # noqa: E402,F401  (registers NdrClientCall and the helpers inline stubs call)

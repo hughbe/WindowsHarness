@@ -270,6 +270,14 @@ class Engine:
             total = self.u16(off + 2) if fc == FC_SMFARRAY else struct.unpack(
                 "<I", self.emu.read(self.types + off + 2, 4))[0]
             at = off + (4 if fc == FC_SMFARRAY else 6)
+        elif fc in (FC_SMVARRAY, FC_LGVARRAY):
+            # alignment, total size and element count (2 bytes each in a small one, 4 in a large one), the
+            # element size (2), the variance descriptor (4), then the element
+            wide = 4 if fc == FC_LGVARRAY else 2
+            out["count"] = self.u16(off + 2 + wide) if wide == 2 else struct.unpack(
+                "<I", self.emu.read(self.types + off + 6, 4))[0]
+            out["element_size"] = self.u16(off + 2 + 2 * wide)
+            out["variance"], at = off + 4 + 2 * wide, off + 8 + 2 * wide
         elif fc == FC_CARRAY:
             out["conformance"], at = off + 4, off + 8
         elif fc == FC_CVARRAY:
@@ -295,6 +303,8 @@ class Engine:
             out["size"] = size_of(self.fc(at)) if self.fc(at) in BASE else 4
         if fc == FC_CARRAY or fc == FC_CVARRAY:
             out["size"] = self.u16(off + 2)
+        if "element_size" in out:
+            out["size"] = out.pop("element_size")
         if fc in (FC_SMFARRAY, FC_LGFARRAY):
             out["count"] = total // max(out["size"], 1)
         return out
@@ -321,6 +331,10 @@ class Engine:
         if fc == FC_BOGUS_ARRAY:
             parts = self.array(off)
             return parts["size"] * (parts["count"] or 0)
+        if fc == FC_SMVARRAY:
+            return self.u16(off + 2)
+        if fc == FC_LGVARRAY:
+            return struct.unpack("<I", self.emu.read(self.types + off + 2, 4))[0]
         raise NotImplementedError(f"memory size of {fc:#04x} at {off:#x}")
 
     def members(self, off: int) -> List[tuple]:
@@ -415,7 +429,7 @@ class Engine:
                 raw, width = emu.read(memory, 2 * lstrlenW(emu, memory)) + b"\0\0", 2
             w.u32(len(raw) // width), w.u32(0), w.u32(len(raw) // width)
             w.bytes(raw)
-        elif fc in (FC_SMFARRAY, FC_LGFARRAY, FC_CARRAY, FC_CVARRAY, FC_BOGUS_ARRAY):
+        elif fc in (FC_SMFARRAY, FC_LGFARRAY, FC_CARRAY, FC_CVARRAY, FC_BOGUS_ARRAY, FC_SMVARRAY, FC_LGVARRAY):
             parts = self.array(off)
             count = self.correlation(parts["conformance"], memory) if parts["conformance"] else parts["count"]
             if parts["conformance"]:
@@ -568,7 +582,7 @@ class Engine:
             width = 1 if fc == FC_C_CSTRING else 2
             maximum, offset, actual = r.u32(), r.u32(), r.u32()
             emu.write(memory + width * offset, r.bytes(width * actual))
-        elif fc in (FC_SMFARRAY, FC_LGFARRAY, FC_CARRAY, FC_CVARRAY, FC_BOGUS_ARRAY):
+        elif fc in (FC_SMFARRAY, FC_LGFARRAY, FC_CARRAY, FC_CVARRAY, FC_BOGUS_ARRAY, FC_SMVARRAY, FC_LGVARRAY):
             parts = self.array(off)
             count = r.u32() if parts["conformance"] else parts["count"]
             self.unmarshal_array_body(r, parts, memory, count)
@@ -782,7 +796,7 @@ def _top_level(engine: Engine, off: int, slot: int) -> int:
     to them, so the array is where the stack slot points; a pointer is in the slot itself."""
     fc = engine.fc(off)
     if fc in (FC_C_CSTRING, FC_C_WSTRING, FC_CARRAY, FC_CVARRAY, FC_SMFARRAY, FC_LGFARRAY, FC_BOGUS_ARRAY,
-              FC_CSTRUCT, FC_CPSTRUCT, FC_CVSTRUCT, FC_BOGUS_STRUCT, FC_STRUCT, FC_PSTRUCT):
+              FC_SMVARRAY, FC_LGVARRAY, FC_CSTRUCT, FC_CPSTRUCT, FC_CVSTRUCT, FC_BOGUS_STRUCT, FC_STRUCT, FC_PSTRUCT):
         return engine.emu.u32(slot)
     return slot
 
@@ -813,8 +827,11 @@ def _engine(emu, msg: int) -> Engine:
 
 
 def _marshalling(emu, msg: int, work) -> None:
-    """Run `work(engine, writer)` at the stub message's Buffer, aligned as the call's data is, and move Buffer on."""
-    start, at = emu.u32(msg + SM_START), emu.u32(msg + SM_BUFFER)
+    """Run `work(engine, writer)` at the stub message's Buffer, aligned by the buffer's address as NDR aligns (Wine's
+    ALIGN_POINTER on Buffer), and move Buffer on. A server stub's reply buffer comes from I_RpcGetBuffer after
+    BufferStart was set to the request's, so the alignment is counted from Buffer's own 8-byte boundary."""
+    at = emu.u32(msg + SM_BUFFER)
+    start = at & ~7
     w = Writer()
     w.data = bytearray(at - start)
     work(_engine(emu, msg), w)
@@ -848,6 +865,60 @@ def NdrClientInitializeNew(emu, rpc_msg, msg, desc, procnum):
     emu.put_u32(msg + SM_ALLOCATE, emu.u32(desc + 4))
     emu.put_u32(msg + SM_FREE, emu.u32(desc + 8))
     emu.put_u32(msg + SM_DESC, desc)
+    return 0
+
+
+def NdrServerInitializeNew(emu, rpc_msg, msg, desc):
+    """A server stub's start: the stub message reads the request in the RPC_MESSAGE's Buffer (Wine's
+    NdrServerInitializeNew, which returns NULL)."""
+    buf, length = emu.u32(rpc_msg + 0x08), emu.u32(rpc_msg + 0x0C)
+    emu.write(msg, bytes(0x80))
+    for field, value in ((SM_RPCMSG, rpc_msg), (SM_BUFFER, buf), (SM_START, buf), (SM_END, buf + length),
+                         (SM_LENGTH, length), (SM_ALLOCATE, emu.u32(desc + 4)), (SM_FREE, emu.u32(desc + 8)),
+                         (SM_HANDLE, emu.u32(rpc_msg)), (SM_DESC, desc)):
+        emu.put_u32(msg + field, value)
+    return 0
+
+
+# The statuses NdrMapCommAndFaultStatus gives as communication failures; any other is a fault (Wine's list):
+# ERROR_INVALID_HANDLE, RPC_S_INVALID_BINDING, RPC_S_UNKNOWN_IF, RPC_S_SERVER_UNAVAILABLE, RPC_S_SERVER_TOO_BUSY,
+# RPC_S_CALL_FAILED_DNE, RPC_S_PROTOCOL_ERROR, RPC_S_UNSUPPORTED_TRANS_SYN, RPC_S_UNSUPPORTED_TYPE,
+# RPC_S_PROCNUM_OUT_OF_RANGE, EPT_S_NOT_REGISTERED, RPC_S_COMM_FAILURE.
+COMM_STATUSES = {6, 1702, 1717, 1722, 1723, 1727, 1728, 1730, 1732, 1745, 1753, 1820}
+
+
+def NdrServerContextUnmarshall(emu, msg):
+    """A server stub's [in] context handle, from the request (4-byte aligned): its NDR_SCONTEXT."""
+    from . import rpcrt4
+
+    out = []
+    try:
+        _unmarshalling(emu, msg, lambda engine, r: out.append(rpcrt4.server_context_from_wire(emu, r.context())))
+    except rpcrt4.RpcFault as fault:
+        return rpcrt4.raise_status(emu, fault.status)
+    return out[0]
+
+
+def NdrServerContextMarshall(emu, msg, context, rundown):
+    """The context handle's 20 bytes at the reply's Buffer, aligned to 4, as Wine's NdrServerContextMarshall writes
+    them: the reply buffer is a new one (I_RpcGetBuffer), so BufferStart doesn't describe it."""
+    from . import rpcrt4
+
+    at = (emu.u32(msg + SM_BUFFER) + 3) & ~3
+    emu.write(at, rpcrt4.server_context_wire(emu, context))
+    emu.put_u32(msg + SM_BUFFER, at + 20)
+    return 0
+
+
+def NdrMapCommAndFaultStatus(emu, msg, p_comm, p_fault, status):
+    """A stub with [comm_status] and [fault_status] parameters: the status the call raised goes in one of them."""
+    emu.put_u32(p_comm, status if status in COMM_STATUSES else 0)
+    emu.put_u32(p_fault, 0 if status in COMM_STATUSES else status)
+    return 0
+
+
+def NdrPointerFree(emu, msg, memory, fmt):
+    """A server stub frees what it unmarshalled. The emulated heap keeps it [the harness frees nothing here]."""
     return 0
 
 
@@ -951,5 +1022,9 @@ _helpers()
 for _name, _fn, _n in (("NdrClientInitializeNew", NdrClientInitializeNew, 4), ("NdrGetBuffer", NdrGetBuffer, 3),
                        ("NdrSendReceive", NdrSendReceive, 2), ("NdrFreeBuffer", NdrFreeBuffer, 1),
                        ("NdrConvert", NdrConvert, 2), ("NdrClientContextMarshall", NdrClientContextMarshall, 3),
-                       ("NdrClientContextUnmarshall", NdrClientContextUnmarshall, 3)):
+                       ("NdrClientContextUnmarshall", NdrClientContextUnmarshall, 3),
+                       ("NdrServerInitializeNew", NdrServerInitializeNew, 3),
+                       ("NdrServerContextUnmarshall", NdrServerContextUnmarshall, 1),
+                       ("NdrServerContextMarshall", NdrServerContextMarshall, 3),
+                       ("NdrMapCommAndFaultStatus", NdrMapCommAndFaultStatus, 4), ("NdrPointerFree", NdrPointerFree, 3)):
     HANDLERS[_name] = (_fn, _n)

@@ -30,7 +30,7 @@ from __future__ import annotations
 import struct
 from typing import Callable, Dict, Optional, Tuple
 
-from . import clock, network, system, threads, winapi
+from . import clock, codepages, network, system, threads, winapi
 from .emu import EmuError
 from .winapi import api
 
@@ -55,9 +55,11 @@ SHARED_STATE: Dict[str, Callable[[], object]] = {
     "file_locks": dict,
     "file_opens": dict,
     "com_classes": dict,
+    "password_cache": dict,
 }
 # Emulator attributes every process shares: the DLLs a run lets programs load, and the programs it lets them start
-SHARED_ATTRIBUTES = ("libraries", "data_libraries", "type_libraries", "programs")
+SHARED_ATTRIBUTES = ("libraries", "data_libraries", "type_libraries", "programs", "windows_directory",
+                     "system_directory")
 
 
 def machine(emu) -> dict:
@@ -109,6 +111,8 @@ def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
             setattr(child, name, getattr(emu, name))
     for key, make in SHARED_STATE.items():
         child.state[key] = emu.state.setdefault(key, make())
+    if "ansi_code_page" in emu.state:  # the machine's system locale, every process's
+        codepages.set_ansi_code_page(child, emu.state["ansi_code_page"])
     mine, theirs = user32._state(emu), user32._state(child)
     theirs["windows"], theirs["queue"] = mine["windows"], mine["queue"]
     theirs["next_hwnd"] = mine["next_hwnd"] + HWND_RANGE * (pid - FIRST_PROCESS_ID)
@@ -119,7 +123,11 @@ def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
     child.run_modal_dialogs = getattr(emu, "run_modal_dialogs", False)
     child.uncounted_over = emu.uncounted_over
     child.windows_fpu()
+    if "windows_version" in emu.__dict__:  # the machine's Windows, which every process reports
+        winapi.report_windows(child, emu.windows_version)
     m["processes"][pid] = child
+    if "system_heap" in m:  # Windows 95's shared heap, which every process sees
+        winapi.system_heap(child)
     handle = _process_handle(emu, pid)
     first = threads.create(child, child.base + child.pe.OPTIONAL_HEADER.AddressOfEntryPoint, 0, 0)
     # Windows' loader maps the DLLs the program imports, and runs their DllMains, before its entry point runs; if
@@ -215,16 +223,23 @@ def send(emu, win, msg: int, wparam: int, lparam: int) -> int:
     lparam, copy_back = _marshal_message(emu, other, msg, wparam, lparam)
     st = threads._state(other)
     owner, running = st["threads"].get(win.thread), threads.current(other)
-    if owner is None or owner is running:
-        result = user32.send(other, win.hwnd, msg, wparam, lparam)
-    else:
-        threads._save(other, running)
-        threads._load(other, owner)
-        try:
+    # the receiving thread is processing a message another thread sent it (user32.InSendMessage) until it returns
+    sent = other.state.setdefault("sent_from_other_thread", {})
+    receiver = win.thread or threads.MAIN_THREAD_ID
+    sent[receiver] = sent.get(receiver, 0) + 1
+    try:
+        if owner is None or owner is running:
             result = user32.send(other, win.hwnd, msg, wparam, lparam)
-        finally:
-            threads._save(other, owner)
-            threads._load(other, running)
+        else:
+            threads._save(other, running)
+            threads._load(other, owner)
+            try:
+                result = user32.send(other, win.hwnd, msg, wparam, lparam)
+            finally:
+                threads._save(other, owner)
+                threads._load(other, running)
+    finally:
+        sent[receiver] -= 1
     if copy_back is not None:
         copy_back(result)
     return result

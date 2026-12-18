@@ -48,6 +48,7 @@ class Template:
     font: Optional[tuple] = None  # (points, face) when the template has DS_SETFONT
     cls: Optional[str] = None  # the dialog's own window class, when the template names one
     exstyle: int = 0
+    menu: object = None  # the menu resource the dialog's window has (an ID or a name), when the template names one
 
 
 def _sz_or_ord(data: bytes, pos: int):
@@ -65,7 +66,7 @@ def parse(data: bytes) -> Template:
         return _parse_ex(data)
     style, exstyle, count, dx, dy, cx, cy = struct.unpack_from("<IIHhhhh", data, 0)
     pos = 18
-    _, pos = _sz_or_ord(data, pos)  # menu
+    menu, pos = _sz_or_ord(data, pos)
     dialog_cls, pos = _sz_or_ord(data, pos)
     title, pos = _sz_or_ord(data, pos)
     font = None
@@ -87,14 +88,15 @@ def parse(data: bytes) -> Template:
         controls.append(ControlTemplate(ident, cls, text if isinstance(text, str) else "", cstyle, (x, y, w, h),
                                         cexstyle))
     return Template(style, title if isinstance(title, str) else "", (dx, dy, cx, cy), controls, font,
-                    dialog_cls.upper() if isinstance(dialog_cls, str) and dialog_cls else None, exstyle)
+                    dialog_cls.upper() if isinstance(dialog_cls, str) and dialog_cls else None, exstyle,
+                    menu or None)
 
 
 def _parse_ex(data: bytes) -> Template:
     """A DLGTEMPLATEEX: version 1, signature 0xFFFF, help ID, then as DLGTEMPLATE with wider items."""
     _, _, _, exstyle, style, count, x, y, cx, cy = struct.unpack_from("<HHIIIHhhhh", data, 0)
     pos = 26
-    _, pos = _sz_or_ord(data, pos)  # menu
+    menu, pos = _sz_or_ord(data, pos)
     dialog_cls, pos = _sz_or_ord(data, pos)
     title, pos = _sz_or_ord(data, pos)
     font = None
@@ -116,7 +118,8 @@ def _parse_ex(data: bytes) -> Template:
         controls.append(ControlTemplate(ident & 0xFFFF, cls, text if isinstance(text, str) else "", cstyle,
                                         (cx_, cy_, w, h), cexstyle))
     return Template(style, title if isinstance(title, str) else "", (x, y, cx, cy), controls, font,
-                    dialog_cls.upper() if isinstance(dialog_cls, str) and dialog_cls else None, exstyle)
+                    dialog_cls.upper() if isinstance(dialog_cls, str) and dialog_cls else None, exstyle,
+                    menu or None)
 
 
 def template(emu, name, module=0) -> Optional[Template]:
@@ -938,15 +941,21 @@ def _edit(emu, win, st, msg, wparam, lparam) -> int:
             emu.put_u32(lparam, end)
         return (end << 16) | start
     ch = wparam & 0xFF
-    if ch == 0x08:  # Backspace
+    lead = st.pop("lead_byte", None)
+    if lead is None and ch >= 0x80 and _lead_byte(emu, ch):
+        # A double-byte character comes as two WM_CHAR messages, the lead byte first (WM_IME_CHAR): the lead byte is
+        # held until its trail byte comes, as Wine's map_wparam_AtoW holds it for its Unicode edit control
+        st["lead_byte"] = ch
+        return 0
+    if ch == 0x08:  # Backspace: the whole character before the insertion point
         if start == end and start > 0:
-            start -= 1
+            start = _char_before(emu, text, start)
         text = text[:start] + text[end:]
         pos = start
     elif (ch >= 0x20 or ch == 0x0A and win.style & 0x4 or ch == 0x0D and win.style & 0x4 and (
             win.style & 0x1000 or not st.get("dialog_mode"))) and not win.style & 0x800:
         # a character, unless ES_READONLY; Enter (with ES_WANTRETURN) or Ctrl+Enter starts a line in a multiline one
-        add = b"\r\n" if ch in (0x0A, 0x0D) else bytes([ch])
+        add = b"\r\n" if ch in (0x0A, 0x0D) else bytes(([lead] if lead is not None else []) + [ch])
         limit = st.get("limit", 0x7FFF)
         if len(text) - (end - start) + len(add) > limit:
             return 0
@@ -960,6 +969,23 @@ def _edit(emu, win, st, msg, wparam, lparam) -> int:
     st["sel"], st["caret"] = (pos, pos), pos
     _notify_parent(emu, win, 0x0300)  # EN_CHANGE
     return 0
+
+
+def _lead_byte(emu, ch: int) -> bool:
+    from . import codepages
+
+    return codepages.is_lead(codepages.ansi(emu), ch)
+
+
+def _char_before(emu, text: bytes, pos: int) -> int:
+    """Where the character before `pos` starts, a double-byte character's lead byte included (CharPrevA)."""
+    at = 0
+    while at < pos:
+        nxt = at + (2 if _lead_byte(emu, text[at]) and at + 1 < len(text) else 1)
+        if nxt >= pos:
+            break
+        at = nxt
+    return at
 
 
 def _siblings(emu, win):
