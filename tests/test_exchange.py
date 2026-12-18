@@ -3343,6 +3343,25 @@ def test_a_restarted_information_store_forgets_its_sessions():
     assert [m.props[exstore.PR_SUBJECT] for m in inbox.messages] == ["kept"]
 
 
+def test_a_stopped_information_store_answers_nothing_until_it_starts():
+    """A stopped information store destroys its sessions as a restart does, and its host then has no RPC server:
+    a client's call fails with RPC_S_SERVER_UNAVAILABLE. Started again, the server answers with its stores as they
+    were."""
+    from windowsharness import exstore, rpcrt4
+
+    server, store, _session = _bare_session()
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    store.add_message(inbox, {exstore.PR_SUBJECT: "kept"})
+    binding = rpcrt4.Binding("ncacn_ip_tcp", server.name, "", "")
+    assert rpcrt4._server_for(server.emu, binding) is server
+    server.stop()
+    assert server.all_sessions() == []
+    assert rpcrt4._server_for(server.emu, binding) is None
+    server.start()
+    assert rpcrt4._server_for(server.emu, binding) is server
+    assert [m.props[exstore.PR_SUBJECT] for m in inbox.messages] == ["kept"]
+
+
 def test_a_deferred_action_message_is_made_when_the_mail_is_delivered():
     """A message the server's rules make, here a deferred action message (OP_DEFER_ACTION), is a new object: its
     PidTagCreationTime and PidTagLastModificationTime are the delivery time on the server's clock, which only the

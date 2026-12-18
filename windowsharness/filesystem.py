@@ -528,12 +528,86 @@ def GetVolumeInformationW(emu, root, name, name_size, p_serial, p_max, p_flags, 
     return 1
 
 
-@api("GetDiskFreeSpaceA", 5)
-def GetDiskFreeSpaceA(emu, root, p_sectors, p_bytes, p_free, p_total):
-    for p, v in ((p_sectors, 8), (p_bytes, 512), (p_free, 0x40000), (p_total, 0x80000)):  # 1 GB free of 2
-        if p:
-            emu.put_u32(p, v)
-    return 1
+# ----- free space ---------------------------------------------------------------------------------------------------
+
+# A drive's clusters: 8 sectors of 512 bytes. A file takes whole clusters, so a file of 1 byte uses 4096.
+SECTORS_PER_CLUSTER, BYTES_PER_SECTOR = 8, 512
+CLUSTER = SECTORS_PER_CLUSTER * BYTES_PER_SECTOR
+ERROR_DISK_FULL = 112
+# A drive with no capacity set: 1 GB free of 2.
+DEFAULT_FREE, DEFAULT_TOTAL = 0x40000 * CLUSTER, 0x80000 * CLUSTER
+
+
+def _clusters(size: int) -> int:
+    return -(-size // CLUSTER)
+
+
+def _capacities(emu) -> dict:
+    """The drives given a size with set_free_space: {drive letter: total bytes}."""
+    return emu.state.setdefault("disk_capacity", {})
+
+
+def _used(emu, drive: str) -> int:
+    return sum(_clusters(len(data)) for path, data in emu.files.items() if path[:1] == drive) * CLUSTER
+
+
+def free_space(emu, drive: str = "C") -> tuple:
+    """(free bytes, total bytes) on `drive`. A drive given a size has what its files leave of it, in whole clusters;
+    any other has 1 GB free of 2."""
+    total = _capacities(emu).get(drive.upper())
+    if total is None:
+        return DEFAULT_FREE, DEFAULT_TOTAL
+    return max(0, total - _used(emu, drive.upper())), total
+
+
+def set_free_space(emu, free: int, drive: str = "C") -> None:
+    """Make `drive` a disk with `free` bytes left (rounded down to whole clusters) beside the files on it now. Files
+    written, grown, cut or deleted after this take or give back space, and a write that needs more than is free fails
+    with ERROR_DISK_FULL."""
+    drive = drive.upper()
+    _capacities(emu)[drive] = _used(emu, drive) + free // CLUSTER * CLUSTER
+
+
+def room_to_grow(emu, path: str, old_size: int, new_size: int) -> bool:
+    """Whether the file at `path` can grow from `old_size` to `new_size` bytes; if not, emu.last_error is
+    ERROR_DISK_FULL. Windows (and Wine's NtWriteFile) fails such a write whole: nothing is written."""
+    extra = (_clusters(new_size) - _clusters(old_size)) * CLUSTER
+    if extra <= 0 or path[:1].upper() not in _capacities(emu) or extra <= free_space(emu, path[:1])[0]:
+        return True
+    emu.last_error = ERROR_DISK_FULL
+    return False
+
+
+def _drive_of(emu, root, wide: bool) -> str:
+    text = _text(emu, root, wide) if root else cwd(emu)
+    return (text[:1] if text[1:2] == ":" else cwd(emu)[:1]).upper()
+
+
+def _free_space(wide):
+    def fn(emu, root, p_sectors, p_bytes, p_free, p_total):
+        free, total = free_space(emu, _drive_of(emu, root, wide))
+        for p, v in ((p_sectors, SECTORS_PER_CLUSTER), (p_bytes, BYTES_PER_SECTOR), (p_free, free // CLUSTER),
+                     (p_total, total // CLUSTER)):
+            if p:
+                emu.put_u32(p, v)
+        return 1
+    return fn
+
+
+def _free_space_ex(wide):
+    def fn(emu, root, p_caller_free, p_total, p_free):
+        free, total = free_space(emu, _drive_of(emu, root, wide))
+        for p, v in ((p_caller_free, free), (p_total, total), (p_free, free)):
+            if p:
+                emu.write(p, struct.pack("<Q", v))
+        return 1
+    return fn
+
+
+HANDLERS["GetDiskFreeSpaceA"] = (_free_space(False), 5)
+HANDLERS["GetDiskFreeSpaceW"] = (_free_space(True), 5)
+HANDLERS["GetDiskFreeSpaceExA"] = (_free_space_ex(False), 4)
+HANDLERS["GetDiskFreeSpaceExW"] = (_free_space_ex(True), 4)
 
 
 # ----- attributes and times -----------------------------------------------------------------------------------------

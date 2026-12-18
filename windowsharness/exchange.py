@@ -421,6 +421,21 @@ class ExchangeServer:
         for wire in [wire for wire, state in self.handles.items() if isinstance(state, dict) and "session" in state]:
             del self.handles[wire]
 
+    def stop(self) -> None:
+        """The server's information store stops: every session context is destroyed, as in `restart`, and until
+        `start` the server answers nothing. A client's binds and calls fail with RPC_S_SERVER_UNAVAILABLE, as
+        Windows' RPC runtime reports a server whose endpoint has no listener."""
+        from . import rpcrt4
+
+        self.restart()
+        rpcrt4.stop_serving(self.emu, self.name)
+
+    def start(self) -> None:
+        """The stopped information store starts again, with the stores as they were."""
+        from . import rpcrt4
+
+        rpcrt4.serve(self.emu, self.name, self)
+
     def new_handle(self, state) -> bytes:
         wire = struct.pack("<I", 0) + uuid.uuid4().bytes_le
         self.handles[wire] = state

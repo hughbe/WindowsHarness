@@ -735,9 +735,15 @@ def _read(emu, handle, buf, count) -> int:
     return len(data)
 
 
-def _write(emu, handle, buf, count) -> int:
+def _write(emu, handle, buf, count) -> Optional[int]:
+    """Write `count` bytes at the handle's position: the number written, or None when the disk has no room for the
+    file to grow (emu.last_error is then ERROR_DISK_FULL, and nothing is written)."""
+    from . import filesystem
+
     path, pos = emu.handles[handle]
     file = emu.files[path]
+    if not filesystem.room_to_grow(emu, path, len(file), max(len(file), pos + count)):
+        return None
     if pos > len(file):
         file.extend(bytes(pos - len(file)))
     file[pos : pos + count] = emu.read(buf, count)
@@ -768,8 +774,8 @@ def WriteFile(emu, handle, buf, count, p_written, overlapped):
         return 0
     n = _write(emu, handle, buf, count)
     if p_written:
-        emu.put_u32(p_written, n)
-    return 1
+        emu.put_u32(p_written, n or 0)
+    return 0 if n is None else 1
 
 
 @api("SetFilePointer", 4)
@@ -781,9 +787,14 @@ def SetFilePointer(emu, handle, offset, p_high, origin):
 
 @api("SetEndOfFile", 1)
 def SetEndOfFile(emu, handle):
-    """The file ends at the file pointer: cut there, or grown to it, which on Windows NT reads back as zeros."""
+    """The file ends at the file pointer: cut there, or grown to it, which on Windows NT reads back as zeros. Growing
+    fails with ERROR_DISK_FULL when the disk has no room."""
+    from . import filesystem
+
     path, pos = emu.handles[handle]
     file = emu.files[path]
+    if not filesystem.room_to_grow(emu, path, len(file), pos):
+        return 0
     if pos > len(file):
         file.extend(bytes(pos - len(file)))
     else:
@@ -815,7 +826,8 @@ def _lread(emu, handle, buf, count):
 
 @api("_lwrite", 3)
 def _lwrite(emu, handle, buf, count):
-    return _write(emu, handle, buf, count) if handle in emu.handles else HFILE_ERROR
+    n = _write(emu, handle, buf, count) if handle in emu.handles else None
+    return HFILE_ERROR if n is None else n
 
 
 @api("_llseek", 3)

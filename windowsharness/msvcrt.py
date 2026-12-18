@@ -1179,9 +1179,13 @@ def fread(emu, buf, size, count, stream):
 
 @crt("fwrite")
 def fwrite(emu, buf, size, count, stream):
+    from . import filesystem
+
     s = _streams(emu)[stream]
     file = emu.files[s["path"]]
     data = emu.read(buf, size * count)
+    if not filesystem.room_to_grow(emu, s["path"], len(file), max(len(file), s["pos"] + len(data))):
+        return 0  # the disk is full: nothing is written
     file[s["pos"]:s["pos"] + len(data)] = data
     s["pos"] += len(data)
     return count

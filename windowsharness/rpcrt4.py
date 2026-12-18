@@ -80,6 +80,12 @@ def serve(emu, host: str, server) -> None:
     _servers(emu)[host.lower()] = server
 
 
+def stop_serving(emu, host: str) -> None:
+    """Take the RPC server off `host`, as when its service stops: the name still resolves, but every bind and call
+    to it fails with RPC_S_SERVER_UNAVAILABLE until `serve` puts a server there again."""
+    _servers(emu).pop(host.lower(), None)
+
+
 def _server_for(emu, binding: Binding):
     from . import network
 

@@ -99,9 +99,17 @@ def _format(sections, unicode: bool = False) -> bytes:
     return UTF16_BOM + text.encode("utf-16-le") if unicode else text.encode("cp1252", "replace")
 
 
-def _write_ini(emu, path: str, sections) -> None:
-    """The sections written back in the file's own encoding: UTF-16 if it is in UTF-16."""
-    emu.files[path] = bytearray(_format(sections, _is_unicode(bytes(emu.files.get(path, b"")))))
+def _write_ini(emu, path: str, sections) -> bool:
+    """The sections written back in the file's own encoding: UTF-16 if it is in UTF-16. False, with the file as it
+    was, when the disk has no room for it (ERROR_DISK_FULL)."""
+    from . import filesystem
+
+    old = emu.files.get(path, b"")
+    data = _format(sections, _is_unicode(bytes(old)))
+    if not filesystem.room_to_grow(emu, path, len(old), len(data)):
+        return False
+    emu.files[path] = bytearray(data)
+    return True
 
 
 _PARSED: Dict[bytes, list] = {}  # INI files already parsed, by content: Outlook reads the same few thousands of times
@@ -141,7 +149,7 @@ def get_profile_string(emu, path, section, key, default) -> Optional[str]:
     return default
 
 
-def write_profile_string(emu, path, section, key, value) -> None:
+def write_profile_string(emu, path, section, key, value) -> bool:
     sections = read_ini(emu, path)
     entries = _find_section(sections, section)
     if key is None:  # remove the whole section
@@ -149,7 +157,7 @@ def write_profile_string(emu, path, section, key, value) -> None:
     else:
         if entries is None:
             if value is None:
-                return
+                return True
             entries = []
             sections.append((section, entries))
         found = [i for i, (k, _) in enumerate(entries) if k.lower() == key.lower()]
@@ -160,7 +168,7 @@ def write_profile_string(emu, path, section, key, value) -> None:
             entries[found[0]] = (entries[found[0]][0], value)
         else:
             entries.append((key, value))
-    _write_ini(emu, path, sections)
+    return _write_ini(emu, path, sections)
 
 
 def _list_out(emu, buf, size, items: List[str], wide: bool) -> int:
@@ -224,8 +232,7 @@ def _write_string(wide: bool, private: bool):
         section = text(emu, p_section)
         if section is None:
             return 1  # flushes the cache: nothing is cached here
-        write_profile_string(emu, path, section, text(emu, p_key), text(emu, p_value))
-        return 1
+        return 1 if write_profile_string(emu, path, section, text(emu, p_key), text(emu, p_value)) else 0
     return fn
 
 
@@ -254,8 +261,7 @@ def _write_section(wide: bool, private: bool):
             p += (len(_encode(item, wide)) + u)
         sections = [(n, e) for n, e in read_ini(emu, path) if n.lower() != section.lower()]
         sections.append((section, entries))
-        _write_ini(emu, path, sections)
-        return 1
+        return 1 if _write_ini(emu, path, sections) else 0
     return fn
 
 
