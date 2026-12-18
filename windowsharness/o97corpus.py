@@ -1536,7 +1536,8 @@ EXTRA_CASE_MODULES = ("o97corpus_bc", "o97corpus_df", "o97corpus_eg", "o97corpus
                       "o97corpus_file", "o97corpus_ui", "o97corpus_r3a", "o97corpus_r3b", "o97corpus_r3c",
                       "o97corpus_r3d", "o97corpus_r4x", "o97corpus_r4y",
                       "o97corpus_r4e", "o97corpus_r4f", "o97corpus_r5a", "o97corpus_r5b", "o97corpus_r5c",
-                      "o97corpus_r6a", "o97corpus_r6b", "o97corpus_r6c", "o97corpus_r6d")
+                      "o97corpus_r6a", "o97corpus_r6b", "o97corpus_r6c", "o97corpus_r6d",
+                      "o97corpus_r7e", "o97corpus_r7f", "o97corpus_r7g")
 
 
 def cases() -> List[Case]:
