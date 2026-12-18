@@ -153,6 +153,35 @@ def test_a_file_mapping_s_views_stay_shared_after_restores():
     assert bytes(emu.read(one, 6)) == b"again!"
 
 
+def _call_through_import(emu, name, *args):
+    """Call `name` as a program does, through an import pointer (made on the first call), and return EAX."""
+    if name not in emu.iat:
+        slot = emu.import_slot("KERNEL32.dll", name)
+        emu._write_slot(slot, emu.handlers[name][1])
+        emu.iat[name] = [(emu.alloc_bytes(struct.pack("<I", slot)), slot)]
+    code = b"".join(b"\x68" + struct.pack("<I", a) for a in reversed(args))  # push
+    code += b"\xff\x15" + struct.pack("<I", emu.iat[name][0][0]) + b"\xc3"  # call [pointer]; ret
+    return emu.call(emu.alloc_bytes(code))
+
+
+def test_a_checkpoint_keeps_the_x86_routines_built_before_it():
+    """An import answered by an x86 routine (Emulator.add_routine) has its routine built when it is first called, at
+    the routines' top. A checkpoint puts back which routine is at which address and the top, so it keeps their code
+    too: a run from an earlier checkpoint that builds another routine first writes that one's code at the same
+    address."""
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    before = Checkpoint(emu)
+    assert _call_through_import(emu, "MulDiv", 6, 7, 2) == 21
+    after = Checkpoint(emu)
+    before.restore()
+    assert _call_through_import(emu, "TlsGetValue", 5) == 0
+    after.restore()
+    assert _call_through_import(emu, "MulDiv", 6, 7, 2) == 21
+
+
 def test_state_a_hook_keeps_comes_back():
     """A hook's callback is held only by Unicorn; the emulator records it (hook_callbacks), so what its closure
     keeps is put back too."""

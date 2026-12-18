@@ -449,8 +449,9 @@ class Emulator:
         self._routine_top = ROUTINE_BASE
         self._routed: Optional[Dict[int, int]] = None
         # How much of a region a snapshot or checkpoint saves, by the region's start: the end of what it holds
-        # (saved_end). Nothing of the routines, which no program writes.
-        self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: ROUTINE_BASE}
+        # (saved_end). The routines up to their top: a restore puts back which routine is at which address and the
+        # top, and a run after an earlier restore may have built other routines at the same addresses since.
+        self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: self._routine_top}
 
         self.imports: Dict[int, Tuple[str, str]] = {}
         # Other DLLs mapped beside the program (load_module), by base: the program's own resources and
@@ -1412,7 +1413,7 @@ class Emulator:
         return Snapshot(self.uc.context_save(), regions, py_state)
 
     _SAVED = ("heap_top", "heap_end", "heap_segment", "heap_full", "heap_sizes", "heap_capacity", "heap_free",
-              "files", "handles", "state")
+              "files", "handles", "state", "_routines", "_routine_top")
 
     def _restore_region(self, begin: int, data: bytes) -> None:
         """Put back the pages of a region that differ from `data`. Pages left alone keep Unicorn's translations of
