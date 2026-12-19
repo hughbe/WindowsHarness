@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from windowsharness.emu import HEAP_BASE, STACK_SIZE, EmuError
+from windowsharness.emu import HEAP_BASE, PEB_BASE, STACK_SIZE, EmuError
 
 
 @pytest.fixture
@@ -19,6 +19,18 @@ def call_import(emu, name, *args):
     code = b"".join(b"\x68" + struct.pack("<I", a) for a in reversed(args))
     code += b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0\xc3"  # mov eax, slot; call eax; ret
     return emu.call(emu.alloc_bytes(code))
+
+
+def test_the_process_heap_s_handle_can_be_read_as_memory(emu):
+    """Wine's heap handle is its HEAP structure's address, which starts with zeroed fields: a program that passes it
+    where a string is wanted (Microsoft's AdContac sample does, on a message being sent) reads an empty string, as
+    from the PEB's ProcessHeap."""
+    from windowsharness import winapi
+
+    assert emu.u32(PEB_BASE + 0x18) == winapi.PROCESS_HEAP
+    assert emu.read(winapi.PROCESS_HEAP, 4) == bytes(4)
+    out = emu.alloc(8)
+    assert winapi.HANDLERS["MultiByteToWideChar"][0](emu, 0, 0, winapi.PROCESS_HEAP, 0xFFFFFFFF, out, 4) == 1
 
 
 def test_teb_is_reachable_through_fs(emu):

@@ -582,6 +582,10 @@ class Emulator:
         struct.pack_into("<I", peb, 0x64, 1)  # NumberOfProcessors
         struct.pack_into("<IIHHI", peb, 0xA4, 4, 0, 1381, 0x0600, 2)  # OS version 4.0.1381, Service Pack 6, NT
         self.uc.mem_write(PEB_BASE, bytes(peb))
+        # The process heap's handle is an address in the process, as Wine's is (ntdll's RtlCreateHeap returns its
+        # HEAP structure's address), so a program that reads through it as a pointer reads memory rather than
+        # faulting. Wine's structure starts with fields it zeroes; nothing here keeps the heap's own data there.
+        self.map_memory(PROCESS_HEAP, PAGE)
 
         # In 32-bit mode FS can only get a base through a descriptor, so set
         # up a GDT whose entry 1 is a ring-3 data segment over the TEB.
