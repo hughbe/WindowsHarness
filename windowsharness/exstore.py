@@ -389,7 +389,7 @@ class MailboxStore:
             if history is not None and sender in history:
                 continue
             condition = rule.get(PR_RULE_CONDITION)
-            if condition is not None and not matches(condition.decoded, with_subject(message.props), member_of):
+            if condition is not None and not matches(condition.decoded, rule_row(message), member_of):
                 continue
             if history is not None and sender is not None:
                 history.add(sender)
@@ -1162,6 +1162,27 @@ def with_subject(props: Dict[int, object]) -> Dict[int, object]:
     return props
 
 
+def kept_props(message, props: Optional[Dict[int, object]] = None) -> Dict[int, object]:
+    """A message's properties (`props`, its own by default) with what the server keeps for it: the subject in both
+    forms (with_subject), and PidTagHasAttachments and mfHasAttach in PidTagMessageFlags from its attachments
+    (MS-OXCMSG 2.2.1.2, 2.2.1.6, 3.2.5.15)."""
+    props = with_subject(message.props if props is None else props)
+    props[PR_HASATTACH] = bool(message.attachments)
+    flags = props.get(PR_MESSAGE_FLAGS, 0) & ~MSGFLAG_HASATTACH
+    props[PR_MESSAGE_FLAGS] = flags | (MSGFLAG_HASATTACH if message.attachments else 0)
+    return props
+
+
+def rule_row(message) -> Dict[int, object]:
+    """What a rule's condition is tested against (MS-OXORULE 3.2.5.1.1): the message's properties as the server
+    keeps them (kept_props), and its subobject tables for RES_SUBRESTRICTION (MS-OXCDATA 2.12.8): under
+    PidTagMessageRecipients the recipient table's rows, and under PidTagMessageAttachments the attachment table's."""
+    row = kept_props(message)
+    row[PR_MESSAGE_RECIPIENTS] = [dict(r) for r in message.recipients]
+    row[PR_MESSAGE_ATTACHMENTS] = [{**a.props, PR_ATTACH_NUM: a.num} for a in message.attachments]
+    return row
+
+
 RELOP_MEMBER_OF_DL = 0x64
 PS_MAPI = struct.pack("<IHH", 0x00020328, 0, 0) + bytes.fromhex("c000000000000046")
 PS_INTERNET_HEADERS = struct.pack("<IHH", 0x00020386, 0, 0) + bytes.fromhex("c000000000000046")
@@ -1185,7 +1206,10 @@ def matches(res: dict, row: dict, member_of=None) -> bool:
     if rt in (RES_COMMENT, RES_COUNT):
         return res["res"] is None or matches(res["res"], row, member_of)
     if rt == RES_SUB:
-        return False
+        # MS-OXCDATA 2.12.8: the subrestriction applied to the rows of the subobject's table (the recipients or the
+        # attachments), true when one of them passes it; a row with no such table (rule_row makes them) has none
+        sub = row.get(res["tag"])
+        return isinstance(sub, list) and any(matches(res["res"], r, member_of) for r in sub)
     have = _find(row, res["tag"])
     if have is None:
         return False
@@ -1817,12 +1841,7 @@ class Session:
             # PidTagMessageStatus: "a bitwise OR of zero or more" flags (MS-OXCMSG 2.2.1.8), kept for every message
             # (MS-PST 2.4.4.5.1 copies it into each contents table row): 0 until a client sets one
             props.setdefault(PR_MSG_STATUS, 0)
-            props = with_subject(props)
-            # PidTagHasAttachments and mfHasAttach, which the server keeps (MS-OXCMSG 2.2.1.2, 2.2.1.6, 3.2.5.15)
-            props[PR_HASATTACH] = bool(obj.attachments)
-            flags = props.get(PR_MESSAGE_FLAGS, 0) & ~MSGFLAG_HASATTACH
-            props[PR_MESSAGE_FLAGS] = flags | (MSGFLAG_HASATTACH if obj.attachments else 0)
-            return props
+            return kept_props(obj, props)
         if isinstance(obj, Attachment):
             return {**obj.props, PR_ATTACH_NUM: obj.num}
         return {}
