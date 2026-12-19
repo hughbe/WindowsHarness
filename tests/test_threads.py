@@ -255,3 +255,23 @@ def test_a_spooler_s_notification_thread_waits_for_the_section_its_main_thread_h
     emu.call(main)
     second_id = t.id + 4
     assert marks == [(0, MAIN_THREAD_ID), (2, second_id), (3, MAIN_THREAD_ID)]  # WAIT_OBJECT_0: the event
+
+
+def test_an_apc_queued_to_the_first_thread_runs_in_its_alertable_sleep():
+    """A thread queues an asynchronous procedure call to the first thread, which sleeps alertably for good (as the
+    Inbox Repair Tool of Outlook 2010 waits for its reads). The call runs on the first thread, and SleepEx returns
+    WAIT_IO_COMPLETION."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    handle_at = emu.alloc(4)
+    processes.DuplicateHandle(emu, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF, handle_at, 0, 0, 2)  # DUPLICATE_SAME_ACCESS
+    handle = emu.u32(handle_at)
+    apc = Code(emu).raw(b"\xFF\x74\x24\x04").call("Mark").raw(b"\xC2\x04\x00").place()  # Mark(argument); ret 4
+    # QueueUserAPC(apc, the thread's parameter, 7); ret 4
+    second = (Code(emu).push(7).raw(b"\xFF\x74\x24\x08").push(apc).call("QueueUserAPC")
+              .raw(b"\xC2\x04\x00").place())
+    main = (Code(emu).push(0).push(0).push(handle).push(second).push(0).push(0).call("CreateThread")
+            .push(1).push(0xFFFFFFFF).call("SleepEx").raw(b"\x50").call("Mark").raw(b"\xC3").place())
+    emu.call(main)
+    assert marks == [(7, MAIN_THREAD_ID), (threads.WAIT_IO_COMPLETION, MAIN_THREAD_ID)]

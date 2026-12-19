@@ -196,24 +196,31 @@ def _blocked(emu, ms: int, what: str) -> int:
     raise EmuError("deadlock", f"the only thread waits forever on {what}", emu.u32(emu.reg("esp")))
 
 
-@api("WaitForSingleObject", 2)
-def WaitForSingleObject(emu, handle, ms):
+@api("WaitForSingleObjectEx", 3)
+def WaitForSingleObjectEx(emu, handle, ms, alertable):
+    """WaitForSingleObject; with `alertable` an asynchronous procedure call queued to the thread ends the wait too,
+    after it runs (WAIT_IO_COMPLETION)."""
     from . import threads
 
     if handle not in objects(emu) and handle not in emu.handles:
         emu.last_error = ERROR_INVALID_HANDLE
         return WAIT_FAILED
-    if not threads.wait(emu, lambda: signalled(emu, handle), ms, f"handle 0x{handle:X}"):
-        return WAIT_TIMEOUT
+    result = threads.wait_alertable(emu, lambda: signalled(emu, handle), ms, f"handle 0x{handle:X}", bool(alertable))
+    if result != "object":
+        return WAIT_TIMEOUT if result == "timeout" else threads.WAIT_IO_COMPLETION
     _take(emu, handle)
     return WAIT_OBJECT_0
 
 
-HANDLERS["WaitForSingleObjectEx"] = (lambda emu, handle, ms, alertable: WaitForSingleObject(emu, handle, ms), 3)
+@api("WaitForSingleObject", 2)
+def WaitForSingleObject(emu, handle, ms):
+    return WaitForSingleObjectEx(emu, handle, ms, 0)
 
 
-@api("WaitForMultipleObjects", 4)
-def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
+@api("WaitForMultipleObjectsEx", 5)
+def WaitForMultipleObjectsEx(emu, count, p_handles, wait_all, ms, alertable):
+    """WaitForMultipleObjects; with `alertable` an asynchronous procedure call queued to the thread ends the wait
+    too, after it runs (WAIT_IO_COMPLETION)."""
     from . import threads
 
     handles = [emu.u32(p_handles + 4 * k) for k in range(count)]
@@ -223,8 +230,10 @@ def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
             return all(signalled(emu, h) for h in handles)
         return any(signalled(emu, h) for h in handles)
 
-    if not threads.wait(emu, ready, ms, "handles " + ", ".join(f"0x{h:X}" for h in handles)):
-        return WAIT_TIMEOUT
+    result = threads.wait_alertable(emu, ready, ms, "handles " + ", ".join(f"0x{h:X}" for h in handles),
+                                    bool(alertable))
+    if result != "object":
+        return WAIT_TIMEOUT if result == "timeout" else threads.WAIT_IO_COMPLETION
     if wait_all:
         for h in handles:
             _take(emu, h)
@@ -236,9 +245,9 @@ def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
     return WAIT_FAILED
 
 
-# No asynchronous procedure call is ever queued to a thread, so an alertable wait waits as a plain one.
-HANDLERS["WaitForMultipleObjectsEx"] = (
-    lambda emu, count, p_handles, wait_all, ms, alertable: WaitForMultipleObjects(emu, count, p_handles, wait_all, ms), 5)
+@api("WaitForMultipleObjects", 4)
+def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
+    return WaitForMultipleObjectsEx(emu, count, p_handles, wait_all, ms, 0)
 
 
 # ----- waitable timers ----------------------------------------------------------------------------------------------

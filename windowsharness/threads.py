@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from . import clock
@@ -66,6 +66,7 @@ class Thread:
     parked: bool = False  # waiting inside a callback, its run open on its worker
     ending: bool = False  # to be ended where it is parked (end_parked)
     failure: object = None  # what ended its last run, for run_thread
+    apcs: List[tuple] = field(default_factory=list)  # (routine, argument) queued by QueueUserAPC, in order
 
 
 def _state(emu) -> dict:
@@ -525,6 +526,45 @@ def wait(emu, ready: Callable[[], bool], timeout_ms: int, what: str,
     raise EmuError("deadlock", f"thread 0x{me.id:X} waits forever on {what}", emu.u32(emu.reg("esp")))
 
 
+WAIT_IO_COMPLETION = 0xC0
+
+
+def wait_alertable(emu, ready: Callable[[], bool], timeout_ms: int, what: str, alertable: bool) -> str:
+    """wait() for the Ex waits: "object" when `ready()` holds, "timeout", or, when `alertable`, "apc" after the
+    thread's queued asynchronous procedure calls have run, which Windows reports as WAIT_IO_COMPLETION. A wait that
+    could be satisfied at once is, before any queued call runs."""
+    if not alertable:
+        return "object" if wait(emu, ready, timeout_ms, what) else "timeout"
+    me = current(emu)
+    if not wait(emu, lambda: ready() or bool(me.apcs), timeout_ms, what + " or an APC"):
+        return "timeout"
+    if ready():
+        return "object"
+    run_apcs(emu)
+    return "apc"
+
+
+def run_apcs(emu) -> None:
+    """Runs the current thread's queued asynchronous procedure calls, in the order they were queued, including any
+    that they queue themselves."""
+    me = current(emu)
+    while me.apcs:
+        routine, argument = me.apcs.pop(0)
+        emu.call(routine, argument)
+
+
+@api("QueueUserAPC", 3)
+def QueueUserAPC(emu, routine, handle, argument):
+    """Queues routine(argument) to the thread, which runs it the next time it waits alertably (SleepEx,
+    WaitForSingleObjectEx or WaitForMultipleObjectsEx with bAlertable TRUE). Windows NT 4.0 and later."""
+    t = by_handle(emu, handle)
+    if t is None or t.state == "done":
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    t.apcs.append((routine, argument))
+    return 1
+
+
 def until(emu, ready: Callable[[], bool]) -> bool:
     """For a wait on input, which only the user (or a timer) can end: the other threads run and time passes as
     far as the driver allows; a thread at its own top level is suspended until it is resumed. False when it is
@@ -729,7 +769,13 @@ def Sleep(emu, ms):
     return 0
 
 
-HANDLERS["SleepEx"] = (lambda emu, ms, alertable: Sleep(emu, ms), 2)
+@api("SleepEx", 2)
+def SleepEx(emu, ms, alertable):
+    """Sleep, or with `alertable` until an asynchronous procedure call is queued to the thread too: then the queued
+    calls run and it returns WAIT_IO_COMPLETION. 0 when the time is up."""
+    if not alertable:
+        return Sleep(emu, ms)
+    return WAIT_IO_COMPLETION if wait_alertable(emu, lambda: False, ms, "SleepEx", True) == "apc" else 0
 
 
 @api("GetThreadIOPendingFlag", 2)
