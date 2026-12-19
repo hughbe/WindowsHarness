@@ -203,6 +203,22 @@ def RaiseException(emu, code, flags, nargs, p_args):
     return _dispatch(emu, code, flags & EXCEPTION_NONCONTINUABLE, args, caller, esp, esp + 4 + 16)
 
 
+STATUS_BREAKPOINT = 0x80000003
+BREAKPOINT_BREAK = 0
+
+
+@api("DebugBreak", 0)
+def DebugBreak(emu):
+    """KERNEL32's DebugBreak is an `int 3`. With no debugger attached, Windows dispatches the breakpoint exception,
+    STATUS_BREAKPOINT with one parameter, BREAKPOINT_BREAK, to the fs:[0] chain like any other, and ends the process
+    if nothing handles it. Windows gives the `int 3`'s own address as the exception's address and in the context;
+    here both are the return address, so a handler that continues execution goes on after the call."""
+    esp = emu.reg("esp")
+    caller = emu.u32(esp)
+    emu.events.append(("DebugBreak", caller))
+    return _dispatch(emu, STATUS_BREAKPOINT, 0, (BREAKPOINT_BREAK,), caller, esp, esp + 4)
+
+
 EXCEPTION_ACCESS_VIOLATION = 0xC0000005
 
 
@@ -394,7 +410,7 @@ def _unwind_return(emu, _p):
     return _next_unwind(emu, state)
 
 
-assert "RaiseException" in HANDLERS and "RtlUnwind" in HANDLERS
+assert "RaiseException" in HANDLERS and "RtlUnwind" in HANDLERS and "DebugBreak" in HANDLERS
 
 
 # ----- Visual C++'s frame handler ------------------------------------------------------------------------------

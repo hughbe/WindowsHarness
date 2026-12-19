@@ -167,3 +167,29 @@ def test_a_top_level_filter_that_continues_the_search_gets_windows_s_error_box(e
         _run(emu, "inner")
     assert [c[0] for c in CALLS] == ["inner", "filter", "inner"]
     assert any(e[0] == "ApplicationErrorBox" for e in emu.events)
+
+
+def _debug_break(emu, *handlers):
+    """Put a frame for each handler on the chain, then call DebugBreak."""
+    slot = emu.import_slot("KERNEL32.DLL", "DebugBreak")
+    body = (b"".join(_push_frame(emu._seh_handlers[h]) for h in handlers)
+            + b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0"
+            + b"\xb8\x2a\x00\x00\x00" + b"\x83\xc4" + bytes([8 * len(handlers)]) + b"\xc3")  # mov eax, 42; pop the frames; ret
+    emu.put_u32(TEB_BASE, seh.END_OF_CHAIN)
+    return emu.call(emu.alloc_bytes(body))
+
+
+def test_debug_break_raises_a_breakpoint_exception_that_a_handler_can_continue_past(emu):
+    BEHAVIOUR["inner"] = "continue"
+    assert _debug_break(emu, "inner") == 42
+    ((name, code, flags, _frame, _inner),) = CALLS
+    assert (name, code, flags) == ("inner", seh.STATUS_BREAKPOINT, 0)
+
+
+def test_debug_break_with_nothing_to_handle_it_ends_the_process(emu):
+    with pytest.raises(EmuError, match="0x80000003") as failed:
+        _debug_break(emu, "inner")
+    assert failed.value.kind == "exception"
+    # Called to search, and again as the stack unwinds.
+    assert [c[:3] for c in CALLS] == [("inner", seh.STATUS_BREAKPOINT, 0),
+                                      ("inner", seh.STATUS_BREAKPOINT, seh.EXCEPTION_UNWINDING)]
