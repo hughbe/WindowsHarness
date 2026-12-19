@@ -128,13 +128,14 @@ def _state(emu):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_standard_control_proc)
         # a list box hears a double click as WM_LBUTTONDBLCLK (CS_DBLCLKS), which it tells its parent as LBN_DBLCLK
         st["classes"]["LISTBOX"].style |= 0x0008
-        for name in ("SCROLLBAR", "#32770",
-                     "MSCTLS_STATUSBAR32", "TOOLBARWINDOW32",
+        for name in ("SCROLLBAR", "#32770", "TOOLBARWINDOW32",
                      "MSCTLS_PROGRESS32", "MSCTLS_TRACKBAR32", "MSCTLS_HOTKEY32",
                      "SYSHEADER32", "SYSTABCONTROL32", "SYSANIMATE32", "RICHEDIT"):
             st["classes"][name] = WindowClass(name, 0, 64, python_proc=_control_proc)
         st["classes"]["MSCTLS_UPDOWN32"] = WindowClass("MSCTLS_UPDOWN32", 0, 64, python_proc=_updown_proc)
-        from . import listview, tooltips, treeview
+        from . import listview, statusbar, tooltips, treeview
+
+        st["classes"][statusbar.CLASS] = WindowClass(statusbar.CLASS, 0, 64, python_proc=statusbar.statusbar_proc)
 
         st["classes"][tooltips.CLASS] = WindowClass(tooltips.CLASS, 0, 64, python_proc=tooltips.tooltip_proc,
                                                     paints=True)
