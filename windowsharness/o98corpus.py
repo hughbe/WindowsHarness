@@ -63,8 +63,21 @@ def menu_item(text: bytes):
     return step
 
 
-# Tools (Alt, T), then a click on Rules Wizard... in the menu Office draws.
-RULES_WIZARD = [c.keys(c.ALT), c.keys(ord("T")), menu_item(b"Rules Wizard...")]
+def to_front(emu) -> None:
+    """A step: when none of Outlook's windows is active, a click in its explorer, as a user brings Outlook back
+    before using its menus. Outlook loses the activation when it shows a message box with the explorer disabled
+    (it disables the explorer itself, so when the box closes Windows has no window of Outlook's to activate, as
+    user32.modal_box_closed says)."""
+    from .o97corpus_run import click_main_window
+
+    if not user32._state(emu)["active"]:
+        emu.events.append(("ClickedToFront",))
+        click_main_window(emu)
+
+
+# Tools (Alt, T), then a click on Rules Wizard... in the menu Office draws; first Outlook is brought to the front if
+# it isn't there.
+RULES_WIZARD = [to_front, c.keys(c.ALT), c.keys(ord("T")), menu_item(b"Rules Wizard...")]
 
 
 # OUTLLIB's element definition tables (40-byte records: ID, group, kind, order, string ID, masks and flags, then the
