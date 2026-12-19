@@ -3316,6 +3316,16 @@ def RegisterWindowMessageA(emu, name):
     return names[text]
 
 
+@api("RegisterWindowMessageW", 1)
+def RegisterWindowMessageW(emu, name):
+    """RegisterWindowMessageA's message for the same name, as Windows keeps one table for both."""
+    text = _wtext(emu, name).encode("cp1252", "replace")
+    names = emu.state.setdefault("window_messages", {})
+    if text not in names:
+        names[text] = 0xC000 + len(names)
+    return names[text]
+
+
 @api("GetClassInfoA", 3)
 def GetClassInfoA(emu, inst, name, p):
     cls = _state(emu)["classes"].get(_class_name(emu, name))
@@ -3973,6 +3983,19 @@ FAKE_MODULES["UXTHEME.DLL"] = UXTHEME_FUNCTIONS
 FAKE_MODULE_FIRST_IN["UXTHEME.DLL"] = (5, 1)
 
 
+def _dwm_is_composition_enabled(emu, p_enabled):
+    """FALSE: the Desktop Window Manager doesn't compose the desktop, as on Windows 7 with the Windows Classic theme
+    that UxTheme gives."""
+    emu.put_u32(p_enabled, 0)
+    return 0  # S_OK
+
+
+# The Desktop Window Manager's library (DWMAPI.DLL), Windows Vista and later. Its other functions aren't modelled, so
+# a program that looks one up stops with its name.
+FAKE_MODULES["DWMAPI.DLL"] = {"DwmIsCompositionEnabled": (_dwm_is_composition_enabled, 1)}
+FAKE_MODULE_FIRST_IN["DWMAPI.DLL"] = (6, 0)
+
+
 @api("wvsprintfA", 3)
 def wvsprintfA(emu, buf, fmt, args):
     text = _format(emu, emu.cstr(fmt), args)
@@ -4600,7 +4623,8 @@ def SetWindowTextW(emu, hwnd, text):
 for _w, _a in (("DefWindowProcW", "DefWindowProcA"), ("SendMessageW", "SendMessageA"),
                ("PostMessageW", "PostMessageA"), ("PeekMessageW", "PeekMessageA"), ("GetMessageW", "GetMessageA"),
                ("DispatchMessageW", "DispatchMessageA"), ("GetWindowLongW", "GetWindowLongA"),
-               ("SetWindowLongW", "SetWindowLongA"), ("CallWindowProcW", "CallWindowProcA")):
+               ("SetWindowLongW", "SetWindowLongA"), ("CallWindowProcW", "CallWindowProcA"),
+               ("SendNotifyMessageW", "SendNotifyMessageA")):
     HANDLERS[_w] = HANDLERS[_a]
 
 
@@ -5888,3 +5912,63 @@ def drag(emu, hwnd: int, start, end, to: int = 0, steps: int = 4) -> None:
         events.append((x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps, 0x0200, 0x0001))
     events.append((x2, y2, 0x0202, 0))  # WM_LBUTTONUP
     mouse_input(emu, events)
+
+
+# Raw input (Windows XP and later): a program registers for the devices whose input it wants as WM_INPUT messages. No
+# device sends any here, so registering succeeds and nothing arrives.
+const("RegisterRawInputDevices", 3, 1)
+
+
+GA_PARENT, GA_ROOT, GA_ROOTOWNER = 1, 2, 3
+
+
+@api("GetAncestor", 2)
+def GetAncestor(emu, hwnd, flags):
+    """GA_PARENT: a child window's parent, or the desktop window for a top-level one (unlike GetParent, never the
+    owner). GA_ROOT: the top-level window the chain of parents leads to. GA_ROOTOWNER: that window's owner, and its
+    owner, as far as they go. 0 for a window that doesn't exist or for the desktop window itself."""
+    ws = windows(emu)
+    win = ws.get(hwnd)
+    if win is None:
+        return 0
+    if flags == GA_PARENT:
+        return win.parent if win.style & WS_CHILD and win.parent in ws else DESKTOP_WINDOW
+    root, seen = hwnd, set()
+    while ws[root].style & WS_CHILD and ws[root].parent in ws and root not in seen:
+        seen.add(root)
+        root = ws[root].parent
+    if flags == GA_ROOT:
+        return root
+    if flags == GA_ROOTOWNER:
+        return _root_owner(emu, root)
+    return 0
+
+
+# The W forms give the same class fields: the harness keeps one window procedure per class, whichever form registered
+# it.
+HANDLERS["GetClassLongW"] = HANDLERS["GetClassLongA"]
+HANDLERS["SetClassLongW"] = HANDLERS["SetClassLongA"]
+
+
+@api("SystemParametersInfoW", 4)
+def SystemParametersInfoW(emu, action, param, p, flags):
+    """SystemParametersInfoA for the same actions: neither answer holds text."""
+    if action not in (SPI_GETWORKAREA, 0x29):
+        emu.events.append(("SystemParametersInfoW", action))
+        return 0
+    return SystemParametersInfoA(emu, action, param, p, flags)
+
+
+@api("RegisterPowerSettingNotification", 3)
+def RegisterPowerSettingNotification(emu, recipient, p_setting, flags):
+    """A handle for UnregisterPowerSettingNotification. Windows sends the recipient WM_POWERBROADCAST when the setting
+    changes, and the harness's machine never changes one, so none is sent. Windows Vista and later."""
+    registrations = emu.state.setdefault("power_notifications", {})
+    handle = 0x5000 + 4 * (len(registrations) + 1)
+    registrations[handle] = (recipient, bytes(emu.read(p_setting, 16)), flags)
+    return handle
+
+
+@api("UnregisterPowerSettingNotification", 1)
+def UnregisterPowerSettingNotification(emu, handle):
+    return int(emu.state.setdefault("power_notifications", {}).pop(handle, None) is not None)

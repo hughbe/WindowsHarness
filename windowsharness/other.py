@@ -653,7 +653,7 @@ const("CopyIcon", 1, 0x7F00)
 const("GetDialogBaseUnits", 0, (16 << 16) | 8)
 
 
-from .winapi import FAKE_MODULES  # noqa: E402
+from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES  # noqa: E402
 
 # Rich Edit 1.0, which EMSUIX32 loads (and only loads) before it reports a rule in error
 FAKE_MODULES["RICHED32.DLL"] = {}
@@ -911,3 +911,46 @@ const("OleSetMenuDescriptor", 5, S_OK)
 @api("OleIsCurrentClipboard", 1)
 def OleIsCurrentClipboard(emu, data_object):
     return S_OK if data_object and emu.state.get("ole_clipboard") == data_object else S_FALSE
+
+
+# ----- Event Tracing for Windows' provider functions (Windows Vista and later) ----------------------------------------
+# A provider registers and writes events; no trace session runs on this machine, so no provider is ever enabled and
+# its events go nowhere. A REGHANDLE is 64 bits, passed as two stack words.
+@api("EventRegister", 4)
+def EventRegister(emu, p_provider, callback, context, p_handle):
+    """ERROR_SUCCESS, and a handle that is its registration's number."""
+    count = emu.__dict__.get("etw_registrations", 0) + 1
+    emu.__dict__["etw_registrations"] = count
+    emu.write(p_handle, struct.pack("<Q", count))
+    return 0
+
+
+const("EventUnregister", 2, 0)
+const("EventEnabled", 3, 0)  # FALSE
+const("EventProviderEnabled", 5, 0)  # FALSE
+const("EventWrite", 5, 0)
+const("EventWriteTransfer", 7, 0)
+const("EventWriteString", 6, 0)
+
+
+@api("EventActivityIdControl", 2)
+def EventActivityIdControl(emu, code, p_guid):
+    """The thread's activity ID, which is always GUID_NULL here: a control code that gives it writes zeros, and one
+    that sets it changes nothing."""
+    EVENT_ACTIVITY_CTRL_GET_ID, EVENT_ACTIVITY_CTRL_CREATE_ID, EVENT_ACTIVITY_CTRL_GET_SET_ID = 1, 3, 4
+    if code in (EVENT_ACTIVITY_CTRL_GET_ID, EVENT_ACTIVITY_CTRL_CREATE_ID, EVENT_ACTIVITY_CTRL_GET_SET_ID):
+        emu.write(p_guid, bytes(16))
+    return 0
+
+
+# Terminal Services' session notifications (WTSAPI32.DLL, Windows XP and later): a window registers for
+# WM_WTSSESSION_CHANGE, sent when a session is locked, unlocked or switched. The harness's one session never changes,
+# so registering succeeds and no message comes.
+FAKE_MODULES["WTSAPI32.DLL"] = {
+    "WTSRegisterSessionNotification": (lambda emu, hwnd, flags: 1, 2),
+    "WTSUnRegisterSessionNotification": (lambda emu, hwnd: 1, 1),
+    # Windows Vista's, which name the server: WTS_CURRENT_SERVER_HANDLE (0) here.
+    "WTSRegisterSessionNotificationEx": (lambda emu, server, hwnd, flags: 1, 3),
+    "WTSUnRegisterSessionNotificationEx": (lambda emu, server, hwnd: 1, 2),
+}
+FAKE_MODULE_FIRST_IN["WTSAPI32.DLL"] = (5, 1)

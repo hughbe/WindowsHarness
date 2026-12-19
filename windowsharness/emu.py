@@ -412,6 +412,8 @@ class Emulator:
         from . import threads, kernel, security, processes, network, rpcrt4  # noqa: F401  (threads, waits, INI files, locale, NT security, processes, sockets, RPC)
         from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
         from . import msi  # noqa: F401  (Windows Installer's lookups of installed files)
+        from . import directx  # noqa: F401  (Windows 7's Direct2D and DirectWrite, which Office 2013 loads)
+        from . import gdiplus  # noqa: F401  (GDI+ 1.1, which Office 2013 starts)
         from . import mpr  # noqa: F401  (Windows 95's password cache)
         from . import version  # noqa: F401  (VERSION.DLL: files' version resources)
         from . import setupapi  # noqa: F401  (SETUPAPI.DLL's INF files)

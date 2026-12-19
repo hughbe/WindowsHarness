@@ -619,6 +619,32 @@ def AddAccessDeniedAceEx(emu, p, revision, flags, mask, sid):
     return _add_ace(emu, p, 1, flags, mask, sid)
 
 
+MAXDWORD = 0xFFFFFFFF
+
+
+@api("AddAce", 5)
+def AddAce(emu, p, revision, start, p_aces, length):
+    """Puts a list of ACEs, `length` bytes of them, into the ACL before its ACE number `start`, or after its last
+    when `start` is MAXDWORD or past the last."""
+    size, count = struct.unpack("<HH", emu.read(p + 2, 4))
+    end = _acl_end(emu, p)
+    if end + length > size:
+        emu.last_error = 1344  # ERROR_ALLOTTED_SPACE_EXCEEDED
+        return 0
+    aces = emu.read(p_aces, length)
+    added, offset = 0, 0
+    while offset < length:
+        offset += struct.unpack("<H", aces[offset + 2:offset + 4])[0]
+        added += 1
+    at = 8
+    for _ in range(min(start, count) if start != MAXDWORD else count):
+        at += struct.unpack("<H", emu.read(p + at + 2, 2))[0]
+    after = emu.read(p + at, end - at)
+    emu.write(p + at, aces + after)
+    emu.write(p + 4, struct.pack("<H", count + added))
+    return 1
+
+
 @api("SetSecurityInfo", 7)
 def SetSecurityInfo(emu, handle, object_type, information, owner, group, dacl, sacl):
     """The machine has one user, who may do anything, so an object's security isn't kept: setting it succeeds and

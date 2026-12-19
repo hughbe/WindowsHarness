@@ -160,6 +160,36 @@ def CreateSemaphoreW(emu, attributes, initial, maximum, name):
     return _create(emu, "semaphore", name, True, count=initial, maximum=maximum)
 
 
+# Windows Vista's Create...Ex functions take their options as flags, and the access wanted, which every caller here has.
+CREATE_MUTEX_INITIAL_OWNER, CREATE_EVENT_MANUAL_RESET, CREATE_EVENT_INITIAL_SET = 1, 1, 2
+
+
+def _create_mutex_ex(wide: bool):
+    def fn(emu, attributes, name, flags, access):
+        owned = bool(flags & CREATE_MUTEX_INITIAL_OWNER)
+        return _create(emu, "mutex", name, wide, owner=_me(emu) if owned else 0, recursion=1 if owned else 0)
+    return fn
+
+
+def _create_event_ex(wide: bool):
+    def fn(emu, attributes, name, flags, access):
+        return _create(emu, "event", name, wide, manual=bool(flags & CREATE_EVENT_MANUAL_RESET),
+                       signalled=bool(flags & CREATE_EVENT_INITIAL_SET))
+    return fn
+
+
+def _create_semaphore_ex(wide: bool):
+    def fn(emu, attributes, initial, maximum, name, flags, access):
+        return _create(emu, "semaphore", name, wide, count=initial, maximum=maximum)
+    return fn
+
+
+for _suffix, _wide in (("A", False), ("W", True)):
+    HANDLERS[f"CreateMutexEx{_suffix}"] = (_create_mutex_ex(_wide), 4)
+    HANDLERS[f"CreateEventEx{_suffix}"] = (_create_event_ex(_wide), 4)
+    HANDLERS[f"CreateSemaphoreEx{_suffix}"] = (_create_semaphore_ex(_wide), 6)
+
+
 def _open_named(kind: str, wide: bool):
     def fn(emu, access, inherit, name):
         text = (_wtext(emu, name) if wide else emu.cstr(name).decode("cp1252")).upper()
@@ -321,6 +351,13 @@ def SetWaitableTimer(emu, handle, p_due, period_ms, routine, argument, resume):
     offset = -due if due < 0 else max(0, due - now_filetime(emu))
     obj.update(signalled=False, due=clock.now(emu) + offset // 10, period=1000 * period_ms)
     return 1
+
+
+@api("SetWaitableTimerEx", 7)
+def SetWaitableTimerEx(emu, handle, p_due, period_ms, routine, argument, p_wake_context, tolerable_delay):
+    """SetWaitableTimer with a REASON_CONTEXT for waking the machine and a delay Windows may add to save power, neither
+    of which changes when the harness's timer is due. Windows 7 and later."""
+    return SetWaitableTimer(emu, handle, p_due, period_ms, routine, argument, 0)
 
 
 @api("CancelWaitableTimer", 1)

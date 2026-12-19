@@ -409,6 +409,51 @@ def query_value(emu, handle, p_name, p_type, p_data, p_size, wide=False):
 HANDLERS["RegQueryValueExA"] = ((lambda emu, h, n, r, t, d, s: query_value(emu, h, n, t, d, s, False)), 6)
 HANDLERS["RegQueryValueExW"] = ((lambda emu, h, n, r, t, d, s: query_value(emu, h, n, t, d, s, True)), 6)
 
+# RegGetValue's flags: which types the caller accepts (RRF_RT_*, one bit for each type), not to expand a REG_EXPAND_SZ,
+# and to zero the buffer when it fails.
+RRF_RT_BITS = {0: 0x1, 1: 0x2, 2: 0x4, 3: 0x8, 4: 0x10, 7: 0x20, 11: 0x40}
+RRF_NOEXPAND, RRF_ZEROONFAILURE = 0x10000000, 0x20000000
+ERROR_UNSUPPORTED_TYPE = 1630
+REG_SZ, REG_EXPAND_SZ = 1, 2
+
+
+def get_value(emu, handle, p_sub, p_name, flags, p_type, p_data, p_size, wide=False):
+    """Windows Vista's RegGetValue: a value of `handle` or of its subkey, if its type is one `flags` accepts. A
+    REG_EXPAND_SZ is given as a REG_SZ with its environment variables expanded, unless RRF_NOEXPAND is set; the
+    harness expands none, and stops at one that names a variable."""
+    from .emu import EmuError
+
+    def failed(code: int) -> int:
+        if flags & RRF_ZEROONFAILURE and p_data and p_size:
+            emu.write(p_data, bytes(emu.u32(p_size)))
+        return code
+
+    key = _resolve(emu, handle, _text(emu, p_sub, wide) if p_sub else "")
+    if key is None:
+        return failed(ERROR_INVALID_HANDLE)
+    if _lacks(emu, handle, KEY_QUERY_VALUE):
+        return failed(ERROR_ACCESS_DENIED)
+    if _find(emu, key) is None:
+        return failed(ERROR_FILE_NOT_FOUND)
+    name = _text(emu, p_name, wide) if p_name else ""
+    _, found = _value(_values(emu, key), name)
+    log(emu, "query", key, name, found)
+    if found is None:
+        return failed(ERROR_FILE_NOT_FOUND)
+    kind, data = found
+    if kind == REG_EXPAND_SZ and not flags & RRF_NOEXPAND:
+        if b"%" in data:
+            raise EmuError("unsupported", f"RegGetValue would expand {data!r}, and the harness expands none", 0)
+        kind = REG_SZ
+    if not flags & RRF_RT_BITS.get(kind, 0):
+        return failed(ERROR_UNSUPPORTED_TYPE)
+    result = _give(emu, kind, data, p_type, p_data, p_size, wide)
+    return failed(result) if result else result
+
+
+HANDLERS["RegGetValueA"] = ((lambda emu, h, k, n, f, t, d, s: get_value(emu, h, k, n, f, t, d, s, False)), 7)
+HANDLERS["RegGetValueW"] = ((lambda emu, h, k, n, f, t, d, s: get_value(emu, h, k, n, f, t, d, s, True)), 7)
+
 
 def query_default(emu, handle, p_sub, p_data, p_size, wide=False):
     """RegQueryValue: the default value of a subkey, which must be a string."""

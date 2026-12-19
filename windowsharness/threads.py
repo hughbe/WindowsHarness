@@ -860,6 +860,14 @@ def InitializeCriticalSectionAndSpinCount(emu, p, spin_count):
     return 1
 
 
+@api("InitializeCriticalSectionEx", 3)
+def InitializeCriticalSectionEx(emu, p, spin_count, flags):
+    """Windows Vista's InitializeCriticalSectionAndSpinCount, whose flags (no debug information, and so on) change
+    nothing here. TRUE."""
+    InitializeCriticalSection(emu, p)
+    return 1
+
+
 HANDLERS["SetCriticalSectionSpinCount"] = (lambda emu, p, spin_count: 0, 2)  # the previous count
 
 
@@ -912,6 +920,99 @@ def LeaveCriticalSection(emu, p):
     recursion -= 1
     emu.write(p + 4, struct.pack("<iII", lock - 1, recursion, owner if recursion else 0))
     return 0
+
+
+# ----- slim reader/writer locks and condition variables (Windows Vista and later) ---------------------------------------
+# An SRWLOCK is one pointer-sized value, 0 when free (SRWLOCK_INIT). Here it holds 1 while a thread has it exclusively,
+# or twice the number of threads that share it. An SRW lock has no owner and isn't recursive. A CONDITION_VARIABLE is
+# also one value, 0 when made (CONDITION_VARIABLE_INIT); the threads asleep on it are kept outside it, by address.
+SRW_EXCLUSIVE, SRW_SHARED = 1, 2
+CONDITION_VARIABLE_LOCKMODE_SHARED = 1
+ERROR_TIMEOUT = 1460
+
+
+def _try_srw(emu, p, shared: bool) -> bool:
+    value = emu.u32(p)
+    if shared and not value & SRW_EXCLUSIVE:
+        emu.put_u32(p, value + SRW_SHARED)
+        return True
+    if not shared and value == 0:
+        emu.put_u32(p, SRW_EXCLUSIVE)
+        return True
+    return False
+
+
+def _acquire_srw(emu, p, shared: bool) -> None:
+    if not _try_srw(emu, p, shared):
+        free = (lambda: not emu.u32(p) & SRW_EXCLUSIVE) if shared else (lambda: emu.u32(p) == 0)
+        wait(emu, lambda: _try_srw(emu, p, shared), 0xFFFFFFFF, f"the SRW lock at 0x{p:X}", probe=free)
+
+
+def _release_srw(emu, p, shared: bool) -> None:
+    value = emu.u32(p)
+    emu.put_u32(p, max(value - SRW_SHARED, 0) if shared else 0)
+
+
+HANDLERS["InitializeSRWLock"] = (lambda emu, p: emu.put_u32(p, 0), 1)
+HANDLERS["AcquireSRWLockExclusive"] = (lambda emu, p: _acquire_srw(emu, p, False), 1)
+HANDLERS["AcquireSRWLockShared"] = (lambda emu, p: _acquire_srw(emu, p, True), 1)
+HANDLERS["ReleaseSRWLockExclusive"] = (lambda emu, p: _release_srw(emu, p, False), 1)
+HANDLERS["ReleaseSRWLockShared"] = (lambda emu, p: _release_srw(emu, p, True), 1)
+# Windows 7's: a BOOLEAN, TRUE when the lock was taken.
+HANDLERS["TryAcquireSRWLockExclusive"] = (lambda emu, p: int(_try_srw(emu, p, False)), 1)
+HANDLERS["TryAcquireSRWLockShared"] = (lambda emu, p: int(_try_srw(emu, p, True)), 1)
+
+
+def _sleepers(emu, p) -> list:
+    return emu.__dict__.setdefault("condition_sleepers", {}).setdefault(p, [])
+
+
+def _sleep_on(emu, p, timeout_ms: int, release: Callable[[], None], reacquire: Callable[[], None]) -> int:
+    """Releases the lock, waits until a Wake call wakes this thread or the time runs out, and takes the lock again.
+    TRUE, or FALSE with ERROR_TIMEOUT."""
+    ticket = {"woken": False}
+    _sleepers(emu, p).append(ticket)
+    release()
+    woken = wait(emu, lambda: ticket["woken"], timeout_ms, f"the condition variable at 0x{p:X}")
+    if not woken:
+        _sleepers(emu, p).remove(ticket)
+    reacquire()
+    if woken:
+        return 1
+    emu.last_error = ERROR_TIMEOUT
+    return 0
+
+
+@api("SleepConditionVariableSRW", 4)
+def SleepConditionVariableSRW(emu, p, lock, timeout_ms, flags):
+    shared = bool(flags & CONDITION_VARIABLE_LOCKMODE_SHARED)
+    return _sleep_on(emu, p, timeout_ms, lambda: _release_srw(emu, lock, shared),
+                     lambda: _acquire_srw(emu, lock, shared))
+
+
+@api("SleepConditionVariableCS", 3)
+def SleepConditionVariableCS(emu, p, section, timeout_ms):
+    return _sleep_on(emu, p, timeout_ms, lambda: LeaveCriticalSection(emu, section),
+                     lambda: EnterCriticalSection(emu, section))
+
+
+@api("WakeConditionVariable", 1)
+def WakeConditionVariable(emu, p):
+    sleepers = _sleepers(emu, p)
+    if sleepers:
+        sleepers.pop(0)["woken"] = True
+    return 0
+
+
+@api("WakeAllConditionVariable", 1)
+def WakeAllConditionVariable(emu, p):
+    for ticket in _sleepers(emu, p):
+        ticket["woken"] = True
+    _sleepers(emu, p).clear()
+    return 0
+
+
+HANDLERS["InitializeConditionVariable"] = (lambda emu, p: emu.put_u32(p, 0), 1)
 
 
 def _routines() -> dict:

@@ -701,6 +701,24 @@ def GetTickCount(emu):
 HANDLERS["timeGetTime"] = HANDLERS["GetTickCount"]
 
 
+@api("GetTickCount64", 0)
+def GetTickCount64(emu):
+    """Windows Vista's GetTickCount, the same clock as a 64-bit count, in EDX:EAX."""
+    from unicorn.x86_const import UC_X86_REG_EDX
+
+    value = GetTickCount(emu)
+    emu.uc.reg_write(UC_X86_REG_EDX, value >> 32)
+    return value & 0xFFFFFFFF
+
+
+@api("QueryUnbiasedInterruptTime", 1)
+def QueryUnbiasedInterruptTime(emu, p):
+    """The time since the machine started, in 100-nanosecond units, without the time it spent asleep (which the
+    harness's machine never is): GetTickCount's clock. Windows 7 and later."""
+    emu.write(p, struct.pack("<Q", GetTickCount(emu) * 10000))
+    return 1
+
+
 @api("QueryPerformanceFrequency", 1)
 def QueryPerformanceFrequency(emu, p):
     from . import clock
@@ -942,10 +960,12 @@ EXE_PATH = b"C:\\ORGCHART\\ORGCHART.EXE"
 
 # The Windows a machine reports: (major, minor, build, service pack, service pack number). Windows NT 4.0 with Service
 # Pack 6 unless the machine sets emu.windows_version, as Outlook 2007's does with Windows XP's Service Pack 2, the
-# first Windows that Office 2007 supports, and Outlook 2010's with Service Pack 3, the first that Office 2010 supports.
+# first Windows that Office 2007 supports, Outlook 2010's with Service Pack 3, the first that Office 2010 supports, and
+# Outlook 2013's with Windows 7's Service Pack 1, the first that Office 2013 supports.
 NT4 = (4, 0, 1381, "Service Pack 6", 6)
 XP_SP2 = (5, 1, 2600, "Service Pack 2", 2)
 XP_SP3 = (5, 1, 2600, "Service Pack 3", 3)
+WIN7_SP1 = (6, 1, 7601, "Service Pack 1", 1)
 # Windows 95 (4.00.950), with no service pack ("", as Wine's ntdll version table gives the first release). Its platform
 # is VER_PLATFORM_WIN32_WINDOWS (1), not VER_PLATFORM_WIN32_NT (2).
 WIN95 = (4, 0, 950, "", 0)
@@ -1077,6 +1097,17 @@ def _version_info(emu, p, wide: bool) -> int:
     return 1
 
 
+PRODUCT_PROFESSIONAL = 0x30
+
+
+@api("GetProductInfo", 5)
+def GetProductInfo(emu, major, minor, sp_major, sp_minor, p_type):
+    """The edition of Windows: Professional (PRODUCT_PROFESSIONAL), the workstation with no suites that
+    GetVersionEx describes, whatever version the caller names. Windows Vista and later."""
+    emu.put_u32(p_type, PRODUCT_PROFESSIONAL)
+    return 1
+
+
 @api("SetErrorMode", 1)
 def SetErrorMode(emu, mode):
     """The process's error mode (SEM_FAILCRITICALERRORS 0x1, SEM_NOGPFAULTERRORBOX 0x2, SEM_NOALIGNMENTFAULTEXCEPT
@@ -1131,6 +1162,10 @@ def _get_proc_address(emu, module, name):
     for module_name in FAKE_MODULES:
         if module and module == _fake_module_handle(module_name):
             key = emu.cstr(name).decode("cp1252") if name >= 0x10000 else name
+            if isinstance(key, int):
+                # By ordinal: the function the real DLL gives that ordinal (ORDINAL_NAMES), as an import by ordinal
+                # finds it.
+                key = ORDINAL_NAMES.get(module_name.rsplit(".", 1)[0], {}).get(key, key)
             entry = FAKE_MODULES[module_name].get(key)
             if entry is None:
                 emu.events.append(("GetProcAddress", module_name, key, 0))
@@ -1274,9 +1309,51 @@ def GetEnvironmentVariableW(emu, name, buf, size):
     return len(data) // 2
 
 
+def _expand(emu, text: str) -> str:
+    """Each %NAME% of a variable that is set replaced by its value; a name that isn't set, and a lone %, stay as they
+    are, as Windows leaves them."""
+    variables = {key.upper(): value for key, value in environment(emu).items()}
+    out, i = [], 0
+    while i < len(text):
+        end = text.find("%", i + 1) if text[i] == "%" else -1
+        if end > i + 1 and text[i + 1:end].upper() in variables:
+            out.append(variables[text[i + 1:end].upper()])
+            i = end + 1
+        elif end > i:
+            out.append(text[i:end])
+            i = end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+@api("ExpandEnvironmentStringsW", 3)
+def ExpandEnvironmentStringsW(emu, src, dst, size):
+    """The expanded text, and its length in characters with the NUL; when that's more than `size`, only the length."""
+    from .kernel import _w
+
+    text = _expand(emu, _w(emu, src) or "")
+    if dst and len(text) + 1 <= size:
+        emu.write(dst, (text + "\0").encode("utf-16-le"))
+    return len(text) + 1
+
+
+@api("ExpandEnvironmentStringsA", 3)
+def ExpandEnvironmentStringsA(emu, src, dst, size):
+    """ExpandEnvironmentStringsW in bytes of the ANSI code page."""
+    text = _expand(emu, emu.cstr(src).decode("cp1252")).encode("cp1252", "replace")
+    if dst and len(text) + 1 <= size:
+        emu.write(dst, text + b"\0")
+    return len(text) + 1
+
+
 @api("GetStartupInfoA", 1)
 def GetStartupInfoA(emu, p):
     emu.write(p, struct.pack("<I", 68) + bytes(64))
+
+
+HANDLERS["GetStartupInfoW"] = HANDLERS["GetStartupInfoA"]  # the same STARTUPINFO, whose strings are all null
 
 
 @api("GetModuleHandleA", 1)
@@ -1868,6 +1945,16 @@ def real_exports(name: str) -> frozenset:
 ORDINAL_NAMES: Dict[str, Dict[int, str]] = {}
 
 
+def stub(emu, dll: str, name: str, fn: Callable, nargs: int) -> int:
+    """The address of a stub that calls fn(emu, *args), made once per emulator and kept by name, for code a program
+    reaches through a pointer: a COM method in a vtable, or a function a library hands out. Kept outside emu.state,
+    which snapshots deep-copy, so the address stays the same for the emulator's life."""
+    stubs = emu.__dict__.setdefault("_stubs", {})
+    if name not in stubs:
+        stubs[name] = emu.add_stub(dll, name, fn, nargs)
+    return stubs[name]
+
+
 @functools.lru_cache(maxsize=None)
 def _real_ordinals(name: str) -> Dict[int, str]:
     """A system DLL's named exports by ordinal, from the same copy as real_exports."""
@@ -1966,7 +2053,8 @@ def load_library_now(emu, name: str, path: str) -> int:
 @api("LoadLibraryExA", 3)
 def LoadLibraryExA(emu, name, file, flags):
     """LoadLibraryA, or with LOAD_LIBRARY_AS_DATAFILE a DLL mapped only for its resources: one of
-    emu.data_libraries ({module name: path on this computer}), which a run lists. No code in it runs."""
+    emu.data_libraries ({module name: path on this computer}), which a run lists, or one of emu.libraries, since
+    Windows maps any DLL as data. No code in it runs."""
     if not flags & LOAD_LIBRARY_AS_DATAFILE:
         return LoadLibraryA(emu, name)
     text = emu.cstr(name).decode("cp1252")
@@ -1977,7 +2065,7 @@ def LoadLibraryExA(emu, name, file, flags):
     module = emu.module_named(base)
     if module:
         return module.base
-    path = getattr(emu, "data_libraries", {}).get(base)
+    path = getattr(emu, "data_libraries", {}).get(base) or getattr(emu, "libraries", {}).get(base)
     if path is None:
         emu.last_error = ERROR_MOD_NOT_FOUND
         return 0
@@ -2035,6 +2123,20 @@ const("GetProcessHeap", 0, PROCESS_HEAP)
 # Windows 95's MAPI32 and MSPST32 keep what their processes share (MAPI's spooler among them) in it.
 HEAP_SHARED = 0x04000000
 SYSTEM_HEAP, SYSTEM_HEAP_SIZE = 0x80000000, 0x1000000
+
+
+# Windows Error Reporting (Windows Vista and later): what a program asks it to put in a crash report, which no crash
+# here sends. Each succeeds (S_OK).
+const("WerRegisterMemoryBlock", 2, 0)
+const("WerUnregisterMemoryBlock", 1, 0)
+const("WerSetFlags", 1, 0)
+const("WerRegisterRuntimeExceptionModule", 2, 0)
+const("WerUnregisterRuntimeExceptionModule", 2, 0)
+
+
+# HeapSetInformation: turning on the low-fragmentation heap or termination on corruption changes nothing a program sees
+# here, so it succeeds.
+const("HeapSetInformation", 4, 1)
 
 
 @api("HeapCreate", 3)
@@ -2230,6 +2332,20 @@ def TlsSetValue(emu, index, value):
         return 0
     emu.put_u32(_tls_slot(index), value)
     return 1
+
+
+# Fiber local storage (Windows Vista and later): with no fibers, each thread has one, so an FLS index is a TLS slot,
+# from the same slots as TlsAlloc's. The callback FlsAlloc is given, which Windows calls for each thread's value when
+# the thread ends or the index is freed, isn't called: it frees what the value points to, and the runs here end
+# before their threads would.
+@api("FlsAlloc", 1)
+def FlsAlloc(emu, callback):
+    return TlsAlloc(emu)
+
+
+HANDLERS["FlsFree"] = HANDLERS["TlsFree"]
+HANDLERS["FlsGetValue"] = HANDLERS["TlsGetValue"]
+HANDLERS["FlsSetValue"] = HANDLERS["TlsSetValue"]
 
 
 @api("InterlockedIncrement", 1)
@@ -2498,6 +2614,12 @@ def _map_case(flags, text: str) -> str:
     return text
 
 
+@api("LCMapStringEx", 9)
+def LCMapStringEx(emu, p_name, flags, src, n, dst, size, p_version, reserved, sort_handle):
+    """Windows Vista's LCMapStringW, for a locale named rather than given by LCID."""
+    return LCMapStringW(emu, 0x409, flags, src, n, dst, size)
+
+
 @api("LCMapStringW", 6)
 def LCMapStringW(emu, lcid, flags, src, n, dst, size):
     out = _map_case(flags, _wide(emu, src, n))
@@ -2542,6 +2664,12 @@ def CompareStringA(emu, lcid, flags, a, na, b, nb):
 @api("CompareStringW", 6)
 def CompareStringW(emu, lcid, flags, a, na, b, nb):
     return _compare(flags, _wide(emu, a, na), _wide(emu, b, nb))
+
+
+@api("CompareStringEx", 9)
+def CompareStringEx(emu, p_name, flags, a, na, b, nb, p_version, reserved, param):
+    """Windows Vista's CompareStringW, for a locale named rather than given by LCID."""
+    return CompareStringW(emu, 0x409, flags, a, na, b, nb)
 
 
 # ----- resources --------------------------------------------------------------

@@ -322,6 +322,81 @@ HANDLERS["GetLocaleInfoA"] = (_locale_info(False), 4)
 HANDLERS["GetLocaleInfoW"] = (_locale_info(True), 4)
 const("GetSystemDefaultLangID", 0, LANG_ENGLISH_US)
 const("GetUserDefaultLangID", 0, LANG_ENGLISH_US)
+
+# Windows Vista's functions that name a locale ("en-US") rather than give its LCID. US English is the only locale
+# installed (IsValidLocale); a null name is the user's locale, "" the invariant one (LOCALE_INVARIANT), and
+# "!x-sys-default-locale" the system's.
+LOCALE_NAME = "en-US"
+LOCALE_INVARIANT = 0x7F
+ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER = 122, 87
+GEOCLASS_NATION, GEOID_UNITED_STATES, GEOID_NOT_AVAILABLE = 16, 244, -1
+
+
+@api("GetUserGeoID", 1)
+def GetUserGeoID(emu, geo_class):
+    """The user's country, the United States, which matches the US English locale; GEOID_NOT_AVAILABLE for any class
+    but GEOCLASS_NATION. Windows XP and later."""
+    return GEOID_UNITED_STATES if geo_class == GEOCLASS_NATION else GEOID_NOT_AVAILABLE & 0xFFFFFFFF
+
+
+def _put_locale_name(emu, buf, size) -> int:
+    """LOCALE_NAME and its null, or its length in characters when `size` is 0; 0 with ERROR_INSUFFICIENT_BUFFER
+    when `size` is too small."""
+    n = len(LOCALE_NAME) + 1
+    if size == 0:
+        return n
+    if size < n:
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(buf, (LOCALE_NAME + "\0").encode("utf-16-le"))
+    return n
+
+
+def locale_of_name(emu, p_name) -> Optional[int]:
+    """The LCID a locale name stands for, or None for a locale that isn't installed."""
+    if not p_name:
+        return LANG_ENGLISH_US
+    from .winapi import _wide
+
+    name = _wide(emu, p_name, 0xFFFFFFFF)
+    if name == "":
+        return LOCALE_INVARIANT
+    if name.lower() in (LOCALE_NAME.lower(), "!x-sys-default-locale"):
+        return LANG_ENGLISH_US
+    return None
+
+
+HANDLERS["GetSystemDefaultLocaleName"] = (lambda emu, buf, size: _put_locale_name(emu, buf, size), 2)
+HANDLERS["GetUserDefaultLocaleName"] = (lambda emu, buf, size: _put_locale_name(emu, buf, size), 2)
+
+
+@api("LCIDToLocaleName", 4)
+def LCIDToLocaleName(emu, lcid, buf, size, flags):
+    if lcid not in (LANG_ENGLISH_US, 0x400, 0x800):  # US English, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    return _put_locale_name(emu, buf, size)
+
+
+@api("LocaleNameToLCID", 2)
+def LocaleNameToLCID(emu, p_name, flags):
+    lcid = locale_of_name(emu, p_name)
+    if lcid is None:
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    return lcid
+
+
+HANDLERS["IsValidLocaleName"] = (lambda emu, p_name: int(locale_of_name(emu, p_name) is not None), 1)
+
+
+@api("GetLocaleInfoEx", 4)
+def GetLocaleInfoEx(emu, p_name, kind, buf, size):
+    lcid = locale_of_name(emu, p_name)
+    if lcid is None:
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    return HANDLERS["GetLocaleInfoW"][0](emu, lcid, kind, buf, size)
 # The file functions take names in the ANSI code page until SetFileApisToOEM, which nothing here calls (Microsoft's
 # AreFileApisANSI: nonzero for ANSI). The CD's OLE32 asks before converting a storage's file name.
 const("AreFileApisANSI", 0, 1)
@@ -463,6 +538,12 @@ def GetSystemInfo(emu, p):
     return 0
 
 
+@api("GetNativeSystemInfo", 1)
+def GetNativeSystemInfo(emu, p):
+    """What GetSystemInfo gives: on 32-bit Windows a 32-bit program sees the machine as it is. Windows XP and later."""
+    return GetSystemInfo(emu, p)
+
+
 @api("IsProcessorFeaturePresent", 1)
 def IsProcessorFeaturePresent(emu, feature):
     """The Pentium that GetSystemInfo describes: CMPXCHG8B (PF_COMPARE_EXCHANGE_DOUBLE) and RDTSC
@@ -522,11 +603,74 @@ def GetProcessTimes(emu, process, p_creation, p_exit, p_kernel, p_user):
     return 1
 
 
+@api("GetThreadTimes", 5)
+def GetThreadTimes(emu, thread, p_creation, p_exit, p_kernel, p_user):
+    """As GetProcessTimes: every thread started when the machine's clock did and has used no time."""
+    return GetProcessTimes(emu, thread, p_creation, p_exit, p_kernel, p_user)
+
+
+def _memory(emu) -> tuple:
+    """The machine's memory, as (load in percent, physical, free physical, page file, free page file, address space,
+    free address space), in bytes: 32 MB, half of it free, on Windows 95 to XP, and 2 GB, half of it free, from
+    Windows Vista on, whose 32-bit editions need 1 GB. Either way a 2 GB address space."""
+    from .winapi import windows_version
+
+    mb = 1 << 20
+    physical = 2048 * mb if windows_version(emu)[:2] >= (6, 0) else 32 * mb
+    return 50, physical, physical // 2, physical * 2, physical * 3 // 2, 0x7FFE0000, 0x7F000000
+
+
+def _mapped(emu) -> list:
+    """The process's memory, as (first address, last address, unicorn's protection) for each mapped region: all of it
+    in the working set, since nothing is paged out."""
+    return list(emu.uc.mem_regions())
+
+
+ERROR_BAD_LENGTH = 24
+
+
+@api("K32QueryWorkingSet", 3)
+def K32QueryWorkingSet(emu, process, buffer, size):
+    """PSAPI_WORKING_SET_INFORMATION: the number of pages, then a PSAPI_WORKING_SET_BLOCK for each, which holds the
+    page's number above bit 12 and its protection in bits 0 to 4 (1 read-only, 4 read and write, 3 and 6 the same
+    with execute), with a share count of 0. When the buffer is too small, FALSE with ERROR_BAD_LENGTH and the number of
+    pages written. Windows 7's KERNEL32 has it, which is PSAPI's QueryWorkingSet."""
+    from unicorn import UC_PROT_EXEC, UC_PROT_WRITE
+
+    blocks = []
+    for begin, end, prot in _mapped(emu):
+        kind = 4 if prot & UC_PROT_WRITE else 1
+        if prot & UC_PROT_EXEC:
+            kind = 6 if prot & UC_PROT_WRITE else 3
+        blocks.extend((page << 12) | kind for page in range(begin >> 12, (end >> 12) + 1))
+    if size >= 4:
+        emu.put_u32(buffer, len(blocks))
+    if size < 4 + 4 * len(blocks):
+        emu.last_error = ERROR_BAD_LENGTH
+        return 0
+    emu.write(buffer + 4, struct.pack(f"<{len(blocks)}I", *blocks))
+    return 1
+
+
+@api("K32GetProcessMemoryInfo", 3)
+def K32GetProcessMemoryInfo(emu, process, p_counters, size):
+    """PROCESS_MEMORY_COUNTERS (40 bytes), or PROCESS_MEMORY_COUNTERS_EX (44), which adds PrivateUsage. The working
+    set, its peak, the page file use and the private use are all the memory the emulator has mapped, since nothing
+    is paged out; there are no page faults and no pool use. Windows 7's KERNEL32 has it, which is PSAPI's
+    GetProcessMemoryInfo."""
+    if size < 40:
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    used = min(sum(end - begin + 1 for begin, end, _ in _mapped(emu)), 0xFFFFFFFF)
+    emu.write(p_counters, struct.pack("<10I", 40 if size < 44 else 44, 0, used, used, 0, 0, 0, 0, used, used))
+    if size >= 44:
+        emu.put_u32(p_counters + 40, used)
+    return 1
+
+
 @api("GlobalMemoryStatus", 1)
 def GlobalMemoryStatus(emu, p):
-    """32 MB of memory, half of it free, and a 2 GB address space."""
-    mb = 1 << 20
-    emu.write(p, struct.pack("<8I", 32, 50, 32 * mb, 16 * mb, 64 * mb, 48 * mb, 0x7FFE0000, 0x7F000000))
+    emu.write(p, struct.pack("<8I", 32, *_memory(emu)))
     return 0
 
 
@@ -536,8 +680,7 @@ def GlobalMemoryStatusEx(emu, p):
     if emu.u32(p) != 64:
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
-    mb = 1 << 20
-    emu.write(p + 4, struct.pack("<I7Q", 50, 32 * mb, 16 * mb, 64 * mb, 48 * mb, 0x7FFE0000, 0x7F000000, 0))
+    emu.write(p + 4, struct.pack("<I7Q", *_memory(emu), 0))
     return 1
 
 
@@ -714,4 +857,23 @@ def GetExitCodeProcess(emu, handle, p_code):
         emu.last_error = 6
         return 0
     emu.put_u32(p_code, obj.get("exit_code", 0))
+    return 1
+
+
+LOCALE_WINDOWS, LOCALE_NEUTRALDATA, LOCALE_SPECIFICDATA = 0x1, 0x10, 0x20
+
+
+@api("EnumSystemLocalesEx", 4)
+def EnumSystemLocalesEx(emu, proc, flags, lparam, reserved):
+    """Calls proc(name, kind, lparam) for each locale installed, by name, until it returns FALSE (Windows Vista and
+    later). Only US English is installed: "en-US", and its neutral locale "en" when flags ask for neutral locales
+    (LOCALE_NEUTRALDATA, or 0 for all)."""
+    locales = []
+    if flags == 0 or flags & LOCALE_NEUTRALDATA:
+        locales.append(("en", LOCALE_WINDOWS | LOCALE_NEUTRALDATA))
+    if flags == 0 or flags & (LOCALE_SPECIFICDATA | LOCALE_WINDOWS):
+        locales.append((LOCALE_NAME, LOCALE_WINDOWS | LOCALE_SPECIFICDATA))
+    for name, kind in locales:
+        if not emu.call(proc, emu.alloc_bytes(name.encode("utf-16-le") + b"\0\0"), kind, lparam):
+            break
     return 1

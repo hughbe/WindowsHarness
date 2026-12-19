@@ -11,6 +11,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 2003 | 11.0.5604 | `L2561403.CAB`, `O1561403.CAB` for MSO.DLL, and for the run-time library the merge module `MSDE/MSM/msvcrt.msm` in `MSDE2000/MSDE2KS3.EXE` | OUTLOOK2003_ISO, or `OUTLOOK2003.ISO` in the cache |
 | 2007 | 12.0.4518.1014 | `Ultimater.WW/UltrWW.cab`, `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `Office.en-us/msvcr80.dll` | OUTLOOK2007_ISO, or `OUTLOOK2007.ISO` in the cache |
 | 2010 | 14.0.4760.1000 | `ProPlus.WW/ProPsWW.cab` and `ProPsWW2.cab`, and `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2010_ISO, or `OUTLOOK2010.ISO` in the cache |
+| 2013 | 15.0.4420.1017 | `ProPlus.WW/propsww.cab` and `propsww2.cab`, and `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2013_ISO, or `OUTLOOK2013.ISO` in the cache |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -48,10 +49,25 @@ MAPISVC.INF, and MSO loads its resources for that: MSORES.DLL and OFFICE.ODF fro
 MSOINTL.DLL from `Office.en-us/OfficeLR.cab`. MSO also loads Windows XP's UXTHEME.DLL, which the harness emulates
 with the Windows Classic theme selected (user32.py), since no Outlook image has it.
 
-Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
-have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3.
+Outlook 2013's MAPI is laid out as Outlook 2010's is, in `MICROSOFT OFFICE\OFFICE15`. The DVD is the 32-bit Office
+2013 Professional Plus with its first release's files, 15.0.4420.1017; the patches in `updates` aren't applied. Its
+files use the Visual C++ 2010 run-time library, MSVCR100.DLL and MSVCP100.DLL 10.0.40219.1. Outlook's converter
+between RTF and HTML is now OUTLMIME.DLL, which OLMAPI32.DLL delay-loads, and its Inbox Repair Tool has a third DLL,
+SCNPST64C.DLL. MSO.DLL loads its English resources, MSOINTL.DLL, from `MICROSOFT SHARED\OFFICE15\1033`.
 
-Outlook 2002 to 2010 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
+Office 2013's MSO.DLL checks with Windows Installer that Office is installed before it starts. The machine records
+Office 2013 Professional Plus and its English language pack as installed products (msi.install_product), with the
+components and features MSO asks about, the qualified component for MSOINTL.DLL, and the on-demand entry the
+language pack publishes for it. Without the version of the last Office installed
+(`Office\15.0\Common\ProductVersion`), MSO starts Office's setup to repair Office, so the machine has that too.
+MSO also starts Windows 7's graphics libraries: Direct2D, DirectWrite and DXGI (directx.py), GDI+ 1.1 (gdiplus.py)
+and the Desktop Window Manager's library (user32.py). No Outlook image has them, so the harness stands in for them.
+
+Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
+have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
+2013 needs Windows 7 with Service Pack 1.
+
+Outlook 2002 to 2013 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
 (`FILES/OSP/1033`), so each needs OUTLOOK2002_ISO. MLang registers itself with its own DllRegisterServer.
 
@@ -72,7 +88,7 @@ from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010")
+VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013")
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -272,6 +288,81 @@ OUTLOOK2010_COMPONENTS = (
 OUTLOOK2010_PLACES = {name: where.replace(OUTLOOK2007_FOLDER, OUTLOOK2010_FOLDER)
                       for name, where in OUTLOOK2007_PLACES.items()}
 
+OUTLOOK2013_ISO = os.environ.get("OUTLOOK2013_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2013.ISO"))
+# Outlook 2013's files: the name they're installed under, where they are on the DVD, the cabinet member, and their
+# SHA-256.
+_O2K13_OFFICE, _O2K13_OFFICE2 = "ProPlus.WW/propsww.cab", "ProPlus.WW/propsww2.cab"
+_O2K13_ENGLISH, _O2K13_OFFICE_ENGLISH = "outlook.en-us/outlklr.cab", "office.en-us/officelr.cab"
+_VC100 = ".AFA96EB4_FA9F_335C_A7CB_36079407553D"
+OUTLOOK2013_FILES: Dict[str, Tuple[str, str, str]] = {
+    "OLMAPI32.DLL": (_O2K13_OFFICE2, "OLMAPI32.DLL", "8e91978a8a0d8a87c444337a0157b2bb446dff4dbc2d3ce4158ebf7f3bc04ca9"),
+    "MSPST32.DLL": (_O2K13_OFFICE2, "MSPST32.DLL_0004",
+                    "dc3578fdc9789f4a8ee0c595f86e28af98d38dd5483d7ed41836fe570bd140a7"),
+    "PSTPRX32.DLL": (_O2K13_OFFICE, "PSTPRX32.DLL", "c11ae48c7d59280ff165a7d63197b0815438c0e376d7b83327bd29919ecfde04"),
+    "CONTAB32.DLL": (_O2K13_OFFICE2, "CONTAB32.DLL", "0ad2762a673edc23560225beb3b60bfc0d75dae35f0d132d325a2a55d3bb9918"),
+    "SCANPST.EXE": (_O2K13_OFFICE2, "SCANPST.EXE_0002",
+                    "cb7bb3955f7b7064f8d52c0f733742d44032cbfd5bc53fe9bf15496deee59b92"),
+    "SCNPST32.DLL": (_O2K13_OFFICE2, "SCNPST32.DLL", "7a92c5f1be78d5ba87b1e886673868c0e1ada14f89ba3d82a252267e18dacf93"),
+    "SCNPST64.DLL": (_O2K13_OFFICE2, "SCNPST64.DLL", "d085c94fe6f833149bc8aa30aa24ac572c0443f8125fc62a4eae7176ea4802bb"),
+    "SCNPST64C.DLL": (_O2K13_OFFICE2, "SCNPST64C.DLL",
+                      "81ce6fe38c2d2ebd9df77c43a3aef8cc08a63235892ba5f101073479ef6ae033"),
+    # Outlook's converter between RTF and HTML, which OLMAPI32.DLL delay-loads.
+    "OUTLMIME.DLL": (_O2K13_OFFICE2, "OUTLMIME.DLL", "7f5a688cab798775b995765aaec229fd0cf560d6dd1ed136181f472fa231a794"),
+    "EXSEC32.DLL": (_O2K13_OFFICE2, "EXSEC32.DLL_0001",
+                    "cd073cb233acc083c1db517a35b6c1e549f54a7066e33b4b6381f640984e9a28"),
+    "MSO.DLL": (_O2K13_OFFICE2, "MSO.DLL.x86", "0c3da55959dba6f3ab43d7c854d791d4d49a74b4b2bdddef5b43be80f71631a0"),
+    "MSORES.DLL": (_O2K13_OFFICE2, "MSORES.DLL", "2c7a3314a7c5637bbeeb74bab6db639733d08de6d60d9f1fa35b0b848ebb8015"),
+    "MSOINTL.DLL": (_O2K13_OFFICE_ENGLISH, "MSOINTL.DLL.x86.1033",
+                    "34094553b4036e9ccb0b19168a392bd7d39b66f526110326d296924f14cd579f"),
+    "OFFICE.ODF": (_O2K13_OFFICE2, "OFFICE.ODF", "d525582a8f70eaf18595dd5dc90c8e43447500bfa0ce1128db903564c1801a14"),
+    "MSMAPI32.DLL": (_O2K13_ENGLISH, "MSMAPI32.DLL_0001_1033",
+                     "b7b389df67c636c17cb9adf7938de4a88c54d2af6e4180dfbdddd138944fe78c"),
+    "MAPIR.DLL": (_O2K13_ENGLISH, "MAPIR.DLL_1033", "a7147c06a9d266c817a7724b1b9e027e86c27b2c921d9bfe0ffb071491f97ea1"),
+    "MSVCR100.DLL": (_O2K13_OFFICE, "F_CENTRAL_msvcr100_x86" + _VC100,
+                     "60c06e0fa4449314da3a0a87c1a9d9577df99226f943637e06f61188e5862efa"),
+    "MSVCP100.DLL": (_O2K13_OFFICE, "F_CENTRAL_msvcp100_x86" + _VC100,
+                     "d769fafa2b3232de9fa7153212ba287f68e745257f1c00fafb511e7a02de7adf"),
+}
+# Office 2013's folder, with the same components as Office 2010's, and the English resources for MSO.DLL that the
+# English language pack (`office.en-us/officemui.msi`) publishes as Global_Office_Intl.x86.1033.
+OUTLOOK2013_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE15"
+OUTLOOK2013_MSOINTL = "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15\\1033\\MSOINTL.DLL"
+OUTLOOK2013_COMPONENTS = tuple((category, qualifier, where.replace(OUTLOOK2010_FOLDER, OUTLOOK2013_FOLDER))
+                               for category, qualifier, where in OUTLOOK2010_COMPONENTS) + (
+    ("{B0AFAE55-44A8-4B30-82DF-0E832B256C12}", "x86\\1033", OUTLOOK2013_MSOINTL),
+)
+# What the language pack publishes for Office's install on demand ("Gimme"): for MSO.DLL's English resources, the
+# feature of Office that a program installs before it uses them (the row's AppData).
+OUTLOOK2013_ON_DEMAND = (("{5D99B316-7DFC-4BCF-97B3-050068BB1431}", "{B0AFAE55-44A8-4B30-82DF-0E832B256C12},x86\\1033",
+                          "ProductFiles"),)
+# The English language pack's product code, its component for MSOINTL.DLL and the feature that holds it.
+OUTLOOK2013_LANGUAGE_PRODUCT = "{90150000-006E-0409-0000-0000000FF1CE}"
+OUTLOOK2013_LANGUAGE_COMPONENTS = {"{0CF733A4-6B7E-4EF3-BC87-B35591BDDAF4}": OUTLOOK2013_MSOINTL}
+OUTLOOK2013_LANGUAGE_FEATURES = ("ProductFilesIntl_1033",)
+# Office 2013 Professional Plus's product code, and components its package installs, with their key paths:
+# Global_Office_Core.x86 (MSO.DLL), Global_Outlook_Core (OUTLOOK.EXE) and OLEO_Core. MSO.DLL looks up the product that
+# installed Outlook's component when OLMAPI32.DLL starts it, and fails to start without one.
+OUTLOOK2013_PRODUCT = "{90150000-0011-0000-0000-0000000FF1CE}"
+OUTLOOK2013_PRODUCT_COMPONENTS = {
+    "{9CC2CF5E-9A2E-41AC-AF95-432890A9659A}": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15\\MSO.DLL",
+    "{E9E5CFFC-AFFE-4F83-A695-7734FA4775B9}": OUTLOOK2013_FOLDER + "\\OUTLOOK.EXE",
+    # OLEO_Core: OFFICE.ODF, which MSO.DLL loads its language data from.
+    "{080A94E3-1259-405C-A648-155E8DB6AB6C}":
+        "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15\\CULTURES\\OFFICE.ODF",
+}
+# What the package's Registry table writes for Global_Office_Core.x86: the version of Office that was installed last.
+# MSO.DLL compares it with its own and starts Office's setup to bring the install up to date when they differ.
+OUTLOOK2013_PRODUCT_KEYS = """REGEDIT4
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Office\\15.0\\Common\\ProductVersion]
+"LastProduct"="15.0.4420.1017"
+"""
+# The features those components belong to (the package's FeatureComponents table), installed on the local disk.
+OUTLOOK2013_FEATURES = ("ProductFiles", "OUTLOOKFiles")
+OUTLOOK2013_PLACES = {**{name: where.replace(OUTLOOK2007_FOLDER, OUTLOOK2013_FOLDER)
+                         for name, where in OUTLOOK2007_PLACES.items() if name != "RTFHTML.DLL"},
+                      "OUTLMIME.DLL": OUTLOOK2013_FOLDER, "SCNPST64C.DLL": OUTLOOK2013_FOLDER}
+
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
 # which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet
 # Explorer 5.01's:
@@ -326,7 +417,8 @@ OUTLOOK2003_RUNTIME = ("MSDE2000/MSDE2KS3.EXE", "MSDE/MSM/msvcrt.msm",
 OFFICE_SHARED_FOLDERS = {"2002": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE10",
                          "2003": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE11",
                          "2007": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE12",
-                         "2010": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE14"}
+                         "2010": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE14",
+                         "2013": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15"}
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -366,13 +458,16 @@ MAPI_FILES = {
              "EXSEC32.DLL", "RTFHTML.DLL"),
     "2010": ("MAPI32.DLL", "OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL",
              "EXSEC32.DLL", "RTFHTML.DLL"),
+    "2013": ("MAPI32.DLL", "OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL",
+             "EXSEC32.DLL", "OUTLMIME.DLL"),
 }
 # The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
 SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL"),
-                 "2010": ("SCNPST32.DLL", "SCNPST64.DLL")}
+                 "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
-           "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL")}
+           "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),
+           "2013": ("MSVCR100.DLL", "MSVCP100.DLL")}
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Later versions' CDs have the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
@@ -522,26 +617,36 @@ def _extract_outlook2007() -> None:
             shutil.move(extracted, os.path.join(target, name))
 
 
-def _extract_outlook2010() -> None:
-    """Every file of Outlook 2010's that OUTLOOK2010_FILES lists, into the cache."""
-    if not os.path.exists(OUTLOOK2010_ISO):
-        raise RuntimeError(f"The Outlook 2010 DVD image wasn't found at {OUTLOOK2010_ISO}: set OUTLOOK2010_ISO")
-    image = _plain_image(OUTLOOK2010_ISO, "outlook2010")
-    target = os.path.join(binary.CACHE_DIR, "outlook2010")
+def _extract_office_cabinets(version: str, iso: str, files: Dict[str, Tuple[str, str, str]]) -> None:
+    """Every file that `files` lists, from the cabinets on Office 2010's or 2013's DVD, into the cache."""
+    if not os.path.exists(iso):
+        raise RuntimeError(f"The Outlook {version} DVD image wasn't found at {iso}: set OUTLOOK{version}_ISO")
+    image = _plain_image(iso, f"outlook{version}")
+    target = os.path.join(binary.CACHE_DIR, f"outlook{version}")
     os.makedirs(target, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        wanted = sorted({where for where, _, _ in OUTLOOK2010_FILES.values()})
+        wanted = sorted({where for where, _, _ in files.values()})
         subprocess.run(["bsdtar", "-xf", image, "-C", tmp, *wanted], check=True)
         for cabinet in wanted:
-            members = [member for where, member, _ in OUTLOOK2010_FILES.values() if where == cabinet]
+            members = [member for where, member, _ in files.values() if where == cabinet]
             # The cabinets have padding after their last file, which cabextract warns about.
             subprocess.run(["cabextract", "-q", "-d", tmp, *[a for m in members for a in ("-F", m)],
                             os.path.join(tmp, cabinet)], check=True, stderr=subprocess.DEVNULL)
             os.remove(os.path.join(tmp, cabinet))
-        for name, (where, member, sha256) in OUTLOOK2010_FILES.items():
+        for name, (where, member, sha256) in files.items():
             extracted = os.path.join(tmp, member)
-            _check(extracted, sha256, f"{member} from {OUTLOOK2010_ISO}")
+            _check(extracted, sha256, f"{member} from {iso}")
             shutil.move(extracted, os.path.join(target, name))
+
+
+def _extract_outlook2010() -> None:
+    """Every file of Outlook 2010's that OUTLOOK2010_FILES lists, into the cache."""
+    _extract_office_cabinets("2010", OUTLOOK2010_ISO, OUTLOOK2010_FILES)
+
+
+def _extract_outlook2013() -> None:
+    """Every file of Outlook 2013's that OUTLOOK2013_FILES lists, into the cache."""
+    _extract_office_cabinets("2013", OUTLOOK2013_ISO, OUTLOOK2013_FILES)
 
 
 def _extract_outlook97_scanpst(target: str) -> None:
@@ -584,9 +689,9 @@ def _extract_ie5() -> None:
 
 
 def path(version: str, name: str) -> str:
-    """Where one of a version's files is, extracting it the first time. Outlook 2002 to 2010 have Internet
-    Explorer's files (IE5_FILES) too, and Outlook 2007 and 2010 have Outlook 2003's MAPI stub."""
-    if version in ("2002", "2003", "2007", "2010") and name in IE5_FILES:
+    """Where one of a version's files is, extracting it the first time. Outlook 2002 to 2013 have Internet
+    Explorer's files (IE5_FILES) too, and Outlook 2007 to 2013 have Outlook 2003's MAPI stub."""
+    if version in ("2002", "2003", "2007", "2010", "2013") and name in IE5_FILES:
         target = os.path.join(binary.CACHE_DIR, "ie5", name)
         if not os.path.exists(target):
             _extract_ie5()
@@ -644,6 +749,15 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_outlook2010()
         return target
+    if version == "2013":
+        if name == "MAPI32.DLL":
+            return path("2003", name)
+        if name not in OUTLOOK2013_FILES:
+            raise KeyError(f"Outlook 2013's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2013", name)
+        if not os.path.exists(target):
+            _extract_outlook2013()
+        return target
     raise ValueError(f"Outlook {version} isn't known: one of {', '.join(VERSIONS)}")
 
 
@@ -664,7 +778,7 @@ def install_mapi(emu, version: str = "97") -> None:
 
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
-    places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES}.get(version, {})
+    places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES, "2013": OUTLOOK2013_PLACES}.get(version, {})
     for name in MAPI_FILES[version]:
         data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
@@ -678,9 +792,12 @@ def install_mapi(emu, version: str = "97") -> None:
     if version in OFFICE_SHARED_FOLDERS:
         emu.files[OFFICE_SHARED_FOLDERS[version] + "\\MSO.DLL"] = bytearray(read(version, "MSO.DLL"))
         libraries["MSO.DLL"] = path(version, "MSO.DLL")
-        if version == "2010":
+        if version in ("2010", "2013"):
             for name in ("MSORES.DLL", "OFFICE.ODF", "MSOINTL.DLL"):
                 libraries[name] = path(version, name)
+        if version == "2013":
+            emu.files[OUTLOOK2013_PRODUCT_COMPONENTS["{080A94E3-1259-405C-A648-155E8DB6AB6C}"]] = bytearray(
+                read(version, "OFFICE.ODF"))
     if version in MAPI_FOLDERS:
         from . import registry
 
@@ -704,14 +821,24 @@ def install_mapi(emu, version: str = "97") -> None:
             msi.publish(emu, category, qualifier, where)
         emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2007_FOLDER})
-    if version == "2010":
+    if version in ("2010", "2013"):
         from . import msi, registry
 
-        for category, qualifier, where in OUTLOOK2010_COMPONENTS:
+        folder, components = {"2010": (OUTLOOK2010_FOLDER, OUTLOOK2010_COMPONENTS),
+                              "2013": (OUTLOOK2013_FOLDER, OUTLOOK2013_COMPONENTS)}[version]
+        for category, qualifier, where in components:
             msi.publish(emu, category, qualifier, where)
-        emu.files[OUTLOOK2010_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
-        registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2010_FOLDER})
-    if version in ("2002", "2003", "2007", "2010"):
+        if version == "2013":
+            msi.install_product(emu, OUTLOOK2013_PRODUCT, OUTLOOK2013_PRODUCT_COMPONENTS, OUTLOOK2013_FEATURES)
+            for category, qualifier, feature in OUTLOOK2013_ON_DEMAND:
+                msi.publish(emu, category, qualifier, "", feature)
+            msi.install_product(emu, OUTLOOK2013_LANGUAGE_PRODUCT, OUTLOOK2013_LANGUAGE_COMPONENTS,
+                                OUTLOOK2013_LANGUAGE_FEATURES)
+            registry.import_registration(emu, OUTLOOK2013_PRODUCT_KEYS, {})
+            emu.files[OUTLOOK2013_MSOINTL] = bytearray(read(version, "MSOINTL.DLL"))
+        emu.files[folder + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
+        registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": folder})
+    if version in ("2002", "2003", "2007", "2010", "2013"):
         _install_ie5(emu, version)
 
 
@@ -745,12 +872,14 @@ def emulator(version: str = "97"):
     # After the machine: making it imports these modules in the order they depend on each other.
     from . import mapisvc, registry
     from .filesystem import system_directory
-    from .winapi import XP_SP2, XP_SP3, report_windows
+    from .winapi import WIN7_SP1, XP_SP2, XP_SP3, report_windows
 
     if version == "2007":
         report_windows(emu, XP_SP2)  # Office 2007 needs Windows XP with Service Pack 2
     if version == "2010":
         report_windows(emu, XP_SP3)  # Office 2010 needs Windows XP with Service Pack 3
+    if version == "2013":
+        report_windows(emu, WIN7_SP1)  # Office 2013 needs Windows 7 with Service Pack 1
 
     # MAPI's runs, of hundreds of millions of blocks, run uncounted, as Outlook's do (emu.BLOCKS_PER_STUB_CALL).
     emu.uncounted_over = 20_000_000
@@ -764,7 +893,7 @@ def emulator(version: str = "97"):
         libraries[name] = path(version, name)
     if version in SETUP_TABLE:
         mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))
-    elif version not in ("2007", "2010"):
+    elif version not in ("2007", "2010", "2013"):
         emu.files[mapisvc.inf_path(emu)] = bytearray(read(version, "MAPISVC.INF"))
     install_mapi(emu, version)
     emu.windows_fpu()

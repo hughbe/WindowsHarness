@@ -390,6 +390,28 @@ HANDLERS["GetFullPathNameA"] = (_full_name(False), 4)
 HANDLERS["GetFullPathNameW"] = (_full_name(True), 4)
 
 
+def _volume_path_name(wide):
+    def fn(emu, name, buf, size):
+        """The root of the volume a path is on, with a trailing backslash: its drive ("C:\\"), or for a UNC path
+        its share ("\\\\server\\share\\"). The harness's drives have no folders mounted as volumes. Windows 2000
+        and later."""
+        path = full_path(emu, _text(emu, name, wide))
+        if path.startswith("\\\\"):
+            root = "\\\\" + "\\".join(path[2:].split("\\")[:2]) + "\\"
+        else:
+            root = path[:2] + "\\"
+        if size <= len(root):
+            emu.last_error = 206  # ERROR_FILENAME_EXCED_RANGE
+            return 0
+        _out(emu, buf, size, root, wide)
+        return 1
+    return fn
+
+
+HANDLERS["GetVolumePathNameA"] = (_volume_path_name(False), 3)
+HANDLERS["GetVolumePathNameW"] = (_volume_path_name(True), 3)
+
+
 def _short_name(wide):
     def fn(emu, name, buf, size):
         text = _text(emu, name, wide)
