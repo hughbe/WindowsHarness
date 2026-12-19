@@ -76,10 +76,12 @@ def started(edit: Callable[[bytes], bytes], then: Sequence[Callable] = (), cover
     from windowsharness import checkpoint, clock, exchange, o97corpus as oc, outlook97, registry, user32
 
     def make():
-        own, profile, server, ended = oc._left_by("Three")
+        own, profile, server, ended, files = oc._left_by("Three")
         emu, made = oc._new_world(exchange.restore(server))
         clock.advance_to(emu, oc._later(ended))
         registry.table(emu).update(profile)
+        for name, data in files.items():
+            emu.files[name] = bytearray(data)
         emu.files[RULES] = bytearray(own)
         return emu, made
 

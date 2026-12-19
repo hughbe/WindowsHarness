@@ -21,7 +21,10 @@ other Exchange protocol documents.
     python -m windowsharness.o97corpus --out DIR [--only NAME...] [--coverage FILE]
 
 writes DIR/<section>/Outlook97_<name>.rwz (the export) and Outlook97_<name>_Own.rwz (Outlook's own copy) for each
-case, DIR/corpus.json (what each case typed in, for the reader's tests) and DIR/README.md (the list).
+case, DIR/Outlook97Corpus.json (what each case typed in, for the reader's tests) and DIR/Outlook97Corpus.md (the list).
+
+The runner is shared with later Outlook releases' corpora: a Corpus says what differs (the world, the rules file,
+how the Rules Wizard opens and what its pages offer, the cases), and use() picks the one a process makes.
 """
 
 from __future__ import annotations
@@ -48,6 +51,8 @@ from .ruleswiz import CHOICES, DESCRIPTION, IDCANCEL, IDOK, NAME, TURN_ON
 
 ESC, TAB, ENTER, SHIFT, CTRL, ALT, SPACE, END, HOME, DOWN = 0x1B, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x20, 0x23, 0x24, 0x28
 IDYES = 6
+# The user's Outlook folder (%APPDATA%\Microsoft\Outlook), whose files a later session on the machine finds
+USER_FILES = "C:\\WINDOWS\\APPLICATION DATA\\MICROSOFT\\OUTLOOK\\"
 RULES_FILE, EXPORT_FILE, PST_FILE = "C:\\WINDOWS\\OUTLOOK.RWZ", "C:\\EXPORT.RWZ", "C:\\WINDOWS\\PERSONAL.PST"
 LONG_NAME = "L" * 255
 
@@ -65,15 +70,17 @@ ANSWERS = {"Is this correct?": IDYES, "Continue anyway?": IDYES, "Changing the e
 
 
 def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = True, windows95: bool = False,
-               ansi_code_page: Optional[int] = None):
-    """Outlook 97 as a user's machine has it, up to the profile; returns the emulator and the server. With
+               ansi_code_page: Optional[int] = None, release=None):
+    """Outlook 97 (or another `release`, an outlook97.Release, whose Rules Wizard is part of Outlook) as a user's
+    machine has it, up to the profile; returns the emulator and the server. With
     `server` (one that a world made before, from exchange.restore), the machine is made against it as it is.
     Without `mailbox`, the profile has no Exchange mailbox: Personal Folders is its only store. With `windows95`, the
     machine is Windows 95, with Outlook as setup installs it there; with `ansi_code_page`, the machine's ANSI code
     page is that (outlook97.emulator)."""
     from . import exstore, outlook97, realmapi as rm
 
-    emu = outlook97.emulator(profile=None, real_mapi=True, windows95=windows95, ansi_code_page=ansi_code_page)
+    more = {"outlook": release} if release is not None else {}
+    emu = outlook97.emulator(profile=None, real_mapi=True, windows95=windows95, ansi_code_page=ansi_code_page, **more)
     outlook97.install_exchange_client(emu)
     if server is not None:
         exchange.install(emu, server)
@@ -100,7 +107,8 @@ def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool =
         rm.create_folder(emu, personal, name)
     rm.logoff(emu, session)
     rm.uninitialize(emu)
-    outlook97.install_rules_wizard(emu)
+    if release is None:
+        outlook97.install_rules_wizard(emu)
     outlook97.install_custom_action(emu, "AdContac.DLL", "ADCONTAC.REG", "D:\\WINNT\\SYSTEM32")
     return emu, server
 
@@ -113,18 +121,59 @@ def _contact(emu):
     rm.create_contact(emu, rm.folders_by_name(emu, store)["Contacts"], "Alice Example", "alice@example.com")
 
 
+@dataclass
+class Corpus:
+    """What the runner does differently for one Outlook release's corpus."""
+    prefix: str  # the start of each file's stem and of the manifest's name: "Outlook97"
+    module: str  # the module that defines it and its cases, which --jobs's workers import
+    # new_world(server, mailbox, windows95, ansi_code_page) -> (emulator, server): the machine up to the profile
+    new_world: Callable
+    rules_file: str  # Outlook's own copy of the rules, which OK writes and Outlook reads as it starts
+    rules_wizard: List[Callable]  # the steps that open the Rules Wizard window from Outlook's main window
+    wizard_module: str  # the DLL whose code is the Rules Wizard, for coverage
+    wizard_range: Callable  # wizard_range(module) -> (first address, end): the part of its code that is counted
+    offered: Callable  # offered(emu) -> the element IDs the wizard page's check list offers, in its order
+    # value_point(emu, description list, line) -> (x, y): where to click the line's underlined value
+    value_point: Callable
+    # file_dialog(path, button) -> steps: click the button (Export Rules, Import Rules) and give its file dialog `path`
+    file_dialog: Callable
+    first_page: Callable  # first_page(spec) -> the steps on the wizard's first page: the template and the event
+    cases: Callable  # cases() -> List[Case]
+    timings: str  # the file that keeps how long each case took
+    intro: List[str]  # the listing's opening paragraphs
+    sections: Dict[str, str]  # each section's description in the listing
+
+
+_CURRENT: List[Corpus] = []  # the corpus this process makes (use), the Outlook 97 one unless another is picked
+
+
+def use(corpus: Corpus) -> None:
+    """Make `corpus` the one this process's runner works on."""
+    if _CURRENT != [corpus]:
+        _CURRENT[:] = [corpus]
+        _WORLD.clear()
+
+
+def current() -> Corpus:
+    if not _CURRENT:
+        _CURRENT.append(OUTLOOK97)
+    return _CURRENT[0]
+
+
 _WORLD = {}
 # With --coverage, world()'s start of Outlook is counted too: RULESWIZ.DLL's start-up (its rules-file load) runs there
 COUNT_STARTUP = [False]
 
 
 def _count_from_load(emu, started: dict) -> None:
-    """RULESWIZ.DLL's coverage taken from when Outlook loads it, as started["cov"]."""
+    """The Rules Wizard's coverage (RULESWIZ.DLL's, for Outlook 97) taken from when Outlook loads its DLL, as
+    started["cov"]."""
     load = emu.load_module
+    stem = current().wizard_module.upper().rsplit(".", 1)[0]
 
     def load_module(path, names, data_only=False):
         base = load(path, names, data_only)
-        if not data_only and "RULESWIZ" in (n.upper() for n in names) and "cov" not in started:
+        if not data_only and stem in (n.upper() for n in names) and "cov" not in started:
             started["cov"] = _ruleswiz_coverage(emu, emu.module(base))
         return base
     emu.load_module = load_module
@@ -140,7 +189,7 @@ def world(windows95: Optional[bool] = None):
         _WORLD.clear()
     windows95 = bool(windows95)
     if not _WORLD:
-        emu, server = _new_world(windows95=windows95)
+        emu, server = current().new_world(windows95=windows95)
         emu.message_answers = dict(ANSWERS)
         outlook97.drive(emu, [_contact])
         started: dict = {}
@@ -299,6 +348,11 @@ def _click_list_item(emu, hwnd: int, index: int, x: int = 40) -> None:
 # the rectangle of their underlined value (at +0x2C of each line's item data) once drawn.
 
 def _offered(emu) -> list:
+    return current().offered(emu)
+
+
+def _ruleswiz_offered(emu) -> list:
+    """The element IDs RULESWIZ.DLL's check list offers."""
     hwnd = _control(emu, CHOICES)
     # MFC's CCheckListBox answers LB_GETITEMDATA with the program's own data (the element's entry), not its wrapper
     return [emu.u32(emu.u32(entry + 12) + 4) for entry in _list_items(emu, hwnd)]  # entry → definition → ID
@@ -337,15 +391,21 @@ def scroll_to_new(state: dict):
 
 
 def click_new_value(state: dict):
-    """A step: click the middle of the new line's underlined value."""
+    """A step: click the middle of the new line's underlined value (Corpus.value_point)."""
     def step(emu):
         hwnd = _control(emu, DESCRIPTION)
-        data = user32.send(emu, hwnd, 0x0199, state["line"])
-        left, top, right, bottom = struct.unpack("<4i", emu.read(data + 0x2C, 16))
-        # The value's rectangle is kept from the top of the whole list: less the lines scrolled off the top
-        scrolled = user32.send(emu, hwnd, 0x018E) * user32.send(emu, hwnd, 0x01A1, 0)
-        user32.click(emu, hwnd, (left + right) // 2, (top + bottom) // 2 - scrolled)
+        user32.click(emu, hwnd, *current().value_point(emu, hwnd, state["line"]))
     return step
+
+
+def _ruleswiz_value_point(emu, hwnd: int, line: int) -> Tuple[int, int]:
+    """The middle of a description line's underlined value, in the list's client area: RULESWIZ.DLL keeps the
+    value's rectangle at +0x2C of the line's item data once the line is drawn."""
+    data = user32.send(emu, hwnd, 0x0199, line)
+    left, top, right, bottom = struct.unpack("<4i", emu.read(data + 0x2C, 16))
+    # The value's rectangle is kept from the top of the whole list: less the lines scrolled off the top
+    scrolled = user32.send(emu, hwnd, 0x018E) * user32.send(emu, hwnd, 0x01A1, 0)
+    return (left + right) // 2, (top + bottom) // 2 - scrolled
 
 
 # ----- values: what is done in an element's dialog, and what the file should then hold ------------------------------
@@ -783,9 +843,7 @@ def rule_steps(spec: RuleSpec) -> List[Callable]:
     "Turn on this rule", and Finish."""
     if spec.steps is not None:
         return list(spec.steps)
-    steps: List[Callable] = [click(NEW), click(TEMPLATES), keys(HOME)] + [keys(DOWN)] * spec.template
-    if spec.event == "sent":
-        steps.append(click(SENT_EVENT))
+    steps: List[Callable] = [click(NEW)] + current().first_page(spec)
     for elements in (spec.conditions, spec.actions, spec.exceptions):
         steps += [click(text=b"&Next >")] + _page_steps(elements)
     steps.append(click(text=b"&Next >"))
@@ -853,30 +911,42 @@ def file_problems(case: Case, built: Built) -> List[str]:
 RULES_WIZARD = [keys(ALT), keys(ord("T")), keys(ord("Z"))]  # Tools > Rules Wizard...
 
 
+def _ruleswiz_first_page(spec: RuleSpec) -> List[Callable]:
+    """Outlook 97's first page: the template from the list, then "When I send a message" for a rule for sent
+    messages."""
+    steps: List[Callable] = [click(TEMPLATES), keys(HOME)] + [keys(DOWN)] * spec.template
+    return steps + ([click(SENT_EVENT)] if spec.event == "sent" else [])
+
+
 def case_steps(case: Case) -> List[Callable]:
     """Tools, Rules Wizard; each rule with New...; the window's own buttons; Options, Export Rules (to EXPORT_FILE)
     and Cancel, unless the case is about Options' settings, which then takes OK; and OK, which saves Outlook's own
     copy."""
-    steps: List[Callable] = list(case.start) if case.start is not None else list(RULES_WIZARD)
+    steps: List[Callable] = list(case.start) if case.start is not None else list(current().rules_wizard)
     for spec in case.rules:
         steps += rule_steps(spec)
     steps += list(case.window or [])
 
     def export(emu):
         emu.files.pop(EXPORT_FILE.upper(), None)
-        emu.state["file_dialog_paths"] = [EXPORT_FILE]
-    steps += [describe_rules, click(OPTIONS), export, click(EXPORT_RULES)]
+    steps += [describe_rules, click(OPTIONS), export] + current().file_dialog(EXPORT_FILE, EXPORT_RULES)
     steps += list(case.options or []) + [click(IDOK if case.options else IDCANCEL)]
     return steps + [click(IDOK)]
 
 
+def text_section(module) -> Tuple[int, int]:
+    """The addresses of a module's .text section: all of RULESWIZ.DLL's code is the Rules Wizard's."""
+    text = next(s for s in module.pe.sections if s.Name.rstrip(b"\0") == b".text")
+    return module.base + text.VirtualAddress, module.base + text.VirtualAddress + text.Misc_VirtualSize
+
+
 def _ruleswiz_coverage(emu, module):
-    """Branch coverage of RULESWIZ.DLL's code (windowsharness.coverage), from now on."""
+    """Branch coverage of the Rules Wizard's code (windowsharness.coverage), from now on: the part of its module
+    the corpus counts (Corpus.wizard_range)."""
     from . import coverage as branch_coverage
 
-    text = next(s for s in module.pe.sections if s.Name.rstrip(b"\0") == b".text")
-    return branch_coverage.BranchCoverage(emu, module.base + text.VirtualAddress,
-                                          module.base + text.VirtualAddress + text.Misc_VirtualSize, module)
+    start, end = current().wizard_range(module)
+    return branch_coverage.BranchCoverage(emu, start, end, module)
 
 
 # A session that starts with what another case left (its rules, profile or server) is a later session, the next day.
@@ -903,17 +973,19 @@ def _fresh(case: Case) -> bool:
 def _left_by(source: str, start_after: Optional[int] = None, windows95: bool = False):
     """Case `source` made as usual (its steps taken after `start_after` on the machine's clock, if given), and what
     it left: Outlook's own copy of the rules, the profile's registry keys, a copy of the server
-    (exchange.snapshot), and the clock when its steps were done."""
+    (exchange.snapshot), the clock when its steps were done, and the other files in the user's Outlook folder
+    (USER_FILES: Outlook 98's offline folder file, which the profile names)."""
     from . import registry
 
-    case = replace(next(c for c in cases() if c.name == source), windows95=windows95)
+    case = replace(next(c for c in current().cases() if c.name == source), windows95=windows95)
     built = build(case, start_after=start_after)
     if built.own is None:
         raise RuntimeError(f"{source} saved no rules to start with")
     emu, server = (_FRESH["emu"], _FRESH["server"]) if _fresh(case) else world(windows95)[:2]
     profiles = "Windows Messaging Subsystem\\Profiles\\"
     profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
-    return built.own, profile, exchange.snapshot(server), built.ended
+    files = {name: bytes(data) for name, data in emu.files.items() if name.startswith(USER_FILES)}
+    return built.own, profile, exchange.snapshot(server), built.ended, files
 
 
 def _started_with(case: Case, coverage: Optional[dict]):
@@ -926,22 +998,24 @@ def _started_with(case: Case, coverage: Optional[dict]):
     (the emulator, the coverage)."""
     from . import clock, outlook97, registry
 
-    own, profile, server, ended = (_left_by(case.starts_with, windows95=case.windows95) if case.starts_with
-                                   else (None, {}, None, None))
+    own, profile, server, ended, files = (_left_by(case.starts_with, windows95=case.windows95) if case.starts_with
+                                          else (None, {}, None, None, {}))
     if case.server_from is not None:
         # the server's rules were saved in a session of their own, the day after the one that left the profile
         if case.server_from:
-            server, ended = _left_by(case.server_from, start_after=_later(ended), windows95=case.windows95)[2:]
+            server, ended = _left_by(case.server_from, start_after=_later(ended), windows95=case.windows95)[2:4]
         else:
             server = None
-    emu, made = _new_world(exchange.restore(server) if server is not None else None, case.mailbox, case.windows95,
-                           case.ansi_code_page)
+    emu, made = current().new_world(exchange.restore(server) if server is not None else None, case.mailbox,
+                                    case.windows95, case.ansi_code_page)
     _FRESH.update(emu=emu, server=made)
     if ended is not None:  # this session follows the ones whose leftovers it starts with, the next day
         clock.advance_to(emu, _later(ended))
     emu.message_answers = dict(ANSWERS)
+    for name, data in files.items():
+        emu.files[name] = bytearray(data)
     if own is not None:
-        emu.files[RULES_FILE.upper()] = bytearray(own)
+        emu.files[current().rules_file.upper()] = bytearray(own)
     registry.table(emu).update(profile)
     if case.server_setup is not None:
         case.server_setup(made)
@@ -983,9 +1057,9 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
     for fragment, answer in ANSWERS.items():
         emu.message_answers.setdefault(fragment, answer)
     if not fresh:
-        emu.files.pop(RULES_FILE.upper(), None)
+        emu.files.pop(current().rules_file.upper(), None)
     if coverage is not None and cov is None:
-        cov = _ruleswiz_coverage(emu, emu.module_named("RULESWIZ.DLL"))
+        cov = _ruleswiz_coverage(emu, emu.module_named(current().wizard_module))
     if start_after is not None:
         clock.advance_to(emu, start_after)
     errors = []
@@ -998,7 +1072,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
         if steps:
             shown = user32.windows(emu).get(user32.GetActiveWindow(emu))
             errors.append(f"{len(steps)} steps not taken; Outlook shows {shown.text if shown else None!r}")
-        export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(RULES_FILE.upper())
+        export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(current().rules_file.upper())
         built = Built(bytes(export) if export is not None else None, bytes(own) if own is not None else None,
                       list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu))
         if case.check is not None:  # counted too: a check can work Outlook further (File > Exit, say)
@@ -1047,13 +1121,18 @@ def answer_file_dialog(*paths: Optional[str]):
 
 def export_to(path: str) -> List[Callable]:
     """Options, Export Rules to `path` (removed first), and Cancel."""
-    return [click(OPTIONS), lambda emu: emu.files.pop(path.upper(), None), answer_file_dialog(path),
-            click(EXPORT_RULES), click(IDCANCEL)]
+    return ([click(OPTIONS), lambda emu: emu.files.pop(path.upper(), None)]
+            + current().file_dialog(path, EXPORT_RULES) + [click(IDCANCEL)])
 
 
 def import_from(path: str) -> List[Callable]:
     """Options, Import Rules from `path`, and Cancel."""
-    return [click(OPTIONS), answer_file_dialog(path), click(IMPORT_RULES), click(IDCANCEL)]
+    return [click(OPTIONS)] + current().file_dialog(path, IMPORT_RULES) + [click(IDCANCEL)]
+
+
+def _common_file_dialog(path: str, button: int) -> List[Callable]:
+    """Steps: the button that opens Windows' common file dialog (comdlg32), which is given `path`."""
+    return [answer_file_dialog(path), click(button)]
 
 
 def options(update: Optional[str] = None, prompt: Optional[bool] = None) -> List[Callable]:
@@ -1118,12 +1197,16 @@ SENT = ([0xCC, 0xE5, 0xCD, 0xCE, 0xCF, 0xD2, 0xD3, 0xD7, 0xDE, 0xDF, 0xE0, 0xE4]
 PAGES = ("Conditions", "Actions", "Exceptions")
 
 
-def _element_cases() -> List[Case]:
+def _element_cases(received: Sequence[Sequence[int]] = RECEIVED, sent: Sequence[Sequence[int]] = SENT,
+                   plain: Optional[Callable[[int], Optional[Value]]] = None) -> List[Case]:
+    """One case for each element the wizard offers (`received` and `sent`: page by page, for each event), alone on
+    its page with its plain value (`plain`, _plain by default)."""
+    plain = plain or _plain
     cases = []
-    for event, offered in (("received", RECEIVED), ("sent", SENT)):
+    for event, offered in (("received", received), ("sent", sent)):
         for page, elements in enumerate(offered):
             for element in elements:
-                tested = (element, _plain(element))
+                tested = (element, plain(element))
                 pages = [[], [], []]
                 pages[page] = [tested]
                 if page != 0:
@@ -1591,6 +1674,11 @@ EXTRA_CASE_MODULES = ("o97corpus_bc", "o97corpus_df", "o97corpus_eg", "o97corpus
 
 
 def cases() -> List[Case]:
+    """The cases of the corpus this process makes."""
+    return current().cases()
+
+
+def outlook97_cases() -> List[Case]:
     import importlib
 
     extra: List[Case] = []
@@ -1622,18 +1710,21 @@ SECTIONS = {
 }
 
 
+INTRO = ["Rules files made by Outlook 97's own Rules Wizard (`RULESWIZ.DLL` 97.04.30), run in the emulator harness "
+         "(`windowsharness/o97corpus.py`). Each case is a user's steps in the wizard and its window. "
+         "`Outlook97_<section>_<case>.rwz` is what Export Rules wrote, and `_Own.rwz` is Outlook 97's own copy, "
+         "which OK writes. `Outlook97Corpus.json` says what was typed in for each case.", "",
+         "Outlook 97 ran on real MAPI: Windows Messaging's MAPI32, Personal Folders and the Outlook Address Book, "
+         "the CD's Exchange client, and `AdContac.dll` as the custom action. The forms were installed by MAPI's "
+         "own form installer. Only the Exchange server is the harness's model, built from the Exchange protocol "
+         "documents.", ""]
+
+
 def listing(todo: Sequence[Case], manifest: dict) -> str:
     """The list of cases, for the corpus's folder."""
-    out = ["# Outlook 97 corpus", "",
-           "Rules files made by Outlook 97's own Rules Wizard (`RULESWIZ.DLL` 97.04.30), run in the emulator harness "
-           "(`windowsharness/o97corpus.py`). Each case is a user's steps in the wizard and its window. "
-           "`Outlook97_<section>_<case>.rwz` is what Export Rules wrote, and `_Own.rwz` is Outlook 97's own copy, "
-           "which OK writes. `Outlook97Corpus.json` says what was typed in for each case.", "",
-           "Outlook 97 ran on real MAPI: Windows Messaging's MAPI32, Personal Folders and the Outlook Address Book, "
-           "the CD's Exchange client, and `AdContac.dll` as the custom action. The forms were installed by MAPI's "
-           "own form installer. Only the Exchange server is the harness's model, built from the Exchange protocol "
-           "documents.", ""]
-    for section, text in SECTIONS.items():
+    corpus = current()
+    out = [f"# {corpus.prefix[:7]} {corpus.prefix[7:]} corpus", ""] + list(corpus.intro)
+    for section, text in corpus.sections.items():
         rows = [c for c in todo if c.section == section]
         if not rows:
             continue
@@ -1648,7 +1739,7 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
     built = build(case, coverage=blocks)
     folder_path = os.path.join(out_dir, case.section)
     os.makedirs(folder_path, exist_ok=True)
-    stem = f"Outlook97_{case.section}_{case.name}"
+    stem = f"{current().prefix}_{case.section}_{case.name}"
     problems = file_problems(case, built)
     if not case.corpus:
         print(f"{'FAIL' if problems else 'ok  '} {stem} (not kept)" + (f"  {problems}" if problems else ""), flush=True)
@@ -1681,7 +1772,7 @@ def _make_safely(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str,
     try:
         return _make(case, out_dir, blocks)
     except Exception:
-        stem = f"Outlook97_{case.section}_{case.name}"
+        stem = f"{current().prefix}_{case.section}_{case.name}"
         problem = "raised " + traceback.format_exc()
         print(f"FAIL {stem}  {problem}", flush=True)
         return stem, {"problems": [problem], "corpus": case.corpus}
@@ -1693,7 +1784,11 @@ def _make_safely(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str,
 _WORKER: dict = {}
 
 
-def _start_worker(with_coverage: bool) -> None:
+def _start_worker(with_coverage: bool, module: str = "windowsharness.o97corpus") -> None:
+    """A worker's start: the corpus of `module` (its CORPUS) picked, and its cases by name."""
+    import importlib
+
+    use(importlib.import_module(module).CORPUS)
     COUNT_STARTUP[0] = with_coverage
     _WORKER.update(by_name={c.name: c for c in cases()}, coverage=with_coverage)
 
@@ -1713,7 +1808,7 @@ TIMINGS = os.path.join(CACHE_DIR, "o97corpus-timings.json")
 
 def _read_timings() -> Dict[str, float]:
     try:
-        with open(TIMINGS) as f:
+        with open(current().timings) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
@@ -1735,7 +1830,7 @@ def _make_in_parallel(todo: List[Case], out_dir: str, jobs: int, blocks: Optiona
     manifest: Dict[str, dict] = {}
     step = max(1, len(order) // 20)
     with ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker,
-                             initargs=(blocks is not None,)) as pool:
+                             initargs=(blocks is not None, current().module)) as pool:
         futures = {pool.submit(_make_in_worker, c.name, out_dir): c.name for c in order}
         for done, future in enumerate(as_completed(futures), 1):
             stem, entry, case_blocks, seconds = future.result()
@@ -1745,17 +1840,32 @@ def _make_in_parallel(todo: List[Case], out_dir: str, jobs: int, blocks: Optiona
                 blocks[address] = max(blocks.get(address, 0), n)
             if done % step == 0 or done == len(order):
                 print(f"progress: {done} of {len(order)} cases ({100 * done // len(order)}%)", flush=True)
-    os.makedirs(os.path.dirname(TIMINGS), exist_ok=True)
-    with open(TIMINGS, "w") as f:
+    os.makedirs(os.path.dirname(current().timings), exist_ok=True)
+    with open(current().timings, "w") as f:
         json.dump(timings, f, indent=0, sort_keys=True)
     return manifest
 
 
-def main(argv=None) -> int:
+def _outlook97_world(*args, **kwargs):
+    return _new_world(*args, **kwargs)
+
+
+OUTLOOK97 = Corpus(
+    prefix="Outlook97", module="windowsharness.o97corpus", new_world=_outlook97_world, rules_file=RULES_FILE,
+    rules_wizard=RULES_WIZARD, wizard_module="RULESWIZ.DLL", wizard_range=text_section, offered=_ruleswiz_offered,
+    value_point=_ruleswiz_value_point, file_dialog=_common_file_dialog, first_page=_ruleswiz_first_page,
+    cases=outlook97_cases, timings=TIMINGS, intro=INTRO, sections=SECTIONS)
+CORPUS = OUTLOOK97
+
+
+def main(argv=None, corpus: Optional[Corpus] = None) -> int:
+    """Make the corpus (Outlook 97's, or `corpus`)."""
+    if corpus is not None:
+        use(corpus)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", required=True)
     parser.add_argument("--only", nargs="*")
-    parser.add_argument("--coverage", help="write the blocks of RULESWIZ.DLL that ran to this file (JSON)")
+    parser.add_argument("--coverage", help="write the blocks of the Rules Wizard's code that ran to this file (JSON)")
     parser.add_argument("--jobs", type=int, default=1, help="build the cases in this many processes at once")
     args = parser.parse_args(argv)
     blocks = {} if args.coverage else None
@@ -1774,10 +1884,10 @@ def main(argv=None) -> int:
     manifest = {stem: entry for stem, entry in manifest.items() if entry.get("corpus", True)}
     todo = [c for c in todo if c.corpus]
     if not args.only:
-        with open(os.path.join(args.out, "Outlook97Corpus.json"), "w", encoding="utf-8") as out:
+        with open(os.path.join(args.out, f"{current().prefix}Corpus.json"), "w", encoding="utf-8") as out:
             json.dump(manifest, out, indent=1, ensure_ascii=False, sort_keys=True)
             out.write("\n")
-        with open(os.path.join(args.out, "Outlook97Corpus.md"), "w", encoding="utf-8") as out:
+        with open(os.path.join(args.out, f"{current().prefix}Corpus.md"), "w", encoding="utf-8") as out:
             out.write(listing(todo, manifest))
     if blocks is not None:
         with open(args.coverage, "w") as out:
