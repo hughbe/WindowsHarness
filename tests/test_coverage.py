@@ -62,3 +62,26 @@ def test_of_binary_hooks_the_text_at_its_preferred_base_and_of_module_a_loaded_c
     emu.call(moved + entry)
     cov.stop()
     assert list(cov.blocks) == [base + entry]
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(binary.CACHE_DIR, "EMSUIX32NT.DLL")),
+                    reason="needs EMSUIX32NT.DLL from the Outlook 97 CD")
+def test_a_moved_module_is_counted_at_the_base_its_own_file_asks_for():
+    """The loader keeps the ImageBase the module's file asks for (Module.preferred_base), and coverage counts the
+    module's blocks from there, not from another binary that has the same file name."""
+    from windowsharness import coverage, disasm
+    from windowsharness.emu import Emulator
+
+    _, base, _, _, _, _ = disasm._load("EMSUIX32NT.DLL")
+    emu = Emulator()
+    emu.uc.mem_map(base, 0x10000)
+    moved = emu.load_module(binary.path("EMSUIX32NT.DLL"), ("EMSUIX32.DLL",))
+    module = emu.module(moved)
+    assert module.preferred_base == base and module.base == moved
+    module.file_name = "NOT-THIS-ONE.DLL"  # a name that no binary has: the base comes from the module
+    cov = coverage.of_module(emu, module)
+    entry = module.pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    emu.uc.mem_write(moved + entry, b"\xc3")
+    emu.call(moved + entry)
+    cov.stop()
+    assert list(cov.blocks) == [base + entry]

@@ -930,7 +930,7 @@ class Emulator:
             data = f.read()
         pe, image, strings = _image(data)
         size = _align(pe.OPTIONAL_HEADER.SizeOfImage)
-        base = pe.OPTIONAL_HEADER.ImageBase
+        base = preferred = pe.OPTIONAL_HEADER.ImageBase
         if data_only:
             base = self._free_base(base, size)
         elif self._free_base(base, size) != base and not pe.FILE_HEADER.Characteristics & 0x1:
@@ -948,7 +948,7 @@ class Emulator:
             self._share_sections(pe, base, image, data)
         if data_only:
             self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
-                                        dict(strings), {}, os.path.basename(path).upper())
+                                        dict(strings), {}, os.path.basename(path).upper(), preferred)
             return base
         self._bind_imports(pe)
         exports: Dict[object, int] = {}
@@ -959,7 +959,7 @@ class Emulator:
             if name:
                 exports[name] = base + rva
         self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
-                                    dict(strings), exports, os.path.basename(path).upper())
+                                    dict(strings), exports, os.path.basename(path).upper(), preferred)
         self._link_to(self.modules[base])
         return base
 
@@ -1693,6 +1693,7 @@ class Module:
     strings: Dict[int, str]
     exports: Dict[object, int]
     file_name: str = ""  # the DLL's own file name, upper case: GetModuleFileName gives it in the program's folder
+    preferred_base: int = 0  # the ImageBase its file asks for, where it is mapped unless that is taken
 
 
 @dataclass

@@ -44,8 +44,9 @@ class BranchCoverage:
         self.blocks = _RECORDED[self.number] = {}
         number = self.number  # the hook holds only this number, which a checkpoint leaves as it is
         # A module moved by the loader has its parsed headers moved with it (pefile's relocate_image rewrites
-        # ImageBase), so its preferred base is read from the file itself.
-        shift = module.base - disasm._load(module.file_name)[1] if module is not None else 0
+        # ImageBase), so its preferred base is the one the loader read from its file. Two versions of a DLL can
+        # share a file name (Outlook 97's and Outlook 98's OUTLLIB.DLL), so the file name alone doesn't say which.
+        shift = module.base - (module.preferred_base or disasm._load(module.file_name)[1]) if module is not None else 0
 
         def on_block(uc, address, size, _user):
             _RECORDED[number][address - shift] = size
