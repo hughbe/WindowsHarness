@@ -314,6 +314,100 @@ def _extract_adcontac(name: str) -> None:
         f.write(data)
 
 
+# Outlook 98, from its CD image (OUTLOOK98.ISO, looked for in ~/Downloads/Outlook/Outlook 98 or wherever the
+# OUTLOOK98_ISO environment variable points). Setup packs its files in cabinets inside cabinets: each package on the
+# CD is a cabinet set (CORE.CAB, CORE_2S.CAB...) holding the package's setup table and a second cabinet set
+# (core_1.cab, core_2.CAB...) that holds the files. "core" is Outlook itself; "mpint" is the Corporate or Workgroup
+# mail support for Windows NT: Outlook 98's own MAPI (version 5.5.2174) and the Exchange client's shared parts.
+OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.expanduser("~/Downloads/Outlook/Outlook 98/OUTLOOK98.ISO"))
+OUTLOOK98_PACKAGES = {
+    "core": (("EN/OL98/CORE.CAB", "EN/OL98/CORE_2S.CAB", "EN/OL98/CORE_3S.CAB", "EN/OL98/CORE_4S.CAB"), "core_1.cab"),
+    "mpint": (("EN/OL98/MPINT.CAB", "EN/OL98/MPINT_2S.CAB", "EN/OL98/MPINT_3S.CAB"), "mpint_1.cab"),
+}
+# {name in the cache: (package, member, SHA-256)}. Cached under OL98/, so no name is the same as an Outlook 97 file's.
+# A member None is the package's own setup table (mpint.stf, which holds MAPISVC.INF's lines).
+OUTLOOK98_FILES = {
+    "OL98/OUTLOOK.EXE": ("core", "outlook.exe", "b664744f05624406c0f4d70f971d799472d974cd7eced3a9bfd34c7e5d8f8391"),
+    "OL98/OUTLLIB.DLL": ("core", "outllib.dll", "e7cd04c59084128c0f489318c8ea073ca4d960c80588b6b2eb46edb60893a527"),
+    "OL98/MSO97.DLL": ("core", "mso97.dll", "3756acf26c1e2c37cda2aaaa6322646d92fda763f1690aec679211cfcdc1ccf9"),
+    "OL98/MSO7ENU.DLL": ("core", "mso7enu.dll", "7b5077c739f28ebde9f3b7128b7ee2f89145c3e5184d064700cec40195cb36ea"),
+    "OL98/OUTLRPC.DLL": ("core", "outlrpc.dll", "120f13eef0a48ef4451960f50c07af27f9b6b858ead0935bcb1e403102c021f8"),
+    "OL98/OUTLOOK.SRG": ("core", "outlook.srg", "aa26878a568ef98a4373b68b751a0d4d5c2571979f91207f87b9f45cb27e894b"),
+    "OL98/OUTLSPEC.INI": ("core", "outlspec.ini", "41e4dc8db0f173b07e859927801ee3c259454328d5e06bc837b05b2badef8266"),
+    "OL98/RICHED20.DLL": ("core", "riched20.dll", "77eb45a2be045ea655e22cfc6d4005117b541766516f65afc228e994da2109de"),
+    "OL98/STDOLE2.TLB": ("core", "stdole2.tlb", "8a6368eb6075a3676d1010ee0d4e6450b10cc40276dd7571bf108039e17f359e"),
+    "OL98/MSOUTL85.OLB": ("core", "msoutl85.olb", "2e6302026b189fd538006ca2af1fd877646cffc84c89c98ce226bf4479ef052d"),
+    "OL98/ASYCFILT.DLL": ("core", "asycfilt.dll", "16e9cd0eff1648a408067bcdef9e4b0b7babca3615d243122feecfb53e618333"),
+    "OL98/DLGSETP.DLL": ("core", "dlgsetp.dll", "1eb10e28406e906130b6f252b1478fbf4ee451164c4dfa57d64c500e40cc2d83"),
+    "OL98/DLGSETP.ECF": ("core", "dlgsetp.ecf", "3512077f7f6a794aefa3970583c53df8794bf266f1b42d269a3e63b0ff4ab8c0"),
+    "OL98/EMSUIX.ECF": ("core", "emsuix.ecf", "78e76a5785934a9cf5ed0a0abb3a5fd94059081a28fb32bdcffb13b36ee86284"),
+    "OL98/EMSUIX2.ECF": ("core", "emsuix2.ecf", "6d09d3132f6f3d35c7671d3e823b9cc7dd5eb665bc61d4f32feced83be519890"),
+    "OL98/NMEXCHEX.ECF": ("core", "nmexchex.ecf", "10110be3de0fff077eccaf02c0a8ea1b319a041cdb2a509f6175c77db2202a7e"),
+    "OL98/CSERVE.ECF": ("core", "cserve.ecf", "c76c3ba1635e658966c5873c46b463edd73a9f2892e37a43135544ac158e1b95"),
+    "OL98/FORMPSHT.ECF": ("core", "formpsht.ecf", "e87d91bf778421682b26717bdb3ac93195b57334f53bc193318fd4595ce8e4b8"),
+    "OL98/MSN.ECF": ("core", "msn.ecf", "b4f50cb7b2a993c25509af512446a8610a8d48217d5528a20cacdb5efad7d46f"),
+    "OL98/OLMENU.ECF": ("core", "olmenu.ecf", "ec91f7ef7e53b95a272f0f643149137d656561b7b5e6c4f5cdcef8f350ca12ff"),
+    "OL98/RWIZ1.ECF": ("core", "rwiz1.ecf", "cafeae0ceec34d81749db5b7bd4d2bc97fa6311009b32faa7f05156bf5bb3d91"),
+    "OL98/MAIL3.ECF": ("core", "mail3.ecf", "d9ae8b9153deb485378c6a47e53a7ed11e734b0594560ae3ca6eec5d60ed753a"),
+    "OL98/PMAILEXT.ECF": ("core", "pmailext.ecf", "6dd0210f30146172161e4fa28c140949540c757be447d5415deff245efb2be26"),
+    "OL98/SCRPTXTN.ECF": ("core", "scrptxtn.ecf", "771a59412b1436c1c8deea6810c9fd7d17be679bf556d57fd08d7852ca460ba4"),
+    "OL98/MTMOLMNU.ECF": ("core", "mtmolmnu.ecf", "797524aa30c87f3e7b34536aadd6aa85a34c598e253ae593e5f8cb78f609460f"),
+    "OL98/MSSPC.ECF": ("core", "msspc.ecf", "c9915ba42c3c27859b24362bb0cff61a42df866b1fdefaece11371d95f464923"),
+    "OL98/DUMPSTER.ECF": ("core", "dumpster.ecf", "030cba3c4ac877c44bb081cf4609f50acd299428e34fea4940e93e1a6d14fe59"),
+    "OL98/CCMXP.ECF": ("core", "ccmxp.ecf", "c5ec065951d4b2e8f814411128356c28ad9448bf286ea9e976a896cc94145c4f"),
+    "OL98/EXSEC32.DLL": ("core", "exsec32.dll", "b31ddbb7f2ebbb29fcdf3bb45aba7d17e79cc6853d7694db3b7ab26b73e1dc3a"),
+    "OL98/OUTLBAR.INF": ("core", "outlbar.inf", "0547cf74fc77ccf7c914ac99f7ab80c578be3d5a01178066bd061e59d8cd17bd"),
+    "OL98/OUTFORM.DAT": ("core", "outform.dat", "435d043eb286a207cb9729be6572df23521c71246697c948610d775ca39d12a9"),
+    "OL98/WELCOME.MSG": ("core", "welcome.msg", "ff0ba36d5ce7aae7d7e80316d2905d9f40f37a1d85a2d99290f89b9bb649db6c"),
+    "OL98/MPINT.STF": ("mpint", None, "31683f164457726ac3ce828d50ca46c67f6eb5e8d87e941840612019ba6b26a4"),
+    "OL98/MAPI32.DLL": ("mpint", "mapi32.dll", "ea88075bb7f74b0be0ed673890c71c3a19cb0ab46e72ddaa5bd0c6683b6cbee2"),
+    "OL98/GAPI32.DLL": ("mpint", "gapi32.dll", "fe45eeea95413a48e6b47d245f439633fefe8f407cf7c2542e2a5043255b0e40"),
+    "OL98/MSPST32.DLL": ("mpint", "mspst32.dll", "c50132a0231c64bbfcfcfae6c06fd4a2527489328de57a1407181e58c0b5becf"),
+    "OL98/CONTAB32.DLL": ("mpint", "contab32.dll", "da03d7a64371e8c8e18918c4e7aed5cfd5699d9ce1cca7b1cc6af3a9b80f2fd5"),
+    "OL98/MAPISP32.EXE": ("mpint", "mapisp32.exe", "924cc3080058b511deb5abac2a31b60da01971b4703296e6e766bfa3886e12e3"),
+    "OL98/EMSUIX32.DLL": ("mpint", "emsuix32.dll", "98077c6d65acd3a8263f83d1b0568442c6ebb4d676425a06cd515148651ba07b"),
+    "OL98/WMSUI32.DLL": ("mpint", "wmsui32.dll", "75af6d57f2e7a273f2ef5960266250251869ad7b99a2ca0caaae42b7bf6c6b3d"),
+    "OL98/RICHED32.DLL": ("mpint", "riched32.dll", "41e91da9dfc93c88e5ec8f911c1339893d0e84097a44c93b9a9d94fe5c60bba4"),
+    "OL98/MSVCRT.DLL": ("mpint", "msvcrt.dll", "df9f2aab7f7119f214c5d743d961fde4bf324f19011fbbb7e9cf666856fba0ba"),
+    "OL98/MINET32.DLL": ("mpint", "minet32.dll", "62c8862ca798d6ed0ee405b2a0467b1001b112fff4a96a310e5b1eb18bd1022d"),
+    "OL98/MINET.ECF": ("mpint", "minet.ecf", "32447e8d29a814ea117ae45d98a9f27ef9204a9033db498253137105078f4acb"),
+    "OL98/MSFSMENU.ECF": ("mpint", "msfsmenu.ecf", "97c678b52738a108f378b955dbe8ddf322d79fd34dfc4c73d4472887118854a4"),
+    "OL98/MSFSPROP.ECF": ("mpint", "msfsprop.ecf", "610cb051b0a488cd43bc671165fee89e37d41d9e45817dd59717c3df41ee3f5c"),
+    "OL98/AWFEXT.ECF": ("mpint", "awfext.ecf", "a0633794fa79710ddb395ba15570342270cf37e6bbba8b3a12997409e777963f"),
+}
+
+
+def _extract_outlook98(name: str) -> None:
+    """Every file of `name`'s package that OUTLOOK98_FILES lists, unpacked from the CD image once: the package's
+    outer cabinet set, then the inner set it holds. Each is checked against its SHA-256 before it is cached."""
+    _need_cabextract()
+    if not os.path.exists(OUTLOOK98_ISO):
+        raise RuntimeError(f"The Outlook 98 CD image wasn't found at {OUTLOOK98_ISO}: set OUTLOOK98_ISO")
+    package = OUTLOOK98_FILES[name][0]
+    outer, inner = OUTLOOK98_PACKAGES[package]
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(["bsdtar", "-xf", OUTLOOK98_ISO, "-C", tmp, *outer], check=True)
+        unpacked = os.path.join(tmp, "unpacked")
+        os.makedirs(unpacked)
+        # cabextract follows a set from its first cabinet; each outer part warns of the padding the CD added
+        subprocess.run(["cabextract", "-q", "-d", unpacked, *(os.path.join(tmp, p) for p in outer)],
+                       check=False, stderr=subprocess.DEVNULL)
+        files = os.path.join(tmp, "files")
+        subprocess.run(["cabextract", "-q", "-d", files, os.path.join(unpacked, inner)], check=True)
+        for cached, (pkg, member, sha256) in OUTLOOK98_FILES.items():
+            if pkg != package:
+                continue
+            source = os.path.join(unpacked, package + ".stf") if member is None else os.path.join(files, member)
+            with open(source, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            if digest != sha256:
+                raise RuntimeError(f"{member or package + '.stf'} from {OUTLOOK98_ISO} has SHA-256 {digest}, "
+                                   f"not {sha256}")
+            target = os.path.join(CACHE_DIR, cached)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.move(source, target)
+
+
 def path(name: str = "ORGCHART.EXE") -> str:
     target = os.path.join(CACHE_DIR, name)
     if not os.path.exists(target):
@@ -325,6 +419,8 @@ def path(name: str = "ORGCHART.EXE") -> str:
             _extract_from_outlook97(name)
         elif name in ADCONTAC_FILES:
             _extract_adcontac(name)
+        elif name in OUTLOOK98_FILES:
+            _extract_outlook98(name)
         else:
             _extract()
     return target

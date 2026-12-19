@@ -13,6 +13,7 @@ are stood in for (VBScript, Rich Edit 2.0, MAPI and so on)."""
 from __future__ import annotations
 
 import struct
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import binary, clock, mapi, mapisys  # noqa: I001  (mapisys before mapisvc, as the emulator imports them)
@@ -63,8 +64,37 @@ SETUP_REGISTRY = r"""REGEDIT4
 """
 
 
+@dataclass(frozen=True)
+class Release:
+    """What one release of Outlook's setup installs, where releases differ. Outlook 97's is OUTLOOK97;
+    outlook98.py has Outlook 98's."""
+    name: str
+    # {module or file name: the name binary.py caches it under}, for the files that aren't cached under their own name
+    files: Dict[str, str] = field(default_factory=dict)
+    srg_files: Tuple[str, ...] = SRG_FILES
+    office_files: Tuple[str, ...] = ()  # other files setup copies into the Office folder
+    # more run-time libraries setup copies, as CD_LIBRARIES: {name: folder, None for the system folder}
+    libraries: Dict[str, Optional[str]] = field(default_factory=dict)
+    addin_files: Tuple[str, ...] = ADDIN_FILES
+    actors: Tuple[str, ...] = ("clippit.act", "logo.act")
+    type_library: str = "MSOUTL8.OLB"  # Outlook's object library, in the Office folder
+    setup_registry: str = SETUP_REGISTRY
+    setup_table: str = "OUTLOOK.STF"  # the setup table that holds MAPISVC.INF's lines (AddMapiSvcLine)
+    register_forms: bool = True  # whether setup registers the .cfg forms (register_forms)
+    # Internet Explorer's version, for a release that needs it installed first (shlwapi.install_internet_explorer)
+    internet_explorer: Optional[str] = None
+
+
+OUTLOOK97 = Release("Outlook 97")
+
+
+def release(emu: Emulator) -> Release:
+    """The release of Outlook installed on the machine."""
+    return emu.__dict__.get("outlook_release", OUTLOOK97)
+
+
 def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, windows95: bool = False,
-             ansi_code_page: Optional[int] = None) -> Emulator:
+             ansi_code_page: Optional[int] = None, outlook: Release = OUTLOOK97) -> Emulator:
     """An emulator holding OUTLOOK.EXE, with MSO97.DLL and OUTLLIB.DLL mapped and their DllMains run, and the
     Exchange extension installed, as setup always installs it (install_exchange_extension). With `real_mapi`, Windows
     Messaging's own MAPI is installed and run (install_mapi, realmapi.py) in place of the Python stand-ins, and the
@@ -76,8 +106,15 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
 
     With `ansi_code_page`, the machine's system locale has that ANSI code page (932 for Japanese Windows NT 4.0)
     instead of 1252: set before any of its code runs, as the C runtimes and MAPI read it as they start
-    (codepages.set_ansi_code_page)."""
-    emu = Emulator(binary.path("OUTLOOK.EXE"))
+    (codepages.set_ansi_code_page).
+
+    `outlook` is the release installed: OUTLOOK97, or another whose files and setup differ (outlook98.OUTLOOK98)."""
+    emu = Emulator(binary.path(outlook.files.get("OUTLOOK.EXE", "OUTLOOK.EXE")))
+    emu.outlook_release = outlook
+    if outlook.internet_explorer:
+        from . import shlwapi
+
+        shlwapi.install_internet_explorer(emu, outlook.internet_explorer)
     if ansi_code_page is not None:
         from . import codepages
 
@@ -91,36 +128,36 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
     # costs a third of the time. A small budget a test gives is still counted exactly.
     emu.uncounted_over = 20_000_000
     emu.module_path = (OFFICE + "\\OUTLOOK.EXE").encode()
-    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read("OUTLOOK.EXE"))
+    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read(installed_copy(emu, "OUTLOOK.EXE")))
     emu.__dict__.setdefault("programs", set()).add("OUTLOOK.EXE")  # COM may start it again as a server (-Embedding)
     registry.install_windows_keys(emu)
     install_cd_libraries(emu)
     mapi.install(emu)
-    emu.data_libraries = {"MSO7ENU.DLL": binary.path("MSO7ENU.DLL")}
+    emu.data_libraries = {"MSO7ENU.DLL": binary.path(installed_copy(emu, "MSO7ENU.DLL"))}
     from .filesystem import system_directory
 
-    emu.type_libraries = {system_directory(emu) + "\\STDOLE2.TLB": binary.path("STDOLE2.TLB"),
-                          OFFICE + "\\MSOUTL8.OLB": binary.path("MSOUTL8.OLB")}
+    emu.type_libraries = {system_directory(emu) + "\\STDOLE2.TLB": binary.path(installed_copy(emu, "STDOLE2.TLB")),
+                          OFFICE + "\\" + outlook.type_library: binary.path(installed_copy(emu, outlook.type_library))}
     for path, host in emu.type_libraries.items():  # on the disk, where setup copies them and OLEAUT32 opens them
         emu.files[path.upper()] = bytearray(open(host, "rb").read())
     if "OLEAUT32.DLL" in cd_libraries(emu):
         register_automation(emu)
-    for name in SRG_FILES + ("OUTLSPEC.INI",):
-        emu.files[OFFICE + "\\" + name] = bytearray(_read(name))
-    for name in ADDIN_FILES:  # kept by the upper-case path, as every file is, with the CD's spelling shown
+    for name in outlook.srg_files + outlook.office_files + ("OUTLSPEC.INI",):
+        emu.files[OFFICE + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+    for name in outlook.addin_files:  # kept by the upper-case path, as every file is, with the CD's spelling shown
         path = (ADDINS + "\\" + name).upper()
-        emu.files[path] = bytearray(_read(name.upper()))
+        emu.files[path] = bytearray(_read(installed_copy(emu, name.upper())))
         emu.state.setdefault("file_spelling", {})[path] = ADDINS + "\\" + name
-    for name in ("clippit.act", "logo.act"):  # the same way: MSO97.DLL finds them with FindFirstFile(...\*.act)
+    for name in outlook.actors:  # the same way: MSO97.DLL finds them with FindFirstFile(...\*.act)
         path = (ACTORS + "\\" + name).upper()
-        emu.files[path] = bytearray(_read(name.upper()))
+        emu.files[path] = bytearray(_read(installed_copy(emu, name.upper())))
         emu.state.setdefault("file_spelling", {})[path] = ACTORS + "\\" + name
     # Office's own message boxes, answered as MessageBoxA answers, and the Assistant's welcome, closed
     emu.answer_first = [answer_office_message, close_welcome]
-    registry.import_registration(emu, SETUP_REGISTRY)
+    registry.import_registration(emu, outlook.setup_registry)
     install_exchange_extension(emu)
     install_gapi(emu)
-    mapisvc.install_inf(emu, mapisvc.build_inf(_read("OUTLOOK.STF").decode("cp1252")))
+    mapisvc.install_inf(emu, mapisvc.build_inf(_read(installed_copy(emu, outlook.setup_table)).decode("cp1252")))
     emu.windows_fpu()
     emu.hardware_exceptions = True
     if real_mapi:
@@ -128,7 +165,8 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
 
         install_mapi(emu)
         realmapi.initialize(emu)
-        register_forms(emu)
+        if outlook.register_forms:
+            register_forms(emu)
         if profile:
             realmapi.create_profile(emu, profile, PST)
         realmapi.uninitialize(emu)
@@ -138,10 +176,11 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
     from .winapi import load_library_now
 
     for name in ("MSO97.DLL", "OUTLLIB.DLL", "DLGSETP.DLL"):  # DLGSETP.DLL: Core Files' line 5530
-        emu.files[OFFICE + "\\" + name] = bytearray(_read(name))
-        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)  # for a second Outlook (OLE's -Embedding)
+        emu.files[OFFICE + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        # for a second Outlook (OLE's -Embedding)
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
     for name in ("MSO97.DLL", "OUTLLIB.DLL"):  # as Windows' loader does: what each imports from first
-        if not emu.module_named(name) and not load_library_now(emu, name, binary.path(name)):
+        if not emu.module_named(name) and not load_library_now(emu, name, binary.path(installed_copy(emu, name))):
             raise EmuError("dllmain", f"{name}'s DllMain failed", 0)
     return emu
 
@@ -203,16 +242,21 @@ WINDOWS_NT_FILES = {"EMSUIX32.DLL": "EMSUIX32NT.DLL", "WMSUI32.DLL": "WMSUI32NT.
 
 
 def installed_copy(emu: Emulator, name: str) -> str:
-    """The cached file setup installs as `name` on the Windows the machine reports."""
+    """The cached file setup installs as `name`: the release's own (Release.files), else the copy for the Windows
+    the machine reports."""
     from .winapi import is_windows95
 
+    own = release(emu).files
+    if name in own:
+        return own[name]
     return (WINDOWS95_FILES if is_windows95(emu) else WINDOWS_NT_FILES).get(name, name)
 
 
 def cd_libraries(emu: Emulator) -> Dict[str, Optional[str]]:
     from .winapi import is_windows95
 
-    return {**CD_LIBRARIES, **WINDOWS95_LIBRARIES} if is_windows95(emu) else CD_LIBRARIES
+    found = {**CD_LIBRARIES, **WINDOWS95_LIBRARIES} if is_windows95(emu) else CD_LIBRARIES
+    return {**found, **release(emu).libraries}
 
 
 def install_cd_libraries(emu: Emulator, names=None) -> None:

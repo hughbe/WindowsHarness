@@ -5018,6 +5018,17 @@ def click(emu, hwnd: int, x: int, y: int, double: bool = False) -> None:
         queue.append((hwnd, 0x0202, 0, where))
 
 
+def right_click(emu, hwnd: int, x: int, y: int) -> None:
+    """For a driver: the mouse moved to (x, y) in a window's client area and its right button clicked there, as the
+    mouse driver reports it: the cursor moves, and the window gets WM_MOUSEMOVE, WM_RBUTTONDOWN (MK_RBUTTON) and
+    WM_RBUTTONUP through its thread's queue, as click() sends the left button's. A popup menu the window shows is
+    answered by emu.state["popup_menu_choice"]."""
+    ox, oy = _screen_origin(emu, hwnd)
+    emu.state["cursor"] = (ox + x, oy + y)
+    where = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    _state(emu)["queue"].extend([(hwnd, 0x0200, 0, where), (hwnd, 0x0204, 0x2, where), (hwnd, 0x0205, 0, where)])
+
+
 def type_text(emu, text: str) -> None:
     """For a driver: type text as a user does, with Shift held for the characters that need it (VkKeyScan). A
     character no key types is typed as its Windows-1252 code with Alt held, on the numeric keypad (Alt+0232 for
