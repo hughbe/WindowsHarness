@@ -71,3 +71,15 @@ def test_the_programs_a_case_starts_are_listed_with_whether_they_ran():
     assert o97corpus.started_programs(emu, marks) == [
         {"command": '"C:\\TOOLS\\RUN.EXE" -x', "file": "C:\\TOOLS\\RUN.EXE", "ran": False, "process": 1},
         {"command": "MISSING.EXE", "file": None, "ran": False, "process": 1}]
+
+
+def test_each_case_has_a_time_limit_from_its_corpus_or_the_command_line(monkeypatch, tmp_path):
+    """build gives the emulator the corpus's case_seconds (Emulator.set_deadline), so a case that runs on stops as
+    FAIL. --case-seconds sets WINDOWSHARNESS_CASE_SECONDS, which the --jobs workers inherit; 0 is no limit."""
+    monkeypatch.delenv("WINDOWSHARNESS_CASE_SECONDS", raising=False)
+    monkeypatch.setattr(o97corpus, "cases", lambda: [])
+    assert o97corpus.case_seconds() == o97corpus.OUTLOOK97.case_seconds == 1800.0
+    o97corpus.main(["--out", str(tmp_path), "--only", "No such case", "--case-seconds", "60"])
+    assert o97corpus.case_seconds() == 60.0
+    o97corpus.main(["--out", str(tmp_path), "--only", "No such case", "--case-seconds", "0"])
+    assert o97corpus.case_seconds() is None

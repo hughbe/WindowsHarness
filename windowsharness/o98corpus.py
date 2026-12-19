@@ -250,7 +250,7 @@ OUTLOOK98 = c.Corpus(
     rules_wizard=RULES_WIZARD, wizard_module="OUTLLIB.DLL", wizard_range=wizard_range, offered=_outllib_offered,
     value_point=_outllib_value_point, file_dialog=office_file_dialog, first_page=_first_page, cases=cases,
     timings=os.path.join(CACHE_DIR, "o98corpus-timings.json"), intro=INTRO,
-    sections=SECTIONS, deferred_done=deferred_done)
+    sections=SECTIONS, deferred_done=deferred_done, case_seconds=600.0)
 CORPUS = OUTLOOK98
 
 

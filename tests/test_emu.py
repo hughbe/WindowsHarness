@@ -91,6 +91,27 @@ def test_an_uncounted_runaway_calling_windows_uses_up_its_stub_calls(emu):
     assert emu.stub_calls - before == 4_000_000 // emu_module_constant("BLOCKS_PER_STUB_CALL") + 1
 
 
+def test_a_run_past_its_deadline_stops_at_a_call_to_windows(emu):
+    """Emulator.set_deadline: a program that keeps calling Windows stops once the wall-clock limit has passed, with
+    EmuError "limit" naming what was limited and the call it was in; with no limit the same loop runs until its
+    budget is used up."""
+    emu.uncounted_over = 1_000_000
+    slot = emu.add_stub("TEST", "Nothing", lambda emu: 0, 0)
+    loop = emu.alloc_bytes(b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0\xeb\xf7")  # mov eax, slot; call eax; jmp
+    emu.set_deadline(0, "case Loop")
+    try:
+        before = emu.stub_calls
+        with pytest.raises(EmuError, match=r"case Loop ran past its time limit, in TEST!Nothing called from ") as info:
+            emu.call(loop, budget=100_000_000)
+        assert info.value.kind == "limit"
+        assert emu.stub_calls - before <= emu_module_constant("DEADLINE_CHECK_CALLS")
+    finally:
+        emu.set_deadline(None)
+    with pytest.raises(EmuError) as info:
+        emu.call(loop, budget=40_000)
+    assert info.value.kind == "budget"
+
+
 def test_a_small_budget_is_still_counted_when_large_ones_are_not(emu):
     emu.uncounted_over = 1_000_000
     with pytest.raises(EmuError, match="stopped after 10000 blocks"):

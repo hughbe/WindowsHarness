@@ -145,6 +145,10 @@ class Corpus:
     # deferred_done(emu) -> whether Outlook has nothing in hand from the Deferred Action Folder, for settled(); None
     # is Outlook 97's: the Inbox Assistant's extension handles the folder on a timer (deferred_actions_handled)
     deferred_done: Optional[Callable] = None
+    # Each case's wall-clock limit in seconds (build): a case still running after it stops with FAIL, naming the call
+    # it was in and the window Outlook showed. Outlook 97's slowest case takes about 16 minutes on a loaded Mac. The
+    # environment variable WINDOWSHARNESS_CASE_SECONDS (main's --case-seconds) overrides it.
+    case_seconds: Optional[float] = 1800.0
 
 
 _CURRENT: List[Corpus] = []  # the corpus this process makes (use), the Outlook 97 one unless another is picked
@@ -1035,6 +1039,15 @@ def _started_with(case: Case, coverage: Optional[dict]):
     return emu, started.get("cov")
 
 
+def case_seconds() -> Optional[float]:
+    """How long a case may run (Corpus.case_seconds), or WINDOWSHARNESS_CASE_SECONDS when it is set ("" or "0":
+    no limit)."""
+    given = os.environ.get("WINDOWSHARNESS_CASE_SECONDS")
+    if given is not None:
+        return float(given) if given not in ("", "0") else None
+    return current().case_seconds
+
+
 def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int] = None) -> Built:
     """Run the case's steps in Outlook, put back as world() made it. With `coverage` (a dict), the blocks of
     RULESWIZ.DLL's code that ran are added to it (windowsharness.coverage). With `start_after` (a time on the
@@ -1068,6 +1081,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
     errors = []
     marks = _event_marks(emu)
     steps = outlook97.drive(emu, case_steps(case))
+    emu.set_deadline(case_seconds(), f"case {case.name}")
     try:
         stopped = outlook97.resume(emu)
         if stopped.kind != "idle":
@@ -1082,6 +1096,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
             built.errors += case.check(emu, built)
         built.programs = started_programs(emu, marks)
     finally:
+        emu.set_deadline(None)
         if cov is not None:
             cov.stop()
             for address, n in cov.blocks.items():
@@ -1872,7 +1887,11 @@ def main(argv=None, corpus: Optional[Corpus] = None) -> int:
     parser.add_argument("--only", nargs="*")
     parser.add_argument("--coverage", help="write the blocks of the Rules Wizard's code that ran to this file (JSON)")
     parser.add_argument("--jobs", type=int, default=1, help="build the cases in this many processes at once")
+    parser.add_argument("--case-seconds", type=float,
+                        help="stop a case that runs longer than this, as FAIL (0: no limit; default: the corpus's)")
     args = parser.parse_args(argv)
+    if args.case_seconds is not None:  # the --jobs workers inherit it
+        os.environ["WINDOWSHARNESS_CASE_SECONDS"] = str(args.case_seconds) if args.case_seconds else "0"
     blocks = {} if args.coverage else None
     COUNT_STARTUP[0] = blocks is not None
     todo = [c for c in cases() if not args.only or c.name in args.only]

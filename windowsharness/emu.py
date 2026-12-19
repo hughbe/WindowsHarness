@@ -300,6 +300,9 @@ _FRAMES = {n: struct.Struct(f"<{n + 1}I") for n in range(1, 64)}
 # file whose string count runs past its end (test_a_string_count_from_past_the_end_reads_almost_a_million_strings).
 BLOCKS_PER_STUB_CALL = 8
 WATCHDOG_SECONDS = 20.0
+# A run's wall-clock limit (Emulator.set_deadline): every process's calls to Windows look at the clock once in this
+# many calls, so a program that keeps calling Windows stops soon after its time is up.
+DEADLINE_CHECK_CALLS = 1024
 
 _watched: Dict[int, "Emulator"] = {}  # emulators in an uncounted run, by id
 _watchdog_lock = threading.Lock()
@@ -532,6 +535,7 @@ class Emulator:
         self.uncounted_over: Optional[int] = None
         self.stub_calls = 0
         self.stub_limit = 1 << 62  # stub_calls at which the current uncounted call has used up its budget
+        self.deadline: Optional[Tuple[float, str]] = None  # set_deadline's (time.monotonic() limit, what it limits)
         self.in_handler = 0  # a stub's Python is running (not the program's code), for the watchdog
         self.watchdog_fired = False
         self.extra_hooks = False  # someone else hooked Unicorn (a probe): Python runs between stubs
@@ -1282,6 +1286,8 @@ class Emulator:
         if self.stub_calls > self.stub_limit:
             self._fail("budget", f"stopped after {self.stub_calls} calls to Windows ({dll}!{name})", address)
             return
+        if not self.stub_calls % DEADLINE_CHECK_CALLS and self._past_deadline(dll, name, address):
+            return
         esp = uc.reg_read(UC_X86_REG_ESP)
         handler = self.handlers.get(name)
         if handler is not None and handler[1] in _FRAMES and not (self.stub_readers and self.in_stub is not None):
@@ -1376,6 +1382,34 @@ class Emulator:
             return False
         self._fail("bad-memory", f"access type {access} to 0x{address:08X} ({size} bytes)", eip)
         return False
+
+    def set_deadline(self, seconds: Optional[float], what: str = "the run") -> None:
+        """Give the machine's runs a wall-clock limit of `seconds` from now (None: no limit). Once it has passed,
+        the next call to Windows that looks at the clock (one in DEADLINE_CHECK_CALLS, in any process) stops the
+        run with EmuError "limit", naming `what`, the call and the module and offset it was called from. The limit
+        is the machine's: other processes (processes.py) keep it on the first process's emulator."""
+        root = self.__dict__.get("clock_root") or self
+        root.deadline = None if seconds is None else (time.monotonic() + seconds, what)
+
+    def where(self, address: int) -> str:
+        """An address as its module's name and the offset in it, or in hex when no module holds it."""
+        for base, module in self.modules.items():
+            if base <= address < base + len(module.image):
+                return f"{module.names[0]}+0x{address - base:X}"
+        if self.base <= address < self.base + len(self.image):
+            path = self.__dict__.get("module_path") or b"program"
+            return f"{bytes(path).decode('cp1252').rsplit(chr(92), 1)[-1]}+0x{address - self.base:X}"
+        return f"0x{address:08X}"
+
+    def _past_deadline(self, dll: str, name: str, address: int) -> bool:
+        root = self.__dict__.get("clock_root") or self
+        deadline = root.__dict__.get("deadline")
+        if deadline is None or time.monotonic() <= deadline[0]:
+            return False
+        caller = self.u32(self.uc.reg_read(UC_X86_REG_ESP))
+        self._fail("limit", f"{deadline[1]} ran past its time limit, in {dll}!{name} called from "
+                            f"{self.where(caller)}", address)
+        return True
 
     def _fail(self, kind: str, message: str, eip: int) -> None:
         self._error = EmuError(kind, message, eip)
