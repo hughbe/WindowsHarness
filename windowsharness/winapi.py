@@ -923,9 +923,10 @@ EXE_PATH = b"C:\\ORGCHART\\ORGCHART.EXE"
 
 # The Windows a machine reports: (major, minor, build, service pack, service pack number). Windows NT 4.0 with Service
 # Pack 6 unless the machine sets emu.windows_version, as Outlook 2007's does with Windows XP's Service Pack 2, the
-# first Windows that Office 2007 supports.
+# first Windows that Office 2007 supports, and Outlook 2010's with Service Pack 3, the first that Office 2010 supports.
 NT4 = (4, 0, 1381, "Service Pack 6", 6)
 XP_SP2 = (5, 1, 2600, "Service Pack 2", 2)
+XP_SP3 = (5, 1, 2600, "Service Pack 3", 3)
 # Windows 95 (4.00.950), with no service pack ("", as Wine's ntdll version table gives the first release). Its platform
 # is VER_PLATFORM_WIN32_WINDOWS (1), not VER_PLATFORM_WIN32_NT (2).
 WIN95 = (4, 0, 950, "", 0)
@@ -935,13 +936,23 @@ WINDOWS_9X = (WIN95,)
 # machine that reports that Windows or a later one.
 FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
             "GetUserDefaultUILanguage": (5, 0), "QueueUserWorkItem": (5, 0),
-            "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1)}
+            "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1),
+            # Windows XP Service Pack 2's
+            "EncodePointer": (5, 1), "DecodePointer": (5, 1), "IsWow64Process": (5, 1),
+            "InitializeSListHead": (5, 1), "InterlockedPushEntrySList": (5, 1), "InterlockedPopEntrySList": (5, 1),
+            "InterlockedFlushSList": (5, 1), "QueryDepthSList": (5, 1), "GetThreadIOPendingFlag": (5, 1),
+            # Windows 2000's
+            "GetSystemPowerStatus": (5, 0), "CheckTokenMembership": (5, 0), "CoGetObjectContext": (5, 0), "SHGetFolderPathA": (5, 0), "SHGetFolderPathW": (5, 0), "EnumUILanguagesA": (5, 0), "EnumUILanguagesW": (5, 0), "AddAccessAllowedAceEx": (5, 0), "AddAccessDeniedAceEx": (5, 0),
+            # Windows XP Service Pack 2's COM
+            "CoRegisterInitializeSpy": (5, 1), "CoRevokeInitializeSpy": (5, 1)}
 
 
 # What Windows 95 doesn't have that Windows NT 4.0 does: GetProcAddress gives none of these there. GetFileAttributesEx
-# and IsDebuggerPresent came with Windows 98 and NT 4.0, MonitorFromWindow with Windows 98 and 2000 (Microsoft's
-# requirements for each).
-NOT_IN_WINDOWS_95 = {"GetFileAttributesExA", "GetFileAttributesExW", "IsDebuggerPresent", "MonitorFromWindow"}
+# and IsDebuggerPresent came with Windows 98 and NT 4.0, the display monitor functions with Windows 98 and 2000, and
+# SwitchToThread with NT 4.0 alone (Microsoft's requirements for each).
+NOT_IN_WINDOWS_95 = {"GetFileAttributesExA", "GetFileAttributesExW", "IsDebuggerPresent", "MonitorFromWindow",
+                     "MonitorFromPoint", "MonitorFromRect", "EnumDisplayMonitors", "GetMonitorInfoA", "GetMonitorInfoW",
+                     "SwitchToThread"}
 # The Unicode functions Windows 95 implements (Microsoft's KB Q125671, "Unicode Functions Supported by Windows 95"):
 # the rest of KERNEL32's, USER32's, GDI32's and ADVAPI32's W functions are there, but "implemented as stubs that simply
 # return an error value" (the Win32 SDK's "Windows 95 General Limitations"): the C run-time's __crtGetLocaleInfoA and
@@ -1082,7 +1093,6 @@ def GetOEMCP(emu):
     return codepages.oem(emu)
 
 
-const("SetEnvironmentVariableA", 2, 1)
 const("FreeLibrary", 1, 1)
 ERROR_PROC_NOT_FOUND = 127
 
@@ -1115,7 +1125,7 @@ def _get_proc_address(emu, module, name):
         from .emu import ordinal_name
 
         key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
-        handler = emu.handlers.get(key if isinstance(key, str) else ordinal_name(system, key))
+        handler = emu.handlers.get(key if isinstance(key, str) else ordinal_handler_name(emu.handlers, system, key))
         if key in FIRST_IN and windows_version(emu)[:2] < FIRST_IN[key]:
             handler = None
         if key in NOT_IN_WINDOWS_95 and is_windows95(emu):
@@ -1130,8 +1140,9 @@ def _get_proc_address(emu, module, name):
             emu.events.append(("GetProcAddress", system, key, 0))
             return 0
         if (system, key) not in stubs:
-            stubs[(system, key)] = emu.add_stub(system, key if isinstance(key, str) else ordinal_name(system, key),
-                                                handler[0], handler[1])
+            stubs[(system, key)] = emu.add_stub(
+                system, key if isinstance(key, str) else ordinal_handler_name(emu.handlers, system, key),
+                handler[0], handler[1])
         return stubs[(system, key)]
     loaded = emu.module(module)
     if loaded:
@@ -1172,14 +1183,42 @@ def GetCommandLineW(emu):
     return _scratch_string(emu, "cmdlinew", emu.command_line.decode("cp1252").encode("utf-16-le") + b"\0")
 
 
-# The process's environment variables: GetEnvironmentStrings's block and what GetEnvironmentVariable reads.
+# The environment a process starts with. Each process has its own copy (environment), which
+# SetEnvironmentVariable changes; GetEnvironmentStrings's block and GetEnvironmentVariable read it.
 ENVIRONMENT = {"PATH": "C:\\WINDOWS"}
 ERROR_ENVVAR_NOT_FOUND = 203
 
 
+def environment(emu) -> Dict[str, str]:
+    return emu.state.setdefault("environment", dict(ENVIRONMENT))
+
+
+def _set_environment_variable(emu, name: str, value: Optional[str]) -> int:
+    """Sets the variable, or with no value removes it. Names are compared without regard to case."""
+    variables = environment(emu)
+    for key in [key for key in variables if key.upper() == name.upper()]:
+        del variables[key]
+    if value is not None:
+        variables[name] = value
+    return 1
+
+
+@api("SetEnvironmentVariableA", 2)
+def SetEnvironmentVariableA(emu, name, value):
+    return _set_environment_variable(emu, emu.cstr(name).decode("cp1252"),
+                                     emu.cstr(value).decode("cp1252") if value else None)
+
+
+@api("SetEnvironmentVariableW", 2)
+def SetEnvironmentVariableW(emu, name, value):
+    from .kernel import _w
+
+    return _set_environment_variable(emu, _w(emu, name) or "", (_w(emu, value) or "") if value else None)
+
+
 @api("GetEnvironmentStrings", 0)
 def GetEnvironmentStrings(emu):
-    block = b"".join(f"{name}={value}".encode("cp1252") + b"\0" for name, value in ENVIRONMENT.items())
+    block = b"".join(f"{name}={value}".encode("cp1252") + b"\0" for name, value in environment(emu).items())
     return _scratch_string(emu, "env", block)  # with the NUL _scratch_string adds, a double NUL ends the block
 
 
@@ -1188,7 +1227,7 @@ def GetEnvironmentVariableA(emu, name, buf, size):
     """The variable's value and its length, or if `buf` is too small the size it needs, counting the NUL; 0 with
     ERROR_ENVVAR_NOT_FOUND for a variable that isn't set."""
     wanted = emu.cstr(name).decode("cp1252").upper()
-    value = next((value for key, value in ENVIRONMENT.items() if key.upper() == wanted), None)
+    value = next((value for key, value in environment(emu).items() if key.upper() == wanted), None)
     if value is None:
         emu.last_error = ERROR_ENVVAR_NOT_FOUND
         return 0
@@ -1197,6 +1236,23 @@ def GetEnvironmentVariableA(emu, name, buf, size):
         return len(data) + 1
     emu.write(buf, data + b"\0")
     return len(data)
+
+
+@api("GetEnvironmentVariableW", 3)
+def GetEnvironmentVariableW(emu, name, buf, size):
+    """GetEnvironmentVariableA in characters of UTF-16."""
+    from .kernel import _w
+
+    wanted = (_w(emu, name) or "").upper()
+    value = next((value for key, value in environment(emu).items() if key.upper() == wanted), None)
+    if value is None:
+        emu.last_error = ERROR_ENVVAR_NOT_FOUND
+        return 0
+    data = value.encode("utf-16-le")
+    if len(data) // 2 + 1 > size:
+        return len(data) // 2 + 1
+    emu.write(buf, data + b"\0\0")
+    return len(data) // 2
 
 
 @api("GetStartupInfoA", 1)
@@ -1728,6 +1784,9 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
 FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
 FAKE_MODULE_BASE = 0x00E00000
 FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it does, run once
+# The fake modules that are part of Windows only from a version on: {module name: (major, minor)}. LoadLibrary
+# doesn't find them on earlier versions.
+FAKE_MODULE_FIRST_IN: Dict[str, Tuple[int, int]] = {}
 
 
 def _fake_module_handle(name: str) -> int:
@@ -1764,6 +1823,40 @@ def real_exports(name: str) -> frozenset:
     return frozenset(name for _, name, _, _ in export_table(pe) if name)
 
 
+# The names of a DLL's exports by ordinal, for DLLs that programs import from by ordinal and that the Outlook 97 CD
+# has no copy of: {module name without ".DLL": {ordinal: name}}.
+ORDINAL_NAMES: Dict[str, Dict[int, str]] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _real_ordinals(name: str) -> Dict[int, str]:
+    """A system DLL's named exports by ordinal, from the same copy as real_exports."""
+    from . import binary
+
+    if name.upper() not in binary.OUTLOOK97_FILES:
+        return {}
+    import pefile
+
+    from .emu import export_table
+
+    pe = pefile.PE(binary.path(name.upper()), fast_load=True)
+    return {ordinal: name for ordinal, name, _, _ in export_table(pe) if name}
+
+
+def ordinal_handler_name(handlers, dll: str, ordinal: int) -> str:
+    """The handler for an import or GetProcAddress by ordinal: one registered for the ordinal itself
+    ("COMCTL32#17"), or else the one for the name the real DLL gives that ordinal, as OLEAUT32's imports by ordinal
+    (9 is VariantClear) are answered by the handlers for their names."""
+    from .emu import ordinal_name
+
+    key = ordinal_name(dll, ordinal)
+    if key in handlers:
+        return key
+    real = ORDINAL_NAMES.get(dll.upper().rsplit(".", 1)[0], {}).get(ordinal) or \
+        _real_ordinals(dll if "." in dll else dll + ".DLL").get(ordinal)
+    return real if real in handlers else key
+
+
 def system_module_handle(name: str) -> int:
     key = _module_key(name)
     return SYSTEM_MODULE_BASE + 0x10000 * SYSTEM_MODULES.index(key) if key in SYSTEM_MODULES else 0
@@ -1778,7 +1871,8 @@ def system_module_name(handle: int) -> Optional[str]:
 def LoadLibraryA(emu, name):
     text = emu.cstr(name).decode("cp1252")
     base = text.replace("/", "\\").rsplit("\\", 1)[-1].upper()
-    if not base.endswith(".DLL"):
+    # Windows adds .DLL to a name without an extension. Office 2010's MSO.DLL loads its culture data, OFFICE.ODF.
+    if "." not in base:
         base += ".DLL"
     emu.events.append(("LoadLibraryA", text))
     module = emu.module_named(base)
@@ -1788,6 +1882,8 @@ def LoadLibraryA(emu, name):
     if path is not None:
         return load_library_now(emu, base, path)
     handle = _fake_module_handle(base)
+    if handle and windows_version(emu)[:2] < FAKE_MODULE_FIRST_IN.get(base, (0, 0)):
+        handle = 0
     if handle:
         loaded = emu.state.setdefault("fake_modules_loaded", set())
         if base not in loaded and base in FAKE_MODULE_LOADERS:
@@ -2152,6 +2248,35 @@ def IsValidLocale(emu, lcid, flags):
     """Only US English is installed (GetUserDefaultLCID): TRUE for it, LOCALE_SYSTEM_DEFAULT (0x800) and
     LOCALE_USER_DEFAULT (0x400), FALSE for any other locale, whether LCID_INSTALLED or LCID_SUPPORTED is asked."""
     return int(lcid in (0x409, 0x400, 0x800))
+def _enum_system_locales(wide: bool):
+    def handler(emu, proc, flags):
+        """Calls proc with each locale IsValidLocale accepts, as eight hexadecimal digits ("00000409"), until it
+        returns FALSE. Only US English is installed, so LCID_INSTALLED (1) and LCID_SUPPORTED (2) give the same."""
+        text = "%08X" % 0x409
+        name = emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0" if wide else text.encode("ascii") + b"\0")
+        emu.call(proc, name)
+        return 1
+    return handler
+
+
+def _enum_ui_languages(wide: bool):
+    def handler(emu, proc, flags, lparam):
+        """Calls proc(language, lparam) with each user interface language installed: only US English, as its
+        language ID in four hexadecimal digits ("0409"), or with MUI_LANGUAGE_NAME (8) as "en-US". Windows 2000
+        and later."""
+        text = "en-US" if flags & 8 else "%04X" % 0x409
+        name = emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0" if wide else text.encode("ascii") + b"\0")
+        emu.call(proc, name, lparam)
+        return 1
+    return handler
+
+
+HANDLERS["EnumUILanguagesA"] = (_enum_ui_languages(False), 3)
+HANDLERS["EnumUILanguagesW"] = (_enum_ui_languages(True), 3)
+HANDLERS["EnumSystemLocalesA"] = (_enum_system_locales(False), 2)
+HANDLERS["EnumSystemLocalesW"] = (_enum_system_locales(True), 2)
+
+
 @api("IsDBCSLeadByteEx", 2)
 def IsDBCSLeadByteEx(emu, codepage, ch):
     """Whether the byte is a lead byte in the code page (CP_ACP and CP_OEMCP the machine's): never in a
@@ -2213,7 +2338,8 @@ HANDLERS["IsBadCodePtr"] = (lambda emu, p: int(not p or not _readable(emu, p, 1)
 
 @api("GetEnvironmentStringsW", 0)
 def GetEnvironmentStringsW(emu):
-    return _scratch_string(emu, "envw", "PATH=C:\\WINDOWS\0\0".encode("utf-16-le"))
+    block = "".join(f"{name}={value}\0" for name, value in environment(emu).items()) + "\0"
+    return _scratch_string(emu, "envw", block.encode("utf-16-le"))
 
 
 @api("MulDiv", 3)

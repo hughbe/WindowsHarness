@@ -113,6 +113,55 @@ CSIDL_PATHS = {
     0x21: "C:\\WINDOWS\\Cookies", 0x22: "C:\\WINDOWS\\History",
 }
 CSIDL_DESKTOP, CSIDL_DRIVES = 0x00, 0x11
+# The folders SHGetFolderPath gives beyond those: local application data, the shared application data, Windows' and
+# its system folder, and the program folders.
+FOLDER_PATHS = {
+    0x1C: "C:\\WINDOWS\\Local Settings\\Application Data", 0x23: "C:\\WINDOWS\\All Users\\Application Data",
+    0x24: "C:\\WINDOWS", 0x25: "C:\\WINDOWS\\SYSTEM32", 0x26: "C:\\Program Files",
+    0x2B: "C:\\Program Files\\Common Files",
+}
+CSIDL_FLAG_CREATE, CSIDL_FLAG_DONT_VERIFY = 0x8000, 0x4000
+E_FILE_NOT_FOUND = 0x80070002  # HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+
+
+def _get_folder_path(wide: bool):
+    def handler(emu, hwnd, csidl, token, flags, buf):
+        """The folder's path in `buf` (MAX_PATH characters). With CSIDL_FLAG_CREATE the folder and those above it
+        are made if they're missing; without it a missing folder gives E_FILE_NOT_FOUND, though the path is still
+        written, as Wine's shell32 does. Unknown folders give E_INVALIDARG. Windows 2000 and later."""
+        path = {**CSIDL_PATHS, **FOLDER_PATHS}.get(csidl & 0xFF)
+        if path is None:
+            emu.write(buf, b"\0\0" if wide else b"\0")
+            return E_INVALIDARG
+        emu.write(buf, (path.encode("utf-16-le") + b"\0\0") if wide else (path.encode("cp1252") + b"\0"))
+        if csidl & CSIDL_FLAG_DONT_VERIFY or filesystem.is_dir(emu, path.upper()):
+            return S_OK
+        if not csidl & CSIDL_FLAG_CREATE:
+            return E_FILE_NOT_FOUND
+        parts = path.split("\\")
+        for n in range(2, len(parts) + 1):
+            folder = "\\".join(parts[:n])
+            if not filesystem.is_dir(emu, folder.upper()):
+                filesystem.create_directory(emu, folder)
+        return S_OK
+    return handler
+
+
+HANDLERS["SHGetFolderPathA"] = (_get_folder_path(False), 5)
+HANDLERS["SHGetFolderPathW"] = (_get_folder_path(True), 5)
+
+
+def _get_special_folder_path(wide: bool):
+    def handler(emu, hwnd, buf, csidl, create):
+        """SHGetFolderPath's path as a BOOL: TRUE when the folder exists, or was made because `create` is set.
+        Shell32 4.71 (Internet Explorer 4's desktop) and later."""
+        result = _get_folder_path(wide)(emu, hwnd, csidl | (CSIDL_FLAG_CREATE if create else 0), 0, 0, buf)
+        return int(result == S_OK)
+    return handler
+
+
+HANDLERS["SHGetSpecialFolderPathA"] = (_get_special_folder_path(False), 4)
+HANDLERS["SHGetSpecialFolderPathW"] = (_get_special_folder_path(True), 4)
 
 
 @api("SHGetSpecialFolderLocation", 3)

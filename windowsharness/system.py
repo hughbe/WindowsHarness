@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import struct
 
-from . import winapi
+from . import clock, winapi
 from .winapi import HANDLERS, api, const
 
 ERROR_ALREADY_EXISTS = 183
@@ -78,6 +78,8 @@ def signalled(emu, handle: int) -> bool:
         return obj["owner"] in (0, _me(emu))
     if obj["kind"] == "semaphore":
         return obj["count"] > 0
+    if obj["kind"] == "timer":
+        return obj["signalled"] or (obj["due"] is not None and clock.now(emu) >= obj["due"])
     return obj.get("signalled", False)
 
 
@@ -91,6 +93,10 @@ def _take(emu, handle: int) -> None:
         obj["count"] -= 1
     elif obj["kind"] == "event" and not obj["manual"]:
         obj["signalled"] = False
+    elif obj["kind"] == "timer":
+        _fire(emu, obj)
+        if not obj["manual"]:
+            obj["signalled"] = False
 
 
 @api("CreateMutexA", 3)
@@ -233,6 +239,122 @@ def WaitForMultipleObjects(emu, count, p_handles, wait_all, ms):
 # No asynchronous procedure call is ever queued to a thread, so an alertable wait waits as a plain one.
 HANDLERS["WaitForMultipleObjectsEx"] = (
     lambda emu, count, p_handles, wait_all, ms, alertable: WaitForMultipleObjects(emu, count, p_handles, wait_all, ms), 5)
+
+
+# ----- waitable timers ----------------------------------------------------------------------------------------------
+# A timer is due at a moment on the machine's clock (µs). When it comes, the timer is signalled; a periodic timer is
+# then due again a period later. A manual-reset timer stays signalled until it is set again; a synchronization timer
+# releases one wait. No completion routine is ever called: the harness queues no asynchronous procedure calls.
+
+
+def _fire(emu, obj) -> None:
+    """Brings a timer up to date with the clock: signalled once its due time has passed, and due again a period on
+    if it repeats."""
+    if obj["due"] is None or clock.now(emu) < obj["due"]:
+        return
+    obj["signalled"] = True
+    if obj["period"]:
+        while obj["due"] <= clock.now(emu):
+            obj["due"] += obj["period"]
+    else:
+        obj["due"] = None
+
+
+def _create_timer(emu, manual_reset, name, wide):
+    return _create(emu, "timer", name, wide, manual=bool(manual_reset), signalled=False, due=None, period=0)
+
+
+HANDLERS["CreateWaitableTimerA"] = (lambda emu, attributes, manual, name: _create_timer(emu, manual, name, False), 3)
+HANDLERS["CreateWaitableTimerW"] = (lambda emu, attributes, manual, name: _create_timer(emu, manual, name, True), 3)
+
+
+@api("SetWaitableTimer", 6)
+def SetWaitableTimer(emu, handle, p_due, period_ms, routine, argument, resume):
+    """Due at an absolute FILETIME, or after an interval when the time is negative, in 100 ns units; then every
+    `period_ms` if that isn't 0. Setting a timer clears its signal."""
+    from .winapi import now_filetime
+
+    obj = objects(emu).get(handle)
+    if obj is None or obj["kind"] != "timer":
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    due = struct.unpack("<q", bytes(emu.uc.mem_read(p_due, 8)))[0]
+    offset = -due if due < 0 else max(0, due - now_filetime(emu))
+    obj.update(signalled=False, due=clock.now(emu) + offset // 10, period=1000 * period_ms)
+    return 1
+
+
+@api("CancelWaitableTimer", 1)
+def CancelWaitableTimer(emu, handle):
+    """The timer stops; whether it is signalled doesn't change."""
+    obj = objects(emu).get(handle)
+    if obj is None or obj["kind"] != "timer":
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    obj["due"] = None
+    return 1
+
+
+def _timers_due(emu):
+    dues = [obj["due"] for obj in objects(emu).values() if obj["kind"] == "timer" and obj["due"] is not None]
+    return min(dues) if dues else None
+
+
+clock.DUE_SOURCES.append(_timers_due)
+
+
+# ----- I/O completion ports ----------------------------------------------------------------------------------------
+# A port is a kernel object holding a queue of completion packets: (bytes transferred, completion key, OVERLAPPED).
+# No file I/O on the machine completes asynchronously, so packets come only from PostQueuedCompletionStatus.
+INVALID_HANDLE_VALUE = 0xFFFFFFFF
+
+
+@api("CreateIoCompletionPort", 4)
+def CreateIoCompletionPort(emu, file, existing, key, threads):
+    """A new port when `file` is INVALID_HANDLE_VALUE, or `existing` with the file associated with it."""
+    if file == INVALID_HANDLE_VALUE:
+        if existing:
+            emu.last_error = 87  # ERROR_INVALID_PARAMETER
+            return 0
+        return _create(emu, "completion port", 0, packets=[])
+    port = existing or _create(emu, "completion port", 0, packets=[])
+    obj = objects(emu).get(port)
+    if obj is None or obj["kind"] != "completion port":
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    obj.setdefault("files", {})[file] = key
+    return port
+
+
+@api("PostQueuedCompletionStatus", 4)
+def PostQueuedCompletionStatus(emu, port, transferred, key, overlapped):
+    obj = objects(emu).get(port)
+    if obj is None or obj["kind"] != "completion port":
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    obj["packets"].append((transferred, key, overlapped))
+    return 1
+
+
+@api("GetQueuedCompletionStatus", 5)
+def GetQueuedCompletionStatus(emu, port, p_transferred, p_key, p_overlapped, ms):
+    """The first packet on the port, waiting for one for up to `ms`. On a timeout the OVERLAPPED pointer is NULL and
+    the last error WAIT_TIMEOUT."""
+    from . import threads
+
+    obj = objects(emu).get(port)
+    if obj is None or obj["kind"] != "completion port":
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    if not threads.wait(emu, lambda: bool(obj["packets"]), ms, f"completion port 0x{port:X}"):
+        emu.put_u32(p_overlapped, 0)
+        emu.last_error = WAIT_TIMEOUT
+        return 0
+    transferred, key, overlapped = obj["packets"].pop(0)
+    emu.put_u32(p_transferred, transferred)
+    emu.put_u32(p_key, key)
+    emu.put_u32(p_overlapped, overlapped)
+    return 1
 
 
 def close(emu, handle: int) -> bool:

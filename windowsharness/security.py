@@ -252,6 +252,19 @@ def GetLengthSid(emu, p):
     return _sid_length(emu, p)
 
 
+@api("CheckTokenMembership", 3)
+def CheckTokenMembership(emu, token, p_sid, p_member):
+    """Whether the SID is the user's or one of the enabled groups' in the token's group list (TOKEN_GROUP_LIST).
+    Every token is the process's, so `token` (NULL for the thread's) isn't looked at. Windows 2000 and later."""
+    sid = read_sid(emu, p_sid)
+    if sid is None:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    member = sid == USER_SID or any(group == sid for group, _ in TOKEN_GROUP_LIST)
+    emu.put_u32(p_member, int(member))
+    return 1
+
+
 @api("IsValidSid", 1)
 def IsValidSid(emu, p):
     return int(read_sid(emu, p) is not None)
@@ -593,6 +606,25 @@ def AddAccessAllowedAce(emu, p, revision, mask, sid):
 @api("AddAccessDeniedAce", 4)
 def AddAccessDeniedAce(emu, p, revision, mask, sid):
     return _add_ace(emu, p, 1, 0, mask, sid)
+
+
+@api("AddAccessAllowedAceEx", 5)
+def AddAccessAllowedAceEx(emu, p, revision, flags, mask, sid):
+    """AddAccessAllowedAce with the ACE's inheritance flags. Windows 2000 and later."""
+    return _add_ace(emu, p, 0, flags, mask, sid)
+
+
+@api("AddAccessDeniedAceEx", 5)
+def AddAccessDeniedAceEx(emu, p, revision, flags, mask, sid):
+    return _add_ace(emu, p, 1, flags, mask, sid)
+
+
+@api("SetSecurityInfo", 7)
+def SetSecurityInfo(emu, handle, object_type, information, owner, group, dacl, sacl):
+    """The machine has one user, who may do anything, so an object's security isn't kept: setting it succeeds and
+    changes nothing. Returns a Windows error code (ERROR_SUCCESS)."""
+    emu.events.append(("SetSecurityInfo", handle, object_type, information))
+    return 0
 
 
 @api("IsValidAcl", 1)

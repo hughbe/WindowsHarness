@@ -413,6 +413,7 @@ class Emulator:
         from . import mapistore, mapisys, mapisvc, mapiutil, outlrpc  # noqa: F401  (MAPI: stores, profiles, services, utilities, monikers)
         from . import msi  # noqa: F401  (Windows Installer's lookups of installed files)
         from . import mpr  # noqa: F401  (Windows 95's password cache)
+        from . import version  # noqa: F401  (VERSION.DLL: files' version resources)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
@@ -781,7 +782,8 @@ class Emulator:
                 if target:
                     self.uc.mem_write(address, struct.pack("<I", target))
                     continue
-                name = imp.name.decode() if imp.name else ordinal_name(dll_name, imp.ordinal)
+                name = imp.name.decode() if imp.name else winapi.ordinal_handler_name(self.handlers, dll_name,
+                                                                                         imp.ordinal)
                 if name in winapi.DATA:
                     self.uc.mem_write(address, struct.pack("<I", self.data_import(name)))
                     continue

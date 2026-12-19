@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Dict, Optional, Tuple
 
 from .kernel import _a, _w
-from .winapi import FAKE_MODULES
+from .winapi import FAKE_MODULES, HANDLERS, ORDINAL_NAMES
 
 ERROR_SUCCESS = 0
 ERROR_MORE_DATA = 234
@@ -66,10 +66,54 @@ def _get_product_code_w(emu, component, buffer):
     return ERROR_UNKNOWN_COMPONENT
 
 
+def _set_external_ui_w(emu, handler, _filter, _context):
+    """No external user interface handler was set before, so the previous one is NULL."""
+    previous = emu.state.get("msi_external_ui", 0)
+    emu.state["msi_external_ui"] = handler
+    return previous
+
+
+INSTALLUILEVEL_NOCHANGE, INSTALLUILEVEL_DEFAULT = 0, 1
+
+
+def _set_internal_ui(emu, level, p_window):
+    """The previous user interface level, INSTALLUILEVEL_DEFAULT until a program sets one."""
+    previous = emu.state.get("msi_ui_level", INSTALLUILEVEL_DEFAULT)
+    if level != INSTALLUILEVEL_NOCHANGE:
+        emu.state["msi_ui_level"] = level
+    return previous
+
+
+# MSI.DLL's ordinals for the functions Office 2010's MSO.DLL imports by ordinal, as Wine's msi.spec numbers them to
+# match Windows' MSI.DLL.
+ORDINAL_NAMES["MSI"] = {
+    14: "MsiConfigureFeatureW", 37: "MsiEnumClientsW", 39: "MsiEnumComponentQualifiersW", 45: "MsiEnumProductsW",
+    66: "MsiGetProductCodeW", 70: "MsiGetProductInfoW", 82: "MsiGetUserInfoW", 88: "MsiInstallProductW",
+    90: "MsiLocateComponentW", 109: "MsiProvideQualifiedComponentW", 111: "MsiQueryFeatureStateW",
+    113: "MsiQueryProductStateW", 129: "MsiReinstallFeatureW", 137: "MsiSetExternalUIW", 141: "MsiSetInternalUI",
+    155: "MsiUseFeatureW", 173: "MsiGetComponentPathW", 190: "MsiConfigureProductExW", 193: "MsiUseFeatureExW",
+    203: "MsiProvideQualifiedComponentExW"}
+
 FAKE_MODULES["MSI.DLL"] = {
     "MsiProvideQualifiedComponentA": (_provide_a, 5),
     "MsiProvideQualifiedComponentW": (_provide_w, 5),
     "MsiProvideQualifiedComponentExW": (_provide_ex_w, 8),
     "MsiGetProductCodeW": (_get_product_code_w, 2),
 }
+ERROR_NO_MORE_ITEMS = 259
 
+
+def _enum_clients_w(emu, component, index, product):
+    """No product is registered as a client of any component: no package's install was recorded."""
+    emu.events.append(("MsiEnumClients", _w(emu, component), index))
+    return ERROR_UNKNOWN_COMPONENT
+
+
+FAKE_MODULES["MSI.DLL"].update({
+    "MsiEnumClientsW": (_enum_clients_w, 3),
+    "MsiSetExternalUIW": (_set_external_ui_w, 3),
+    "MsiSetInternalUI": (_set_internal_ui, 2),
+})
+# A program that imports MSI.DLL, as Office 2010's MSO.DLL does, links to the same functions.
+for _name, _entry in FAKE_MODULES["MSI.DLL"].items():
+    HANDLERS.setdefault(_name, _entry)

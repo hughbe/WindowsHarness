@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .emu import EmuError
-from .winapi import HANDLERS, api, const, _signed
+from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, const, _signed
 
 WM_CREATE = 0x0001
 WM_DESTROY = 0x0002
@@ -3695,6 +3695,116 @@ def SystemParametersInfoA(emu, action, param, p, flags):
     return 0
 
 
+# The one display: the whole screen, the work area SPI_GETWORKAREA gives. Windows 98 and 2000 and later.
+PRIMARY_MONITOR = 0x00010001
+MONITORINFOF_PRIMARY = 1
+
+
+@api("EnumDisplayMonitors", 4)
+def EnumDisplayMonitors(emu, hdc, clip, proc, data):
+    """Calls proc(monitor, hdc, rect, data) for the one display, with its rectangle, until it returns FALSE."""
+    rect = emu.alloc(16)
+    _rect(emu, rect, 0, 0, *SCREEN)
+    emu.call(proc, PRIMARY_MONITOR, hdc, rect, data)
+    return 1
+
+
+@api("MonitorFromWindow", 2)
+def MonitorFromWindow(emu, hwnd, flags):
+    return PRIMARY_MONITOR
+
+
+@api("MonitorFromPoint", 3)
+def MonitorFromPoint(emu, x, y, flags):
+    """The display, for a point on it or with MONITOR_DEFAULTTOPRIMARY (1) or MONITOR_DEFAULTTONEAREST (2);
+    otherwise 0."""
+    x, y = struct.unpack("<ii", struct.pack("<II", x, y))
+    on = 0 <= x < SCREEN[0] and 0 <= y < SCREEN[1]
+    return PRIMARY_MONITOR if on or flags in (1, 2) else 0
+
+
+@api("MonitorFromRect", 2)
+def MonitorFromRect(emu, p, flags):
+    left, top, right, bottom = struct.unpack("<4i", emu.read(p, 16))
+    overlaps = left < SCREEN[0] and top < SCREEN[1] and right > 0 and bottom > 0
+    return PRIMARY_MONITOR if overlaps or flags in (1, 2) else 0
+
+
+def _get_monitor_info(wide: bool):
+    def handler(emu, monitor, p):
+        """MONITORINFO (cbSize 40) or MONITORINFOEX (72 with an A device name, 104 with a W one): the display's
+        rectangle and work area, MONITORINFOF_PRIMARY, and the device name \\\\.\\DISPLAY1."""
+        if monitor != PRIMARY_MONITOR:
+            return 0
+        size = emu.u32(p)
+        emu.write(p + 4, struct.pack("<4i4iI", 0, 0, *SCREEN, 0, 0, *SCREEN, MONITORINFOF_PRIMARY))
+        if size >= 72:
+            name = "\\\\.\\DISPLAY1"
+            emu.write(p + 40, (name.encode("utf-16-le") + b"\0\0") if wide else (name.encode("ascii") + b"\0"))
+        return 1
+    return handler
+
+
+HANDLERS["GetMonitorInfoA"] = (_get_monitor_info(False), 2)
+HANDLERS["GetMonitorInfoW"] = (_get_monitor_info(True), 2)
+
+
+# ----- UXTHEME, Windows XP's visual styles ------------------------------------------------------------------
+# Windows XP and later, with the Windows Classic theme selected: no theme is active, so OpenThemeData gives no
+# theme and a program draws its controls the classic way. The functions that take a theme handle fail with
+# E_HANDLE, since there are none; the system ones that take NULL for the theme give the system's own values.
+
+E_HANDLE = 0x80070006
+E_FAIL = 0x80004005
+STAP_ALLOW_NONCLIENT, STAP_ALLOW_CONTROLS = 1, 2
+
+
+def _no_theme(arguments: int):
+    return (lambda emu, *args: E_HANDLE, arguments)
+
+
+def _set_theme_app_properties(emu, flags):
+    emu.state["theme_app_properties"] = flags
+    return 0
+
+
+UXTHEME_FUNCTIONS = {
+    "IsThemeActive": (lambda emu: 0, 0),
+    "IsAppThemed": (lambda emu: 0, 0),
+    "OpenThemeData": (lambda emu, hwnd, classes: 0, 2),
+    "CloseThemeData": (lambda emu, theme: 0, 1),
+    "GetWindowTheme": (lambda emu, hwnd: 0, 1),
+    "SetWindowTheme": (lambda emu, hwnd, app, ids: 0, 3),
+    "EnableThemeDialogTexture": (lambda emu, hwnd, flags: 0, 2),
+    "EnableTheming": (lambda emu, enable: 0, 1),
+    "GetThemeAppProperties": (lambda emu: emu.state.get("theme_app_properties",
+                                                        STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS), 0),
+    "SetThemeAppProperties": (_set_theme_app_properties, 1),
+    "GetCurrentThemeName": (lambda emu, name, n, color, m, size, k: E_FAIL, 6),
+    "GetThemeDocumentationProperty": (lambda emu, theme, name, value, n: E_FAIL, 4),
+    # With a NULL theme these give the system's colours, brushes and sizes.
+    "GetThemeSysColor": (lambda emu, theme, index: HANDLERS["GetSysColor"][0](emu, index), 2),
+    "GetThemeSysColorBrush": (lambda emu, theme, index: HANDLERS["GetSysColorBrush"][0](emu, index), 2),
+    "GetThemeSysSize": (lambda emu, theme, index: HANDLERS["GetSystemMetrics"][0](emu, index), 2),
+    "GetThemeSysBool": (lambda emu, theme, index: 0, 2),
+    "GetThemeSysFont": _no_theme(3), "GetThemeSysInt": _no_theme(3), "GetThemeSysString": _no_theme(4),
+    "DrawThemeBackground": _no_theme(6), "DrawThemeEdge": _no_theme(8), "DrawThemeText": _no_theme(9),
+    "DrawThemeIcon": _no_theme(7), "DrawThemeParentBackground": _no_theme(3),
+    "GetThemeBackgroundContentRect": _no_theme(6), "GetThemeBackgroundExtent": _no_theme(6),
+    "GetThemePartSize": _no_theme(7), "GetThemeTextExtent": _no_theme(9), "GetThemeTextMetrics": _no_theme(5),
+    "GetThemeBackgroundRegion": _no_theme(6), "HitTestThemeBackground": _no_theme(10),
+    "IsThemePartDefined": (lambda emu, theme, part, state: 0, 3),
+    "IsThemeBackgroundPartiallyTransparent": (lambda emu, theme, part, state: 0, 3),
+    "GetThemeColor": _no_theme(5), "GetThemeMetric": _no_theme(6), "GetThemeString": _no_theme(6),
+    "GetThemeBool": _no_theme(5), "GetThemeInt": _no_theme(5), "GetThemeEnumValue": _no_theme(5),
+    "GetThemePosition": _no_theme(5), "GetThemeFont": _no_theme(6), "GetThemeRect": _no_theme(5),
+    "GetThemeMargins": _no_theme(7), "GetThemeIntList": _no_theme(5), "GetThemePropertyOrigin": _no_theme(5),
+    "GetThemeFilename": _no_theme(6),
+}
+FAKE_MODULES["UXTHEME.DLL"] = UXTHEME_FUNCTIONS
+FAKE_MODULE_FIRST_IN["UXTHEME.DLL"] = (5, 1)
+
+
 @api("wvsprintfA", 3)
 def wvsprintfA(emu, buf, fmt, args):
     text = _format(emu, emu.cstr(fmt), args)
@@ -4239,6 +4349,18 @@ def RegisterClassW(emu, p):
     return atom
 
 
+@api("RegisterClassExW", 1)
+def RegisterClassExW(emu, p):
+    """WNDCLASSEXW: RegisterClassW's fields after cbSize, then the small icon."""
+    size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = struct.unpack(
+        "<12I", emu.read(p, 48))
+    atom = _register(emu, name if name < 0x10000 else _ansi(emu, name), proc, wnd_extra, style,
+                     menu if menu < 0x10000 else _ansi(emu, menu), inst)
+    cls = _state(emu)["classes"][_class_name(emu, atom)]
+    cls.unicode = True  # type: ignore[attr-defined]
+    return atom
+
+
 @api("UnregisterClassW", 2)
 def UnregisterClassW(emu, name, inst):
     return 1
@@ -4247,6 +4369,24 @@ def UnregisterClassW(emu, name, inst):
 @api("GetClassInfoW", 3)
 def GetClassInfoW(emu, inst, name, p):
     return GetClassInfoA(emu, inst, _ansi(emu, name), p)
+
+
+def _get_class_info_ex(wide: bool):
+    def handler(emu, inst, name, p):
+        """WNDCLASSEX: GetClassInfo's fields after cbSize, then no small icon. Returns the class's atom."""
+        key = (_ansi(emu, name) if name >= 0x10000 else name) if wide else name
+        cls = _state(emu)["classes"].get(_class_name(emu, key))
+        if cls is None:
+            emu.last_error = 1411  # ERROR_CLASS_DOES_NOT_EXIST
+            return 0
+        emu.write(p + 4, struct.pack("<11I", cls.style, cls.wndproc, 0, cls.extra, inst, 0, 0, 0, cls.menu_name,
+                                     name, 0))
+        return getattr(cls, "atom", 0) or 0xC000
+    return handler
+
+
+HANDLERS["GetClassInfoExA"] = (_get_class_info_ex(False), 3)
+HANDLERS["GetClassInfoExW"] = (_get_class_info_ex(True), 3)
 
 
 @api("GetClassNameW", 3)

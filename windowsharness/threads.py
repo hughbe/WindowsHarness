@@ -732,6 +732,22 @@ def Sleep(emu, ms):
 HANDLERS["SleepEx"] = (lambda emu, ms, alertable: Sleep(emu, ms), 2)
 
 
+@api("GetThreadIOPendingFlag", 2)
+def GetThreadIOPendingFlag(emu, thread, p_pending):
+    """FALSE in *p_pending: every read and write finishes before its call returns, so no thread has I/O pending.
+    Windows XP and later."""
+    emu.put_u32(p_pending, 0)
+    return 1
+
+
+@api("SwitchToThread", 0)
+def SwitchToThread(emu):
+    """Sleep(0): the other threads have their turn. Returns FALSE, the result when no other thread was ready, since
+    which ran isn't kept. Windows NT 4.0 and later."""
+    Sleep(emu, 0)
+    return 0
+
+
 # ----- critical sections -------------------------------------------------------------------------------------------
 # CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount. The owner and the
 # count are kept in it, as Windows keeps them; LockCount is -1 when the section is free.

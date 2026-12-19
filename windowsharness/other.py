@@ -92,6 +92,7 @@ def _fail_create(name, nargs, out):
 S_OK = 0
 S_FALSE = 1
 E_NOTIMPL = 0x80004001
+E_NOINTERFACE = 0x80004002
 
 # Interfaces whose objects the program needs, in vtable order: (method, stdcall argument
 # count including this, what it returns). A method given as a number returns it.
@@ -117,7 +118,17 @@ INTERFACES = {
         ("Alloc", 2, "alloc"), ("Realloc", 3, "realloc"), ("Free", 2, "free"), ("GetSize", 2, "size"),
         ("DidAlloc", 2, 1), ("HeapMinimize", 1, 0),
     ],
+    # CoGetObjectContext's object: the apartment COM was initialized in, and the thread's logical ID.
+    "IComThreadingInfo": [
+        ("QueryInterface", 3, "self"), ("AddRef", 1, 1), ("Release", 1, 1),
+        ("GetCurrentApartmentType", 2, "apartment"), ("GetCurrentThreadType", 2, "thread type"),
+        ("GetCurrentLogicalThreadId", 2, "logical id"), ("SetCurrentLogicalThreadId", 2, "set logical id"),
+    ],
 }
+APTTYPE_STA, APTTYPE_MTA = 0, 1
+THDTYPE_BLOCKMESSAGES, THDTYPE_PROCESSMESSAGES = 0, 1
+COINIT_APARTMENTTHREADED = 2
+CO_E_NOTINITIALIZED = 0x800401F0
 
 
 def _method(iface, name, nargs, result):
@@ -140,6 +151,18 @@ def _method(iface, name, nargs, result):
         if result == "free":
             emu.free(args[0])
             return 0
+        if result in ("apartment", "thread type"):
+            sta = emu.state.get("com_apartment", APTTYPE_STA) == APTTYPE_STA
+            value = (APTTYPE_STA if sta else APTTYPE_MTA) if result == "apartment" else \
+                (THDTYPE_PROCESSMESSAGES if sta else THDTYPE_BLOCKMESSAGES)
+            emu.put_u32(args[0], value)
+            return S_OK
+        if result == "logical id":
+            emu.write(args[0], emu.state.get("logical_thread_id", bytes(16)))
+            return S_OK
+        if result == "set logical id":
+            emu.state["logical_thread_id"] = bytes(emu.read(args[0], 16))
+            return S_OK
         if result == E_NOTIMPL:
             emu.events.append((f"{iface}::{name}", args))
         return result
@@ -244,6 +267,98 @@ def IsDebuggerPresent(emu):
     """No debugger is attached. Visual C++ 8's stack buffer check asks before it reports an overrun to
     UnhandledExceptionFilter and ends the process with STATUS_STACK_BUFFER_OVERRUN."""
     return 0
+
+
+# The process's secret for EncodePointer, which Windows makes at random when the process starts. The harness's
+# processes are the same each run, so it is fixed.
+POINTER_COOKIE = 0x5A3C96E1
+
+
+@api("EncodePointer", 1)
+def EncodePointer(emu, pointer):
+    """Windows XP Service Pack 2's pointer encoding, which the Visual C++ 2008 run-time library uses for the function
+    pointers it keeps: the pointer XORed with the process's cookie, then rotated right by the cookie's low 5 bits."""
+    value, shift = (pointer ^ POINTER_COOKIE) & 0xFFFFFFFF, POINTER_COOKIE & 0x1F
+    return ((value >> shift) | (value << (32 - shift))) & 0xFFFFFFFF
+
+
+@api("DecodePointer", 1)
+def DecodePointer(emu, pointer):
+    shift = POINTER_COOKIE & 0x1F
+    value = ((pointer << shift) | (pointer >> (32 - shift))) & 0xFFFFFFFF
+    return value ^ POINTER_COOKIE
+
+
+@api("IsWow64Process", 2)
+def IsWow64Process(emu, process, p_wow64):
+    """The machine is 32-bit Windows, so no process runs under WOW64."""
+    emu.put_u32(p_wow64, 0)
+    return 1
+
+
+@api("GetProcessAffinityMask", 3)
+def GetProcessAffinityMask(emu, process, p_process_mask, p_system_mask):
+    """The machine has one processor, which the process may run on."""
+    emu.put_u32(p_process_mask, 1)
+    emu.put_u32(p_system_mask, 1)
+    return 1
+
+
+@api("GetSystemPowerStatus", 1)
+def GetSystemPowerStatus(emu, p_status):
+    """A desktop machine on mains power with no battery: ACLineStatus 1, BatteryFlag 128 (no system battery),
+    BatteryLifePercent 255 and both battery times -1 (unknown)."""
+    emu.write(p_status, struct.pack("<BBBBii", 1, 128, 255, 0, -1, -1))
+    return 1
+
+
+# Windows XP's interlocked singly linked lists. On x86 an SLIST_HEADER is 8 bytes: the first entry, then the depth
+# and a sequence number, 16 bits each. Each entry starts with the next entry's address. The harness runs one thread
+# at a time, so each operation is atomic.
+def _slist(emu, head):
+    first, depth, sequence = struct.unpack("<IHH", bytes(emu.uc.mem_read(head, 8)))
+    return first, depth, sequence
+
+
+def _set_slist(emu, head, first, depth, sequence):
+    emu.write(head, struct.pack("<IHH", first, depth & 0xFFFF, sequence & 0xFFFF))
+
+
+@api("InitializeSListHead", 1)
+def InitializeSListHead(emu, head):
+    _set_slist(emu, head, 0, 0, 0)
+    return 0
+
+
+@api("InterlockedPushEntrySList", 2)
+def InterlockedPushEntrySList(emu, head, entry):
+    """Puts `entry` first and gives the entry that was first."""
+    first, depth, sequence = _slist(emu, head)
+    emu.put_u32(entry, first)
+    _set_slist(emu, head, entry, depth + 1, sequence + 1)
+    return first
+
+
+@api("InterlockedPopEntrySList", 1)
+def InterlockedPopEntrySList(emu, head):
+    """Takes the first entry off the list, or gives NULL when it is empty."""
+    first, depth, sequence = _slist(emu, head)
+    if first:
+        _set_slist(emu, head, emu.u32(first), depth - 1, sequence + 1)
+    return first
+
+
+@api("InterlockedFlushSList", 1)
+def InterlockedFlushSList(emu, head):
+    """Empties the list and gives its first entry, from which the rest are linked."""
+    first, _, sequence = _slist(emu, head)
+    _set_slist(emu, head, 0, 0, sequence)
+    return first
+
+
+@api("QueryDepthSList", 1)
+def QueryDepthSList(emu, head):
+    return _slist(emu, head)[1]
 
 
 EXCEPTION_EXECUTE_HANDLER, EXCEPTION_CONTINUE_SEARCH = 1, 0
@@ -618,7 +733,56 @@ def CoInitialize(emu, reserved):
     return S_OK if count == 0 else S_FALSE
 
 
-HANDLERS["CoInitializeEx"] = ((lambda emu, reserved, flags: CoInitialize(emu, reserved)), 2)
+@api("CoInitializeEx", 2)
+def CoInitializeEx(emu, reserved, flags):
+    """CoInitialize, in a single-threaded apartment with COINIT_APARTMENTTHREADED and otherwise in the
+    multithreaded one. The first call decides the apartment, which the harness keeps for the process."""
+    if not emu.state.get("com_inits"):
+        emu.state["com_apartment"] = APTTYPE_STA if flags & COINIT_APARTMENTTHREADED else APTTYPE_MTA
+    return CoInitialize(emu, reserved)
+
+
+@api("CoGetObjectContext", 2)
+def CoGetObjectContext(emu, p_iid, p_out):
+    """The object for the current context: IComThreadingInfo (and IUnknown) are the interfaces it gives.
+    CO_E_NOTINITIALIZED before COM is initialized. Windows 2000 and later."""
+    import uuid
+
+    emu.put_u32(p_out, 0)
+    if not emu.state.get("com_inits"):
+        return CO_E_NOTINITIALIZED
+    iid = str(uuid.UUID(bytes_le=bytes(emu.read(p_iid, 16)))).upper()
+    if iid not in ("000001CE-0000-0000-C000-000000000046", "00000000-0000-0000-C000-000000000046"):
+        emu.events.append(("CoGetObjectContext", iid))
+        return E_NOINTERFACE
+    emu.put_u32(p_out, emu.com_objects["IComThreadingInfo"])
+    return S_OK
+
+
+@api("CoRegisterInitializeSpy", 2)
+def CoRegisterInitializeSpy(emu, spy, p_cookie):
+    """Registers an IInitializeSpy, which COM keeps a reference to, and gives a cookie for revoking it. The harness
+    doesn't call a spy's methods when a thread initializes COM."""
+    from .com import _vcall
+
+    spies = emu.state.setdefault("initialize_spies", {})
+    cookie = len(spies) + 1
+    spies[cookie] = spy
+    _vcall(emu, spy, 1)  # AddRef
+    emu.write(p_cookie, struct.pack("<Q", cookie))
+    return S_OK
+
+
+@api("CoRevokeInitializeSpy", 2)
+def CoRevokeInitializeSpy(emu, cookie_low, cookie_high):
+    """Releases the spy registered under the cookie (a ULARGE_INTEGER, passed by value)."""
+    from .com import _vcall
+
+    spy = emu.state.setdefault("initialize_spies", {}).pop(cookie_low | cookie_high << 32, None)
+    if spy is None:
+        return 0x80070057  # E_INVALIDARG
+    _vcall(emu, spy, 2)  # Release
+    return S_OK
 
 
 @api("CoUninitialize", 0)
