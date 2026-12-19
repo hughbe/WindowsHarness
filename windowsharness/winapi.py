@@ -680,17 +680,20 @@ def MessageBoxA(emu, hwnd, text, caption, flags):
     already waiting for the thread (user32.deliver_waiting): messages sent from other threads and messages posted
     before the box was shown are handled before the user can answer, as Windows' MessageBox, a modal dialog, does.
     A WM_QUIT waiting there ends the box before the user answers, and MessageBox returns 0, as Wine's
-    DIALOG_DoDialogBox returns a dialog's result that nothing set. The box's own window isn't made."""
+    DIALOG_DoDialogBox returns a dialog's result that nothing set. The box's own window isn't made, but the activation
+    moves as its closing moves it (user32.modal_box_closed)."""
     buttons = MESSAGE_BOX_BUTTONS.get(flags & 0xF, (IDOK,))
     default = buttons[min((flags >> 8) & 0xF, len(buttons) - 1)]
     message = emu.cstr(text).decode("cp1252", "replace") if text else ""
-    if getattr(emu, "run_modal_dialogs", False):
-        from . import user32
+    from . import user32
 
+    if getattr(emu, "run_modal_dialogs", False):
         if not user32.deliver_waiting(emu):
             emu.messages.append(message)
             return 0
-    return answer_message(emu, message, default)
+    answer = answer_message(emu, message, default)
+    user32.modal_box_closed(emu)
+    return answer
 
 
 def answer_message(emu, message: str, default: Optional[int] = IDOK) -> Optional[int]:

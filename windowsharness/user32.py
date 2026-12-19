@@ -409,6 +409,25 @@ def _next_to_activate(emu, hwnd: int) -> int:
     return 0
 
 
+def modal_box_closed(emu) -> None:
+    """A message box, which took the activation while it was up, has closed. Windows gives the activation back to
+    the window that had it only if that window can take it: a program that disabled its window itself around the
+    box (EnableWindow(FALSE) before MessageBox, EnableWindow(TRUE) after) has it disabled when the box closes, so
+    the activation goes to the next visible, enabled top-level window, else to none (Wine's activate_other_window,
+    which skips a window that can_activate_window refuses). The harness's box has no window of its own, so the window that was active is
+    still recorded as active; it loses the activation here."""
+    st = _state(emu)
+    ws = windows(emu)
+    active = st["active"]
+    if active not in ws or ws[active].enabled:
+        return
+    for top in reversed(_top_level(emu)):
+        if top != active and ws[top].visible and ws[top].enabled and not ws[top].style & WS_CHILD:
+            activate(emu, top)
+            return
+    activate(emu, 0)
+
+
 def _is_within(emu, hwnd: int, ancestor: int) -> bool:
     ws = windows(emu)
     while hwnd in ws:

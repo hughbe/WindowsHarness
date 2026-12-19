@@ -1054,3 +1054,23 @@ def test_a_message_box_ends_at_once_when_wm_quit_is_waiting(emu):
     assert _message_box(emu, b"Quit?") == 0
     assert emu.messages == ["Quit?"]
     assert [e[1:3] for e in user32._state(emu)["queue"]] == [(0x0012, 3)]
+
+
+def test_a_message_box_gives_the_activation_back_only_to_a_window_that_is_enabled(emu):
+    """The box takes the activation while it is up. When it closes, a window the program disabled around it can't
+    take the activation back (Wine's activate_other_window): it goes to the next visible, enabled top-level window,
+    else to none, and the window that had the focus loses it. An enabled window keeps it."""
+    frame = make(emu, WS_VISIBLE)
+    child = make(emu, WS_VISIBLE | 0x40000000, parent=frame)  # WS_CHILD
+    user32.set_focus(emu, child)
+    assert _message_box(emu, b"Kept?") == 6 and user32._state(emu)["active"] == frame
+    assert user32._state(emu)["focus"] == child
+    user32.EnableWindow(emu, frame, 0)
+    _message_box(emu, b"The operation failed.", 0)
+    user32.EnableWindow(emu, frame, 1)
+    assert user32._state(emu)["active"] == 0 and user32._state(emu)["focus"] == 0
+    other = make(emu, WS_VISIBLE)
+    user32.activate(emu, frame)
+    user32.EnableWindow(emu, frame, 0)
+    _message_box(emu, b"The operation failed.", 0)
+    assert user32._state(emu)["active"] == other
