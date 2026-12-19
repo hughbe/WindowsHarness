@@ -923,12 +923,6 @@ def CoGetClassObject(emu, p_clsid, context, server_info, p_iid, p_out):
     return hr
 
 
-@api("GetClassFile", 2)
-def GetClassFile(emu, p_name, p_clsid):
-    emu.write(p_clsid, bytes(16))
-    return 0x800401EA  # MK_E_INVALIDEXTENSION: no class is registered for any file
-
-
 const("RegisterDragDrop", 2, S_OK)
 const("RevokeDragDrop", 1, S_OK)
 const("OleSetMenuDescriptor", 5, S_OK)

@@ -49,3 +49,18 @@ def test_shell_execute_starts_the_command_wine_finds_for_the_file():
     assert shell32.shell_execute(emu, "open", "C:\\WORK", "", "", 1) == shell32.SE_ERR_FNF
     assert shell32.shell_execute(emu, "open", "http://example.com/", "", "", 1) == shell32.SE_ERR_NOASSOC
     assert shell32.shell_execute(emu, "open", "C:\\NOPE.DOC", "", "", 1) == shell32.SE_ERR_FNF
+
+
+def test_extract_icon_tells_a_file_with_no_icons_from_one_that_is_not_there():
+    """ExtractIcon (Microsoft's page): 1 for a file that isn't a program, library or icon file, NULL for a missing
+    file or an index past its icons, the count for index -1; an icon file counts the images its header lists."""
+    emu = Emulator()
+    emu.files["C:\\NOTES.TXT"] = bytearray(b"Some notes.")
+    emu.files["C:\\TWO.ICO"] = bytearray(b"\0\0\1\0\2\0" + bytes(32))
+    assert shell32.extract_icon(emu, "C:\\NOTES.TXT", 0) == 1
+    assert shell32.extract_icon(emu, "C:\\GONE.EXE", 0) == 0
+    assert shell32.extract_icon(emu, "C:\\TWO.ICO", 0xFFFFFFFF) == 2
+    assert shell32.extract_icon(emu, "C:\\TWO.ICO", 1) >= 2
+    assert shell32.extract_icon(emu, "C:\\TWO.ICO", 2) == 0
+    # ExtractAssociatedIcon's search: a text file with no program for its type has no icon
+    assert shell32.associated_icon(emu, "C:\\NOTES.TXT")[0] == 0

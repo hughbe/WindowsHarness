@@ -2,6 +2,7 @@
 gdi32.py stand in for them. Outlook 97 uses all of them to show an attachment."""
 
 import struct
+import uuid
 
 import pytest
 
@@ -95,6 +96,109 @@ def _cache_with_icon(emu):
     medium = emu.alloc_bytes(struct.pack("<III", TYMED_MFPICT, picture, 0))
     assert call_method(emu, cache, "IOleCache", "SetData", fmt, medium, 0) == 0
     return cache, _picture(emu, picture)
+
+
+def _program_with_icon() -> bytes:
+    """A PE32 program whose only resource is one icon group (RT_GROUP_ICON 1), as ExtractIcon counts icons."""
+    optional = bytearray(224)
+    struct.pack_into("<H", optional, 0, 0x10B)
+    struct.pack_into("<IIIHHHHHH", optional, 28, 0x400000, 0x1000, 0x200, 4, 0, 0, 0, 4, 0)
+    struct.pack_into("<IIIH", optional, 56, 0x2000, 0x200, 0, 2)
+    struct.pack_into("<I", optional, 92, 16)
+    struct.pack_into("<II", optional, 96 + 2 * 8, 0x1000, 0x66)  # the resource directory
+    section = b".rsrc\0\0\0" + struct.pack("<IIIIIIHHI", 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x40000040)
+    headers = bytearray(0x200)
+    headers[:2] = b"MZ"
+    struct.pack_into("<I", headers, 0x3C, 0x40)
+    pe = b"PE\0\0" + struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 224, 0x0102) + bytes(optional) + section
+    headers[0x40:0x40 + len(pe)] = pe
+
+    def directory(ident, target):
+        return struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1) + struct.pack("<II", ident, target)
+    rsrc = (directory(14, 0x80000018) + directory(1, 0x80000030) + directory(0x409, 0x48)
+            + struct.pack("<IIII", 0x1060, 6, 0, 0) + bytes(8) + b"\0\0\1\0\1\0")
+    return bytes(headers) + rsrc.ljust(0x200, b"\0")
+
+
+def _label_in(emu, handle, text):
+    metafile = _picture(emu, handle)[3]
+    return text.encode("utf-16-le") in _bits(emu, metafile) or text.encode("cp1252") in _bits(emu, metafile)
+
+
+def test_a_file_of_a_registered_class_gets_its_class_s_icon_and_user_type():
+    """OleGetIconOfFile on a file whose extension names a class (GetClassFile): the class's DefaultIcon, labelled
+    with its user type, or with the file's name when asked."""
+    from windowsharness import registry
+
+    emu = Emulator()
+    mapi.install(emu)
+    registry.import_registration(emu, "REGEDIT4\n"
+                                 "[HKEY_CLASSES_ROOT\\.rpt]\n@=\"Example.Report\"\n"
+                                 "[HKEY_CLASSES_ROOT\\Example.Report\\CLSID]\n"
+                                 "@=\"{12345678-0000-0001-C000-000000000095}\"\n"
+                                 "[HKEY_CLASSES_ROOT\\CLSID\\{12345678-0000-0001-C000-000000000095}]\n"
+                                 "@=\"Example Report\"\n"
+                                 "[HKEY_CLASSES_ROOT\\CLSID\\{12345678-0000-0001-C000-000000000095}\\DefaultIcon]\n"
+                                 "@=\"C:\\\\PROGRAMS\\\\REPORT.EXE,0\"\n")
+    emu.files["C:\\PROGRAMS\\REPORT.EXE"] = bytearray(_program_with_icon())
+    emu.files["C:\\MAY.RPT"] = bytearray(b"numbers")
+    clsid = emu.alloc(16)
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\MAY.RPT"), clsid) == 0
+    assert emu.read(clsid, 16) == uuid.UUID("12345678-0000-0001-C000-000000000095").bytes_le
+    by_type = _call(emu, "OleGetIconOfFile", _wide(emu, "C:\\MAY.RPT"), 0)
+    assert by_type and _label_in(emu, by_type, "Example Report")
+    by_name = _call(emu, "OleGetIconOfFile", _wide(emu, "C:\\MAY.RPT"), 1)
+    assert by_name and _label_in(emu, by_name, "MAY.RPT")
+    assert _call(emu, "OleGetIconOfFile", 0, 0) == 0
+
+
+def test_a_file_with_no_class_gets_the_icon_of_the_program_it_opens_with_and_document():
+    """OleGetIconOfFile on a file whose type has no class: the icon of the program its extension opens with
+    (ExtractAssociatedIcon's search) and the label "Document"; with no program, no picture."""
+    from windowsharness import registry
+
+    emu = Emulator()
+    mapi.install(emu)
+    registry.import_registration(emu, "REGEDIT4\n[HKEY_CLASSES_ROOT\\.txt]\n@=\"txtfile\"\n"
+                                 "[HKEY_CLASSES_ROOT\\txtfile\\shell\\open\\command]\n"
+                                 "@=\"C:\\\\WINDOWS\\\\NOTEPAD.EXE %1\"\n")
+    emu.files["C:\\NOTES.TXT"] = bytearray(b"Some notes.")
+    emu.files["C:\\NOTES.ZZZ"] = bytearray(b"Some notes.")
+    clsid = emu.alloc(16)
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\NOTES.TXT"), clsid) == ole32.MK_E_INVALIDEXTENSION
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\GONE.TXT"), clsid) == ole32.MK_E_CANTOPENFILE
+    assert _call(emu, "OleGetIconOfFile", _wide(emu, "C:\\NOTES.TXT"), 0) == 0  # NOTEPAD.EXE isn't there
+    emu.files["C:\\WINDOWS\\NOTEPAD.EXE"] = bytearray(_program_with_icon())
+    picture = _call(emu, "OleGetIconOfFile", _wide(emu, "C:\\NOTES.TXT"), 0)
+    assert picture and _label_in(emu, picture, "Document")
+    assert _call(emu, "OleGetIconOfFile", _wide(emu, "C:\\NOTES.ZZZ"), 0) == 0  # no program for .zzz
+
+
+def test_a_storage_file_s_class_is_its_root_s():
+    from windowsharness import cfb
+
+    emu = Emulator()
+    root = cfb.new_root()
+    root.clsid = bytes(range(16))
+    emu.files["C:\\DOC.STG"] = bytearray(cfb.write(root))
+    clsid = emu.alloc(16)
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\DOC.STG"), clsid) == 0
+    assert emu.read(clsid, 16) == bytes(range(16))
+
+
+def test_a_file_type_pattern_names_the_class():
+    from windowsharness import registry
+
+    emu = Emulator()
+    mapi.install(emu)
+    registry.import_registration(emu, "REGEDIT4\n[HKEY_CLASSES_ROOT\\FileType\\"
+                                 "{12345678-0000-0001-C000-000000000095}]\n"
+                                 "\"0\"=\"0, 4, FFFFFFFF, ABCD1234\"\n\"1\"=\"-4, 4, , FEFEFEFE\"\n")
+    emu.files["C:\\A.BIN"] = bytearray(bytes.fromhex("ABCD1234") + b"middle" + bytes.fromhex("FEFEFEFE"))
+    emu.files["C:\\B.BIN"] = bytearray(bytes.fromhex("ABCD1234") + b"middle" + bytes.fromhex("FEFEFE00"))
+    clsid = emu.alloc(16)
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\A.BIN"), clsid) == 0
+    assert _call(emu, "GetClassFile", _wide(emu, "C:\\B.BIN"), clsid) == ole32.MK_E_INVALIDEXTENSION
 
 
 def test_the_data_cache_saves_its_picture_as_an_ole_presentation_stream(emu):

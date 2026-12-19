@@ -1303,6 +1303,138 @@ def OleRegGetUserType(emu, p_clsid, form, p_out):
     return S_OK
 
 
+MK_E_INVALIDEXTENSION, MK_E_CANTOPENFILE = 0x800401E6, 0x800401EA
+
+
+def class_of_file(emu, path: str):
+    """GetClassFile's search (Microsoft's GetClassFile page): (HRESULT, CLSID). A compound file gives the class
+    written with IStorage::SetClass (its root entry's); any other file is matched against the patterns under
+    HKEY_CLASSES_ROOT\\FileType\\{CLSID} (each value "offset, cb, mask, value": the bytes at the offset, from the
+    end when it is negative, ANDed with the mask, all ones when it is left out, equal to the value; every value of a
+    class's key must match); then the class of the file's extension (HKEY_CLASSES_ROOT\\.ext gives the ProgID,
+    and the ProgID's CLSID key the class). A file that isn't there is MK_E_CANTOPENFILE; no class,
+    MK_E_INVALIDEXTENSION."""
+    from . import com, registry
+
+    full = filesystem.full_path(emu, path)
+    data = emu.files.get(full)
+    if data is None:
+        return MK_E_CANTOPENFILE, bytes(16)
+    data = bytes(data)
+    if cfb.is_compound_file(data[:512]):
+        return S_OK, cfb.read(data).clsid
+    root = (com.HKEY_CLASSES_ROOT, "FileType")
+    for name in registry._subkeys(emu, root):
+        clsid = com.guid_bytes(name)
+        patterns = registry._values(emu, (com.HKEY_CLASSES_ROOT, "FileType\\" + name))
+        if clsid is None or not patterns:
+            continue
+        if all(_pattern_matches(data, value[1].split(b"\0", 1)[0].decode("cp1252")) for value in patterns.values()):
+            return S_OK, clsid
+    leaf = full.rsplit("\\", 1)[-1]
+    if "." in leaf:
+        progid = com._default_value(emu, "." + leaf.rsplit(".", 1)[-1])
+        clsid = com.clsid_from_progid(emu, progid) if progid else None
+        if clsid is not None:
+            return S_OK, clsid
+    return MK_E_INVALIDEXTENSION, bytes(16)
+
+
+def _pattern_matches(data: bytes, pattern: str) -> bool:
+    """One FileType value, "offset, cb, mask, value" in hexadecimal bytes (Microsoft's GetClassFile page)."""
+    parts = [p.strip() for p in pattern.split(",")]
+    if len(parts) != 4:
+        return False
+    offset, cb = int(parts[0], 0), int(parts[1], 0)
+    value = bytes.fromhex(parts[3])
+    mask = bytes.fromhex(parts[2]) if parts[2] else b"\xff" * cb
+    start = offset if offset >= 0 else len(data) + offset
+    window = data[start:start + cb]
+    if start < 0 or len(window) < cb or len(value) < cb or len(mask) < cb:
+        return False
+    return all(window[i] & mask[i] == value[i] for i in range(cb))
+
+
+@api("GetClassFile", 2)
+def GetClassFile(emu, p_name, p_clsid):
+    hr, clsid = class_of_file(emu, _wstr(emu, p_name))
+    emu.write(p_clsid, clsid)
+    return hr
+
+
+def class_icon(emu, clsid: bytes):
+    """The icon a class gives for its iconic presentation: its DefaultIcon value, "path,index" (Microsoft's
+    DefaultIcon page), extracted with ExtractIcon. (icon or 0, the path, the index)."""
+    from . import com, shell32
+    from .other import guid_text
+
+    text = com._default_value(emu, "CLSID\\" + guid_text(clsid) + "\\DefaultIcon")
+    if not text:
+        return 0, "", 0
+    path, _, index = text.rpartition(",")
+    if not path:
+        path, index = text, "0"
+    try:
+        number = int(index.strip())
+    except ValueError:
+        number = 0
+    path = path.strip().strip('"')
+    icon = shell32.extract_icon(emu, path, number & 0xFFFFFFFF)
+    return (icon if icon >= 2 else 0), path, number
+
+
+def user_type(emu, clsid: bytes) -> Optional[str]:
+    """The class's full user type name (OleRegGetUserType with USERCLASSTYPE_FULL), or None when the class has
+    none."""
+    from . import com
+    from .other import guid_text
+
+    return com._default_value(emu, "CLSID\\" + guid_text(clsid)) or None
+
+
+def _icon_picture(emu, icon: int, label: str, source: str, index: int) -> int:
+    return OleMetafilePictFromIconAndLabel(emu, icon, emu.alloc_bytes(label.encode("utf-16-le") + b"\0\0"),
+                                           emu.alloc_bytes(source.encode("utf-16-le") + b"\0\0"), index)
+
+
+@api("OleGetIconOfClass", 3)
+def OleGetIconOfClass(emu, p_clsid, p_label, use_type_as_label):
+    """A METAFILEPICT of the class's icon (class_icon) and a label (Microsoft's OleGetIconOfClass page): the class's
+    user type with use_type_as_label, else the label given. NULL when the class gives no icon."""
+    clsid = emu.read(p_clsid, 16)
+    icon, source, index = class_icon(emu, clsid)
+    if not icon:
+        return 0
+    label = (user_type(emu, clsid) or "") if use_type_as_label else (_wstr(emu, p_label) if p_label else "")
+    return _icon_picture(emu, icon, label, source, index)
+
+
+@api("OleGetIconOfFile", 2)
+def OleGetIconOfFile(emu, p_path, use_file_as_label):
+    """A METAFILEPICT of the file's icon and a label (Microsoft's OleGetIconOfFile page). The icon is its class's
+    (GetClassFile, then the class's DefaultIcon, class_icon); for a file with no class, or a class with no icon,
+    the icon Windows associates with the file (ExtractAssociatedIcon's search, shell32.associated_icon). The label
+    is the file's name with use_file_as_label, else its class's user type, and "Document" when the registry has no
+    class for it. NULL for a NULL path, and when no icon is found."""
+    from . import shell32
+
+    if not p_path:
+        return 0
+    path = _wstr(emu, p_path)
+    hr, clsid = class_of_file(emu, path)
+    known = hr == S_OK and clsid != bytes(16)
+    icon, source, index = class_icon(emu, clsid) if known else (0, "", 0)
+    if not icon:
+        icon, source, index = shell32.associated_icon(emu, filesystem.full_path(emu, path), 0)
+    if not icon:
+        return 0
+    if use_file_as_label:
+        label = path.replace("/", "\\").rsplit("\\", 1)[-1]
+    else:
+        label = (user_type(emu, clsid) if known else None) or "Document"
+    return _icon_picture(emu, icon, label, source, index)
+
+
 @api("OleMetafilePictFromIconAndLabel", 4)
 def OleMetafilePictFromIconAndLabel(emu, icon, p_label, p_source, index):
     """A moveable HGLOBAL holding a METAFILEPICT (mm, xExt, yExt, hMF): a metafile that draws the icon with the

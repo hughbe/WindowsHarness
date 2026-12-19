@@ -12,7 +12,7 @@ holds its class ID, as in Windows. The desktop is the empty list."""
 from __future__ import annotations
 
 import struct
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from . import filesystem
 from .mapi import INTERFACES, S_OK, MapiObject, _IUNKNOWN, objects
@@ -487,36 +487,107 @@ HANDLERS["SHGetFileInfoA"] = HANDLERS["SHGetFileInfo"] = (_file_info(False), 5)
 HANDLERS["SHGetFileInfoW"] = (_file_info(True), 5)
 
 
-def _icon_count(emu, path: str) -> int:
-    """The icon groups in a program file's resources."""
+def _icon_count(emu, path: str) -> Optional[int]:
+    """The icons in a file, as ExtractIcon counts them: the icon groups (RT_GROUP_ICON) in a program's or library's
+    resources, or the images an icon file's header lists. -1 for a file that is none of these, None when there is
+    no such file."""
     import pefile
 
-    data = emu.files.get(filesystem.full_path(emu, path))
-    if not data:
-        return 0
+    data = emu.files.get(filesystem.full_path(emu, path)) if path else None
+    if data is None:
+        return None
+    data = bytes(data)
+    if data[:4] == b"\0\0\1\0":  # an .ICO file: ICONDIR's idReserved 0, idType 1, then idCount
+        return struct.unpack_from("<H", data, 4)[0] if len(data) >= 6 else 0
+    if data[:2] != b"MZ":
+        return -1
     try:
-        pe = pefile.PE(data=bytes(data), fast_load=True)
+        pe = pefile.PE(data=data, fast_load=True)
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
-        for entry in getattr(pe, "DIRECTORY_ENTRY_RESOURCE", type("", (), {"entries": []})).entries:
-            if entry.id == 14:  # RT_GROUP_ICON
-                return len(entry.directory.entries)
-    except Exception:
-        return 1 if bytes(data[:4]) == b"\0\0\1\0" else 0  # an .ICO file
+    except pefile.PEFormatError:
+        return -1
+    for entry in getattr(pe, "DIRECTORY_ENTRY_RESOURCE", type("", (), {"entries": []})).entries:
+        if entry.id == 14:  # RT_GROUP_ICON
+            return len(entry.directory.entries)
     return 0
+
+
+def extract_icon(emu, path: str, index: int) -> int:
+    """ExtractIcon (Microsoft's page): with index -1 (0xFFFFFFFF) the number of icons in the file; otherwise an icon
+    handle for the icon at `index`, 1 when the file isn't a program, library or icon file, and NULL when the file
+    has no such icon (or isn't there)."""
+    count = _icon_count(emu, path)
+    if index == 0xFFFFFFFF:
+        return max(count or 0, 0)
+    if count == -1:
+        return 1
+    return 0x7F00 + (index & 0xFF) if count and index < count else 0
 
 
 @api("ExtractIconA", 3)
 def ExtractIconA(emu, inst, p_file, index):
-    path = emu.cstr(p_file).decode("cp1252") if p_file else ""
-    count = _icon_count(emu, path)
-    if index == 0xFFFFFFFF:
-        return count
-    return 0x7F00 + (index & 0xFF) if index < count else 0
+    return extract_icon(emu, emu.cstr(p_file).decode("cp1252") if p_file else "", index)
+
+
+@api("ExtractIconW", 3)
+def ExtractIconW(emu, inst, p_file, index):
+    return extract_icon(emu, filesystem._text(emu, p_file, True) if p_file else "", index)
+
+
+def associated_icon(emu, path: str, index: int = 0) -> Tuple[int, str, int]:
+    """The icon ExtractAssociatedIcon finds before its last resort (Wine's ExtractAssociatedIconW, iconcache.c):
+    the icon at `index` in the file itself; or, for a file that isn't a program, library or icon file
+    (ExtractIcon gives 1), the icon at `index` in the program its type opens with (FindExecutable). Returns (the
+    icon, or 0 when neither has it; the file it came from; the index)."""
+    icon = extract_icon(emu, path, index)
+    if icon >= 2:
+        return icon, path, index
+    if icon == 1:
+        buf = emu.alloc(520)
+        if HANDLERS["FindExecutableW"][0](emu, emu.alloc_bytes(path.encode("utf-16-le") + b"\0\0"), 0, buf) > 32:
+            program = filesystem._text(emu, buf, True)
+            if program:
+                found = extract_icon(emu, program, index)
+                if found > 2:
+                    return found, program, index
+    return 0, path, index
+
+
+def _extract_associated_icon(wide: bool):
+    """ExtractAssociatedIcon, as Wine's ExtractAssociatedIconW: associated_icon; when that finds nothing, the
+    caller's module gives its icon 2 (the file had no icon of its own) or 6 (nothing was found), and the path
+    becomes that module's file name."""
+    def fn(emu, inst, p_path, p_index):
+        from . import user32
+        from .winapi import module_file_name
+
+        path = filesystem._text(emu, p_path, wide)
+        index = emu.u16(p_index) if p_index else 0
+        icon, found, at = associated_icon(emu, path, index)
+        if icon:
+            if found != path:
+                emu.write(p_path, found.encode("utf-16-le") + b"\0\0" if wide else found.encode("cp1252") + b"\0")
+            if p_index:
+                emu.write(p_index, struct.pack("<H", at))
+            return icon
+        fallback = 2 if extract_icon(emu, path, index) == 1 else 6
+        if p_index:
+            emu.write(p_index, struct.pack("<H", fallback))
+        module = module_file_name(emu, inst).decode("cp1252")
+        if not module:
+            return 0
+        emu.write(p_path, module.encode("utf-16-le") + b"\0\0" if wide else module.encode("cp1252") + b"\0")
+        return user32.LoadIconA(emu, inst, fallback)
+    return fn
+
+
+HANDLERS["ExtractAssociatedIconA"] = (_extract_associated_icon(False), 3)
+HANDLERS["ExtractAssociatedIconW"] = (_extract_associated_icon(True), 3)
 
 
 @api("ExtractIconExA", 5)
 def ExtractIconExA(emu, p_file, index, p_large, p_small, count):
-    total = _icon_count(emu, emu.cstr(p_file).decode("cp1252") if p_file else "")
+    total = max(_icon_count(emu, emu.cstr(p_file).decode("cp1252") if p_file else "") or 0, 0)
     if _signed32(index) == -1:
         return total
     n = max(0, min(count, total - index))
