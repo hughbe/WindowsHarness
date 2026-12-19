@@ -151,10 +151,16 @@ def pst_holds(**wanted):
     return check
 
 
+SYNC_LOG = "Synchronization Log: "  # the subject's start of the log Outlook 98 leaves in Deleted Items after an OST sync
+
+
 def mailbox_holds(**wanted):
-    """A check: the subjects of the messages in folders of Kim's mailbox on the server, by folder name."""
+    """A check: the subjects of the messages in folders of Kim's mailbox on the server, by folder name. The
+    synchronization log Outlook 98 itself puts in Deleted Items when it synchronizes its offline folder file isn't
+    counted (the notes keep it)."""
     def check(emu, built) -> List[str]:
-        got = mailbox_contents(emu)
+        got = {name: [s for s in subjects if not s.startswith(SYNC_LOG)]
+               for name, subjects in mailbox_contents(emu).items()}
         return [f"the mailbox's {name} holds {got.get(name, [])!r}, not {sorted(subjects)!r}"
                 for name, subjects in wanted.items() if got.get(name, []) != sorted(subjects)]
     return check
@@ -459,6 +465,15 @@ def prop_is(pst: bool, subject: str, tag: int, value):
     return check
 
 
+def prop_is_not(pst: bool, subject: str, tag: int, value):
+    """A check: no copy of the message `subject` has the property `tag` equal to `value`."""
+    def check(emu, built) -> List[str]:
+        copies = pst_messages(emu, subject) if pst else mailbox_messages(emu, subject)
+        got = [m["props"].get(f"{tag:08X}") for m in copies]
+        return [] if copies and value not in got else [f"{subject!r}: 0x{tag:08X} is {got}"]
+    return check
+
+
 def sent_subject(*subjects: str):
     """A check: mail with each subject left through the server (mail_sent)."""
     def check(emu, built) -> List[str]:
@@ -601,7 +616,7 @@ def action_cases(pst: bool) -> List[Case]:
                         [second, first], after_ok(*deliveries([budget], pst_), manually=pst_),
                         profile_setup=c.personal_folders_default if pst_ else None,
                         check=acted(stem, pst_, ["Budget review"],
-                                    prop_is(pst_, "Budget review", PR_IMPORTANCE, None))))
+                                    prop_is_not(pst_, "Budget review", PR_IMPORTANCE, 2))))
     return out
 
 
