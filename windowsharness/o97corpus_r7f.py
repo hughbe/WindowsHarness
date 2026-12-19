@@ -524,9 +524,6 @@ def start_exchange_client(emu):
     child = processes.processes(emu).get(pid)
     if child is not None:
         child.message_answers = getattr(emu, "message_answers", {})
-        # The user is one: when the Exchange client waits for input in a loop of its own (a modal dialog's), the
-        # driver takes its next step there, as it does when Outlook waits.
-        child.on_idle = lambda _client: bool(getattr(emu, "on_idle", None)) and emu.on_idle(emu)
     emu.state["r7f_exchange_pid"] = pid
     return outlook97.until(lambda e: bool(client_windows(e)) or pid not in processes.processes(e),
                            "the Exchange client's window")
@@ -619,6 +616,23 @@ def activate_client(index: int):
     return step
 
 
+def client_shows(title: str):
+    """A step: the user waits until the Exchange client's active window is the one with this title (a dialog it
+    opens, or its viewer again once the dialog has closed). The client is a process of its own, so what a step there
+    sets off happens while the machine runs on."""
+    from . import outlook97
+
+    def shown(emu) -> bool:
+        other = client(emu)
+        win = user32.windows(emu).get(user32._state(other)["active"]) if other is not None else None
+        return win is not None and win.text.decode("cp1252") == title
+    return outlook97.until(shown, f"the Exchange client's window {title!r}")
+
+
+VIEWER_TITLE = "Inbox - Microsoft Exchange"
+ASSISTANT_TITLE = "Inbox Assistant"
+
+
 def client_windows_are(n: int):
     from . import outlook97
 
@@ -643,9 +657,9 @@ def _exchange_client_cases() -> List[Case]:
              "menu bar of a disabled window takes no click), and EMSUIX32's lock message isn't reached. Cancel; then "
              "Outlook's Rules Wizard", [A],
              start=[start_exchange_client, client_command(NEW_WINDOW), client_windows_are(2), activate_client(0),
-                    client_disabled_by("r7f_disabled"), client_command(INBOX_ASSISTANT), client_state("r7f_open"),
-                    client_command(OOF_ASSISTANT_COMMAND, 1), client_state("r7f_second"),
-                    in_client(click(IDCANCEL)), client_state("r7f_closed")] + RULES_WIZARD,
+                    client_disabled_by("r7f_disabled"), client_command(INBOX_ASSISTANT), client_shows(ASSISTANT_TITLE),
+                    client_state("r7f_open"), client_command(OOF_ASSISTANT_COMMAND, 1), client_state("r7f_second"),
+                    in_client(click(IDCANCEL)), client_shows(VIEWER_TITLE), client_state("r7f_closed")] + RULES_WIZARD,
              check=every(no_messages,
                          state_has("r7f_open", viewers=[False, False], client_active="Inbox Assistant", chosen=True),
                          state_has("r7f_second", viewers=[False, False], client_active="Inbox Assistant",
@@ -658,9 +672,11 @@ def _exchange_client_cases() -> List[Case]:
              "Out of Office Assistant \"alpha\" is added and OK clicked. Neither shows a message, and each OK "
              "writes only its own rule: the server ends with beta (MSFT:TDX Rules) and alpha (MSFT:TDX OOF Rules)",
              [A],
-             start=OOF_ASSISTANT + [start_exchange_client, client_command(INBOX_ASSISTANT), client_state("r7f_open")]
+             start=OOF_ASSISTANT + [start_exchange_client, client_command(INBOX_ASSISTANT),
+                                    client_shows(ASSISTANT_TITLE), client_state("r7f_open")]
              + [in_client(s) for s in subject_rule("beta")]
-             + [in_client(click(IDOK)), remember("client_ok", "MSFT:TDX"), client_state("r7f_closed")]
+             + [in_client(click(IDOK)), client_shows(VIEWER_TITLE), remember("client_ok", "MSFT:TDX"),
+                client_state("r7f_closed")]
              + subject_rule("alpha") + [click(IDOK), remember("outlook_ok", "MSFT:TDX")] + RULES_WIZARD + CONVERT_NO,
              check=every(no_messages,
                          state_has("r7f_open", viewers=[False], client_active="Inbox Assistant",
@@ -671,9 +687,12 @@ def _exchange_client_cases() -> List[Case]:
                                             ("alpha", OOF_PROVIDER, 100)))),
         Case("R7F_ExchangeClient_WithOutlookOof", "Options", "Tools > Out of Office Assistant open in Outlook; the "
              "user starts the Exchange client and chooses Tools > Inbox Assistant there: both assistants are open at "
-             "once, in two processes, with no message. Cancel in both; then Outlook's Rules Wizard", [A],
-             start=OOF_ASSISTANT + [start_exchange_client, client_command(INBOX_ASSISTANT), client_state("r7f_open"),
-                                    in_client(click(IDCANCEL)), click(IDCANCEL), client_state("r7f_closed")]
+             "once, in two processes, with no message. Cancel in Outlook's, then in the client's; then Outlook's "
+             "Rules Wizard", [A],
+             start=OOF_ASSISTANT + [start_exchange_client, client_command(INBOX_ASSISTANT),
+                                    client_shows(ASSISTANT_TITLE), client_state("r7f_open"), click(IDCANCEL),
+                                    in_client(click(IDCANCEL)), client_shows(VIEWER_TITLE),
+                                    client_state("r7f_closed")]
              + RULES_WIZARD,
              check=every(no_messages,
                          state_has("r7f_open", viewers=[False], client_active="Inbox Assistant",
@@ -685,9 +704,10 @@ def _exchange_client_cases() -> List[Case]:
              "\"A new window could not be opened.  A dialog box is open. Close it and then try again.\" (WMSUI32 "
              "0x6DEF6CF7) and opens no window, and the new process ends. Cancel in the assistant; then Outlook's "
              "Rules Wizard", [A],
-             start=[start_exchange_client, client_command(INBOX_ASSISTANT), client_state("r7f_open"),
-                    start_exchange_client_again_now, client_state("r7f_again"), in_client(click(IDCANCEL)),
-                    second_client_ended, client_state("r7f_closed")] + RULES_WIZARD,
+             start=[start_exchange_client, client_command(INBOX_ASSISTANT), client_shows(ASSISTANT_TITLE),
+                    client_state("r7f_open"), start_exchange_client_again_now, client_state("r7f_again"),
+                    in_client(click(IDCANCEL)), second_client_ended, client_shows(VIEWER_TITLE),
+                    client_state("r7f_closed")] + RULES_WIZARD,
              check=every(only_messages(DIALOG_OPEN),
                          state_has("r7f_again", viewers=[False], client_active="Inbox Assistant", messages=1),
                          state_has("r7f_closed", viewers=[True]))),
@@ -735,6 +755,4 @@ def second_client_ended(emu):
 
 
 def cases() -> List[Case]:
-    # The Exchange client cases (_exchange_client_cases) need the client's process and Outlook's to run side by side
-    # while either waits, which the harness's scheduler can't do yet; they come back with that change.
-    return _restart_cases() + _editing_cases() + _server_down_run_cases()
+    return _restart_cases() + _editing_cases() + _server_down_run_cases() + _exchange_client_cases()

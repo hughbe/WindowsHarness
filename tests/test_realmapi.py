@@ -173,14 +173,16 @@ def _left(steps):
     return [step for step in steps if getattr(step, "until", None) is None]
 
 
-def _sent(server):
-    """A step after Send: wait until Internet Mail has sent it, that is until an SMTP session has ended since the
-    steps were made (Internet Mail may send at once, inside the Send step)."""
+def _sent(server, sessions: int = 1):
+    """A step after Send: wait until Internet Mail has sent it, that is until `sessions` SMTP sessions have ended
+    since the steps were made (Internet Mail may send at once, inside the Send step)."""
     from windowsharness import outlook97
 
     start = len(server.log)
-    return outlook97.until(lambda emu: "QUIT" in [text for p, text in server.log[start:] if p == "SMTP"],
-                           "an SMTP session to end")
+    def ended(emu) -> bool:
+        return [text for p, text in server.log[start:] if p == "SMTP"].count("QUIT") >= sessions
+
+    return outlook97.until(ended, f"{sessions} SMTP session(s) to end")
 
 
 def _typed(text):
@@ -496,13 +498,14 @@ def test_a_condition_tests_mail_collected_by_internet_mail(name, mail, deleted):
         assert not any(tag >> 16 >= 0x8000 for tag in message)  # no named property, PR_KEYWORDS among them
 
 
-def _sends(emu, server, *before):
-    """Outlook starts, runs `before`, and a message to kim@example.com is written in Outlook's form and sent."""
+def _sends(emu, server, *before, sessions: int = 1):
+    """Outlook starts, runs `before`, and a message to kim@example.com is written in Outlook's form and sent, in
+    `sessions` SMTP sessions."""
     from windowsharness import outlook97
 
     steps = outlook97.drive(emu, [*before, (CTRL, ord("N")), _typed("kim@example.com"), TAB, TAB,
                                   _typed("Hello"), TAB, _typed("Hi there"), (ALT, ord("S")),
-                                  _sent(server)])
+                                  _sent(server, sessions)])
     assert outlook97.start(emu).kind == "idle" and not steps
 
 
@@ -530,7 +533,7 @@ def test_a_send_rule_acts_on_a_message_sent_by_internet_mail(name):
     import email.utils
 
     emu, server = _with_rules(name)
-    _sends(emu, server)
+    _sends(emu, server, sessions=2 if name == "Cc" else 1)  # the Cc gets a message of its own
     assert emu.messages == []
     (sent,) = _all_props(emu, "Sent Items")
     heads = [text.partition(b"\r\n\r\n")[0] for _, _, text in server.sent]

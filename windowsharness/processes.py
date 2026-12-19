@@ -14,7 +14,9 @@ threads. They share the machine:
 
 The threads of every process run one at a time on the one CPU. When a thread waits, the other threads of its
 process get a turn, then those of the other processes. A process's first thread runs as any other thread does, so
-it can wait for another process.
+it can wait for another process. A thread that waits inside a callback (a window procedure, a dialog's loop) parks
+on a host thread of its own (threads.py), so the first process's main thread, which runs the driver, goes on while
+it waits.
 
 A process ends when:
 - it calls ExitProcess;
@@ -154,6 +156,7 @@ def end(emu, other, code: int, failure: Optional[EmuError] = None) -> None:
     pid = process_id(other)
     if processes(emu).pop(pid, None) is None:
         return
+    threads.end_parked(other)  # Windows ends every thread of a process that ends
     obj = system.objects(emu).get(_process_handle(emu, pid))
     if obj is not None:
         obj["signalled"], obj["exit_code"] = True, code

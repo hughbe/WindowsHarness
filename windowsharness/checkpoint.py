@@ -25,6 +25,10 @@ _ATOMIC = (int, float, complex, str, bytes, bool, type(None), range, slice, type
            types.BuiltinFunctionType, types.CodeType)
 
 
+class CheckpointError(TypeError):
+    """A setup a checkpoint can't save."""
+
+
 def _opaque(o) -> bool:
     if isinstance(o, _ATOMIC):
         return True
@@ -34,7 +38,9 @@ def _opaque(o) -> bool:
     from .budget import Budget
     from .emu import ApiCall, Snapshot
 
-    return isinstance(o, (ApiCall, Snapshot, Budget))  # a Budget's count is set by each call
+    # A Budget's count is set by each call. An object whose class says so follows the state of something outside
+    # Python that a restore changes by other means (emu.EngineSet, threads.Worker).
+    return isinstance(o, (ApiCall, Snapshot, Budget)) or getattr(type(o), "checkpoint_opaque", False)
 
 
 def _views(emu) -> Dict[int, Tuple[int, int, Any]]:
@@ -67,34 +73,35 @@ class _Memory:
     def restore(self) -> None:
         from unicorn import UC_PROT_ALL
 
-        uc = self.emu.uc
+        emu = self.emu
+        uc = emu.uc
         # Views first: one that isn't the same host buffer as at the checkpoint is unmapped, and each view of the
         # checkpoint is mapped onto its buffer again, so it stays shared with the section's other views.
-        saved = {base: (host, length) for base, (host, length, _) in self.views.items()}
-        for base, (host, length, _) in _views(self.emu).items():
-            if saved.get(base) != (host, length):
-                uc.mem_unmap(base, length)
-        now = {base: (host, length) for base, (host, length, _) in _views(self.emu).items()}
-        for base, (host, length) in saved.items():
+        saved = {base: (host, length, buffer) for base, (host, length, buffer) in self.views.items()}
+        for base, (host, length, _) in _views(emu).items():
+            if saved.get(base, (None, None))[:2] != (host, length):
+                emu.unmap_memory(base, length)
+        now = {base: (host, length) for base, (host, length, _) in _views(emu).items()}
+        for base, (host, length, buffer) in saved.items():
             if now.get(base) != (host, length):
                 for begin, end, _ in list(uc.mem_regions()):
                     if begin < base + length and base <= end:
-                        uc.mem_unmap(begin, end - begin + 1)
-                uc.mem_map_ptr(base, length, UC_PROT_ALL, host)
-        in_view = lambda address: any(b <= address < b + n for b, (_, n) in saved.items())
+                        emu.unmap_memory(begin, end - begin + 1)
+                emu.map_memory(base, length, UC_PROT_ALL, host, buffer)
+        in_view = lambda address: any(b <= address < b + n for b, (_, n, _) in saved.items())
         kept = {begin for begin, _, _, _ in self.regions}
         for begin, end, _ in list(uc.mem_regions()):
             if begin not in kept and not in_view(begin):
-                uc.mem_unmap(begin, end - begin + 1)
+                emu.unmap_memory(begin, end - begin + 1)
         mapped = {begin: (end, perms) for begin, end, perms in uc.mem_regions()}
         # What the run being undone keeps of each region (the heap up to its present top), before its top goes back
         kept = {begin: self.emu.saved_end(begin, end) for begin, (end, _) in mapped.items()}
         for begin, end, perms, data in self.regions:
             now_at = mapped.get(begin)
             if now_at is None and not in_view(begin):
-                uc.mem_map(begin, end - begin + 1, perms)
+                emu.map_memory(begin, end - begin + 1, perms)
             elif (now_at is not None and now_at[1] != perms) or (in_view(begin) and now_at != (end, perms)):
-                uc.mem_protect(begin, end - begin + 1, perms)
+                emu.protect_memory(begin, end - begin + 1, perms)
             if not data:
                 continue
             current = uc.read_bytes(begin, len(data))
@@ -105,7 +112,7 @@ class _Memory:
                 page = data[at:at + PAGE]
                 if current[at:at + PAGE] != page:
                     uc.mem_write(begin + at, page)
-                    uc.ctl_remove_cache(begin + at, begin + at + len(page))
+                    emu.drop_code(begin + at, begin + at + len(page))
         for begin, end, perms, data in self.regions:
             if begin in kept:
                 self.emu.zero_after(begin + len(data), kept[begin])
@@ -139,6 +146,11 @@ class Checkpoint:
                 continue
             seen.add(id(o))
             if isinstance(o, Emulator):
+                from . import threads
+
+                if threads.parked(o):
+                    # Its Python frames and open runs are on a host thread, which a checkpoint can't save.
+                    raise CheckpointError("a checkpoint can't save a thread that waits inside a callback")
                 self.memories.append(_Memory(o))
             if isinstance(o, dict):
                 self.contents.append(("dict", o, dict(o)))
@@ -217,6 +229,12 @@ class Checkpoint:
         return True
 
     def restore(self) -> None:
+        from . import threads
+
+        for memory in self.memories:  # threads parked since, in any process: ended first, so nothing of theirs runs
+            machine = memory.emu.__dict__.get("machine")
+            for emu in list(machine["processes"].values()) if machine else [memory.emu]:
+                threads.end_parked(emu)
         for memory in self.memories:
             memory.restore()
         for kind, o, saved in self.contents:

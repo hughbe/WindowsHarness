@@ -1,0 +1,257 @@
+"""Threads that wait inside a callback (threads.py): a thread other than the first parks on its worker, the others run,
+and it goes on where it waited once what it waits for is ready, as on Windows."""
+
+import struct
+
+import pytest
+
+from windowsharness import processes, system, threads, user32
+from windowsharness.emu import MAIN_THREAD_ID, Emulator
+
+
+class Code:
+    """x86 code for a test, with calls through pointers to the emulator's stubs."""
+
+    def __init__(self, emu: Emulator) -> None:
+        self.emu = emu
+        self.parts = []
+
+    def push(self, value: int) -> "Code":
+        self.parts.append(b"\x68" + struct.pack("<I", value & 0xFFFFFFFF))
+        return self
+
+    def call(self, name: str) -> "Code":
+        fn, nargs = self.emu.handlers[name]
+        stub = self.emu.add_stub("TEST", name, fn, nargs)
+        self.parts.append(b"\xFF\x15" + struct.pack("<I", self.emu.alloc_bytes(struct.pack("<I", stub))))
+        return self
+
+    def raw(self, data: bytes) -> "Code":
+        self.parts.append(data)
+        return self
+
+    def place(self) -> int:
+        return self.emu.alloc_bytes(b"".join(self.parts))
+
+
+def machine() -> Emulator:
+    """An emulator whose threads run uncounted, as Outlook's do (outlook97.emulator). Unicorn 2.1.4 drops every
+    translation when a run with no instruction count starts inside one with a count, including the block the outer
+    run is in, so a callback inside a counted slice can crash the host process."""
+    emu = Emulator()
+    emu.uncounted_over = 20_000_000
+    return emu
+
+
+def marking(emu: Emulator, marks: list) -> None:
+    """A stub Mark(n) that records n and the thread that called it."""
+    emu.handlers["Mark"] = (lambda e, n: marks.append((n, threads.current_id(e))) or 0, 1)
+
+
+def test_a_thread_waits_for_a_critical_section_inside_its_window_procedure():
+    """The thread's window procedure, called by DispatchMessage, waits for a critical section the first thread
+    holds. The thread parks there; the first thread runs on, leaves the section, and waits for the thread, which
+    then takes the section inside its window procedure and ends."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    section = emu.alloc(24)
+    threads.InitializeCriticalSection(emu, section)
+    message = 0x8001
+    proc = (Code(emu).raw(b"\x81\x7C\x24\x08" + struct.pack("<I", message))  # cmp dword [esp+8], message
+            .raw(b"\x75\x26")  # jne default
+            .push(section).call("EnterCriticalSection").push(2).call("Mark").push(section).call("LeaveCriticalSection")
+            .raw(b"\x31\xC0\xC2\x10\x00"))  # xor eax, eax; ret 16
+    fn, nargs = emu.handlers["DefWindowProcA"]
+    default = emu.add_stub("TEST", "DefWindowProcA", fn, nargs)
+    # default: jmp [DefWindowProcA]
+    proc.raw(b"\xFF\x25" + struct.pack("<I", emu.alloc_bytes(struct.pack("<I", default))))
+    wndproc = proc.place()
+    name = emu.alloc_bytes(b"TestThreadWindow\0")
+    user32._register(emu, name, wndproc, 0, 0)
+    hwnd = user32.create_window(emu, 0, name, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0)
+    msg = emu.alloc_bytes(struct.pack("<7I", hwnd, message, 0, 0, 0, 0, 0))
+    second = Code(emu).push(msg).call("DispatchMessageA").raw(b"\xC2\x04\x00").place()  # ret 4
+    main = (Code(emu).push(section).call("EnterCriticalSection")
+            .push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")  # mov esi, eax
+            .push(10).call("Sleep").push(1).call("Mark").push(section).call("LeaveCriticalSection")
+            .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject")  # push esi
+            .push(3).call("Mark").raw(b"\xC3").place())
+    thread = threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)  # the window's thread, as CreateThread will make it
+    user32.windows(emu)[hwnd].thread = thread.id + 4
+    threads._state(emu)["threads"].pop(thread.id)
+    emu.call(main)
+    second_id = [t.id for t in threads.all_threads(emu) if t.start == second][0]
+    assert second_id == thread.id + 4
+    assert marks == [(1, MAIN_THREAD_ID), (2, second_id), (3, MAIN_THREAD_ID)]
+    assert ("ThreadExit", second_id, 0) in emu.events
+    assert not threads.parked(emu)
+
+
+def test_a_thread_waits_for_an_event_inside_a_hook():
+    """A hook procedure waits for an event the first thread sets after it has run on; the thread was parked inside
+    the hook meanwhile, and a timed wait the first thread makes passes while it is parked."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    hook = (Code(emu).push(0xFFFFFFFF).push(event).call("WaitForSingleObject").push(2).call("Mark")
+            .raw(b"\x31\xC0\xC2\x0C\x00").place())  # xor eax, eax; ret 12
+    emu.handlers["RunHooks"] = (lambda e: user32.call_hooks(e, 5, 3, 0, 0), 0)  # WH_CBT
+    second = (Code(emu).push(0).push(0).push(hook).push(5).call("SetWindowsHookExA").call("RunHooks")
+              .push(4).call("Mark").raw(b"\xC2\x04\x00").place())
+    main = (Code(emu).push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")
+            .push(250).raw(b"\x56").call("WaitForSingleObject")  # times out
+            .push(1).call("Mark").push(event).call("SetEvent")
+            .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject").push(3).call("Mark").raw(b"\xC3").place())
+    emu.call(main)
+    second_id = [t.id for t in threads.all_threads(emu) if t.start == second][0]
+    assert marks == [(1, MAIN_THREAD_ID), (2, second_id), (4, second_id), (3, MAIN_THREAD_ID)]
+    assert not threads.parked(emu)
+
+
+def test_a_parked_thread_s_timed_wait_times_out():
+    """A wait with a timeout inside a callback ends when its time is up, while the first thread waits too."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    inner = Code(emu).push(500).push(event).call("WaitForSingleObject").raw(b"\x50").call("Mark").raw(b"\xC3").place()
+    emu.handlers["CallBack"] = (lambda e, address: e.call(address), 1)
+    second = Code(emu).push(inner).call("CallBack").raw(b"\xC2\x04\x00").place()
+    main = (Code(emu).push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread")
+            .push(0xFFFFFFFF).raw(b"\x50").call("WaitForSingleObject").raw(b"\xC3").place())
+    from windowsharness import clock
+
+    before = clock.now(emu)
+    clock.allow_idle(emu, 5)  # the first thread's wait has no end of its own: the driver lets the clock move on
+    emu.call(main)
+    assert marks == [(system.WAIT_TIMEOUT, [t.id for t in threads.all_threads(emu) if t.start == second][0])]
+    assert clock.now(emu) - before == 500_000
+
+
+def test_a_parked_thread_is_ended_with_its_process():
+    """A thread parked inside a callback for good is ended (its frames unwound) when end_parked is called, as
+    Windows ends a process's threads when it ends."""
+    emu = machine()
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    inner = Code(emu).push(0xFFFFFFFF).push(event).call("WaitForSingleObject").raw(b"\xC3").place()
+    emu.handlers["CallBack"] = (lambda e, address: e.call(address), 1)
+    second = Code(emu).push(inner).call("CallBack").raw(b"\xC2\x04\x00").place()
+    t = threads.create(emu, second, 0, 0)
+    threads.run_thread(emu, t)
+    assert t.parked and threads.parked(emu) == [t] and t.state == "waiting"
+    from windowsharness.checkpoint import Checkpoint, CheckpointError
+
+    with pytest.raises(CheckpointError):
+        Checkpoint(emu)
+    threads.end_parked(emu)
+    assert not t.parked and t.state == "done" and not threads.parked(emu)
+    assert system.signalled(emu, t.handle)
+    assert len(emu.engine_set.workers) == 1  # the worker is free again
+
+
+def test_a_thread_resumes_on_another_engine_with_its_registers():
+    """A thread's registers, saved where it stopped at its own top level, are put back on whichever worker runs it
+    next: its TEB (through FS), its stack and its other registers."""
+    emu = machine()
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    # mov ebx, 0x13572468; WaitForSingleObject(event, INFINITE); mov eax, fs:[0x24]; add eax, ebx; ret 4
+    code = (Code(emu).raw(b"\xBB\x68\x24\x57\x13").push(0xFFFFFFFF).push(event).call("WaitForSingleObject")
+            .raw(b"\x64\xA1\x24\x00\x00\x00\x01\xD8\xC2\x04\x00").place())
+    t = threads.create(emu, code, 0, 0)
+    threads.run_thread(emu, t)
+    assert t.state == "waiting" and not t.parked and t.worker is None
+    first = emu.engine_set.workers[-1]
+    emu.engine_set.workers.insert(0, threads.Worker(emu))  # another free worker, which the next run takes
+    emu.engine_set.workers.append(emu.engine_set.workers.pop(0))
+    system.HANDLERS["SetEvent"][0](emu, event)
+    threads.run_thread(emu, t)
+    assert t.state == "done" and t.exit_code == (0x13572468 + t.id) & 0xFFFFFFFF
+    assert emu.engine_set.workers[-1] is not first
+
+
+def test_two_processes_wait_for_messages_from_each_other():
+    """The first process's main thread and another process's thread take turns, each waiting in GetMessage for
+    the other's message; the other process's thread waits inside a callback. The first process's main thread runs
+    while the other process waits, as on Windows."""
+    from test_processes import BASE, DATA, IMPORTS, TEXT, make_program
+
+    def IAT(imports, name):
+        return BASE + IMPORTS + 0x40 + 4 * (len(imports) + 1) + 4 * imports.index(name)
+
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    imports = ["TestCallBack", "PostThreadMessageA", "GetMessageA", "Mark"]
+    data_at = BASE + DATA  # an MSG
+    ping, pong = 0x8001, 0x8002
+    inner = b""
+    for n in range(3):
+        inner += (b"\x6A\x00\x6A\x00" + b"\x68" + struct.pack("<I", ping) + b"\x68" + struct.pack("<I", MAIN_THREAD_ID)
+                  + b"\xFF\x15" + struct.pack("<I", IAT(imports, "PostThreadMessageA"))
+                  + b"\x6A\x00\x6A\x00\x6A\x00\x68" + struct.pack("<I", data_at)
+                  + b"\xFF\x15" + struct.pack("<I", IAT(imports, "GetMessageA"))
+                  + b"\x6A" + bytes([10 + n]) + b"\xFF\x15" + struct.pack("<I", IAT(imports, "Mark")))
+    inner += b"\xC3"
+    entry = (b"\x68" + struct.pack("<I", BASE + TEXT + 16)
+             + b"\xFF\x15" + struct.pack("<I", IAT(imports, "TestCallBack")))
+    entry += b"\x31\xC0\xC2\x04\x00"
+    entry = entry.ljust(16, b"\x90")
+    path = "C:\\CHILD.EXE"
+    emu.files[path] = bytearray(make_program(entry + inner, imports, bytes(28)))
+    _, _, pid, child_tid = processes.create(emu, path, path)
+    child = processes.processes(emu)[pid]
+    child.handlers["TestCallBack"] = (lambda e, address: e.call(address), 1)
+    child.handlers["Mark"] = emu.handlers["Mark"]
+    msg = emu.alloc(28)
+    main = Code(emu)
+    for n in range(3):
+        main.push(0).push(0).push(0).push(msg).call("GetMessageA").push(n + 1).call("Mark")
+        main.push(0).push(0).push(pong).push(child_tid).call("PostThreadMessageA")
+    emu.call(main.raw(b"\xC3").place())
+    threads.Sleep(emu, 10)  # the child takes the last message and ends
+    assert marks == [(1, MAIN_THREAD_ID), (10, child_tid), (2, MAIN_THREAD_ID), (11, child_tid),
+                     (3, MAIN_THREAD_ID), (12, child_tid)]
+    assert pid not in processes.processes(emu)  # its last thread ended, so it did
+
+
+def test_a_spooler_s_notification_thread_waits_for_the_section_its_main_thread_holds():
+    """The Windows 95 spooler's case: the main thread holds a critical section and waits in
+    MsgWaitForMultipleObjects; the notification thread's window procedure, handling a message the thread took from
+    its own queue, waits for the section. The main thread's wait ends (an event the thread set), it leaves the
+    section, and the notification thread goes on inside its window procedure."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    section = emu.alloc(24)
+    threads.InitializeCriticalSection(emu, section)
+    event = system.CreateEventA(emu, 0, 1, 0, 0)
+    message = 0xC001
+    proc = (Code(emu).raw(b"\x81\x7C\x24\x08" + struct.pack("<I", message)).raw(b"\x75\x31")
+            .push(event).call("SetEvent").push(section).call("EnterCriticalSection").push(2).call("Mark")
+            .push(section).call("LeaveCriticalSection").raw(b"\x31\xC0\xC2\x10\x00"))
+    fn, nargs = emu.handlers["DefWindowProcA"]
+    default = emu.add_stub("TEST", "DefWindowProcA", fn, nargs)
+    proc.raw(b"\xFF\x25" + struct.pack("<I", emu.alloc_bytes(struct.pack("<I", default))))
+    wndproc = proc.place()
+    name = emu.alloc_bytes(b"TestNotifyWindow\0")
+    user32._register(emu, name, wndproc, 0, 0)
+    hwnd = user32.create_window(emu, 0, name, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0)
+    msg = emu.alloc(28)
+    handles = emu.alloc_bytes(struct.pack("<I", event))
+    # the notification thread: GetMessage, DispatchMessage, once
+    second = (Code(emu).push(0).push(0).push(0).push(msg).call("GetMessageA").push(msg).call("DispatchMessageA")
+              .raw(b"\xC2\x04\x00").place())
+    main = (Code(emu).push(section).call("EnterCriticalSection")
+            .push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")
+            .push(0).push(0).push(message).push(hwnd).call("PostMessageA")
+            .push(0x4FF).push(0xFFFFFFFF).push(0).push(handles).push(1).call("MsgWaitForMultipleObjects")
+            .raw(b"\x50").call("Mark").push(section).call("LeaveCriticalSection")
+            .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject").push(3).call("Mark").raw(b"\xC3").place())
+    t = threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
+    user32.windows(emu)[hwnd].thread = t.id + 4
+    threads._state(emu)["threads"].pop(t.id)
+    emu.call(main)
+    second_id = t.id + 4
+    assert marks == [(0, MAIN_THREAD_ID), (2, second_id), (3, MAIN_THREAD_ID)]  # WAIT_OBJECT_0: the event

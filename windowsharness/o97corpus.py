@@ -36,7 +36,7 @@ import traceback
 from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import exchange, user32
+from . import exchange, threads, user32
 from .binary import CACHE_DIR
 from .mapi import FormSpec
 from .ruleswiz import CHOICES, DESCRIPTION, IDCANCEL, IDOK, NAME, TURN_ON
@@ -1657,6 +1657,8 @@ def _make_safely(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str,
         problem = "raised " + traceback.format_exc()
         print(f"FAIL {stem}  {problem}", flush=True)
         return stem, {"problems": [problem], "corpus": case.corpus}
+    finally:
+        threads.end_parked()  # a case's threads still waiting inside a callback hold a host thread each
 
 
 # One worker process's cases by name, and whether to count coverage, set up once by _start_worker.

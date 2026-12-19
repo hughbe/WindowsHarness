@@ -24,6 +24,8 @@ budget that stops a runaway call counts blocks of code (`budget`).
 from __future__ import annotations
 
 import copy
+import ctypes
+import mmap
 import os
 import pickle
 import struct
@@ -94,6 +96,15 @@ ROUTINE_SIZE = 0x10000
 ROUTINE_SCRATCH = ROUTINE_BASE + ROUTINE_SIZE - 0x1000
 
 RT_STRING = 6
+# Where the block budget counts (Budget): everything but the stub page and the x86 routines. A call runs a stub's `ret`
+# or a routine (add_routine) depending on what observes the run, and the budget must not depend on that.
+BUDGET_RANGES = ((0, STUB_BASE - 1), (STUB_BASE + STUB_SIZE, ROUTINE_BASE - 1),
+                 (ROUTINE_BASE + ROUTINE_SIZE, 0xFFFFFFFF))
+# The Emulator attributes that belong to one run on one host stack: a worker running another thread (threads.py) has
+# its own, and they are saved and put back each time control passes between it and the thread that let it run.
+RUN_STATE = ("uc", "_counter", "depth", "_calls", "_error", "_fault", "in_stub", "_budget", "stub_limit", "_yielded",
+             "stop_leaked", "in_handler", "resumed_thread", "_watching", "watchdog_fired")
+STALE_CODE_LIMIT = 4096  # pages kept for an engine that isn't running before it drops all its translations instead
 
 
 _BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
@@ -360,6 +371,33 @@ class ApiCall:
     caller: int
 
 
+def _engine_memory(uc: Uc) -> None:
+    """Keep an engine's own memory calls as raw_*, for Emulator.map_memory and the others, and give it a list of the
+    code other engines' host-side writes changed (Emulator.drop_code)."""
+    uc.raw_mem_map_ptr, uc.raw_mem_unmap, uc.raw_mem_protect = uc.mem_map_ptr, uc.mem_unmap, uc.mem_protect
+    uc.stale_code = set()
+
+
+class EngineSet:
+    """A process's Unicorn engines and what they share. The first engine is the one the process's first thread runs
+    on; the others are the workers' (threads.Worker), which run the other threads. Every engine maps the same host
+    memory at the same addresses, so a store through one is seen by all, and has the same hooks. A checkpoint leaves
+    this as it is (checkpoint.py): it follows the engines' real state, which a checkpoint's restore changes through
+    Emulator.map_memory and the other methods that keep it."""
+
+    checkpoint_opaque = True
+
+    def __init__(self, first: Uc) -> None:
+        _engine_memory(first)
+        self.engines: List[Uc] = [first]
+        # Each mapped region's host memory, by its start: [size, permissions, host address, what keeps it alive]
+        self.host: Dict[int, list] = {}
+        # Each hook added with uc.hook_add, by its handle on the first engine: (the arguments it was added with,
+        # {id of each engine: its handle there})
+        self.hooks: Dict[int, tuple] = {}
+        self.workers: List[object] = []  # idle workers (threads.py)
+
+
 class Suspend(Exception):
     """Raised by a stub to suspend the thread calling it until the scheduler resumes it (threads.py)."""
 
@@ -388,17 +426,17 @@ class Emulator:
         self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
         self.uc = new_engine()
         _fast_unicorn(self.uc)
-        # Added before any code is translated, so every block counts. The stub page and the routines are left out:
-        # a call runs a stub's `ret` or an x86 routine (add_routine) depending on what observes the run, and the
-        # budget must not depend on that.
-        self._counter = Budget(self.uc, ((0, STUB_BASE - 1), (STUB_BASE + STUB_SIZE, ROUTINE_BASE - 1),
-                                         (ROUTINE_BASE + ROUTINE_SIZE, 0xFFFFFFFF)))
+        # The process's Unicorn engines: this one, which the first thread runs on, then those of the workers that run
+        # the other threads (threads.py). Every engine maps the same host memory (map_memory) and has the same hooks.
+        self.engine_set = EngineSet(self.uc)
+        # Added before any code is translated, so every block counts.
+        self._counter = Budget(self.uc, BUDGET_RANGES)
         self._calls = 0  # call() and resume() running, outermost first
         self._map_image()
-        self.uc.mem_map(self.stack_base, STACK_SIZE, UC_PROT_ALL)
-        self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_ALL)
-        self.uc.mem_map(STUB_BASE, STUB_SIZE, UC_PROT_ALL)
-        self.uc.mem_map(ROUTINE_BASE, ROUTINE_SIZE, UC_PROT_ALL)
+        self.map_memory(self.stack_base, STACK_SIZE)
+        self.map_memory(HEAP_BASE, HEAP_SIZE)
+        self.map_memory(STUB_BASE, STUB_SIZE)
+        self.map_memory(ROUTINE_BASE, ROUTINE_SIZE)
         self._init_teb()
 
         self.heap_top = HEAP_BASE
@@ -461,7 +499,7 @@ class Emulator:
         # For probing a program: an unknown C runtime call returns 0 and is recorded, instead of ending the run.
         self.lenient_cdecl = False
         self._bind_imports()
-        self.uc.mem_map(COM_BASE, COM_SIZE, UC_PROT_ALL)
+        self.map_memory(COM_BASE, COM_SIZE)
         self.com_top = COM_BASE
         self.com_objects: Dict[str, int] = {}
         from . import other
@@ -476,6 +514,7 @@ class Emulator:
         self.hardware_exceptions = False
         self._fault = None
         self.depth = 0
+        self._yielded = False
         self.resumed_thread = None
         self.stop_leaked = False  # a thread run inside a stub has stopped Unicorn (see run)
         self._budget = DEFAULT_BUDGET
@@ -488,9 +527,6 @@ class Emulator:
         self.watchdog_fired = False
         self.extra_hooks = False  # someone else hooked Unicorn (a probe): Python runs between stubs
         self._watching = 0
-        _add_code_hook(self.uc, self._on_stub, STUB_BASE, STUB_BASE + STUB_SIZE - 1)
-        self.uc.hook_add(UC_HOOK_MEM_INVALID, self._on_bad_memory)
-        hook_add, hook_del = self.uc.hook_add, self.uc.hook_del
         # Each hook's callback and data, by handle: Unicorn holds them only in C, where a checkpoint (checkpoint.py)
         # can't see the Python state they keep.
         self.hook_callbacks: Dict[int, tuple] = {}
@@ -502,32 +538,17 @@ class Emulator:
         # in code translated while it existed.
         self.hooks_changed = True
 
-        def counted_hook_add(htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs):
-            if begin > end or end - begin > 0x1000:
-                self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
-            handle = hook_add(htype, callback, user_data, begin, end, *rest, **kwargs)
-            self.hook_callbacks[handle] = (callback, user_data)
-            if begin <= end and end - begin <= 0x100000:
-                self.uc.ctl_remove_cache(begin, end + 1)
-            else:
-                self.hooks_changed = True
-            return handle
-
-        def recorded_hook_del(handle):
-            hook_del(handle)
-            self.hook_callbacks.pop(handle, None)
-
-        self.uc.hook_add, self.uc.hook_del = counted_hook_add, recorded_hook_del
+        self._engine_hooks(self.uc)
 
     # ----- setup -------------------------------------------------------
 
     def _map_image(self) -> None:
         size = _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
-        self.uc.mem_map(self.base, size, UC_PROT_ALL)
+        self.map_memory(self.base, size)
         self.uc.mem_write(self.base, self.image[:size])
 
     def _init_teb(self) -> None:
-        self.uc.mem_map(TEB_BASE, PAGE, UC_PROT_ALL)
+        self.map_memory(TEB_BASE, PAGE)
         teb = bytearray(PAGE)
         struct.pack_into("<I", teb, 0x00, 0xFFFFFFFF)  # no SEH frame yet
         struct.pack_into("<I", teb, 0x04, self.stack_base + STACK_SIZE)  # stack top
@@ -541,7 +562,7 @@ class Emulator:
         # gives it until winapi.report_windows reports another.
         from .winapi import PROCESS_HEAP
 
-        self.uc.mem_map(PEB_BASE, PAGE, UC_PROT_ALL)
+        self.map_memory(PEB_BASE, PAGE)
         peb = bytearray(PAGE)
         struct.pack_into("<I", peb, 0x08, self.base)  # ImageBaseAddress
         struct.pack_into("<I", peb, 0x18, PROCESS_HEAP)  # ProcessHeap
@@ -563,7 +584,7 @@ class Emulator:
                 (base >> 24) & 0xFF,
             )
 
-        self.uc.mem_map(GDT_BASE, PAGE, UC_PROT_ALL)
+        self.map_memory(GDT_BASE, PAGE)
         gdt = (
             bytes(8)
             + descriptor(TEB_BASE, 0, 0xF2)  # 1: FS, data, ring 3
@@ -576,6 +597,152 @@ class Emulator:
         for reg in (UC_X86_REG_SS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_GS):
             self.uc.reg_write(reg, 3 << 3)
         self.uc.reg_write(UC_X86_REG_FS, (1 << 3) | 3)
+
+    # ----- engines, memory and hooks ------------------------------------------------------------------------------
+
+    def _engine_hooks(self, uc: Uc) -> None:
+        """Give an engine of this process the stub hook and the bad-memory hook, and every hook added so far with
+        uc.hook_add. From then on its hook_add and hook_del add and remove a hook on every engine, and its mem_map,
+        mem_map_ptr, mem_unmap and mem_protect change every engine's memory (map_memory and the others)."""
+        _add_code_hook(uc, self._on_stub, STUB_BASE, STUB_BASE + STUB_SIZE - 1)
+        uc.raw_hook_add, uc.raw_hook_del = uc.hook_add, uc.hook_del
+        uc.raw_hook_add(UC_HOOK_MEM_INVALID, self._on_bad_memory)
+        for args, kwargs, handles in self.engine_set.hooks.values():
+            handles[id(uc)] = uc.raw_hook_add(*args, **kwargs)
+        uc.hook_add, uc.hook_del = self._hook_add, self._hook_del
+        uc.mem_map = lambda address, size, perms=UC_PROT_ALL: self.map_memory(address, size, perms)
+        uc.mem_map_ptr = lambda address, size, perms, ptr: self.map_memory(address, size, perms, ptr)
+        uc.mem_unmap, uc.mem_protect = self.unmap_memory, self.protect_memory
+
+    def _hook_add(self, htype, callback, user_data=None, begin=1, end=0, *rest, **kwargs) -> int:
+        """uc.hook_add, on every engine of the process. Returns the hook's handle on the first engine."""
+        if begin > end or end - begin > 0x1000:
+            self.extra_hooks = True  # a hook over much of memory: Python may run between stubs
+        args = (htype, callback, user_data, begin, end) + rest
+        engines = self.engine_set.engines
+        handles = {id(e): e.raw_hook_add(*args, **kwargs) for e in engines}
+        handle = handles[id(engines[0])]
+        self.engine_set.hooks[handle] = (args, kwargs, handles)
+        self.hook_callbacks[handle] = (callback, user_data)
+        if begin <= end and end - begin <= 0x100000:
+            for e in engines:
+                e.ctl_remove_cache(begin, end + 1)
+        else:
+            self.hooks_changed = True
+        return handle
+
+    def _hook_del(self, handle: int) -> None:
+        record = self.engine_set.hooks.pop(handle, None)
+        self.hook_callbacks.pop(handle, None)
+        if record is None:
+            self.engine_set.engines[0].raw_hook_del(handle)
+            return
+        for e in self.engine_set.engines:
+            own = record[2].get(id(e))
+            if own is not None:
+                e.raw_hook_del(own)
+
+    def map_memory(self, begin: int, size: int, perms: int = UC_PROT_ALL, host: Optional[int] = None,
+                   keep: object = None) -> None:
+        """Map [begin, begin + size) on every engine of the process, onto host memory at `host` (kept alive by
+        `keep`), or onto new zeroed host memory."""
+        if host is None:
+            keep = mmap.mmap(-1, size)
+            host = ctypes.addressof(ctypes.c_char.from_buffer(keep))
+        for e in self.engine_set.engines:
+            e.raw_mem_map_ptr(begin, size, perms, host)
+        self.engine_set.host[begin] = [size, perms, host, keep]
+
+    def _split_at(self, at: int) -> None:
+        """Make `at` the start of a region, if a region has it inside: the two parts keep the same host memory."""
+        host = self.engine_set.host
+        for start, (size, perms, address, keep) in list(host.items()):
+            if start < at < start + size:
+                for e in self.engine_set.engines:
+                    e.raw_mem_unmap(start, size)
+                del host[start]
+                self.map_memory(start, at - start, perms, address, keep)
+                self.map_memory(at, start + size - at, perms, address + at - start, keep)
+                return
+
+    def unmap_memory(self, begin: int, size: int) -> None:
+        """Unmap [begin, begin + size) on every engine; a region it cuts keeps its other part."""
+        self._split_at(begin)
+        self._split_at(begin + size)
+        host = self.engine_set.host
+        for start in sorted(k for k in host if begin <= k < begin + size):
+            for e in self.engine_set.engines:
+                e.raw_mem_unmap(start, host[start][0])
+            del host[start]
+
+    def protect_memory(self, begin: int, size: int, perms: int) -> None:
+        self._split_at(begin)
+        self._split_at(begin + size)
+        host = self.engine_set.host
+        for start in sorted(k for k in host if begin <= k < begin + size):
+            for e in self.engine_set.engines:
+                e.raw_mem_protect(start, host[start][0], perms)
+            host[start][1] = perms
+
+    def drop_code(self, begin: int, end: int) -> None:
+        """Drop the translations of the code in [begin, end), which a host-side write has changed: now on the engine
+        that is running, and on the process's other engines before they next run (sync_code), by page: the same
+        pages are written over and over (stacks, heap blocks), and each is then dropped once."""
+        self.uc.ctl_remove_cache(begin, end)
+        engines = self.engine_set.engines
+        if len(engines) > 1:
+            first, last = begin >> 12, (end - 1) >> 12
+            for e in engines:
+                if e is not self.uc:
+                    if first == last:
+                        e.stale_code.add(first)
+                    else:
+                        e.stale_code.update(range(first, last + 1))
+
+    def flush_code(self) -> None:
+        """Drop every translation on every engine of the process."""
+        for e in self.engine_set.engines:
+            e.ctl_flush_tb()
+            e.stale_code.clear()
+
+    @staticmethod
+    def sync_code(uc: Uc) -> None:
+        """Drop what other engines' host-side writes changed (drop_code) from an engine that is about to run."""
+        stale = uc.stale_code
+        if stale:
+            if len(stale) > STALE_CODE_LIMIT:
+                uc.ctl_flush_tb()
+            else:
+                for page in stale:
+                    uc.ctl_remove_cache(page * PAGE, page * PAGE + PAGE)
+            stale.clear()
+
+    def worker_engine(self) -> Tuple[Uc, "Budget"]:
+        """A new engine for a worker (threads.Worker): the process's memory and hooks, the first engine's registers
+        (its segments and FPU settings), and a block budget of its own."""
+        uc = new_engine()
+        _fast_unicorn(uc)
+        _engine_memory(uc)
+        for start, (size, perms, host, _) in sorted(self.engine_set.host.items()):
+            uc.raw_mem_map_ptr(start, size, perms, host)
+        counter = Budget(uc, BUDGET_RANGES)
+        self._engine_hooks(uc)
+        uc.context_restore(self.engine_set.engines[0].context_save())
+        self.engine_set.engines.append(uc)
+        return uc, counter
+
+    def run_state(self) -> tuple:
+        """The attributes of the run on this host stack (RUN_STATE), to put back with set_run_state."""
+        d = self.__dict__
+        return tuple(d[name] for name in RUN_STATE)
+
+    def set_run_state(self, values: tuple) -> None:
+        d = self.__dict__
+        uc = d["uc"]
+        d.update(zip(RUN_STATE, values))
+        if d["uc"] is not uc:
+            self.sync_code(d["uc"])
+        _watch(self, d["_watching"] > 0)
 
     def add_stub(self, dll: str, name: str, fn: Callable, nargs: Optional[int]) -> int:
         """A new stub address, for code the program calls through a pointer (COM methods)."""
@@ -638,7 +805,7 @@ class Emulator:
         pop = 4 * nargs if nargs else 0
         self.slot_pops[slot] = pop
         self.uc.mem_write(slot, b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90")
-        self.uc.ctl_remove_cache(slot, slot + 4)
+        self.drop_code(slot, slot + 4)
 
     def _rewrite_slots(self) -> None:
         """Write every slot's return again, after memory is restored from a snapshot taken before some existed."""
@@ -697,7 +864,7 @@ class Emulator:
         if address + len(code) > ROUTINE_SCRATCH:
             raise MemoryError("no room for x86 routines")
         self.uc.mem_write(address, code)
-        self.uc.ctl_remove_cache(address, address + len(code))
+        self.drop_code(address, address + len(code))
         self._routine_top = (address + len(code) + 15) & ~15
         self._routines[slot] = address
         return address
@@ -766,7 +933,7 @@ class Emulator:
         for begin, end, _ in self.uc.mem_regions():
             if begin < base + size and base <= end:
                 raise ValueError(f"{path} at 0x{base:08X} overlaps memory already mapped at 0x{begin:08X}")
-        self.uc.mem_map(base, size, UC_PROT_ALL)
+        self.map_memory(base, size)
         self.uc.mem_write(base, image[:size])
         if not data_only:
             self._share_sections(pe, base, image, data)
@@ -811,8 +978,8 @@ class Emulator:
                 shared[key] = (ctypes.c_char * size)()
                 initial = image[section.VirtualAddress : section.VirtualAddress + size]
                 ctypes.memmove(shared[key], initial, len(initial))
-            self.uc.mem_unmap(begin, size)
-            self.uc.mem_map_ptr(begin, size, UC_PROT_ALL, ctypes.addressof(shared[key]))
+            self.unmap_memory(begin, size)
+            self.map_memory(begin, size, host=ctypes.addressof(shared[key]), keep=shared[key])
 
     def module(self, handle: int) -> Optional["Module"]:
         """The loaded DLL whose handle (base) this is, or None for the program itself."""
@@ -861,7 +1028,7 @@ class Emulator:
         # Unicorn keeps translated code across host-side writes; drop any
         # translation of these bytes so code written here is what runs.
         if data:
-            self.uc.ctl_remove_cache(addr, addr + len(data))
+            self.drop_code(addr, addr + len(data))
 
     def u16(self, addr: int) -> int:
         return struct.unpack("<H", self.read(addr, 2))[0]
@@ -946,7 +1113,7 @@ class Emulator:
         at = begin
         for b, last in mapped + [(end, end)]:
             if b > at:
-                self.uc.mem_map(at, b - at, UC_PROT_ALL)
+                self.map_memory(at, b - at)
                 self.heap_mappings.append((at, b))
             at = max(at, last + 1)
         return True
@@ -1059,7 +1226,6 @@ class Emulator:
         """Call fn(emu) each time execution reaches address. Unicorn keeps the code it has translated, and a hook
         added later isn't in it, so the translation of the code there is dropped and made again with the hook."""
         self.uc.hook_add(UC_HOOK_CODE, lambda uc, a, size, _: fn(self), begin=address, end=address)
-        self.uc.ctl_remove_cache(address, address + 1)
 
     def watch_writes(self, begin: int, end: int, fn: Callable[[int, int, bytes, Optional[str]], None]) -> Callable[[], None]:
         """Call fn(pc, address, data, stub) for every write to [begin, end): the program's own stores, with the
@@ -1482,7 +1648,7 @@ class Emulator:
         """Drop every translation if a hook was added that the code translated before it doesn't call (see
         hooks_changed), as rewriting all of memory on each restore used to."""
         if self.hooks_changed:
-            self.uc.ctl_flush_tb()
+            self.flush_code()
             self.hooks_changed = False
 
     def restore(self, snap: "Snapshot") -> None:

@@ -541,9 +541,7 @@ def install(emu) -> None:
     """Map the handle table and give GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and the Local calls
     that are the same) their x86 routines, and the leaf calls theirs."""
     from . import user32  # noqa: F401  (the rectangle calls' handlers)
-    from .emu import UC_PROT_ALL
-
-    emu.uc.mem_map(HANDLE_TABLE, HANDLE_TABLE_SIZE, UC_PROT_ALL)
+    emu.map_memory(HANDLE_TABLE, HANDLE_TABLE_SIZE)
     emu.region_ends[HANDLE_TABLE] = lambda: HANDLE_TABLE + 32 * (_handle_count(emu) + 1)
     for name, (handler, answer) in ROUTINES.items():
         for alias in (name, "Local" + name[len("Global"):]):
@@ -1502,7 +1500,7 @@ def MapViewOfFileEx(emu, section_handle, access, offset_high, offset_low, size, 
             return 0
     else:
         base = emu._free_base(VIEW_AREA, length)
-    emu.uc.mem_map_ptr(base, length, UC_PROT_ALL, ctypes.addressof(buffer) + offset)
+    emu.map_memory(base, length, UC_PROT_ALL, ctypes.addressof(buffer) + offset, buffer)
     _views(emu)[base] = (section_handle, offset, length, access)
     if section["protect"] & SEC_RESERVE:
         committed = SectionPages(section.setdefault("committed", {}), base - offset)
@@ -1546,7 +1544,7 @@ def UnmapViewOfFile(emu, base):
         return 0
     _flush(emu, base)
     handle, offset, length, access = _views(emu).pop(base)
-    emu.uc.mem_unmap(base, length)
+    emu.unmap_memory(base, length)
     region = _region(emu, base)
     if region is not None:
         regions(emu).remove(region)

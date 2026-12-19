@@ -714,7 +714,10 @@ def start(emu: Emulator, budget: int = 400_000_000) -> EmuError:
         emu.on_idle = handler
         return stopped
     emu.on_idle = None
-    later[tuple(taken)] = checkpoint.Checkpoint(*roots)
+    try:
+        later[tuple(taken)] = checkpoint.Checkpoint(*roots)
+    except checkpoint.CheckpointError:  # a thread waits inside a callback: this start can't be kept for later runs
+        pass
     emu.on_idle = handler
     return resume(emu, budget=budget)
 

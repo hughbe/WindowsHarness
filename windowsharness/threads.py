@@ -1,26 +1,37 @@
 """Threads, run one at a time on the one emulated CPU.
 
-A thread runs until it ends or waits for something that is not ready. Then it is suspended where it waits, and
-the thread that let it run carries on. Threads get to run whenever the running thread would wait: in
-WaitForSingleObject and its kin, Sleep, an empty message queue, a critical section another thread holds. A new
-thread first runs at the next of these, as a new thread on a busy single-processor machine would.
+A thread runs until it ends or waits for something that is not ready; then the other threads that are ready run
+("When a running thread needs to wait, it relinquishes the remainder of its time slice", and a thread waiting for
+an object or input is not ready: Microsoft, "Context Switches"). Threads get to run whenever the running thread
+would wait: in WaitForSingleObject and its kin, Sleep, an empty message queue, a critical section another thread
+holds. A new thread first runs at the next of these, as a new thread on a busy single-processor machine would.
 
-A suspended thread is stopped at the stub it called, with its registers as they were. When it is resumed the
-stub runs again and checks once more whether what it waits for is ready. A wait with a timeout that is still not
-ready when the thread is resumed times out: each pass of the scheduler counts as the time running out
-[Inferred]. A thread can only be suspended at its own top level, not while a stub has called back into the
-program for it (a window procedure, say). A wait there that can never end is a deadlock, as it would be for the
-first thread.
+The first process's first thread runs on the driver's host stack, and it is the one that hands out the processor:
+whenever it waits, the other ready threads of every process run in turn (run_others), and when none is ready the
+machine's clock moves on to the next thing due (clock.py). Every other thread's run is made on a worker (Worker): a
+host thread with a Unicorn engine of its own, which shares the process's memory and hooks (emu.EngineSet). When such
+a thread waits it gives the processor back to the first thread:
+- at its own top level, its run stops at the stub it called, with its registers saved, and the worker is free again.
+  When it is resumed (on any free worker) the stub runs again and checks once more whether what it waits for is
+  ready; a timed wait that is still not ready when its time is up times out;
+- inside a callback (a window procedure, a hook, a dialog's message loop), it parks: the worker keeps the thread's
+  Python frames and open runs, and the thread goes on from there when it is resumed.
+Which ready thread runs first is not defined by Windows for threads of the same priority (it keeps a queue per
+priority and puts a thread that is still ready at the end of it). The harness has no priorities; it takes the ready
+threads in passes, this process's in the order they were made and then the other processes' (processes.py), so that
+runs repeat.
 
 Each thread has its own stack, exception chain (the TEB is swapped), thread-local storage and last error."""
 
 from __future__ import annotations
 
+import threading
+import weakref
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import clock
-from .emu import MAIN_THREAD_ID, PAGE, TEB_BASE, THREAD_EXIT_TOP, EmuError, Suspend
+from .emu import MAIN_THREAD_ID, PAGE, RUN_STATE, TEB_BASE, THREAD_EXIT_TOP, EmuError, Suspend
 from .winapi import HANDLERS, api
 
 STILL_ACTIVE = 259
@@ -51,6 +62,10 @@ class Thread:
     probe: Optional[Callable[[], bool]] = None  # whether what it waits for is ready, without taking it
     cdecl: bool = False
     emu: object = None
+    worker: object = None  # the Worker running it, while a run of it is open
+    parked: bool = False  # waiting inside a callback, its run open on its worker
+    ending: bool = False  # to be ended where it is parked (end_parked)
+    failure: object = None  # what ended its last run, for run_thread
 
 
 def _state(emu) -> dict:
@@ -132,68 +147,234 @@ def _probe(t: Thread) -> bool:
         st["current"] = saved
 
 
-def run_thread(emu, t: Thread) -> None:
-    """Run `t` until it ends, waits, or uses up its slice; then come back to the thread that was running."""
-    import struct
+# ----- workers -----------------------------------------------------------------------------------------------------
 
+
+class _Mailbox:
+    """What a worker's host thread shares with the threads that hand it control: two locks, so that exactly one host
+    thread runs at a time, and the job to run. It holds nothing else, so an idle worker keeps no emulator alive."""
+
+    __slots__ = ("go", "back", "job", "ident")
+
+
+def _host_loop(box: _Mailbox) -> None:
+    box.ident = threading.get_ident()
+    while True:
+        box.go.acquire()
+        job, box.job = box.job, None
+        if job is None:
+            return
+        job()
+        job = None
+        box.back.release()
+
+
+def _retire(box: _Mailbox) -> None:
+    box.job = None
+    box.go.release()
+
+
+class Worker:
+    """A host thread with a Unicorn engine of its own (Emulator.worker_engine), which makes the runs of a process's
+    threads other than the first. A thread's run takes a free worker, and gives it back when the run ends; a thread
+    parked inside a callback keeps its worker until then. The host thread ends with the worker."""
+
+    checkpoint_opaque = True
+
+    def __init__(self, emu) -> None:
+        self.uc, self.counter = emu.worker_engine()
+        box = self.box = _Mailbox()
+        box.go, box.back, box.job, box.ident = threading.Lock(), threading.Lock(), None, None
+        box.go.acquire()
+        box.back.acquire()
+        host = threading.Thread(target=_host_loop, args=(box,), name="emulated thread", daemon=True)
+        host.start()
+        while box.ident is None:  # set at once by the new host thread
+            threading.Event().wait(0.0001)
+        weakref.finalize(self, _retire, box)
+
+
+def _hand_over(box: _Mailbox) -> None:
+    """Give control to a worker's host thread, and wait until it gives it back."""
+    box.go.release()
+    box.back.acquire()
+
+
+_PARKED: Dict[int, Thread] = {}  # threads parked inside a callback, in every emulator, by id() (end_parked)
+
+
+def _parks(me: Thread) -> bool:
+    """Whether `me` runs on a worker on this host thread, so it can park there."""
+    worker = me.worker
+    return worker is not None and worker.box.ident == threading.get_ident()
+
+
+def _park(emu, me: Thread) -> None:
+    """`me`, a thread other than the first that waits inside a callback, gives the processor back to the thread
+    that let it run, and goes on here when it is resumed (run_thread). Its probe and deadline say when it is ready."""
+    if me.ending:
+        raise EmuError("thread-exit", f"thread 0x{me.id:X} ended where it waited", 0)
+    mine = emu.run_state()
+    me.state = "waiting"
+    me.parked = True
+    _PARKED[id(me)] = me
+    box = me.worker.box
+    box.back.release()
+    box.go.acquire()
+    _PARKED.pop(id(me), None)
+    me.parked = False
+    emu.set_run_state(mine)
+    if me.ending:
+        raise EmuError("thread-exit", f"thread 0x{me.id:X} ended where it waited", 0)
+
+
+def _park_until(emu, me: Thread, ready: Callable[[], bool], timeout_ms: int,
+                probe: Optional[Callable[[], bool]] = None) -> bool:
+    """A thread inside a callback waits until `ready()` or its time is up (False). The other threads that can run
+    have their turn first, from inside the wait (Windows leaves the order to its scheduler); if that doesn't end the
+    wait, the thread parks until it does."""
+    if ready():
+        return True
+    run_others(emu, ready)
+    if ready():
+        return True
+    me.deadline = _deadline(emu, timeout_ms)
+    try:
+        while True:
+            me.probe = probe or ready
+            _park(emu, me)
+            if ready():
+                return True
+            if me.deadline is not None and clock.now(emu) >= me.deadline:
+                return False
+    finally:
+        me.deadline = me.probe = None
+
+
+def parked(emu) -> List[Thread]:
+    """The threads of this process parked inside a callback."""
+    return [t for t in all_threads(emu) if t.parked]
+
+
+def end_parked(emu=None) -> None:
+    """End the threads parked inside a callback: those of `emu`'s process, or those of every emulator. Each is
+    resumed with `ending` set, so the wait it is in raises EmuError("thread-exit") and its frames unwind as they do
+    for ExitThread. For a process that ends (Windows ends all its threads), a checkpoint being restored, and a driver
+    that is done with a machine (tests/conftest.py)."""
+    for t in sorted(_PARKED.values(), key=lambda t: t.id):
+        if (emu is not None and t.emu is not emu) or not t.parked:
+            continue
+        t.ending = True
+        try:
+            run_thread(t.emu, t)
+        except BaseException:  # whatever unwinding the thread's frames ran into: the thread is gone either way
+            pass
+        finally:
+            t.ending = False
+            _PARKED.pop(id(t), None)
+            if t.state != "done":
+                t.state = "done"
+                _finished(t.emu, t)
+
+
+def _take_worker(emu) -> Worker:
+    free = emu.engine_set.workers
+    return free.pop() if free else Worker(emu)
+
+
+def run_thread(emu, t: Thread) -> None:
+    """Run `t` until it ends, waits, or uses up its slice; then come back to the thread that was running. A thread
+    parked inside a callback goes on where it parked."""
     me = current(emu)
-    saved = emu.uc.context_save()
-    error, in_stub, depth = emu._error, emu.in_stub, emu.depth
+    state = emu.run_state()
+    # A new thread starts with the registers of the thread that lets it run, as it did when threads shared one engine.
+    context = emu.uc.context_save() if t.context is None and t.worker is None else None
     _save(emu, me)
     me.state = "running-other" if me.state == "running" else me.state
     _load(emu, t)
     t.state = "running"
-    # A thread's code runs as a call does, so a call it makes back into the program (a window procedure from
-    # DispatchMessage, say) is nested in it and keeps its registers: in another process, or from the driver, no
-    # call is running yet.
-    emu.depth = max(depth, 1)
-    t.base_depth = emu.depth
-    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_ESP, UC_X86_REG_EIP
-
-    if t.context is None:
-        esp = t.stack + t.stack_size - 0x10
-        frame = struct.pack("<II", t.exit_address, t.param)
-        esp -= len(frame)
-        emu.write(esp, frame)
-        emu.uc.reg_write(UC_X86_REG_ESP, esp)
-        emu.uc.reg_write(UC_X86_REG_EBP, 0)
-        thread_attach(emu)
-        start = t.start
-    else:
-        emu.uc.context_restore(t.context)
-        start = emu.uc.reg_read(UC_X86_REG_EIP)
-        t.retried = True
-        emu.resumed_thread = t  # the stub it stopped at runs again; emu clears `retried` once it returns
-    emu._error = None
-    emu.in_stub = None
-    emu.run(start, t.exit_address, SLICE)
-    failure = emu._error
-    eip = emu.uc.reg_read(UC_X86_REG_EIP)
-    if failure is not None and failure.kind == "thread-exit":
-        failure = None
-    elif failure is None and eip == t.exit_address and t.state == "running":
-        t.exit_code = emu.uc.reg_read(UC_X86_REG_EAX)
-        t.state = "done"
-    if t.state == "running":
-        if failure is not None:
-            t.state = "done"
-        else:
-            t.context = emu.uc.context_save()  # waiting at a stub, or out of its slice
-            t.state = "waiting" if emu._yielded else "ready"
-    t.retried = False
-    emu.resumed_thread = None
+    worker = t.worker
+    if worker is None:
+        worker = t.worker = _take_worker(emu)
+        worker.box.job = lambda: _run(emu, t, worker, state, context)
+    _hand_over(worker.box)
+    emu.set_run_state(state)
+    failure, t.failure = t.failure, None
+    if not t.parked:
+        t.worker = None
+        emu.engine_set.workers.append(worker)
     if t.state == "done":
         _finished(emu, t)
     _save(emu, t)
     _load(emu, me)
     me.state = "running" if me.state == "running-other" else me.state
-    emu.uc.context_restore(saved)
-    emu._error, emu.in_stub, emu.depth = error, in_stub, depth
-    emu._yielded = False
-    emu.stop_leaked = True
     if failure is not None:
-        emu.events.append(("ThreadFailed", t.id, failure.kind, str(failure)))
+        if isinstance(failure, EmuError):
+            emu.events.append(("ThreadFailed", t.id, failure.kind, str(failure)))
         raise failure  # an unhandled exception in any thread ends the process, as in Windows
+
+
+def _run(emu, t: Thread, worker: Worker, caller: tuple, context) -> None:
+    """A worker's job: one run of `t`, from its start or from where its last run stopped, on the worker's engine."""
+    import struct
+
+    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_ESP
+
+    uc, counter = worker.uc, worker.counter
+    mine = dict(zip(RUN_STATE, caller))
+    outer_counter = mine["_counter"]
+    # Blocks the thread runs count towards the call that let it run, as when threads shared one engine.
+    counter.used, counter.limit = outer_counter.used, outer_counter.limit
+    # A thread's code runs as a call does, so a call it makes back into the program (a window procedure from
+    # DispatchMessage, say) is nested in it and keeps its registers: in another process, or from the driver, no
+    # call is running yet.
+    mine.update(uc=uc, _counter=counter, depth=max(mine["depth"], 1), _error=None, _fault=None, in_stub=None,
+                _yielded=False, stop_leaked=False, resumed_thread=None, _watching=0, watchdog_fired=False)
+    emu.set_run_state(tuple(mine[name] for name in RUN_STATE))
+    t.base_depth = emu.depth
+    failure = None
+    try:
+        if t.context is None:
+            uc.context_restore(context)
+            esp = t.stack + t.stack_size - 0x10
+            frame = struct.pack("<II", t.exit_address, t.param)
+            esp -= len(frame)
+            emu.write(esp, frame)
+            uc.reg_write(UC_X86_REG_ESP, esp)
+            uc.reg_write(UC_X86_REG_EBP, 0)
+            thread_attach(emu)
+            start = t.start
+        else:
+            uc.context_restore(t.context)
+            start = uc.reg_read(UC_X86_REG_EIP)
+            t.retried = True
+            emu.resumed_thread = t  # the stub it stopped at runs again; emu clears `retried` once it returns
+        emu._error = None
+        emu.in_stub = None
+        emu.run(start, t.exit_address, SLICE)
+        failure = emu._error
+        eip = uc.reg_read(UC_X86_REG_EIP)
+        if failure is not None and failure.kind == "thread-exit":
+            failure = None
+        elif failure is None and eip == t.exit_address and t.state == "running":
+            t.exit_code = uc.reg_read(UC_X86_REG_EAX)
+            t.state = "done"
+        if t.state == "running":
+            if failure is not None:
+                t.state = "done"
+            else:
+                t.context = uc.context_save()  # waiting at a stub, or out of its slice
+                t.state = "waiting" if emu._yielded else "ready"
+    except EmuError as exc:  # a DLL's thread attach that failed
+        failure = None if exc.kind == "thread-exit" else exc
+        t.state = "done"
+    except BaseException as exc:  # a fault in the harness itself: the thread that let this one run raises it
+        failure = exc
+        t.state = "done"
+    t.retried = False
+    t.failure = failure
+    outer_counter.used = counter.used
+    emu.set_run_state(caller)
 
 
 DLL_THREAD_ATTACH = 2
@@ -288,16 +469,29 @@ def yield_turn(emu) -> None:
     raise Suspend()
 
 
+def _parked_due(emu) -> Optional[int]:
+    """When the first timed wait of a thread parked inside a callback, in any process of the machine, ends."""
+    m = emu.__dict__.get("machine")
+    emus = {id(e) for e in m["processes"].values()} if m else {id(emu)}
+    due = [t.deadline for t in _PARKED.values() if t.parked and t.deadline is not None and id(t.emu) in emus]
+    return min(due) if due else None
+
+
 def _pass_time(emu, ready: Callable[[], bool], until_us: Optional[int]) -> bool:
     """The first thread waits: the others run, and the clock moves on to whatever is due next, until `ready()`
-    or `until_us` (None: for as long as the driver allows)."""
+    or `until_us` (None: for as long as the driver allows). The end of a timed wait that a thread makes inside a
+    callback comes whatever the driver allows, as the end of the first thread's own does: the program asked for it,
+    and the driver takes no step while a thread waits there (as when such a wait ran below the first thread's)."""
     for _ in range(100_000):
         run_others(emu, ready)
         if ready():
             return True
         if until_us is not None and clock.now(emu) >= until_us:
             return False
-        if not clock.jump(emu, until_us):
+        limit, parked = until_us, _parked_due(emu)
+        if parked is not None:
+            limit = parked if limit is None else min(limit, parked)
+        if not clock.jump(emu, limit):
             return False
         from . import user32
 
@@ -310,11 +504,15 @@ def _pass_time(emu, ready: Callable[[], bool], until_us: Optional[int]) -> bool:
 def wait(emu, ready: Callable[[], bool], timeout_ms: int, what: str,
          probe: Optional[Callable[[], bool]] = None) -> bool:
     """Wait as Windows does for `ready()`: True when it holds, False when the wait times out. While it doesn't
-    hold the other threads run and time passes. A thread at its own top level is suspended until it is resumed;
-    a wait no thread could ever end is a deadlock."""
+    hold the other threads run and time passes. A thread other than the first is suspended at its own top level, or
+    parked inside a callback, until it is resumed; a wait of the first thread that no thread could ever end is a
+    deadlock."""
     me = current(emu)
-    if me.id != MAIN_THREAD_ID and emu.depth == me.base_depth:
-        return _suspend_until(emu, me, ready, timeout_ms, probe)
+    if me.id != MAIN_THREAD_ID:
+        if emu.depth == me.base_depth:
+            return _suspend_until(emu, me, ready, timeout_ms, probe)
+        if _parks(me) and timeout_ms != 0 and not ready():
+            return _park_until(emu, me, ready, timeout_ms, probe)
     if ready():
         return True
     if timeout_ms == 0:
@@ -332,8 +530,11 @@ def until(emu, ready: Callable[[], bool]) -> bool:
     far as the driver allows; a thread at its own top level is suspended until it is resumed. False when it is
     still not ready, which for the first thread means the program is idle."""
     me = current(emu)
-    if me.id != MAIN_THREAD_ID and emu.depth == me.base_depth:
-        return _suspend_until(emu, me, ready, 0xFFFFFFFF)
+    if me.id != MAIN_THREAD_ID:
+        if emu.depth == me.base_depth:
+            return _suspend_until(emu, me, ready, 0xFFFFFFFF)
+        if _parks(me):
+            return _park_until(emu, me, ready, 0xFFFFFFFF)
     if ready():
         return True
     return _pass_time(emu, ready, None)
@@ -477,6 +678,12 @@ def SuspendThread(emu, handle):
     t.suspend_count += 1
     if t is current(emu) and t.id != MAIN_THREAD_ID and emu.depth == t.base_depth:
         raise Suspend()
+    if t is current(emu) and t.id != MAIN_THREAD_ID and _parks(t):  # inside a callback: until ResumeThread
+        t.probe = lambda: True
+        try:
+            _park(emu, t)
+        finally:
+            t.probe = None
     return previous
 
 
@@ -511,6 +718,9 @@ def Sleep(emu, ms):
         if clock.now(emu) < (me.deadline or 0):
             raise Suspend()
         me.deadline = me.probe = None
+        return 0
+    if me.id != MAIN_THREAD_ID and ms != 0 and _parks(me):  # inside a callback
+        _park_until(emu, me, lambda: False, ms)
         return 0
     if ms == 0:
         run_others(emu)

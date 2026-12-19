@@ -919,8 +919,12 @@ def GetMessageA(emu, p, hwnd, low, high):
 
 @api("PeekMessageA", 5)
 def PeekMessageA(emu, p, hwnd, low, high, flags):
-    """An empty queue gives the other threads a turn first, as a busy loop's time slice would [Inferred]. A thread
-    other than the first gives them a turn before taking a message too (threads.yield_turn)."""
+    """An empty queue gives the other ready threads a turn before PeekMessage returns. On Windows a thread that polls
+    an empty queue runs until its time slice ends, and the scheduler then runs the next ready thread ("Context
+    Switches" in Microsoft's documentation); the harness switches threads only at calls, so it switches here. The
+    others run from inside the call, each until it waits, and PeekMessage then looks again: the order in which ready
+    threads run is not defined by Windows. A thread other than the first gives them a turn before taking a message
+    too (threads.yield_turn)."""
     if flags & 1 and has_message(emu, hwnd, low, high):
         from . import threads
 

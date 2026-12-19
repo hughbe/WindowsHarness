@@ -8,6 +8,16 @@ def emulator():
     return Emulator()
 
 
+@pytest.fixture(autouse=True)
+def _end_parked_threads():
+    """After each test, end the threads still waiting inside a callback (threads.end_parked): each holds a host
+    thread and a Unicorn engine, and the test's emulators are done with."""
+    yield
+    from windowsharness import threads
+
+    threads.end_parked()
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_make_scheduler(config, log):
     """With -n, xdist's default "load" schedule hands each worker a run of consecutive tests up front and can't take
