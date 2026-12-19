@@ -151,7 +151,7 @@ LIST = {  # list box and combo box messages -> operation
     0x0151: "setdata", 0x0187: "getsel", 0x0185: "setsel", 0x0190: "getselcount", 0x0191: "getselitems",
     0x019F: "getcaret", 0x019E: "setcaret",
     0x01A1: "getheight", 0x0154: "getheight", 0x01A0: "setheight", 0x0153: "setheight", 0x018E: "gettop",
-    0x0197: "settop",
+    0x0197: "settop", 0x0198: "getrect",
 }
 LB_ERR = 0xFFFFFFFF
 
@@ -341,9 +341,7 @@ def control_proc(emu, win, msg, wparam, lparam):
         st["cursel"] = -1 if wparam == 0xFFFFFFFF or wparam >= len(items) else wparam
         _selection_drawn(emu, win, st, before)
         st.pop("caret", None)
-        if win.cls.name == "COMBOBOX" and win.style & 0x3 in (2, 3):  # CBS_DROPDOWN, CBS_DROPDOWNLIST: show the choice
-            win.text = items[st["cursel"]][0] if st["cursel"] >= 0 else b""
-            _set_combo_edit_text(emu, st, win.text)
+        _show_combo_choice(emu, win, st)
         return st["cursel"] & 0xFFFFFFFF
     if op == "getcursel":
         return st["cursel"] & 0xFFFFFFFF
@@ -363,6 +361,18 @@ def control_proc(emu, win, msg, wparam, lparam):
             st["top"] = top
             _redraw(emu, win)
         return 0
+    if op == "getrect" and win.cls.name == "LISTBOX":
+        # LB_GETITEMRECT, as Wine's LISTBOX_GetItemRect for a list of one column: the item's row across the client
+        # area, counted from the top item. Index 0 is allowed in an empty list; a later index past the end is
+        # LB_ERR with an empty rectangle. Returns whether the row is in the client area.
+        if wparam and wparam >= len(items):
+            emu.write(lparam, bytes(16))
+            return LB_ERR
+        width, height = win.client_size
+        line = st.get("height", 13)
+        top = (wparam - st.get("top", 0)) * line
+        emu.write(lparam, struct.pack("<4i", 0, top, width, top + line))
+        return int(width > 0 and top < height and top + line > 0)
     if op == "getcaret":  # the item with the focus rectangle: the last one selected or set
         return st.get("caret", max(st["cursel"], 0))
     if op == "setcaret":
@@ -380,10 +390,11 @@ def control_proc(emu, win, msg, wparam, lparam):
         text = emu.cstr(lparam).lower() if lparam > 0xFFFF else b""
         for i, (t, _) in enumerate(items):
             if t.lower().startswith(text):
-                if op == "select":
+                if op == "select":  # CB_SELECTSTRING shows the item in the edit field too (Wine's COMBO_SelectString)
                     before = _selected(win, st)
                     st["cursel"] = i
                     _selection_drawn(emu, win, st, before)
+                    _show_combo_choice(emu, win, st)
                 return i
         return LB_ERR
     if op == "getdata":
@@ -420,11 +431,22 @@ def _delete_item(emu, win, st, index: int) -> None:
     """An item removed from a list or combo box (LB_DELETESTRING, LB_RESETCONTENT, CB_ the same, or the box
     destroyed). An owner-drawn box's owner hears WM_DELETEITEM for it, with a DELETEITEMSTRUCT (CtlType, CtlID,
     itemID, hwndItem, itemData): Microsoft's WM_DELETEITEM, "Windows NT and later: Windows sends a WM_DELETEITEM
-    message only for items deleted from an owner-drawn list box ... or owner-drawn combo box". A single-selection
-    list's selection is cleared if it was the item, and follows it down if it was below; a multiple-selection
-    list's selected items below it move up a place."""
+    message only for items deleted from an owner-drawn list box ... or owner-drawn combo box". The message comes
+    while the item is still in the list, as Wine's LISTBOX_RemoveItem and LISTBOX_ResetContent send it
+    (LISTBOX_DeleteItem) before they take the item out, so the owner can still ask the list for the item's data. A
+    single-selection list's selection is cleared if it was the item, and follows it down if it was below; a
+    multiple-selection list's selected items below it move up a place."""
+    from . import user32
+
     items = st["items"]
-    data = items[index][1]
+    combo = win.cls.name == "COMBOBOX" and win.style & 0x30  # CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE
+    if (owner_drawn(win) == ODT_LISTBOX or combo) and win.parent in user32.windows(emu):
+        p = st.setdefault("delete_item", emu.alloc(20))
+        emu.write(p, struct.pack("<5I", ODT_COMBOBOX if combo else ODT_LISTBOX, win.menu & 0xFFFF, index, win.hwnd,
+                                 items[index][1]))
+        user32.send(emu, win.parent, 0x002D, win.menu & 0xFFFF, p)  # WM_DELETEITEM
+    if index >= len(items):  # the owner took it out meanwhile
+        return
     del items[index]
     if st["cursel"] == index:
         st["cursel"] = -1
@@ -434,17 +456,6 @@ def _delete_item(emu, win, st, index: int) -> None:
         st["selected"] = {i - (i > index) for i in st["selected"] if i != index}
     if st.get("caret", -1) >= len(items):
         st["caret"] = len(items) - 1
-    combo = win.cls.name == "COMBOBOX" and win.style & 0x30  # CBS_OWNERDRAWFIXED, CBS_OWNERDRAWVARIABLE
-    if owner_drawn(win) != ODT_LISTBOX and not combo:
-        return
-    from . import user32
-
-    if win.parent not in user32.windows(emu):
-        return
-    p = st.setdefault("delete_item", emu.alloc(20))
-    emu.write(p, struct.pack("<5I", ODT_COMBOBOX if combo else ODT_LISTBOX, win.menu & 0xFFFF, index, win.hwnd,
-                             data))
-    user32.send(emu, win.parent, 0x002D, win.menu & 0xFFFF, p)  # WM_DELETEITEM
 
 
 def _selected(win, st) -> set:
@@ -650,6 +661,14 @@ def _combo_edit(emu, win, st, msg: int, wparam: int, lparam: int):
     if forwarded:
         return user32.send(emu, edit, forwarded, wparam, lparam)
     return None
+
+
+def _show_combo_choice(emu, win, st) -> None:
+    """A drop-down combo box (CBS_DROPDOWN, CBS_DROPDOWNLIST) shows the item selected, in its edit field if it has
+    one (Wine's CBUpdateEdit)."""
+    if win.cls.name == "COMBOBOX" and win.style & 0x3 in (2, 3):
+        win.text = st["items"][st["cursel"]][0] if st["cursel"] >= 0 else b""
+        _set_combo_edit_text(emu, st, win.text)
 
 
 def _set_combo_edit_text(emu, st, text: bytes) -> None:

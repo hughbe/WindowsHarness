@@ -396,6 +396,28 @@ def test_a_list_box_hears_a_double_click_and_tells_its_parent(emu):
     assert told == [(2, 7, box)]  # LBN_DBLCLK from the list box, ID 7
 
 
+def test_the_owner_hears_wm_deleteitem_while_the_item_is_still_in_the_list(emu):
+    """WM_DELETEITEM comes before the item is taken out, as Wine's LISTBOX_RemoveItem sends it: the owner can
+    still ask the list for the item's data, by its index. Destroying the list deletes its items, last first."""
+    parent, box, _ = list_box(emu, 0x10, items=3)  # LBS_OWNERDRAWFIXED, data 0x100, 0x101, 0x102
+    heard = []
+    proc = user32.windows(emu)[parent].cls.python_proc
+
+    def owner(emu, win, msg, wparam, lparam):
+        if msg == 0x2D:  # WM_DELETEITEM
+            index, data = struct.unpack("<5I", emu.read(lparam, 20))[2::2]
+            heard.append((index, data, user32.send(emu, box, 0x0199, index)))  # LB_GETITEMDATA
+            return 1
+        return proc(emu, win, msg, wparam, lparam)
+
+    user32.windows(emu)[parent].cls.python_proc = owner
+    user32.send(emu, box, 0x0182, 0)  # LB_DELETESTRING
+    assert heard == [(0, 0x100, 0x100)] and user32.send(emu, box, 0x018B) == 2
+    heard.clear()
+    user32.destroy_window(emu, box)
+    assert heard == [(1, 0x102, 0x102), (0, 0x101, 0x101)]
+
+
 def test_an_owner_drawn_list_box_is_measured_and_drawn_by_its_owner(emu):
     _, box, asked = list_box(emu, 0x10, items=4)  # LBS_OWNERDRAWFIXED, without LBS_HASSTRINGS
     user32.send(emu, box, 0x0186, 1)  # LB_SETCURSEL
@@ -513,6 +535,33 @@ def test_ending_a_modal_dialog_enables_the_top_level_window_its_owner_is_in(emu)
     assert user32.windows(emu)[top].enabled
 
 
+def test_a_class_of_pythons_superclassed_through_getclassinfo_runs_its_procedure(emu):
+    """GetClassInfo gives a Python class (the list view) a window procedure address of its own. A class registered
+    with that procedure (superclassing, as GetClassInfo's remarks describe) makes windows the list view runs."""
+    info = emu.alloc(40)
+    assert user32.HANDLERS["GetClassInfoA"][0](emu, 0, emu.alloc_bytes(b"SysListView32\0"), info) == 1
+    proc = struct.unpack_from("<I", emu.read(info, 40), 4)[0]
+    assert proc
+    emu.write(info + 4, struct.pack("<I", proc))
+    emu.write(info + 36, struct.pack("<I", emu.alloc_bytes(b"MyList\0")))
+    assert user32.HANDLERS["RegisterClassA"][0](emu, info)
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    box = make(emu, WS_CHILD | WS_VISIBLE, parent=top, cls=b"MyList")
+    item = emu.alloc(40)  # LVITEMA: mask LVIF_TEXT, item 0
+    emu.write(item, struct.pack("<5I", 1, 0, 0, 0, 0) + struct.pack("<I", emu.alloc_bytes(b"one\0")))
+    assert user32.send(emu, box, 0x1007, 0, item) == 0  # LVM_INSERTITEMA
+    assert user32.send(emu, box, 0x1004) == 1  # LVM_GETITEMCOUNT
+
+
+def test_getclassinfow_gives_back_the_callers_wide_class_name(emu):
+    """WNDCLASSW's lpszClassName is the name the caller gave (Wine's GetClassInfoExW), which a program can pass on
+    to CreateWindowExW."""
+    name = emu.alloc_bytes("SysListView32\0".encode("utf-16-le"))
+    info = emu.alloc(40)
+    assert user32.HANDLERS["GetClassInfoW"][0](emu, 0, name, info) == 1
+    assert struct.unpack_from("<I", emu.read(info, 40), 36)[0] == name
+
+
 def test_lb_settopindex_scrolls_as_far_as_the_list_scrolls(emu):
     """LB_SETTOPINDEX puts the item at the top, or scrolls as far as the list goes: its last full page of items.
     An index past the end is LB_ERR."""
@@ -527,6 +576,26 @@ def test_lb_settopindex_scrolls_as_far_as_the_list_scrolls(emu):
     user32.send(emu, box, 0x0197, 7)
     assert user32.send(emu, box, 0x018E) == 8 - rows
     assert user32.send(emu, box, 0x0197, 8) == 0xFFFFFFFF
+
+
+def test_lb_getitemrect_gives_the_items_row_from_the_top_item(emu):
+    """LB_GETITEMRECT (Wine's LISTBOX_GetItemRect): the item's row across the client area, from the top item, and
+    whether it is in view. An index past the end is LB_ERR, except 0 in an empty list."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    box = user32.create_window(emu, 0, emu.alloc_bytes(b"LISTBOX\0"), 0, WS_CHILD | WS_VISIBLE, 0, 0, 100, 40, top,
+                               7, 0, 0)
+    rect = emu.alloc(16)
+    assert user32.send(emu, box, 0x0198, 0, rect) == 1  # LB_GETITEMRECT: index 0 of an empty list is its first row
+    for k in range(8):
+        user32.send(emu, box, 0x0180, 0, emu.alloc_bytes(b"item %d\0" % k))  # LB_ADDSTRING
+    width, height = user32.windows(emu)[box].client_size
+    line = user32.send(emu, box, 0x01A1, 0)  # LB_GETITEMHEIGHT
+    assert user32.send(emu, box, 0x0198, 1, rect) == 1
+    assert struct.unpack("<4i", emu.read(rect, 16)) == (0, line, width, 2 * line)
+    user32.send(emu, box, 0x0197, 2)  # LB_SETTOPINDEX
+    assert user32.send(emu, box, 0x0198, 1, rect) == 0  # scrolled off the top
+    assert struct.unpack("<4i", emu.read(rect, 16)) == (0, -line, width, 0)
+    assert user32.send(emu, box, 0x0198, 8, rect) == 0xFFFFFFFF
 
 
 def _drop_list(emu):
@@ -649,6 +718,19 @@ def test_an_editable_combo_box_types_into_its_edit_field(emu):
     user32.press(emu, 0x28)  # Down, in the edit field: the combo box selects its first item
     _run_input(emu)
     assert user32.windows(emu)[edit].text == b"Call"
+
+
+def test_cb_selectstring_shows_the_item_found_in_the_edit_field(emu):
+    """Wine's COMBO_SelectString: the item CB_SELECTSTRING selects is shown in an editable combo box's edit field,
+    as for CB_SETCURSEL."""
+    top = make(emu, WS_POPUP | WS_VISIBLE)
+    combo = user32.create_window(emu, 0, emu.alloc_bytes(b"COMBOBOX\0"), 0, WS_CHILD | WS_VISIBLE | 0x2, 0, 0, 100,
+                                 80, top, 9, 0, 0)  # CBS_DROPDOWN
+    for text in (b"Any\0", b"Call\0"):
+        user32.send(emu, combo, 0x0143, 0, emu.alloc_bytes(text))  # CB_ADDSTRING
+    assert user32.send(emu, combo, 0x014D, 0xFFFFFFFF, emu.alloc_bytes(b"ca\0")) == 1  # CB_SELECTSTRING
+    assert user32.windows(emu)[user32.GetDlgItem(emu, combo, 1001)].text == b"Call"
+    assert user32.windows(emu)[combo].text == b"Call"
 
 
 def test_a_click_gives_an_edit_control_or_a_button_the_focus(emu):

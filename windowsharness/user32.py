@@ -3351,7 +3351,8 @@ def GetClassInfoA(emu, inst, name, p):
     cls = _state(emu)["classes"].get(_class_name(emu, name))
     if cls is None:
         return 0
-    emu.write(p, struct.pack("<10I", cls.style, cls.wndproc, 0, cls.extra, inst, 0, 0, 0, cls.menu_name, name))
+    emu.write(p, struct.pack("<10I", cls.style, class_wndproc(emu, cls), 0, cls.extra, inst, 0, 0, 0, cls.menu_name,
+                             name))
     return 1
 
 
@@ -3533,6 +3534,29 @@ def python_wndproc(emu) -> int:
             return win.cls.python_proc(emu, win, msg, wparam, lparam)
 
         stub = emu._python_wndproc = emu.add_stub("USER32", "PythonWndProc", run, 4)
+    return stub
+
+
+def class_wndproc(emu, cls) -> int:
+    """The window procedure GetClassInfo gives for a class: the program's own, or for a class whose procedure is
+    Python's, a stub of its own that runs that procedure for whichever window it is given. A program that
+    superclasses the class (registers a class of its own with this procedure, as Windows' GetClassInfo remarks
+    describe, and calls it with CallWindowProc) has its windows run the class's procedure."""
+    if cls.wndproc or cls.python_proc is None:
+        return cls.wndproc
+    stubs = emu.__dict__.setdefault("_class_wndprocs", {})
+    stub = stubs.get(cls.name)
+    if stub is None:
+        name = cls.name
+
+        def run(emu, hwnd, msg, wparam, lparam):
+            win = windows(emu).get(hwnd)
+            own = _state(emu)["classes"].get(name)
+            if win is None or own is None or own.python_proc is None:
+                return 0
+            return own.python_proc(emu, win, msg, wparam, lparam)
+
+        stub = stubs[cls.name] = emu.add_stub("USER32", f"ClassWndProc_{cls.name}", run, 4)
     return stub
 
 
@@ -4579,7 +4603,12 @@ def UnregisterClassW(emu, name, inst):
 
 @api("GetClassInfoW", 3)
 def GetClassInfoW(emu, inst, name, p):
-    return GetClassInfoA(emu, inst, _ansi(emu, name), p)
+    """GetClassInfoA's answer, with lpszClassName the caller's own (wide) name, as Wine's GetClassInfoExW sets
+    it."""
+    if not GetClassInfoA(emu, inst, _ansi(emu, name), p):
+        return 0
+    emu.write(p + 36, struct.pack("<I", name))
+    return 1
 
 
 def _get_class_info_ex(wide: bool):
@@ -4590,8 +4619,8 @@ def _get_class_info_ex(wide: bool):
         if cls is None:
             emu.last_error = 1411  # ERROR_CLASS_DOES_NOT_EXIST
             return 0
-        emu.write(p + 4, struct.pack("<11I", cls.style, cls.wndproc, 0, cls.extra, inst, 0, 0, 0, cls.menu_name,
-                                     name, 0))
+        emu.write(p + 4, struct.pack("<11I", cls.style, class_wndproc(emu, cls), 0, cls.extra, inst, 0, 0, 0,
+                                     cls.menu_name, name, 0))
         return getattr(cls, "atom", 0) or 0xC000
     return handler
 
