@@ -231,8 +231,12 @@ def register_automation(emu: Emulator) -> None:
     """What setup does once it has copied OLEAUT32.DLL and STDOLE2.TLB (OUTLOOK.STF lines 4305 and 4310): OLEAUT32
     registers itself (DllRegisterServer), then the OLE Automation type library is registered (LoadTypeLib, then
     RegisterTypeLib), so LoadRegTypeLib finds it under HKEY_CLASSES_ROOT\\TypeLib. Both run in the emulator on the
-    CD's OLEAUT32. [Inferred: line 4305's custom action, off97_bb.dll's Reg32AutOle, isn't run; DllRegisterServer is
-    what it is taken to call.]"""
+    CD's OLEAUT32. The CD's custom actions in off97_bb.dll (read, not run) do the same: Setup.lst copies the CD's
+    OS\\SYSTEM\\OLEAUT32.DLL to setup's folder as 32AUTOLE.DLL; Reg32AutOle (0x100104F0) loads 32AUTOLE.DLL, sets
+    the current folder to where line 4304 installed OLEAUT32.DLL and calls its DllRegisterServer (0x100105B8);
+    RegisterTypeLibrary (0x1000ADE0) loads 32AUTOLE.DLL and calls its LoadTypeLib and RegisterTypeLib. OLEAUT32's
+    DllRegisterServer writes the bare name "oleaut32.dll" (0x6537CD61), so neither the copy's name nor the current
+    folder changes what it registers."""
     from .filesystem import system_directory
     from .winapi import load_library_now
 
@@ -409,17 +413,17 @@ def _rwcopy_resources() -> Dict[str, Dict[int, bytes]]:
 
 
 def rules_wizard_ecf(which: int, folder: str = ADDINS) -> bytes:
-    """An ECF file as the installer writes it. The order of its fields [Inferred: the installer's format strings
-    take the folder, then the names in the order of its string table]."""
+    """An ECF file as the installer writes it. RWCOPY.EXE loads its strings 1-5, 7, 8 and 10-13 (0x40107B-0x401142),
+    cuts the FORMAT resource off at its "[EOF]" line (0x401860), and writes it with fprintf, opened "wb" (0x401A40):
+    resource 101 with the folder and strings 1, 2, 3, 4 and 5 (0x401203), and resource 104 with the folder and strings
+    7, 8, 3, 4 and 5 (0x40136B), of which its three %s take the folder, 7 and 8. So DisplayName is the name with its
+    build and Description the name alone."""
     res = _rwcopy_resources()
-    text = res["FORMAT"][which].split(b"\0", 1)[0].decode("cp1252")
+    text = res["FORMAT"][which].split(b"\0", 1)[0].split(b"[EOF]", 1)[0].decode("cp1252")
     strings = {k: v.decode("utf-16-le") for k, v in res["STRING"].items()}
-    if which == RULESWZ2_ECF:
-        values = [folder, strings[8], strings[7]]  # Rules Wizard Delivery, and with its build
-    else:
-        values = [folder, strings[2], strings[1], strings[3], strings[4], strings[5]]
-        values = values[:text.count("%s")]
-    return (text % tuple(values)).encode("cp1252")
+    numbers = (7, 8) if which == RULESWZ2_ECF else (1, 2, 3, 4, 5)
+    values = [folder] + [strings[n] for n in numbers]
+    return (text % tuple(values[:text.count("%s")])).encode("cp1252")
 
 
 def install_rules_wizard(emu: Emulator, folder: str = ADDINS) -> None:

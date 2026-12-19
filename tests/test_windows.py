@@ -892,3 +892,44 @@ def test_while_a_driver_skips_repeats_the_clock_goes_past_a_timer_that_fired_to_
     assert seen == [start + 10_000, start + 1_000_000]  # one WM_TIMER for the 99 frames passed over
     clock.skip_repeats(emu, None)
     assert clock.next_due(emu) == start + 1_010_000
+
+
+# ----- dialog base units and the older hook calls ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("font, units", [
+    ((8, "MS Shell Dlg"), (6, 13)),  # MS Sans Serif's 13-pixel strike, as on Windows 95 and NT 4
+    ((8, "Helv"), (6, 13)),
+    ((10, "MS Sans Serif"), (8, 16)),  # its 16-pixel strike
+    ((8, "System"), (8, 16)),  # the system font, which has one strike
+    ((8, "Tahoma"), (6, 13)),  # a TrueType face, measured
+    ((12, "Tahoma"), (9, 19)),  # OUTLLIB.DLL's dialog 1111
+    (None, (8, 16)),  # no DS_SETFONT: the system font's
+])
+def test_a_dialog_s_base_units_come_from_its_font(font, units):
+    """The 52 letters' average width, rounded, and the font's height (GetDialogBaseUnits' remarks, KB125681)."""
+    class Template:
+        pass
+
+    tmpl = Template()
+    tmpl.font = font
+    assert user32.dialog_base_units(tmpl) == units
+
+
+def test_set_windows_hook_gives_a_handle_that_passes_the_call_on(emu):
+    """SetWindowsHookA is SetWindowsHookExA for the calling thread (Wine), so it returns the hook's handle, which
+    CallNextHookEx takes; UnhookWindowsHook removes the hook by kind and procedure. DefHookProc is winuser.h's macro
+    for CallNextHookEx, not a USER32 export."""
+    from windowsharness.winapi import HANDLERS
+
+    first = user32.SetWindowsHookExA(emu, 3, 0x1000, 0, 0)  # WH_GETMESSAGE
+    handle = user32.SetWindowsHookA(emu, 3, 0x2000)
+    hooks = user32._hooks(emu)
+    assert handle not in (0, 0x2000) and hooks[0]["handle"] == handle and hooks[1]["handle"] == first
+    called = []
+    emu.call = lambda proc, *args: called.append(proc) or 0
+    user32.CallNextHookEx(emu, handle, 0, 0, 0)
+    assert called == [0x1000]  # the next hook in the chain
+    assert user32.UnhookWindowsHook(emu, 3, 0x2000) == 1 and [h["handle"] for h in user32._hooks(emu)] == [first]
+    assert user32.UnhookWindowsHook(emu, 3, 0x2000) == 0 and emu.last_error == 1404  # ERROR_INVALID_HOOK_HANDLE
+    assert "DefHookProc" not in HANDLERS

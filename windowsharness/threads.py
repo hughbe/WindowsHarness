@@ -69,6 +69,7 @@ class Thread:
     ending: bool = False  # to be ended where it is parked (end_parked)
     failure: object = None  # what ended its last run, for run_thread
     apcs: List[tuple] = field(default_factory=list)  # (routine, argument) queued by QueueUserAPC, in order
+    obj: Optional[dict] = None  # its kernel object (system.objects), which every handle to it refers to
 
 
 def _state(emu) -> dict:
@@ -93,12 +94,25 @@ def all_threads(emu) -> List[Thread]:
 
 
 def by_handle(emu, handle: int) -> Optional[Thread]:
+    """This process's thread that a handle in its table refers to."""
+    from . import system
+
     if handle == 0xFFFFFFFE:  # GetCurrentThread's pseudo handle
         return current(emu)
+    obj = system.objects(emu).get(handle)
+    if obj is None:
+        return None
     for t in _state(emu)["threads"].values():
-        if t.handle == handle:
+        if t.obj is obj:
             return t
     return None
+
+
+def thread_object(t: Thread) -> dict:
+    """The thread's kernel object, made the first time a handle to it is asked for (the main thread's)."""
+    if t.obj is None:
+        t.obj = dict(kind="thread", name=None, refs=0, signalled=t.state == "done")
+    return t.obj
 
 
 # ----- switching -----------------------------------------------------------------------------------------------
@@ -423,11 +437,8 @@ def thread_attach(emu) -> None:
 
 
 def _finished(emu, t: Thread) -> None:
-    from . import system
-
-    obj = system.objects(emu).get(t.handle)
-    if obj is not None:
-        obj["signalled"] = True
+    if t.obj is not None:
+        t.obj["signalled"] = True
     emu.events.append(("ThreadExit", t.id, t.exit_code))
 
 
@@ -531,14 +542,15 @@ def _pass_time(emu, ready: Callable[[], bool], until_us: Optional[int]) -> bool:
 
 
 def wait(emu, ready: Callable[[], bool], timeout_ms: int, what: str,
-         probe: Optional[Callable[[], bool]] = None) -> bool:
+         probe: Optional[Callable[[], bool]] = None, park: bool = False) -> bool:
     """Wait as Windows does for `ready()`: True when it holds, False when the wait times out. While it doesn't
     hold the other threads run and time passes. A thread other than the first is suspended at its own top level, or
     parked inside a callback, until it is resumed; a wait of the first thread that no thread could ever end is a
-    deadlock."""
+    deadlock. With `park`, a thread other than the first parks even at its own top level: for a call whose stub
+    can't run again from its start once it has acted (SendMessage to another thread, user32.send_to_thread)."""
     me = current(emu)
     if me.id != MAIN_THREAD_ID:
-        if emu.depth == me.base_depth:
+        if emu.depth == me.base_depth and not (park and _parks(me)):
             return _suspend_until(emu, me, ready, timeout_ms, probe)
         if _parks(me) and timeout_ms != 0 and not ready():
             return _park_until(emu, me, ready, timeout_ms, probe)
@@ -636,11 +648,12 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
     st["count"] += 1
     tid = emu.__dict__.get("thread_id_base", MAIN_THREAD_ID) + 4 * st["count"]
     handle = system._create(emu, "thread", 0, signalled=False)
+    obj = system.objects(emu)[handle]
     size = min(max(stack_size or DEFAULT_STACK, 0x10000), 0x100000)
     stack = emu.alloc(size)
     t = Thread(tid, handle, start, param, stack=stack, stack_size=size,
                exit_address=THREAD_EXIT_TOP - 4 * slot, slot=slot, cdecl=cdecl,
-               suspend_count=1 if flags & CREATE_SUSPENDED else 0, emu=emu)
+               suspend_count=1 if flags & CREATE_SUSPENDED else 0, emu=emu, obj=obj)
     # The new thread's TEB: no exception frame yet, its own stack, no last error and every TLS value 0.
     import struct
 
@@ -660,20 +673,14 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
 
 @api("OpenThread", 3)
 def OpenThread(emu, access, inherit, tid):
-    """A handle to the thread with this ID: the one it was made with, with one more reference, as DuplicateHandle
-    gives. When that handle is closed, or for the main thread, a new one, signalled once the thread has ended.
-    Windows 2000 and later."""
+    """A new handle to the thread with this ID, signalled once the thread has ended. Windows 2000 and later."""
     from . import system
 
     t = _state(emu)["threads"].get(tid)
     if t is None:
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
-    if t.handle == 0xFFFFFFFE or t.handle not in system.objects(emu):
-        t.handle = system._create(emu, "thread", 0, signalled=t.state == "done")
-    else:
-        system.objects(emu)[t.handle]["refs"] += 1
-    return t.handle
+    return system.add_handle(emu, thread_object(t))
 
 
 @api("CreateThread", 6)

@@ -717,8 +717,10 @@ def QueryPerformanceCounter(emu, p):
 
 def new_handle(emu) -> int:
     """A number for a new kernel handle: a file, token, event, mutex, thread or any other kernel object. Windows
-    gives each process one handle table for all of them, so two open objects never share a number. Here the numbers
-    come from one counter for the whole machine, which keeps that true in every process."""
+    gives each process one handle table for all of them, so two open objects never share a number. Each process has
+    its own table (system.objects, emu.handles); the numbers come from one counter for the whole machine, so a
+    number one process holds is never also a handle in another. Windows doesn't define the values (DuplicateHandle's
+    handle is only "valid in the context of the target process"), so this is the harness's choice."""
     counter = emu.state.setdefault("kernel_counter", [0x5000])
     handle = counter[0]
     counter[0] += 4
@@ -1514,7 +1516,8 @@ HANDLERS["OpenFileMappingW"] = (_open_mapping(True), 3)
 
 
 def _views(emu) -> dict:
-    """Mapped views by address: (section handle, offset, size, access)."""
+    """Mapped views by address: (section, offset, size, access). A view holds the section itself, which it keeps
+    alive after its handle is closed."""
     return emu.state.setdefault("mapped_views", {})
 
 
@@ -1568,7 +1571,7 @@ def MapViewOfFileEx(emu, section_handle, access, offset_high, offset_low, size, 
     else:
         base = emu._free_base(VIEW_AREA, length)
     emu.map_memory(base, length, UC_PROT_ALL, ctypes.addressof(buffer) + offset, buffer)
-    _views(emu)[base] = (section_handle, offset, length, access)
+    _views(emu)[base] = (section, offset, length, access)
     if section["protect"] & SEC_RESERVE:
         committed = SectionPages(section.setdefault("committed", {}), base - offset)
     else:
@@ -1584,11 +1587,8 @@ def MapViewOfFile(emu, section_handle, access, offset_high, offset_low, size):
 
 
 def _flush(emu, view) -> None:
-    from . import system
-
-    handle, offset, size, access = _views(emu)[view]
-    section = system.objects(emu).get(handle)
-    if section and section.get("path") is not None and access & FILE_MAP_WRITE:
+    section, offset, size, access = _views(emu)[view]
+    if section.get("path") is not None and access & FILE_MAP_WRITE:
         file = emu.files[section["path"]]
         size = min(size, section["size"] - offset)
         file[offset:offset + size] = emu.read(view, size)
@@ -1610,12 +1610,12 @@ def UnmapViewOfFile(emu, base):
         emu.last_error = 487
         return 0
     _flush(emu, base)
-    handle, offset, length, access = _views(emu).pop(base)
+    section, offset, length, access = _views(emu).pop(base)
     emu.unmap_memory(base, length)
     region = _region(emu, base)
     if region is not None:
         regions(emu).remove(region)
-    system.close(emu, handle)
+    system.release(emu, section)
     return 1
 
 
@@ -1640,8 +1640,9 @@ def GetLocalTime(emu, p):
 # Daylight saving isn't modelled: local time is always UTC minus Bias plus StandardBias.
 #
 # With none set the machine is in Windows' "UTC" zone: "(UTC) Coordinated Universal Time", with no daylight saving,
-# as Microsoft's table of default time zones lists it. **[Inferred]** Its standard and daylight names are the
-# table's description, "Coordinated Universal Time".
+# as Microsoft's table of default time zones lists it. Its standard and daylight names are both "Coordinated
+# Universal Time" (tzres.dll's strings for the zone, which Wine's dlls/tzres/tzres.rc copies: 22000 the standard
+# name, 22001 the daylight name, 22002 the display name).
 #
 # Windows keeps its time zones in the registry (the TIME_ZONE_INFORMATION documentation): under HKEY_LOCAL_MACHINE\
 # SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones, a key for each zone with Display (the display name),
@@ -2620,23 +2621,45 @@ const("FreeResource", 1, 0)
 # machine's clock (clock.py).
 
 FIXED_SYSTEMTIME = struct.pack("<8H", 1996, 1, 1, 1, 0, 0, 0, 0)
-_EPOCH_1601 = 11644473600  # seconds from 1601-01-01 to 1970-01-01
+
+
+# The Gregorian calendar repeats every 400 years: 146,097 days, a whole number of weeks. SYSTEMTIME's years run to
+# 30827 (its documentation) and Python's dates only to 9999, so a later year is worked out on the year a whole number
+# of 400-year cycles before it, which has the same months, leap day and weekdays.
+_CYCLE_YEARS, _CYCLE_DAYS = 400, 146_097
+_DAY = 86_400 * 10_000_000  # in FILETIME's 100 ns units
+
+
+def calendar_date(year: int, month: int, day: int):
+    """(a datetime.date with the same month, day, weekday and leap year, the number of 400-year cycles it was moved
+    back), or None when it isn't a date of the Gregorian calendar."""
+    import datetime
+
+    cycles = max(0, -(-(year - 9999) // _CYCLE_YEARS))
+    try:
+        return datetime.date(year - _CYCLE_YEARS * cycles, month, day), cycles
+    except ValueError:
+        return None
 
 
 def _filetime_of(st: bytes) -> int:
-    import calendar
+    import datetime
 
     year, month, _, day, hour, minute, second, ms = struct.unpack("<8H", st)
-    seconds = calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
-    return (seconds + _EPOCH_1601) * 10_000_000 + ms * 10_000
+    date, cycles = calendar_date(year, month, day)
+    days = date.toordinal() - datetime.date(1601, 1, 1).toordinal() + _CYCLE_DAYS * cycles
+    return days * _DAY + ((hour * 60 + minute) * 60 + second) * 10_000_000 + ms * 10_000
 
 
 def _systemtime_of(ft: int) -> bytes:
     import datetime
 
-    t = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=ft // 10)
-    return struct.pack("<8H", t.year, t.month, (t.weekday() + 1) % 7, t.day, t.hour, t.minute, t.second,
-                       t.microsecond // 1000)
+    days, rest = divmod(ft, _DAY)
+    cycles, days = divmod(days, _CYCLE_DAYS)
+    d = datetime.date(1601, 1, 1) + datetime.timedelta(days=days)
+    seconds, rest = divmod(rest, 10_000_000)
+    return struct.pack("<8H", d.year + _CYCLE_YEARS * cycles, d.month, (d.weekday() + 1) % 7, d.day, seconds // 3600,
+                       seconds // 60 % 60, seconds % 60, rest // 10_000)
 
 
 def now_filetime(emu) -> int:
@@ -2665,12 +2688,8 @@ def GetSystemTimeAsFileTime(emu, p):
 def SystemTimeToFileTime(emu, st, ft):
     """Fails, as Windows does, for a time it can't hold: a year before 1601 or after 30827, or a month, day,
     hour, minute, second or millisecond out of range."""
-    import datetime
-
     year, month, _, day, hour, minute, second, ms = struct.unpack("<8H", emu.read(st, 16))
-    try:
-        datetime.datetime(year, month, day, hour, minute, second)
-    except ValueError:
+    if calendar_date(year, month, day) is None or hour > 23 or minute > 59 or second > 59:
         return 0
     if not 1601 <= year <= 30827 or ms > 999:
         return 0
@@ -2907,25 +2926,21 @@ def FormatMessageA(emu, flags, source, message, language, buf, size, args):
 @api("GetDateFormatA", 6)
 def GetDateFormatA(emu, lcid, flags, p_date, fmt, buf, size):
     """US English dates: the short form (M/d/yy) unless DATE_LONGDATE (2), "dddd, MMMM dd, yyyy"."""
-    import datetime
-
     year, month, _, day = struct.unpack("<4H", emu.read(p_date, 8)) if p_date else (1996, 1, 0, 1)
-    try:
-        d = datetime.date(year, month, day)
-    except ValueError:
-        d = None
-    if d is None or year < 1601:
+    found = calendar_date(year, month, day)
+    if found is None or not 1601 <= year <= 30827:
         # Not a date: a SYSTEMTIME's year is 1601-30827 (SYSTEMTIME's documentation); GetDateFormat fails with
-        # ERROR_INVALID_PARAMETER when a parameter is invalid (its documentation). [Inferred: the years after 9999,
-        # which Python's dates don't reach, are taken as invalid too]
+        # ERROR_INVALID_PARAMETER when a parameter is invalid (its documentation). Wine's get_date_format checks the
+        # date with SystemTimeToFileTime, so every year to 30827 is formatted, "yyyy" giving all its digits.
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
+    d = found[0]
     if fmt:
-        text = _date_picture(emu.cstr(fmt).decode("cp1252"), d)
+        text = _date_picture(emu.cstr(fmt).decode("cp1252"), d, year)
     elif flags & 2:
-        text = d.strftime("%A, %B %d, %Y")
+        text = _date_picture("dddd, MMMM dd, yyyy", d, year)
     else:
-        text = f"{d.month}/{d.day}/{d.year % 100:02d}"
+        text = f"{d.month}/{d.day}/{year % 100:02d}"
     out = text.encode("cp1252")
     if size == 0:
         return len(out) + 1
@@ -2935,12 +2950,15 @@ def GetDateFormatA(emu, lcid, flags, p_date, fmt, buf, size):
     return len(out) + 1
 
 
-def _date_picture(picture: str, d) -> str:
+def _date_picture(picture: str, d, year: Optional[int] = None) -> str:
+    """A date picture filled in from `d` (a datetime.date), the year being `year` when it is given (a year after 9999,
+    whose names `d` gives from the same day of a year 400 years before: calendar_date)."""
     import re
 
+    year = d.year if year is None else year
     names = {"dddd": d.strftime("%A"), "ddd": d.strftime("%a"), "dd": f"{d.day:02d}", "d": str(d.day),
              "MMMM": d.strftime("%B"), "MMM": d.strftime("%b"), "MM": f"{d.month:02d}", "M": str(d.month),
-             "yyyy": f"{d.year:04d}", "yy": f"{d.year % 100:02d}", "y": str(d.year % 10)}
+             "yyyy": f"{year:04d}", "yy": f"{year % 100:02d}", "y": str(year % 10)}
     return re.sub(r"dddd|ddd|dd|d|MMMM|MMM|MM|M|yyyy|yy|y|'[^']*'",
                   lambda m: m.group(0)[1:-1] if m.group(0).startswith("'") else names[m.group(0)], picture)
 

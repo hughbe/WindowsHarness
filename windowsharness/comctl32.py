@@ -1,10 +1,13 @@
 """COMCTL32: image lists, the drag image, toolbars made with CreateToolbarEx, and the calls exported by
 ordinal only.
 
-An image list keeps, for each image, which bitmap (or icon) it came from and where, but no pixels: nothing is
-drawn on a screen here. Drawing an image is logged with the other GDI calls. ImageList_Write saves the list in
-COMCTL32's stream format, with blank bitmaps of the right size, and ImageList_Read reads that format back
-[Inferred: the bitmaps Windows writes hold the pixels too]."""
+An image list keeps, for each image, which bitmap (or icon) it came from and where, and the image's pixels and
+mask, copied when it is added as Windows copies them into the list's own bitmaps. Nothing is drawn on a screen
+here: drawing an image is logged with the other GDI calls. ImageList_Write saves the list in COMCTL32's stream
+format, the header and then the list's image bitmap and, with ILC_MASK, its mask bitmap, each a bitmap file with
+its pixels, as Wine's ImageList_Write and _write_bitmap (dlls/comctl32/imagelist.c) write them; ImageList_Read
+reads that format back, pixels included. An icon added here has no pixels (user32's icons are handles only), so
+it is black and opaque in the bitmaps, as gdi32 gives a bitmap with no pixels."""
 
 from __future__ import annotations
 
@@ -58,6 +61,37 @@ def _bitmap_size(emu, bitmap):
     return o.data.get("width", 0), o.data.get("height", 0)
 
 
+def _tile(emu, bitmap: int, x: int, cx: int, cy: int) -> list:
+    """The cx by cy pixels of a bitmap from column x, rows of (red, green, blue) from the top; black past its edge."""
+    from . import gdi32
+
+    o = gdi32.obj(emu, bitmap)
+    rows = gdi32._image(emu, o) if o is not None and o.kind == gdi32.OBJ_BITMAP else []
+    out = [list(row[x:x + cx]) for row in rows[:cy]]
+    out = [row + [(0, 0, 0)] * (cx - len(row)) for row in out]
+    return out + [[(0, 0, 0)] * cx for _ in range(cy - len(out))]
+
+
+def _copy_pixels(emu, il: dict, image: dict) -> dict:
+    """An image's pixels and mask, copied into the list. With a mask bitmap, its white pixels are the mask's set
+    bits. ImageList_AddMasked's colour, on a list with ILC_MASK, sets the mask bit of each pixel of that colour and
+    turns the pixel black ("Each pixel of this color in the specified bitmap is changed to black, and the
+    corresponding bit in the mask is set to 1", Microsoft's ImageList_AddMasked documentation)."""
+    cx, cy = il["cx"], il["cy"]
+    rows = _tile(emu, image["bitmap"], image["x"], cx, cy)
+    kind, value = image["mask"]
+    if kind == "bitmap":
+        mask = [[c == (255, 255, 255) for c in row] for row in _tile(emu, value, image["x"], cx, cy)] if value \
+            else [[False] * cx for _ in range(cy)]
+    elif il["flags"] & ILC_MASK:
+        key = (value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF)
+        mask = [[c == key for c in row] for row in rows]
+        rows = [[(0, 0, 0) if m else c for c, m in zip(row, line)] for row, line in zip(rows, mask)]
+    else:
+        mask = [[False] * cx for _ in range(cy)]
+    return {**image, "rows": rows, "mask_rows": mask}
+
+
 def _add_bitmap(emu, handle, bitmap, mask_info) -> int:
     il = _list(emu, handle)
     size = _bitmap_size(emu, bitmap)
@@ -66,7 +100,7 @@ def _add_bitmap(emu, handle, bitmap, mask_info) -> int:
     count = max(1, size[0] // il["cx"]) if size[0] >= il["cx"] else 1
     first = len(il["images"])
     for k in range(count):
-        il["images"].append({"bitmap": bitmap, "x": k * il["cx"], "mask": mask_info})
+        il["images"].append(_copy_pixels(emu, il, {"bitmap": bitmap, "x": k * il["cx"], "mask": mask_info}))
     return first
 
 
@@ -100,7 +134,7 @@ def ImageList_Replace(emu, handle, index, bitmap, mask):
     il = _list(emu, handle)
     if il is None or not 0 <= _signed(index) < len(il["images"]):
         return 0
-    il["images"][index] = {"bitmap": bitmap, "x": 0, "mask": ("bitmap", mask)}
+    il["images"][index] = _copy_pixels(emu, il, {"bitmap": bitmap, "x": 0, "mask": ("bitmap", mask)})
     return 1
 
 
@@ -342,14 +376,48 @@ def ImageList_GetDragImage(emu, p_point, p_hotspot):
 IL_MAGIC, IL_VERSION = 0x4C49, 0x0101  # "IL"
 
 
-def _blank_bmp(width: int, height: int, bpp: int) -> bytes:
-    colours = (1 << bpp) if bpp <= 8 else 0
+TILE_COUNT = 4  # images in a row of the list's bitmaps (Wine's imagelist.c)
+
+
+def _list_depth(il: dict) -> int:
+    """The bits per pixel of the list's image bitmap: its ILC_COLORxx, 4 for ILC_COLOR (Wine's ImageList_Create),
+    the screen's for ILC_COLORDDB."""
+    from . import gdi32
+
+    ilc = il["flags"] & 0xFE
+    return gdi32.SCREEN_DEPTH if ilc == 0xFE else ilc or 4
+
+
+def _bmp(emu, rows: list, width: int, bpp: int) -> bytes:
+    """A bitmap file of rows of (red, green, blue) from the top: BITMAPFILEHEADER, a bottom-up BITMAPINFOHEADER,
+    the colour table for 8 bits or fewer (black and white for a mask, else gdi32's default for the depth), the
+    pixels."""
+    from . import gdi32
+
+    height = len(rows)
+    table = gdi32._colour_table(emu, 0, bpp) if bpp <= 8 else []
     stride = ((width * bpp + 31) // 32) * 4
-    info = struct.pack("<IiiHHIIiiII", 40, width, height, 1, bpp, 0, stride * height, 0, 0, colours, 0)
-    palette = (b"\0\0\0\0" + b"\xff\xff\xff\0") if bpp == 1 else bytes(4 * colours)
-    pixels = bytes(stride * height)
+    info = struct.pack("<IiiHHIIiiII", 40, width, height, 1, bpp, 0, stride * height, 0, 0, 0, 0)
+    palette = b"".join(bytes((b, g, r, 0)) for r, g, b, *_ in table)
+    pixels = gdi32.encode_rows(list(reversed(rows)), width, bpp, table)
     offset = 14 + len(info) + len(palette)
     return struct.pack("<2sIHHI", b"BM", offset + len(pixels), 0, 0, offset) + info + palette + pixels
+
+
+def _image_rows(il: dict, slots: int) -> tuple:
+    """The list's image and mask bitmaps as rows: TILE_COUNT images a row, image i at column i % 4 and row i // 4,
+    for `slots` images (the list's capacity, as Wine sizes its bitmaps)."""
+    cx, cy = il["cx"], il["cy"]
+    height = max(1, (slots + TILE_COUNT - 1) // TILE_COUNT) * cy
+    image = [[(0, 0, 0)] * (cx * TILE_COUNT) for _ in range(height)]
+    mask = [[(0, 0, 0)] * (cx * TILE_COUNT) for _ in range(height)]
+    for i, entry in enumerate(il["images"]):
+        left, top = (i % TILE_COUNT) * cx, (i // TILE_COUNT) * cy
+        for y, row in enumerate(entry.get("rows", [])[:cy]):
+            image[top + y][left:left + cx] = row[:cx]
+        for y, row in enumerate(entry.get("mask_rows", [])[:cy]):
+            mask[top + y][left:left + cx] = [(255, 255, 255) if m else (0, 0, 0) for m in row[:cx]]
+    return image, mask
 
 
 def _stream(emu, p_stream, method, *args):
@@ -367,11 +435,11 @@ def ImageList_Write(emu, handle, p_stream):
     grow = max(il["grow"], 4)
     head = struct.pack("<HHHHHHHI", IL_MAGIC, IL_VERSION, count, count + grow, grow, il["cx"], il["cy"],
                        il["bk"]) + struct.pack("<H", il["flags"]) + struct.pack("<4h", *il["overlays"][:4])
-    width = il["cx"] * 4
-    rows = max(1, (count + 3) // 4)
-    data = head + _blank_bmp(width, il["cy"] * rows, (il["flags"] & 0xFE) or 4)
+    width = il["cx"] * TILE_COUNT
+    image, mask = _image_rows(il, count + grow)
+    data = head + _bmp(emu, image, width, _list_depth(il))
     if il["flags"] & ILC_MASK:
-        data += _blank_bmp(width, il["cy"] * rows, 1)
+        data += _bmp(emu, mask, width, 1)
     buf = emu.alloc_bytes(data)
     return 1 if not _stream(emu, p_stream, "Write", buf, len(data), 0) & 0x80000000 else 0
 
@@ -383,12 +451,19 @@ def _read_exact(emu, p_stream, n: int) -> Optional[bytes]:
     return bytes(emu.read(buf, n))
 
 
-def _skip_bmp(emu, p_stream) -> bool:
+def _read_bmp(emu, p_stream) -> Optional[list]:
+    """A bitmap file from the stream, as rows of (red, green, blue) from the top; None if there is none."""
+    from . import gdi32
+
     head = _read_exact(emu, p_stream, 14)
     if head is None or head[:2] != b"BM":
-        return False
+        return None
     size = struct.unpack_from("<I", head, 2)[0]
-    return _read_exact(emu, p_stream, size - 14) is not None
+    rest = _read_exact(emu, p_stream, size - 14)
+    if rest is None:
+        return None
+    rows = gdi32.dib_rows(rest)
+    return list(reversed(rows)) if gdi32._header(rest)[2] > 0 else rows
 
 
 @api("ImageList_Read", 1)
@@ -401,12 +476,19 @@ def ImageList_Read(emu, p_stream):
     overlays = struct.unpack_from("<4h", head, 20)
     if magic != IL_MAGIC or version != IL_VERSION:
         return 0
-    if not _skip_bmp(emu, p_stream) or (flags & ILC_MASK and not _skip_bmp(emu, p_stream)):
+    image = _read_bmp(emu, p_stream)
+    mask = _read_bmp(emu, p_stream) if flags & ILC_MASK and image is not None else None
+    if image is None or (flags & ILC_MASK and mask is None):
         return 0
     handle = create_list(emu, cx, cy, flags, maximum, grow)
     il = _list(emu, handle)
     il["bk"], il["overlays"][:4] = bk, list(overlays)
-    il["images"] = [{"blank": True} for _ in range(count)]
+    il["images"] = []
+    for i in range(count):
+        left, top = (i % TILE_COUNT) * cx, (i // TILE_COUNT) * cy
+        rows = [list(row[left:left + cx]) for row in image[top:top + cy]]
+        masks = [[c == (255, 255, 255) for c in row[left:left + cx]] for row in (mask or [])[top:top + cy]]
+        il["images"].append({"blank": True, "rows": rows, "mask_rows": masks or [[False] * cx for _ in rows]})
     return handle
 
 

@@ -172,8 +172,9 @@ def test_a_rule_for_sent_mail_runs_on_a_message_sent_from_a_new_message_form():
     specified folder", the first action offered for sent mail, and Projects chosen. Then Ctrl+N opens a new message:
     "Kim" in To, a subject, a body, and Alt+S sends it. Outlook checks the name in the address book (MAPI_DIALOG),
     writes the message with its body as compressed RTF, the Rules Wizard copies it to Projects, and Outlook submits
-    it. The store gives both the plain text of the RTF."""
-    from windowsharness import mapistore as ms, user32
+    it. Personal Folders keeps the body as it was written: compressed RTF, with no PR_BODY made from it (as real
+    MSPST32 does)."""
+    from windowsharness import mapistore as ms, rtf, rtfcomp, user32
 
     def typed(text):
         return lambda emu: user32.type_text(emu, text)
@@ -201,7 +202,8 @@ def test_a_rule_for_sent_mail_runs_on_a_message_sent_from_a_new_message_form():
     (copy,) = [data.nodes[nid] for nid in made[0].contents]
     for message in (sent, copy):
         assert ms.get(message.props, ms.PR_SUBJECT) == "Hello"
-        assert ms.get(message.props, ms.PR_BODY) == "Hi there\r\n"
+        assert ms.get(message.props, ms.PR_BODY) is None
+        assert rtf.to_text(rtfcomp.decompress(ms.get(message.props, ms.PR_RTF_COMPRESSED))) == b"Hi there\r"
         assert [(r[0x3001001E], r[0x0C150003], r[0x0FFF0102]) for r in message.recipients] == \
             [("Kim Ellis", 1, b"EID:kim")]  # PR_DISPLAY_NAME, PR_RECIPIENT_TYPE MAPI_TO, PR_ENTRYID
     assert ms.get(sent.props, ms.PR_MESSAGE_FLAGS) & 0x4  # MSGFLAG_SUBMIT
@@ -419,3 +421,17 @@ def test_converting_an_assistant_rule_with_no_rules_wizard_form_ends_outlook():
     assert seen[0][1][0] == CONVERT_PROMPT
     assert stopped.kind == "exit" and emu.exit_code == 0xC0000005
     assert mapi.server_rule_changes(emu) == []  # the second rule fails first now: nothing more is turned off
+
+
+def test_the_rules_wizard_s_ecf_files_are_written_as_its_installer_writes_them():
+    """RWCOPY.EXE fills in its FORMAT resources with the folder and its strings 1-5 (RULESWIZ.ECF) and 7 and 8
+    (RULESWZ2.ECF), in that order, and stops at the "[EOF]" line, which it doesn't write."""
+    from windowsharness import outlook97
+
+    ecf = outlook97.rules_wizard_ecf(outlook97.RULESWIZ_ECF, "C:\\ADDINS").decode("cp1252")
+    assert 'Path="C:\\ADDINS\\RULESWIZ.DLL"' in ecf and "[EOF]" not in ecf
+    assert ecf.endswith("[Strings]\r\nDisplayName=Rules Wizard Processing (Build 8.00.0430)\r\n"
+                        "Description=Rules Wizard Processing\r\nRulesWizard=Rules Wi&zard...\r\n"
+                        "RunRulesNow=Run Rules &Now...\r\nCreateRule=&Create Rule...\r\n")
+    ecf = outlook97.rules_wizard_ecf(outlook97.RULESWZ2_ECF).decode("cp1252")
+    assert ecf.endswith("DisplayName=Rules Wizard Delivery (Build 8.00.0430)\r\nDescription=Rules Wizard Delivery\r\n")

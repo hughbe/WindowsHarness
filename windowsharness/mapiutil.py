@@ -183,10 +183,11 @@ def _set(emu, obj, values) -> int:
 
 @_mapi(183, 3)
 def RTFSync(emu, p_message, flags, p_updated):
-    """Bring a message's plain text and its RTF into step, through its own IMAPIProp methods, without saving it.
-    RTF_SYNC_RTF_CHANGED: PR_BODY becomes the RTF's text. RTF_SYNC_BODY_CHANGED: PR_RTF_COMPRESSED becomes the
-    text written as RTF. Either sets PR_RTF_IN_SYNC; *pfMessageUpdated says whether anything was set. [Inferred:
-    the RTF MAPI writes from plain text is rtf.py's one-font form.]"""
+    """Bring a message's plain text and its RTF into step, through its own IMAPIProp methods, without saving it, as
+    MAPI32.DLL's RTFSync does (run on real MAPI on a Personal Folders message). RTF_SYNC_RTF_CHANGED: PR_BODY becomes
+    the RTF's text and PR_RTF_IN_SYNC TRUE, each time it is called. RTF_SYNC_BODY_CHANGED: MAPI32 writes no RTF; it
+    deletes PR_RTF_COMPRESSED, so that the plain text is the message's body, and sets PR_RTF_IN_SYNC FALSE. Either
+    says the message was updated (*pfMessageUpdated TRUE)."""
     from . import rtf
 
     updated = False
@@ -197,16 +198,13 @@ def RTFSync(emu, p_message, flags, p_updated):
                 text = rtf.to_text(rtfcomp.decompress(bytes(packed)))
             except rtfcomp.RtfError:
                 return MAPI_E_CORRUPT_DATA
-            body = text.replace(b"\r", b"\r\n").decode("cp1252")
-            if _get_one(emu, p_message, PR_BODY_A) != body:
-                _set(emu, p_message, {PR_BODY_A: body, PR_RTF_IN_SYNC: 1})
-                updated = True
-    elif flags & RTF_SYNC_BODY_CHANGED:
-        body = _get_one(emu, p_message, PR_BODY_A)
-        if body is not None:
-            text = body.encode("cp1252", "replace").replace(b"\r\n", b"\r")
-            _set(emu, p_message, {PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(text)), PR_RTF_IN_SYNC: 1})
+            _set(emu, p_message, {PR_BODY_A: text.replace(b"\r", b"\r\n").decode("cp1252"), PR_RTF_IN_SYNC: 1})
             updated = True
+    elif flags & RTF_SYNC_BODY_CHANGED:
+        tags = emu.alloc_bytes(struct.pack("<II", 1, PR_RTF_COMPRESSED))
+        emu.call(emu.u32(emu.u32(p_message) + 0x24), p_message, tags, 0)  # IMAPIProp::DeleteProps
+        _set(emu, p_message, {PR_RTF_IN_SYNC: 0})
+        updated = True
     if p_updated:
         emu.put_u32(p_updated, int(updated))
     emu.events.append(("RTFSync", hex(flags), updated))

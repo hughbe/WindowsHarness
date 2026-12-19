@@ -253,3 +253,43 @@ def test_an_md5_hash_in_a_verify_context(emu):
     assert crypt.CryptHashData(emu, hash_, data, 3, 0) == 0 and emu.last_error == crypt.NTE_BAD_HASH_STATE
     assert crypt.CryptDestroyHash(emu, hash_) == 1 and crypt.CryptReleaseContext(emu, prov, 0) == 1
     assert crypt.CryptReleaseContext(emu, prov, 0) == 0 and emu.last_error == crypt.ERROR_INVALID_HANDLE
+
+
+# ----- dates and the time zone ----------------------------------------------------------------------------------------
+
+
+def _systemtime(emu, year, month, day, hour=0):
+    return emu.alloc_bytes(struct.pack("<8H", year, month, 0, day, hour, 0, 0, 0))
+
+
+def test_a_date_after_9999_is_a_date():
+    """SYSTEMTIME's years run to 30827, and GetDateFormat formats any date SystemTimeToFileTime takes (Wine's
+    get_date_format): 'yyyy' gives every digit, and the weekday is the Gregorian calendar's."""
+    from windowsharness import winapi
+
+    emu = Emulator()
+    out = emu.alloc(64)
+    picture = emu.alloc_bytes(b"dddd d MMMM yyyy\0")
+    assert winapi.GetDateFormatA(emu, 0, 0, _systemtime(emu, 10000, 2, 29), picture, out, 64)
+    assert emu.cstr(out) == b"Tuesday 29 February 10000"  # 400 years on from 2000-02-29, a Tuesday
+    assert winapi.GetDateFormatA(emu, 0, 0, _systemtime(emu, 30827, 12, 31), 0, out, 64)
+    assert emu.cstr(out) == b"12/31/27"
+    assert not winapi.GetDateFormatA(emu, 0, 0, _systemtime(emu, 30828, 1, 1), 0, out, 64) and emu.last_error == 87
+    assert not winapi.GetDateFormatA(emu, 0, 0, _systemtime(emu, 10001, 2, 29), 0, out, 64)  # not a leap year
+    ft = emu.alloc(8)
+    assert winapi.SystemTimeToFileTime(emu, _systemtime(emu, 30827, 12, 31, 23), ft)
+    st = emu.alloc(16)
+    winapi.FileTimeToSystemTime(emu, ft, st)
+    assert struct.unpack("<8H", emu.read(st, 16)) == (30827, 12, 5, 31, 23, 0, 0, 0)  # a Friday
+    assert not winapi.SystemTimeToFileTime(emu, _systemtime(emu, 30828, 1, 1), ft)
+
+
+def test_the_utc_zone_has_tzres_names():
+    """Std and Dlt are both "Coordinated Universal Time" (Windows' tzres.dll strings, Wine's tzres.rc 22000-22002)."""
+    from windowsharness import registry, winapi
+
+    emu = Emulator()
+    winapi.install_time_zones(emu)
+    values = registry.table(emu)[(0x80000002, winapi.TIME_ZONES + "\\UTC")]
+    assert values["Display"][1] == b"(UTC) Coordinated Universal Time\0"
+    assert values["Std"][1] == values["Dlt"][1] == b"Coordinated Universal Time\0"

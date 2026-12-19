@@ -72,8 +72,9 @@ def received_by(server, alias: str) -> dict:
     receiver's address type and address as a RecipientRow has them, its address book entry ID, name and search
     key) and, receiving on their own behalf, as the represented recipient too (PidTagReceivedRepresenting*,
     2.2.1.23-2.2.1.27: "identical to" the PidTagReceivedBy* values). The values are the mailbox's directory entry,
-    as ExchangeServer.sender gives the same user as a sender. **[Inferred]** that the server sets them on delivery:
-    MS-OXOMSG doesn't say who does."""
+    as ExchangeServer.sender gives the same user as a sender. The server sets them on delivery: MAPI's reference
+    for PR_RECEIVED_BY_ENTRYID says it "must be set by the incoming transport provider", which for an Exchange
+    mailbox is the server that delivers the message."""
     owner = server.sender(_mailbox(server, alias))
     props = {RECEIVED_BY[k]: v for k, v in owner.items()}
     props.update({RCVD_REPRESENTING[k]: v for k, v in owner.items()})

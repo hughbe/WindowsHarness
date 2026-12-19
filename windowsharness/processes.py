@@ -5,8 +5,8 @@ approved to run in the emulator. Any other program is only recorded, and ends at
 Each process has its own emulator: its own address space, modules, heap, file handles, window classes and
 threads. They share the machine:
 - the file system (with its open files' sharing and byte-range locks) and the registry;
-- named kernel objects, and kernel handles: the machine has one table, so a handle means the same object in every
-  process [Inferred: Windows gives each process its own table, and DuplicateHandle gives a handle in the other];
+- kernel objects and their names; each process has its own handle table, so a handle is valid only in the process
+  that holds it, and DuplicateHandle makes a handle in another (system.py);
 - shared memory: every view of a file mapping maps the same memory;
 - windows, their message queues, atoms and registered window messages;
 - the network (network.py);
@@ -24,8 +24,9 @@ A process ends when:
 - one of its threads fails. An unhandled exception ends only that process, as on Windows.
 Its process handle is then signalled and its windows go.
 
-A message sent to another process's window runs that window's procedure in its own process, as the thread that made
-the window, at once [Inferred: Windows runs it when that thread next waits for messages]."""
+A message sent to another thread's window, in this process or another, waits until that thread retrieves messages,
+and the sender waits for it, running the messages sent to it meanwhile, as Windows does (Microsoft's SendMessage;
+Wine's server/queue.c): user32.send_to_thread."""
 
 from __future__ import annotations
 
@@ -45,7 +46,6 @@ HWND_RANGE = 0x100000  # and its window handles
 SHARED_STATE: Dict[str, Callable[[], object]] = {
     "registry": dict,
     "kernel_objects": dict,
-    "kernel_state": dict,
     "kernel_counter": lambda: [0x5000],
     "directories": set,
     "file_attributes": dict,
@@ -65,10 +65,11 @@ SHARED_ATTRIBUTES = ("libraries", "data_libraries", "type_libraries", "programs"
 
 
 def machine(emu) -> dict:
-    """The machine a process runs on: {"processes": {process id: emulator}, "handles": {process id: handle}}."""
+    """The machine a process runs on: {"processes": {process id: emulator}, "objects": {process id: its kernel
+    object}}."""
     m = emu.__dict__.get("machine")
     if m is None:
-        m = emu.machine = {"processes": {FIRST_PROCESS_ID: emu}, "handles": {}, "next_id": FIRST_PROCESS_ID + 1}
+        m = emu.machine = {"processes": {FIRST_PROCESS_ID: emu}, "objects": {}, "next_id": FIRST_PROCESS_ID + 1}
     return m
 
 
@@ -84,11 +85,17 @@ def may_run(emu, path: str) -> bool:
     return path.replace("/", "\\").rsplit("\\", 1)[-1].upper() in getattr(emu, "programs", ())
 
 
+def process_object(emu, pid: int) -> dict:
+    """The kernel object of process `pid`, which every handle to it, in any process, refers to."""
+    objects = machine(emu)["objects"]
+    if pid not in objects:
+        objects[pid] = dict(kind="process", name=None, refs=0, signalled=False, exit_code=STILL_ACTIVE, pid=pid)
+    return objects[pid]
+
+
 def _process_handle(emu, pid: int) -> int:
-    handles = machine(emu)["handles"]
-    if pid not in handles:
-        handles[pid] = system._create(emu, "process", 0, signalled=False, exit_code=STILL_ACTIVE, pid=pid)
-    return handles[pid]
+    """A new handle in this process's table to process `pid`."""
+    return system.add_handle(emu, process_object(emu, pid))
 
 
 def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
@@ -116,7 +123,7 @@ def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
     if "ansi_code_page" in emu.state:  # the machine's system locale, every process's
         codepages.set_ansi_code_page(child, emu.state["ansi_code_page"])
     mine, theirs = user32._state(emu), user32._state(child)
-    theirs["windows"], theirs["queue"] = mine["windows"], mine["queue"]
+    theirs["windows"], theirs["queue"], theirs["sent"] = mine["windows"], mine["queue"], user32._sent(emu)
     theirs["next_hwnd"] = mine["next_hwnd"] + HWND_RANGE * (pid - FIRST_PROCESS_ID)
     child.command_line = command.encode("cp1252")
     child.module_path = path.encode("cp1252")
@@ -140,9 +147,9 @@ def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
         if on_host and not child.module_named(name) and not winapi.load_library_now(child, name, on_host):
             emu.events.append(("CreateProcess", path, command, pid, first.id))
             end(emu, child, 0xC0000142)
-            return handle, first.handle, pid, first.id
+            return handle, system.add_handle(emu, first.obj), pid, first.id
     emu.events.append(("CreateProcess", path, command, pid, first.id))
-    return handle, first.handle, pid, first.id
+    return handle, system.add_handle(emu, first.obj), pid, first.id
 
 
 def _threads_of(other):
@@ -157,9 +164,8 @@ def end(emu, other, code: int, failure: Optional[EmuError] = None) -> None:
     if processes(emu).pop(pid, None) is None:
         return
     threads.end_parked(other)  # Windows ends every thread of a process that ends
-    obj = system.objects(emu).get(_process_handle(emu, pid))
-    if obj is not None:
-        obj["signalled"], obj["exit_code"] = True, code
+    obj = process_object(emu, pid)
+    obj["signalled"], obj["exit_code"] = True, code
     ids = {t.id for t in threads.all_threads(other)}
     ws = user32.windows(emu)
     for hwnd in [h for h, w in ws.items() if w.process == pid]:
@@ -217,32 +223,16 @@ clock.DUE_SOURCES.append(_others_due)
 
 
 def send(emu, win, msg: int, wparam: int, lparam: int) -> int:
-    """SendMessage to a window of another process: its procedure runs there, as the thread that made it."""
+    """SendMessage to a window of another process: the data the message points to is copied there
+    (_marshal_message), and the thread that made the window runs it when it next retrieves messages, as any message
+    sent between threads (user32.send_to_thread)."""
     from . import user32
 
     other = processes(emu).get(win.process)
     if other is None:
         return 0
     lparam, copy_back = _marshal_message(emu, other, msg, wparam, lparam)
-    st = threads._state(other)
-    owner, running = st["threads"].get(win.thread), threads.current(other)
-    # the receiving thread is processing a message another thread sent it (user32.InSendMessage) until it returns
-    sent = other.state.setdefault("sent_from_other_thread", {})
-    receiver = win.thread or threads.MAIN_THREAD_ID
-    sent[receiver] = sent.get(receiver, 0) + 1
-    try:
-        if owner is None or owner is running:
-            result = user32.send(other, win.hwnd, msg, wparam, lparam)
-        else:
-            threads._save(other, running)
-            threads._load(other, owner)
-            try:
-                result = user32.send(other, win.hwnd, msg, wparam, lparam)
-            finally:
-                threads._save(other, owner)
-                threads._load(other, running)
-    finally:
-        sent[receiver] -= 1
+    result = user32.send_to_thread(emu, other, win, msg, wparam, lparam)
     if copy_back is not None:
         copy_back(result)
     return result
@@ -284,9 +274,7 @@ def OpenProcess(emu, access, inherit, pid):
     if pid not in processes(emu):
         emu.last_error = 87  # ERROR_INVALID_PARAMETER: no such process
         return 0
-    handle = _process_handle(emu, pid)
-    system.objects(emu)[handle]["refs"] += 1
-    return handle
+    return _process_handle(emu, pid)
 
 
 def process_of_handle(emu, handle: int):
@@ -304,13 +292,20 @@ DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS = 1, 2
 
 @api("DuplicateHandle", 7)
 def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inherit, options):
-    """A new handle in the target process for the object a handle of the source process names. A file's new handle
-    is to the same open file, so the two share its position. A kernel object's handle is the same number, the
-    machine having one table [Inferred: Windows gives a new number], with one more reference."""
+    """A new handle in the target process's table that "refers to the same object as the original handle", valid in
+    the target process (DuplicateHandle's documentation). A file's new handle is to the same open file, so the two
+    share its position. The pseudo handles of the current process and thread become real handles to them.
+    DUPLICATE_CLOSE_SOURCE closes the source handle "regardless of any error status"; with it, the target process
+    may be NULL, and nothing is duplicated."""
     source, target = process_of_handle(emu, src_process), process_of_handle(emu, dst_process)
-    if source is None or target is None:
+    if source is None or (target is None and not (dst_process == 0 and options & DUPLICATE_CLOSE_SOURCE)):
+        if source is not None and options & DUPLICATE_CLOSE_SOURCE:
+            winapi.CloseHandle(source, handle)
         emu.last_error = 6  # ERROR_INVALID_HANDLE
         return 0
+    if target is None:
+        winapi.CloseHandle(source, handle)
+        return 1
     if handle in source.handles:
         new = winapi._open(target, source.handles[handle][0])
         target.handles[new] = source.handles[handle]  # the same open file, so the same position
@@ -320,16 +315,14 @@ def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inh
             opens.append((process_id(target), new, mine[2], mine[3]))
         if options & DUPLICATE_CLOSE_SOURCE:
             winapi._close_file(source, handle)
-    elif handle == 0xFFFFFFFE:  # the current thread: its real handle
-        thread = threads.current(source)
-        if thread.handle == 0xFFFFFFFE:  # the main thread, whose handle is made the first time it's asked for
-            thread.handle = system._create(emu, "thread", 0, signalled=False)
-        new = thread.handle
-        system.objects(emu)[new]["refs"] += 1
-    elif handle in system.objects(emu) or handle == 0xFFFFFFFF:
-        new = handle
-        if handle in system.objects(emu) and not options & DUPLICATE_CLOSE_SOURCE:
-            system.objects(emu)[handle]["refs"] += 1
+    elif handle == 0xFFFFFFFE:  # the source's current thread
+        new = system.add_handle(target, threads.thread_object(threads.current(source)))
+    elif handle == 0xFFFFFFFF:  # the source process
+        new = system.add_handle(target, process_object(emu, process_id(source)))
+    elif handle in system.objects(source):
+        new = system.add_handle(target, system.objects(source)[handle])
+        if options & DUPLICATE_CLOSE_SOURCE:
+            system.close(source, handle)
     else:
         emu.last_error = 6
         return 0
@@ -341,10 +334,10 @@ def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inh
 @api("TerminateProcess", 2)
 def TerminateProcess(emu, handle, code):
     """Ends the process at once. A program that terminates itself ends the run, as ExitProcess does."""
-    if handle == 0xFFFFFFFF or handle == machine(emu)["handles"].get(process_id(emu)):
+    obj = system.objects(emu).get(handle)
+    if handle == 0xFFFFFFFF or obj is process_object(emu, process_id(emu)):
         emu.exit_code = code
         raise EmuError("exit", f"TerminateProcess({code})", 0)
-    obj = system.objects(emu).get(handle)
     if obj is None or obj["kind"] != "process":
         emu.last_error = 6  # ERROR_INVALID_HANDLE
         return 0

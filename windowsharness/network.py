@@ -126,15 +126,27 @@ def _take_reply(sock: Socket, reply) -> None:
 @api("WSAStartup", 2)
 def WSAStartup(emu, version, p_data):
     """WSADATA: wVersion, wHighVersion, szDescription[257], szSystemStatus[129], iMaxSockets, iMaxUdpDg,
-    lpVendorInfo. WSOCK32 is Windows Sockets 1.1: a program asking for 1.1 or later gets 1.1, and one asking for
-    less than 1.1 is refused. [Inferred: the description and limits are NT 4.0's as documented.]"""
+    lpVendorInfo, as Wine's WSAStartup fills it (dlls/ws2_32/socket.c; WSOCK32's WSAStartup is ws2_32's,
+    dlls/wsock32/wsock32.spec). wVersion is the version asked for, 1.1 for 1.x past 1.1, and 2.2 past 2.2 or for
+    major version 0; wHighVersion is 2.2; the description is "WinSock 2.0" and the status "Running"; a 1.x caller
+    gets iMaxSockets 32767 and iMaxUdpDg 65467, others 0; lpVendorInfo isn't filled. Major version 0 is refused
+    (WSAVERNOTSUPPORTED)."""
     major, minor = version & 0xFF, (version >> 8) & 0xFF
-    if (major, minor) < (1, 1):
+    if p_data:
+        if not major or major > 2 or (major == 2 and minor > 2):
+            given = 0x0202
+        elif major == 1 and minor > 1:
+            given = 0x0101
+        else:
+            given = version & 0xFFFF
+        description = b"WinSock 2.0".ljust(257, b"\0")
+        status = b"Running".ljust(129, b"\0")
+        limits = (32767, 65467) if major == 1 else (0, 0)
+        emu.write(p_data, struct.pack("<HH", given, 0x0202) + description + status + struct.pack("<HH", *limits))
+    if not major:
         return WSAVERNOTSUPPORTED
-    description = b"Microsoft Windows Sockets Version 1.1.".ljust(257, b"\0")
-    status = b"Running.".ljust(129, b"\0")
-    emu.write(p_data, struct.pack("<HH", 0x0101, 0x0101) + description + status
-              + struct.pack("<HHI", 0x7FFF, 65467, 0))
+    if not p_data:
+        return WSAEFAULT
     emu.state["winsock_started"] = emu.state.get("winsock_started", 0) + 1
     return 0
 

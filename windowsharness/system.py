@@ -1,6 +1,14 @@
 """Stand-ins for Windows' kernel objects (events, mutexes, semaphores and the rest) and the security descriptor
 calls. Descriptors are accepted and ignored. Every process sees the same kernel objects, and a named object is new
 the first time its name is used (GetLastError then says ERROR_ALREADY_EXISTS for later ones, as Windows does).
+
+Each process has its own handle table, as on Windows: DuplicateHandle's handle "is valid in the context of the target
+process" and "refers to the same object as the original handle" (its documentation), and Wine's server/handle.c
+keeps a handle_table for each process. objects(emu) is the process's table: handle to object. An object is a dict
+shared by every handle to it, in any process; its "refs" counts those handles (and a view keeps its section alive),
+and the object, with its name, goes when the count is 0 ("If the reference count is zero, the object is destroyed",
+DuplicateHandle's example; Wine's close_handle and release_object). Each Create or Open gives a new handle, even to an
+object that exists (Wine's create_named_object and open_object add a handle with alloc_handle).
 """
 
 from __future__ import annotations
@@ -31,26 +39,49 @@ def _me(emu) -> int:
 
 
 def objects(emu) -> dict:
-    """Kernel objects by handle: {"kind", "signalled"/"owner"/"count", ...}."""
+    """This process's handle table: kernel objects by handle, {"kind", "refs", "signalled"/"owner"/"count", ...}."""
     return emu.state.setdefault("kernel_state", {})
 
 
+def _named(emu) -> dict:
+    """The machine's named objects: (kind or "any", upper-case name) to the object."""
+    return emu.state.setdefault("kernel_objects", {})
+
+
+def add_handle(emu, obj: dict) -> int:
+    """A new handle to `obj` in this process's table."""
+    handle = winapi.new_handle(emu)
+    objects(emu)[handle] = obj
+    obj["refs"] += 1
+    return handle
+
+
+def release(emu, obj: dict) -> None:
+    """One reference to `obj` fewer: with none left, the object and its name go."""
+    obj["refs"] -= 1
+    if obj["refs"] > 0:
+        return
+    named = _named(emu)
+    for key in [k for k, v in named.items() if v is obj]:
+        del named[key]
+
+
 def _create(emu, kind: str, name: int, wide: bool = False, **state) -> int:
-    named = emu.state.setdefault("kernel_objects", {})
+    named = _named(emu)
     text = (_wtext(emu, name) if wide else emu.cstr(name).decode("cp1252")).upper() if name else None
     if text is not None and ("any", text) in named:
-        handle = named[("any", text)]
-        if objects(emu)[handle]["kind"] != kind:
+        obj = named[("any", text)]
+        if obj["kind"] != kind:
             emu.last_error = ERROR_INVALID_HANDLE
             return 0
-        objects(emu)[handle]["refs"] += 1
+        handle = add_handle(emu, obj)
         emu.last_error = ERROR_ALREADY_EXISTS
         return handle
-    handle = winapi.new_handle(emu)
-    objects(emu)[handle] = dict(kind=kind, name=text, refs=1, **state)
+    obj = dict(kind=kind, name=text, refs=0, **state)
+    handle = add_handle(emu, obj)
     if text is not None:
-        named[("any", text)] = handle
-        named[(kind, text)] = handle
+        named[("any", text)] = obj
+        named[(kind, text)] = obj
     emu.last_error = 0
     return handle
 
@@ -132,9 +163,8 @@ def CreateSemaphoreW(emu, attributes, initial, maximum, name):
 def _open_named(kind: str, wide: bool):
     def fn(emu, access, inherit, name):
         text = (_wtext(emu, name) if wide else emu.cstr(name).decode("cp1252")).upper()
-        handle = emu.state.setdefault("kernel_objects", {}).get((kind, text), 0)
-        if handle:
-            objects(emu)[handle]["refs"] += 1
+        obj = _named(emu).get((kind, text))
+        handle = add_handle(emu, obj) if obj is not None else 0
         emu.last_error = 0 if handle else 2  # ERROR_FILE_NOT_FOUND
         return handle
     return fn
@@ -367,17 +397,12 @@ def GetQueuedCompletionStatus(emu, port, p_transferred, p_key, p_overlapped, ms)
 
 
 def close(emu, handle: int) -> bool:
-    """CloseHandle's part for kernel objects. A named object's name goes when its last handle does."""
-    obj = objects(emu).get(handle)
+    """CloseHandle's part for kernel objects: the handle goes from this process's table at once, and the object
+    when nothing else refers to it (release)."""
+    obj = objects(emu).pop(handle, None)
     if obj is None:
         return False
-    obj["refs"] -= 1
-    if obj["refs"] > 0:
-        return True
-    del objects(emu)[handle]
-    named = emu.state.setdefault("kernel_objects", {})
-    for key in [k for k, v in named.items() if v == handle]:
-        del named[key]
+    release(emu, obj)
     return True
 
 

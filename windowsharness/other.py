@@ -32,12 +32,15 @@ from . import comdlg32  # noqa: E402,F401  (registers GetOpenFileNameA, GetSaveF
 
 @api("GetFileTitleA", 3)
 def GetFileTitleA(emu, p_file, buf, size):
-    """The file's name without its folders. 0 when it fits in `buf`, else the size it needs with its NUL; -1 for an
-    empty name or a folder. [Inferred: Windows also drops the extension when Explorer hides known ones.]"""
-    path = emu.cstr(p_file)
-    title = path[max(path.rfind(b"\\"), path.rfind(b"/"), path.rfind(b":")) + 1:]
-    if not title:
+    """The file's name without its folders, its extension kept, as Wine's GetFileTitleW (dlls/comdlg32/filedlg.c):
+    0 when it fits in `buf`, else the size it needs with its NUL; -1 for no name or buffer, an empty name, a name
+    with *, [ or ], or one that ends in \\, / or : (a folder or a drive)."""
+    if not p_file or not buf:
         return 0xFFFFFFFF
+    path = emu.cstr(p_file)
+    if not path or any(c in path for c in b"*[]") or path[-1:] in (b"\\", b"/", b":"):
+        return 0xFFFFFFFF
+    title = path[max(path.rfind(b"\\"), path.rfind(b"/"), path.rfind(b":")) + 1:]
     if len(title) + 1 > size:
         return len(title) + 1
     emu.write(buf, title + b"\0")

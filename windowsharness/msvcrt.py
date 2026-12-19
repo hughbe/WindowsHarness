@@ -1211,7 +1211,10 @@ NATIVE_LOCALE = "English_United States.1252"
 @crt("setlocale")
 def setlocale(emu, category, p_locale):
     """Sets a category's locale (LC_ALL 0) and returns its name: "C" as every program starts, "" for the user's
-    locale; NULL only asks. A locale the machine doesn't have gives NULL [Inferred: only the two are known]."""
+    locale; NULL only asks. A locale the machine doesn't have gives NULL and changes nothing (Microsoft's setlocale
+    documentation). Wine's setlocale finds a name among the machine's locales (locale_to_sname, through
+    EnumSystemLocalesEx, in dlls/msvcrt/locale.c), and this machine has only US English (IsValidLocale), so "C"
+    and US English's names are the ones it takes."""
     current = emu.state.setdefault("crt_locale", {})
     if p_locale:
         asked = emu.cstr(p_locale).decode("cp1252")

@@ -355,8 +355,20 @@ def _set_buttons(emu, sheet: Sheet) -> None:
 
 
 def _layout(emu, sheet: Sheet, wizard: bool) -> None:
-    """The frame's size, from its largest page, and its buttons along the bottom, right-aligned, in Windows 95's
-    order and sizes (50 by 14 dialog units) [Inferred: the margins, 7 dialog units, from COMCTL32's templates]."""
+    """The frame's size, from its largest page, and its buttons along the bottom, right-aligned, as Wine's COMCTL32
+    lays them out from its templates (dlls/comctl32/comctl32.rc, propsheet.c).
+
+    A property sheet (IDD_PROPSHEET, PROPSHEET_AdjustSize and PROPSHEET_AdjustButtons): the padding is where the tab
+    control sits, 4 by 4 dialog units. The tab control holds the largest page, grown by TCM_ADJUSTRECT (tab.c): one
+    row of tabs, the font's height plus 2 plus the vertical item padding of 3 (TAB_SetItemBounds), above, and 2
+    pixels of padding and 2 of border on each side. The client area is the tab control and a padding each side,
+    and, below it, the buttons (50 by 14 dialog units) with a padding above and below. The buttons are
+    right-aligned, each followed by a padding.
+
+    A wizard (IDD_WIZARD, PROPSHEET_AdjustSizeWizard and PROPSHEET_AdjustButtonsWizard): the page fills the top, and
+    the client area is 29 dialog units taller (the template's 159 less its sunken line's top, 129, less 1). Its
+    buttons are 55 by 14; the padding is the template's gap from the line to the buttons, 8 dialog units, across and
+    down. Back and Next touch; Cancel and Help each follow a padding; the last ends a padding from the right."""
     from . import dialogs, user32
     from .winapi import find_resource
 
@@ -373,36 +385,47 @@ def _layout(emu, sheet: Sheet, wizard: bool) -> None:
         units = user32.dialog_base_units(tmpl)
         _, _, w, h = user32.dialog_units(tmpl.rect, units)
         width, height = max(width, w), max(height, h)
-    margin_x, margin_y = user32._muldiv(7, units[0], 4), user32._muldiv(7, units[1], 8)
-    bw, bh = user32._muldiv(50, units[0], 4), user32._muldiv(14, units[1], 8)
-    tab_h = user32._muldiv(14, units[1], 8)  # the tabs' row [Inferred: one line of text and its border]
-    sheet.page_origin = (margin_x, margin_y + tab_h) if not wizard else (0, 0)
-    tabs = _button(emu, sheet, IDC_TABCONTROL)
-    if tabs and not wizard:
-        user32.windows(emu)[tabs].rect = [margin_x // 2, margin_y // 2, width + margin_x, height + tab_h + margin_y]
-    client_w = width + (2 * margin_x if not wizard else 0)
-    buttons_y = sheet.page_origin[1] + height + margin_y
-    client_h = buttons_y + bh + margin_y
     ws = user32.windows(emu)
+    if wizard:
+        pad = user32._muldiv(8, units[1], 8)
+        bw, bh = user32._muldiv(55, units[0], 4), user32._muldiv(14, units[1], 8)
+        sheet.page_origin = (0, 0)
+        client_w, client_h = width, height + user32._muldiv(29, units[1], 8)
+        order = (IDC_BACK, IDC_NEXT, 2) + ((IDHELP,) if sheet.has_help else ())
+        x = client_w - (pad + bw) * (len(order) - 1) - bw
+        steps = [bw] + [pad + bw] * (len(order) - 2)
+    else:
+        pad_x, pad_y = user32._muldiv(4, units[0], 4), user32._muldiv(4, units[1], 8)
+        bw, bh = user32._muldiv(50, units[0], 4), user32._muldiv(14, units[1], 8)
+        tab_row = units[1] + 2 + 3  # the font's height (the base units' height) + 2 + uVItemPadding
+        border = 2 + 2  # DISPLAY_AREA_PADDING and CONTROL_BORDER_SIZE
+        tab_w, tab_h = width + 2 * border, height + tab_row + 2 * border
+        sheet.page_origin = (pad_x + border, pad_y + border + tab_row)
+        tabs = _button(emu, sheet, IDC_TABCONTROL)
+        if tabs:
+            ws[tabs].rect = [pad_x, pad_y, tab_w, tab_h]
+        client_w, client_h = tab_w + 2 * pad_x, tab_h + bh + 3 * pad_y
+        pad = pad_y
+        order = (1, 2, 0x3021) + ((IDHELP,) if sheet.has_help else ())  # IDOK, IDCANCEL, Apply
+        x = client_w - (pad_x + bw) * len(order)
+        steps = [pad_x + bw] * (len(order) - 1)
+    buttons_y = client_h - (pad + bh)
     frame = ws[sheet.hwnd]
     frame.nc = user32.frame_insets(frame.style, frame.exstyle, False)
     w = client_w + frame.nc[0] + frame.nc[2]
     h = client_h + frame.nc[1] + frame.nc[3]
     work = (user32.SCREEN[0], user32.SCREEN[1] - 28)
     frame.rect = [(work[0] - w) // 2, (work[1] - h) // 2, w, h]
-    order = (IDC_BACK, IDC_NEXT, 2) if wizard else (1, 2, 0x3021)  # IDOK, IDCANCEL, Apply
-    if sheet.has_help:
-        order += (IDHELP,)  # last, at the right
-    x = client_w - margin_x - len(order) * bw - (len(order) - 1) * 4
-    for ident in order:
+    for k, ident in enumerate(order):
         hwnd = _button(emu, sheet, ident)
         if hwnd:
             ws[hwnd].rect = [x, buttons_y, bw, bh]
             if ident == IDC_NEXT:
                 finish = _button(emu, sheet, IDC_FINISH)
-                if finish:
+                if finish:  # without PSH_WIZARDHASFINISH, Finish takes Next's place
                     ws[finish].rect = [x, buttons_y, bw, bh]
-            x += bw + (0 if ident == IDC_BACK else 4)
+        if k < len(steps):
+            x += steps[k]
 
 
 # An HPROPSHEETPAGE starts with a header of COMCTL32's own; its copy of the PROPSHEETPAGE follows. Outlook 97's

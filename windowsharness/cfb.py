@@ -2,8 +2,8 @@
 streams, and writing a tree back out. Pure Python, with no emulator state, so anything can use it.
 
 Written files are version 3 (512-byte sectors). Streams under 4096 bytes go in the mini stream, as the format
-requires. Every directory entry is written black, with siblings in a balanced tree. [MS-CFB] allows this, as
-readers must not depend on the colours [Inferred]."""
+requires. Every directory entry is written black, with siblings in a balanced tree. [MS-CFB] 2.6.4 allows this: "The
+simplest implementation of the preceding invariants would be to mark every node as black"."""
 
 from __future__ import annotations
 

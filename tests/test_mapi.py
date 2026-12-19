@@ -75,7 +75,20 @@ def test_a_name_that_starts_one_entry_resolves_and_keeps_its_recipient_type(emu,
     kim, kit = mapi.read_adrlist(emu, adrlist)
     assert (kim[PR_ENTRYID], kim[PR_DISPLAY_NAME], kim[PR_RECIPIENT_TYPE]) == (b"EID:kim", "Kim Ellis", 1)
     assert kim[0x300B0102] == b"SMTP:KIM@EXAMPLE.COM\0"  # PR_SEARCH_KEY
-    assert kit[PR_ENTRYID] == b"EID:kit"
+    # An Internet address isn't matched to the entry with it: it becomes an SMTP one-off, as on real MAPI32
+    assert (kit[PR_ADDRTYPE], kit[PR_EMAIL_ADDRESS]) == ("SMTP", "kit@example.com")
+    assert kit[PR_ENTRYID][4:20] == bytes.fromhex("812b1fa4bea310199d6e00dd010f5402")
+
+
+def test_each_word_of_a_name_starts_a_different_word_of_the_display_name(emu, book):
+    """The Personal Address Book's rule on real MAPI32: words are runs of letters and digits, any order, case
+    ignored; a part of a word that doesn't start it, or one display word used twice, doesn't match."""
+    for name, entry in (("ellis kim", b"EID:kim"), ("E Kim", b"EID:kim"), ("Kit-E", b"EID:kit")):
+        adrlist = address_list(emu, name)
+        assert book.ResolveName(emu, 0, 0, 0, adrlist) == 0
+        assert mapi.read_adrlist(emu, adrlist)[0][PR_ENTRYID] == entry
+    for name in ("llis", "Kim Kim", "Kim Ellis Kim"):
+        assert book.ResolveName(emu, 0, 0, 0, address_list(emu, name)) == mapi.MAPI_E_NOT_FOUND
 
 
 def test_the_one_off_form_makes_a_one_off(emu, book):
@@ -129,8 +142,9 @@ def test_fpropcompareprop_never_relates_values_of_different_types(emu):
 
 
 def test_rtfsync_brings_the_plain_text_and_the_rtf_into_step(emu):
-    """RTF_SYNC_RTF_CHANGED sets PR_BODY from the RTF; RTF_SYNC_BODY_CHANGED sets PR_RTF_COMPRESSED from PR_BODY.
-    Both set PR_RTF_IN_SYNC and say the message was updated; a body already in step isn't set again."""
+    """As MAPI32's RTFSync does on real MAPI: RTF_SYNC_RTF_CHANGED sets PR_BODY from the RTF and PR_RTF_IN_SYNC TRUE,
+    and says the message was updated each time; RTF_SYNC_BODY_CHANGED deletes PR_RTF_COMPRESSED and sets
+    PR_RTF_IN_SYNC FALSE."""
     from windowsharness import rtf
 
     message = mapi.Message(emu, {mapiutil.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"One\rTwo"))})
@@ -138,12 +152,14 @@ def test_rtfsync_brings_the_plain_text_and_the_rtf_into_step(emu):
     assert mapiutil.RTFSync(emu, message.address, mapiutil.RTF_SYNC_RTF_CHANGED, updated) == 0
     assert emu.u32(updated) == 1 and message.props[mapiutil.PR_BODY_A] == "One\r\nTwo\r\n"
     assert message.props[mapiutil.PR_RTF_IN_SYNC] == 1
+    emu.put_u32(updated, 0)
     assert mapiutil.RTFSync(emu, message.address, mapiutil.RTF_SYNC_RTF_CHANGED, updated) == 0
-    assert emu.u32(updated) == 0
-    plain = mapi.Message(emu, {mapiutil.PR_BODY_A: "Hello\r\nWorld"})
+    assert emu.u32(updated) == 1
+    plain = mapi.Message(emu, {mapiutil.PR_BODY_A: "Hello\r\nWorld",
+                               mapiutil.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Old"))})
     assert mapiutil.RTFSync(emu, plain.address, mapiutil.RTF_SYNC_BODY_CHANGED, updated) == 0
-    packed = bytes(plain.props[mapiutil.PR_RTF_COMPRESSED])
-    assert emu.u32(updated) == 1 and rtf.to_text(rtfcomp.decompress(packed)) == b"Hello\rWorld\r"
+    assert emu.u32(updated) == 1 and mapiutil.PR_RTF_COMPRESSED not in plain.props
+    assert plain.props[mapiutil.PR_RTF_IN_SYNC] == 0 and plain.props[mapiutil.PR_BODY_A] == "Hello\r\nWorld"
 
 
 def open_ab_entry(emu, entry_id):

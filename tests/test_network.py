@@ -53,14 +53,21 @@ def _recv(emu, s) -> bytes:
 # ----- Windows Sockets ------------------------------------------------------------------------------------------
 
 
-def test_start_up_gives_version_1_1_and_refuses_less():
+def test_start_up_fills_wsadata_as_wine_does_and_refuses_major_version_0():
+    """Wine's WSAStartup: major version 0 is refused and nothing works until a start-up succeeds; 1.0 is given 1.0,
+    2.2 is given 2.2, with wHighVersion 2.2, "WinSock 2.0", "Running", and the 1.x limits only for 1.x."""
     emu = Emulator()
     data = emu.alloc(400)
-    assert network.WSAStartup(emu, 0x0001, data) == network.WSAVERNOTSUPPORTED
+    assert network.WSAStartup(emu, 0x0100, data) == network.WSAVERNOTSUPPORTED
     assert network.socket(emu, network.AF_INET, network.SOCK_STREAM, 0) == network.INVALID_SOCKET
     assert network.WSAGetLastError(emu) == network.WSANOTINITIALISED
+    assert network.WSAStartup(emu, 0x0001, data) == 0
+    assert struct.unpack("<HH", emu.read(data, 4)) == (0x0001, 0x0202)
+    assert emu.cstr(data + 4) == b"WinSock 2.0" and emu.cstr(data + 4 + 257) == b"Running"
+    assert struct.unpack_from("<HH", emu.read(data + 390, 4)) == (32767, 65467)
     assert network.WSAStartup(emu, 0x0202, data) == 0
-    assert struct.unpack("<HH", emu.read(data, 4)) == (0x0101, 0x0101)
+    assert struct.unpack("<HH", emu.read(data, 4)) == (0x0202, 0x0202)
+    assert struct.unpack_from("<HH", emu.read(data + 390, 4)) == (0, 0)
 
 
 def test_names_and_addresses(emu, server):

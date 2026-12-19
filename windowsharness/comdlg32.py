@@ -18,8 +18,9 @@ A program's hook works as in Windows:
   CDN_FILEOK keeps the dialog open. The program asks the dialog with the CDM_ messages.
 - Without OFN_EXPLORER, the hook sees the dialog's own messages first, and gets the registered message
   "commdlg_FileNameOK" before the dialog closes.
-The child dialog's controls are not moved into place around stc32 [Inferred: no program run here looks at where
-they are].
+The child dialog and the dialog's own controls are placed as Wine places them (ArrangeCtrlPositions and
+FILEDLG95_ResizeControls in dlls/comdlg32/filedlg.c): the child's stc32 (0x45F) marks where the standard controls
+go, the child's controls right of or below it move right of or below them, and the dialog grows to hold the child.
 
 Pressing Open does what Windows does with the File name text:
 - a name with * or ? becomes the filter;
@@ -31,7 +32,9 @@ Pressing Open does what Windows does with the File name text:
   OFN_SHARENOWARN, OFN_SHAREFALLTHROUGH) warns and stays, stays, or takes the name.
 Then the OPENFILENAMEA is filled in: lpstrFile, nFileOffset, nFileExtension, lpstrFileTitle, nFilterIndex,
 OFN_READONLY and OFN_EXTENSIONDIFFERENT. Unless OFN_NOCHANGEDIR, the current directory becomes the file's folder.
-The message boxes' wording is Windows 95 and NT 4.0's as remembered [Inferred: no COMDLG32 here to read it from].
+The message boxes are Wine's (dlls/comdlg32/filedlg.c and comdlg32.rc): "Path does not exist" and "File does not
+exist" with MB_ICONHAND and no caption; "File does not exist.\nDo you want to create file?" and "File already
+exists.\nDo you want to replace it?" with MB_YESNO | MB_ICONEXCLAMATION and the dialog's title.
 
 A test can answer the dialog as a user would: emu.state["file_dialog_paths"] lists paths, and for each dialog
 the next one is typed into File name and Enter pressed. A path the dialog refuses is followed by Escape. None in
@@ -78,7 +81,7 @@ FNERR_BUFFERTOOSMALL = 0x3003
 WM_INITDIALOG, WM_COMMAND, WM_NOTIFY, WM_SETTEXT, WM_GETTEXT = 0x0110, 0x0111, 0x004E, 0x000C, 0x000D
 CB_ADDSTRING, CB_SETCURSEL, CB_GETCURSEL, CB_SETITEMDATA, CB_GETITEMDATA = 0x143, 0x14E, 0x147, 0x151, 0x150
 CBN_SELCHANGE, BN_CLICKED, BM_GETCHECK, BM_SETCHECK = 1, 0, 0xF0, 0xF1
-MB_OK, MB_YESNO, MB_ICONEXCLAMATION, IDYES = 0x0, 0x4, 0x30, 6
+MB_OK, MB_YESNO, MB_ICONHAND, MB_ICONEXCLAMATION, IDYES = 0x0, 0x4, 0x10, 0x30, 6
 VK_RETURN, VK_ESCAPE = 0x0D, 0x1B
 
 WS_CHILD, WS_VISIBLE, WS_TABSTOP, WS_GROUP, WS_BORDER, WS_VSCROLL = (
@@ -137,13 +140,22 @@ def _normalise(path: str) -> str:
     return result + "\\" if len(out) == 1 and not prefix else result
 
 
-def _resolve(folder: str, text: str) -> str:
-    """Where `text`, typed in the dialog, points: relative to the open folder, its drive, or absolute."""
+def _resolve(emu, folder: str, text: str) -> str:
+    """Where `text`, typed in the dialog, points: relative to the open folder, its drive, or absolute.
+
+    A drive and a relative path ("D:notes.txt") is not taken relative to the open folder: Wine's dialog
+    (COMDLG32_GetCanonicalPath in dlls/comdlg32/filedlg.c) keeps a path with a drive letter as it is, and the file
+    system then resolves it as RtlGetFullPathName does (dlls/ntdll/path.c): from the current directory when that is
+    on the same drive, else from the drive's root."""
+    from . import filesystem
+
     text = text.replace("/", "\\")
     if text.startswith("\\\\") or (len(text) >= 2 and text[1] == ":" and text[2:3] == "\\"):
         return _normalise(text)
-    if len(text) >= 2 and text[1] == ":":  # a drive and a relative path: from that drive's root [Inferred]
-        return _normalise(text[:2] + "\\" + text[2:])
+    if len(text) >= 2 and text[1] == ":":
+        here = filesystem.cwd(emu)
+        base = here if here[:2].upper() == text[:2].upper() else text[:2] + "\\"
+        return _normalise(base.rstrip("\\") + "\\" + text[2:])
     if text.startswith("\\"):
         return _normalise(folder[:2] + text)
     return _normalise(folder.rstrip("\\") + "\\" + text)
@@ -241,7 +253,7 @@ def _contents(emu, st: dict) -> List[Tuple[str, bool]]:
 
 
 def _fill_list(emu, dialog: int) -> None:
-    from . import listview, user32
+    from . import listview, shell32, user32
 
     st = _state(emu, dialog)
     lst = _item(emu, dialog, LST2)
@@ -250,8 +262,10 @@ def _fill_list(emu, dialog: int) -> None:
     p = emu.alloc(40)
     for k, (name, directory) in enumerate(st["items"]):
         text = emu.alloc_bytes(name.encode("cp1252", "replace") + b"\0")
-        # LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM; the image is the folder or document icon [Inferred: index only]
-        emu.write(p, struct.pack("<IiiIIIiiIi", 0x7, k, 0, 0, 0, text, 0, 0 if directory else 1, k, 0))
+        # LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM; the image is the item's index in the system image list, as the
+        # shell's view gives it (shell32.icon_index)
+        image = shell32.icon_index(emu, st["folder"].rstrip("\\") + "\\" + name, directory)
+        emu.write(p, struct.pack("<IiiIIIiiIi", 0x7, k, 0, 0, 0, text, 0, image, k, 0))
         user32.send(emu, lst, listview.LVM_INSERTITEMA, 0, p)
 
 
@@ -305,12 +319,14 @@ def _open_folder(emu, dialog: int, folder: str) -> None:
     _notify(emu, dialog, CDN_FOLDERCHANGE)
 
 
-def _message(emu, dialog: int, text: str, flags: int) -> int:
+def _message(emu, dialog: int, text: str, flags: int, titled: bool = True) -> int:
+    """A message box over the dialog, captioned with the dialog's title, or with none when not `titled` (Wine's
+    FILEDLG95_OnOpenMessage, which reports the dialog's errors)."""
     from . import winapi
 
     st = _state(emu, dialog)
     body = emu.alloc_bytes(text.encode("cp1252", "replace") + b"\0")
-    caption = emu.alloc_bytes(st["title"].encode("cp1252", "replace") + b"\0")
+    caption = emu.alloc_bytes((st["title"] if titled else "").encode("cp1252", "replace") + b"\0")
     return HANDLERS["MessageBoxA"][0](emu, dialog, body, caption, flags) if "MessageBoxA" in HANDLERS else \
         winapi.MessageBoxA(emu, dialog, body, caption, flags)
 
@@ -368,11 +384,19 @@ def _proc(emu, hwnd, msg, wparam, lparam) -> int:
     if msg == CDM_GETSPEC:
         return _answer(emu, _get_text(emu, _item(emu, hwnd, EDT1)), wparam, lparam)
     if msg == CDM_GETFILEPATH:
-        return _answer(emu, _resolve(st["folder"], _get_text(emu, _item(emu, hwnd, EDT1))), wparam, lparam)
+        return _answer(emu, _resolve(emu, st["folder"], _get_text(emu, _item(emu, hwnd, EDT1))), wparam, lparam)
     if msg == CDM_GETFOLDERPATH:
         return _answer(emu, st["folder"], wparam, lparam)
-    if msg == CDM_GETFOLDERIDLIST:  # no shell namespace here [Inferred: no program run here asks]
-        return _reply(emu, hwnd, 0)
+    if msg == CDM_GETFOLDERIDLIST:
+        # The open folder's item ID list, copied if it fits in wParam bytes, and its size either way (Wine's
+        # FILEDLG95_HandleCustomDialogMessages: ILGetSize, then memcpy when it fits)
+        from . import shell32
+
+        items = shell32.read_pidl(emu, shell32.pidl_for_path(emu, st["folder"]))
+        pidl = b"".join(struct.pack("<H", len(i) + 2) + i for i in items) + b"\0\0"
+        if lparam and len(pidl) <= wparam:
+            emu.write(lparam, pidl)
+        return _reply(emu, hwnd, len(pidl))
     if msg == CDM_SETCONTROLTEXT:
         _set_text(emu, _item(emu, hwnd, wparam), emu.cstr(lparam).decode("cp1252", "replace") if lparam else "")
         return _reply(emu, hwnd, 1)
@@ -439,12 +463,14 @@ def _init(emu, hwnd: int, st: dict) -> int:
         made = user32._create_dialog(emu, instance, child, hwnd, hook if flags & OFN_ENABLEHOOK else 0, p)
         st["hook_dialog"] = made if made in user32.windows(emu) else 0
         if st["hook_dialog"]:
+            _resize_controls(emu, hwnd, made, flags, st["save"])
             user32.show_window(emu, st["hook_dialog"], 5)  # SW_SHOW
     st["folder"] = st["folder"]
     _fill_look_in(emu, hwnd)
     _fill_list(emu, hwnd)
     _focus_name(emu, hwnd)
-    # [Inferred: the order, CDN_INITDONE before the first CDN_FOLDERCHANGE, is Wine's]
+    # CDN_INITDONE, then the first CDN_FOLDERCHANGE, as Wine's dialog sends them at the end of its WM_INITDIALOG
+    # (FileOpenDlgProc95 in dlls/comdlg32/filedlg.c)
     _notify(emu, hwnd, CDN_INITDONE)
     _notify(emu, hwnd, CDN_FOLDERCHANGE)
     return 0  # the focus is set
@@ -470,7 +496,7 @@ def _list_notify(emu, hwnd: int, st: dict, p: int) -> int:
         if chosen and 0 <= chosen[0] < len(st["items"]):
             name, directory = st["items"][chosen[0]]
             if directory:
-                _open_folder(emu, hwnd, _resolve(st["folder"], name))
+                _open_folder(emu, hwnd, _resolve(emu, st["folder"], name))
             else:
                 _set_text(emu, _item(emu, hwnd, EDT1), name)
                 _ok(emu, hwnd)
@@ -490,7 +516,7 @@ def _ok(emu, hwnd: int) -> None:
     if focus == _item(emu, hwnd, LST2):  # Enter on a folder in the list opens it
         chosen = listview.selected(emu, user32.windows(emu)[focus])
         if chosen and 0 <= chosen[0] < len(st["items"]) and st["items"][chosen[0]][1]:
-            _open_folder(emu, hwnd, _resolve(st["folder"], st["items"][chosen[0]][0]))
+            _open_folder(emu, hwnd, _resolve(emu, st["folder"], st["items"][chosen[0]][0]))
             return
     text = _get_text(emu, _item(emu, hwnd, EDT1)).strip()
     if text.startswith('"') and text.endswith('"') and len(text) > 1:
@@ -498,13 +524,13 @@ def _ok(emu, hwnd: int) -> None:
     if not text:
         return
     if any(c in text for c in "*?"):  # a pattern: the list shows what it matches
-        folder, spec = _split_name(_resolve(st["folder"], text))
+        folder, spec = _split_name(_resolve(emu, st["folder"], text))
         if _is_dir(emu, folder):
             st["spec"] = spec
             _open_folder(emu, hwnd, folder) if folder.upper() != st["folder"].upper() else _fill_list(emu, hwnd)
         _focus_name(emu, hwnd)
         return
-    path = _resolve(st["folder"], text)
+    path = _resolve(emu, st["folder"], text)
     if _is_dir(emu, path) and not _exists(emu, path):
         _set_text(emu, _item(emu, hwnd, EDT1), "")
         _open_folder(emu, hwnd, path)
@@ -517,29 +543,27 @@ def _ok(emu, hwnd: int) -> None:
             path, name = with_ext, name + "." + ext
     if not _is_dir(emu, folder):
         if st["save"] or flags & (OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST):
-            _message(emu, hwnd, f"{text}\nPath does not exist.\nPlease verify the correct path was given.",
-                     MB_OK | MB_ICONEXCLAMATION)
+            _message(emu, hwnd, "Path does not exist", MB_OK | MB_ICONHAND, titled=False)
             _focus_name(emu, hwnd)
             return
     exists = _exists(emu, path)
     if not st["save"] and not exists:
         if flags & OFN_FILEMUSTEXIST:
-            _message(emu, hwnd, f"{name}\nFile not found.\nPlease verify the correct file name was given.",
-                     MB_OK | MB_ICONEXCLAMATION)
+            _message(emu, hwnd, "File does not exist", MB_OK | MB_ICONHAND, titled=False)
             _focus_name(emu, hwnd)
             return
         if flags & OFN_CREATEPROMPT and _message(
-                emu, hwnd, f"{name}\nThis file does not exist.\nDo you want to create it?",
+                emu, hwnd, "File does not exist.\nDo you want to create file?",
                 MB_YESNO | MB_ICONEXCLAMATION) != IDYES:
             _focus_name(emu, hwnd)
             return
     if st["save"] and exists and flags & OFN_OVERWRITEPROMPT:
-        if _message(emu, hwnd, f"{name} already exists.\nDo you want to replace it?",
+        if _message(emu, hwnd, "File already exists.\nDo you want to replace it?",
                     MB_YESNO | MB_ICONEXCLAMATION) != IDYES:
             _focus_name(emu, hwnd)
             return
     if st["save"] and not exists and flags & OFN_CREATEPROMPT and _message(
-            emu, hwnd, f"{name}\nThis file does not exist.\nDo you want to create it?",
+            emu, hwnd, "File does not exist.\nDo you want to create file?",
             MB_YESNO | MB_ICONEXCLAMATION) != IDYES:
         _focus_name(emu, hwnd)
         return
@@ -550,9 +574,11 @@ def _ok(emu, hwnd: int) -> None:
         answer = _notify(emu, hwnd, CDN_SHAREVIOLATION, path) if flags & OFN_EXPLORER else OFN_SHAREWARN
         if answer != OFN_SHAREFALLTHROUGH:
             if answer == OFN_SHAREWARN:
-                # [Inferred: the wording; Microsoft's documentation says only "the standard warning message"]
-                _message(emu, hwnd, f"{name}\nThis file is in use.\nEnter a new name or close the file that's "
-                         "open in another program.", MB_OK | MB_ICONEXCLAMATION)
+                # Microsoft's documentation says only "the standard warning message", and Wine's dialog has none.
+                # The text is Windows' message for the error the dialog got, ERROR_SHARING_VIOLATION (FormatMessage,
+                # System Error Codes 32), shown as Wine's dialog shows its other errors (FILEDLG95_OnOpenMessage).
+                _message(emu, hwnd, "The process cannot access the file because it is being used by another "
+                         "process.", MB_OK | MB_ICONHAND, titled=False)
             _focus_name(emu, hwnd)
             return
     if not _fill_result(emu, hwnd, st, path):
@@ -574,10 +600,78 @@ def _ok(emu, hwnd: int) -> None:
     user32.EndDialog(emu, hwnd, IDOK)
 
 
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, HWND_BOTTOM, STC32 = 0x1, 0x2, 0x4, 0x10, 1, 0x45F
+
+
+def _arrange(emu, child: int, parent: int, hide_help: bool) -> None:
+    """Wine's ArrangeCtrlPositions: the child dialog's stc32 control, if it has one, is where the dialog's own
+    controls go, and is sized to the dialog's client area; a child control right of stc32 moves right by the
+    dialog's width less stc32's right edge, and one at or below stc32's bottom moves down by the dialog's height
+    less stc32's height (with no stc32, every control moves below the dialog's own); the dialog's own controls
+    move by stc32's top-left corner; and the dialog grows by what the child needs beyond stc32 (or by the child's
+    height). With `hide_help`, the room the Help button takes below Cancel is left out."""
+    from . import user32
+
+    ws = user32.windows(emu)
+
+    def rect(h):
+        x, y, w, hh = ws[h].rect
+        return [x, y, x + w, y + hh]
+
+    help_fixup = rect(_item(emu, parent, PSH_HELP))[3] - rect(_item(emu, parent, IDCANCEL))[3] if hide_help else 0
+    width, height = ws[parent].client_size
+    height -= help_fixup
+    stc32 = _item(emu, child, STC32)
+    if stc32:
+        box = rect(stc32)
+        user32.set_window_pos(emu, stc32, 0, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER)
+    else:
+        box = [0, 0, 0, 0]
+    for h in list(ws[child].children):
+        if h != stc32 and h in ws:
+            left, top = rect(h)[:2]
+            if stc32 and left > box[2]:
+                left += width - box[2]
+            if top >= box[3]:
+                top += height - (box[3] - box[1])
+            user32.set_window_pos(emu, h, 0, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER)
+    for h in list(ws[parent].children):
+        if h != child and h in ws:
+            left, top = rect(h)[:2]
+            user32.set_window_pos(emu, h, 0, left + box[0], top + box[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER)
+    width, height = ws[parent].client_size
+    child_width, child_height = ws[child].client_size
+    if stc32:
+        grow_x = child_width - (box[2] - box[0]) if width > box[2] - box[0] else child_width - width
+        grow_y = child_height - (box[3] - box[1]) - help_fixup if height > box[3] - box[1] \
+            else child_height - height
+    else:
+        grow_x, grow_y = 0, child_height - help_fixup
+    user32.set_window_pos(emu, parent, 0, 0, 0, ws[parent].rect[2] + grow_x, ws[parent].rect[3] + grow_y,
+                          SWP_NOMOVE | SWP_NOZORDER)
+
+
+def _resize_controls(emu, dialog: int, child: int, flags: int, save: bool) -> None:
+    """Wine's FILEDLG95_ResizeControls for a dialog with a child: the controls are arranged (_arrange, leaving out
+    the Help button's room when it and the read-only box are hidden), then the child goes to the bottom of the
+    z-order, sized to the dialog's client area when it is the program's template."""
+    from . import user32
+
+    readonly_hidden = bool(flags & OFN_HIDEREADONLY) or save
+    _arrange(emu, child, dialog, readonly_hidden and not flags & OFN_SHOWHELP)
+    swp = SWP_NOACTIVATE
+    if flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE):
+        width, height = user32.windows(emu)[dialog].client_size
+    else:
+        swp, width, height = swp | SWP_NOSIZE, 0, 0
+    user32.set_window_pos(emu, child, HWND_BOTTOM, 0, 0, width, height, swp)
+
+
 def _sharing_violation(emu, path: str) -> bool:
     """Whether opening the chosen file fails with a sharing violation: OPENFILENAME's OFN_SHAREAWARE says the dialog
-    tries OpenFile on it. [Inferred: the access it asks for; read access, sharing everything, as OpenFile's OF_READ
-    in compatibility mode]"""
+    tries OpenFile on it, and names no style. OpenFile's style flags that are zero are OF_READ and OF_SHARE_COMPAT,
+    and its documentation maps OF_SHARE_COMPAT to CreateFile's FILE_SHARE_READ | FILE_SHARE_WRITE: read access,
+    letting others read and write."""
     from . import winapi
 
     return winapi.sharing_conflict(emu, path.upper(), winapi.SHARE_READ, winapi.SHARE_READ | winapi.SHARE_WRITE)
@@ -631,9 +725,9 @@ def _start_folder(emu, p: int) -> Tuple[str, str]:
     initial = emu.u32(p + O_INITIAL_DIR)
     file = emu.u32(p + O_FILE)
     given = emu.cstr(file).decode("cp1252", "replace") if file else ""
-    folder, name = (_split_name(_resolve(here, given)) if "\\" in given or ":" in given else ("", given))
+    folder, name = (_split_name(_resolve(emu, here, given)) if "\\" in given or ":" in given else ("", given))
     if initial:
-        start = _resolve(here, emu.cstr(initial).decode("cp1252", "replace"))
+        start = _resolve(emu, here, emu.cstr(initial).decode("cp1252", "replace"))
         if _is_dir(emu, start):
             return start, name
     if folder and _is_dir(emu, folder):

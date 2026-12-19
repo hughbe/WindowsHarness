@@ -111,6 +111,45 @@ def test_open_process_gives_the_process_s_own_handle(emu):
     assert processes.OpenProcess(emu, 0x1F0FFF, 0, 99) == 0
 
 
+def test_each_process_has_its_own_handle_table(emu):
+    """A handle is valid only in its process (DuplicateHandle's documentation; Wine's per-process handle_table): the
+    child reaches the parent's event by name, with a handle of its own, or by DuplicateHandle, which makes a new
+    handle in the target. Closing a handle takes it from the table at once; the object and its name stay while any
+    handle, in any process, refers to it."""
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    set_event = winapi.HANDLERS["SetEvent"][0]
+    event = system.CreateEventA(emu, 0, 1, 0, _text(emu, "Shared event"))
+    assert event not in system.objects(child)
+    assert set_event(child, event) == 0 and child.last_error == system.ERROR_INVALID_HANDLE
+    opened = winapi.HANDLERS["OpenEventA"][0](child, 2, 0, _text(child, "Shared event"))
+    assert opened and system.objects(child)[opened] is system.objects(emu)[event]
+    assert set_event(child, opened) and system.signalled(emu, event)
+    p_new = emu.alloc(4)
+    target = processes.OpenProcess(emu, 0x1F0FFF, 0, pid)
+    assert processes.DuplicateHandle(emu, 0xFFFFFFFF, event, target, p_new, 0, 0, processes.DUPLICATE_SAME_ACCESS)
+    duplicate = emu.u32(p_new)
+    assert duplicate != opened and system.objects(child)[duplicate] is system.objects(emu)[event]
+    assert winapi.CloseHandle(emu, event) and event not in system.objects(emu) and set_event(emu, event) == 0
+    assert system.CreateEventA(emu, 0, 1, 0, _text(emu, "Shared event")) and emu.last_error == system.ERROR_ALREADY_EXISTS
+    winapi.CloseHandle(emu, max(system.objects(emu)))
+    winapi.CloseHandle(child, opened)
+    assert processes.DuplicateHandle(emu, target, duplicate, 0, 0, 0, 0, processes.DUPLICATE_CLOSE_SOURCE)
+    assert duplicate not in system.objects(child)
+    assert not [k for k in system._named(emu) if k[1] == "SHARED EVENT"]  # the last handle went, and the name
+
+
+def test_duplicating_the_current_process_and_thread_gives_real_handles(emu):
+    """DuplicateHandle "converts" GetCurrentProcess's and GetCurrentThread's pseudo handles "to a real handle"."""
+    p = emu.alloc(4)
+    assert processes.DuplicateHandle(emu, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, p, 0, 0, 2)
+    process = emu.u32(p)
+    assert process != 0xFFFFFFFF and processes.process_of_handle(emu, process) is emu
+    assert processes.DuplicateHandle(emu, 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF, p, 0, 0, 2)
+    assert threads.by_handle(emu, emu.u32(p)) is threads.current(emu)
+    assert emu.u32(p) != 0xFFFFFFFE and system.objects(emu)[emu.u32(p)]["kind"] == "thread"
+
+
 # ----- waits and timers, per thread ---------------------------------------------------------------------------
 
 

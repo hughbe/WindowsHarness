@@ -9,8 +9,11 @@ The clock starts 65.536 seconds after boot (GetTickCount's first answer is 0x100
   timer that has fired since a moment the driver gives doesn't count as due: the machine jumps past its ticks to
   the next thing that is new, and the timer fires once there, as Windows posts one WM_TIMER however many of its
   intervals have passed;
-- a program reads the tick count, which moves it on by READ_COST, so a loop that waits for the tick count to
-  reach some value ends [Inferred: a real machine's time would pass while the loop ran].
+- a program reads the tick count or the performance counter, which moves the clock on by READ_COST, so a loop that
+  waits for the tick count to reach some value ends. On a real machine time passes while the loop's code runs;
+  Windows doesn't say how much, and here running code takes none, so the harness counts it at the reads instead.
+  READ_COST is one millisecond, GetTickCount's unit: the least that makes each read of the tick count differ from
+  the one before.
 Waits and timers are kept by threads.py and user32.py; each registers a function giving its next due time."""
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from __future__ import annotations
 from typing import Callable, List, Optional
 
 START_US = 0x10000 * 1000
-READ_COST = 1000  # µs a read of the tick count or performance counter moves the clock on
+READ_COST = 1000  # µs a read of the tick count or performance counter moves the clock on: 1 ms
 PERFORMANCE_FREQUENCY = 1_193_182  # the PC's timer chip, as Windows 95 reports it
 
 DUE_SOURCES: List[Callable[[object], Optional[int]]] = []

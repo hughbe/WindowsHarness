@@ -2,10 +2,12 @@
 documents (which only records what was asked: nothing else runs).
 
 An item ID list (PIDL) is a run of SHITEMIDs (a 16-bit size, then data) ending with a zero size, allocated with
-the shell's allocator, which is CoTaskMemAlloc's. Each item here is one path component: a type byte (0x2F for a
-drive, 0x31 for a folder, 0x32 for a file, as Windows 95's own items begin [Inferred: the rest of Windows'
-item layout is private to the shell]) and the component's name. My Computer is the 0x1F item that holds its
-class ID, as in Windows. The desktop is the empty list."""
+the shell's allocator, which is CoTaskMemAlloc's. Each item here is one path component, laid out as Wine's shell
+lays out its own (dlls/shell32/pidl.h, PIDLDATA). A drive is type 0x2F (PT_DRIVE1) then its root's name in 20
+bytes (szDriveName) and a WORD 0. A folder (0x31, PT_FOLDER) or a file (0x32, PT_VALUE) is the type, a 0 byte,
+the file's size, its last-write date and time in MS-DOS form and its attributes (FileStruct), then its long name
+and its 8.3 name, which is empty when the file has no other. My Computer is the 0x1F (PT_GUID) item that
+holds its class ID, as in Windows. The desktop is the empty list."""
 
 from __future__ import annotations
 
@@ -59,17 +61,48 @@ def read_pidl(emu, p: int) -> List[bytes]:
     return items
 
 
+def drive_item(root: str) -> bytes:
+    """A drive's item: PT_DRIVE1, szDriveName[20] ("C:\\") and a WORD 0 (Wine's DriveStruct)."""
+    return bytes([ITEM_DRIVE]) + root.encode("cp1252")[:19].ljust(20, b"\0") + b"\0\0"
+
+
+def file_item(emu, name: str, full: str, directory: bool) -> bytes:
+    """A folder's or file's item (Wine's FileStruct): the type, a 0 byte, the size, the last-write time as an
+    MS-DOS date and time, the attributes, then the long name and the 8.3 name."""
+    import datetime
+
+    size = 0 if directory else len(emu.files.get(full, b""))
+    attributes = filesystem.FILE_ATTRIBUTE_DIRECTORY if directory else filesystem.attributes(emu, full)
+    if attributes == 0xFFFFFFFF:  # not on the disk (a special folder not made yet): it has no attributes
+        attributes = 0
+    attributes &= 0xFFFF  # FileStruct's uFileAttribs is a WORD
+    written = filesystem._times(emu).get(full, (filesystem.FILE_TIME,) * 3)[2]
+    when = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=written // 10)
+    date = ((when.year - 1980) << 9) | (when.month << 5) | when.day if 1980 <= when.year <= 2107 else 0
+    time_ = (when.hour << 11) | (when.minute << 5) | (when.second // 2) if date else 0
+    head = bytes([ITEM_FOLDER if directory else ITEM_FILE, 0]) + struct.pack("<IHHH", size, date, time_, attributes)
+    # This disk keeps no separate 8.3 names (filesystem: GetShortPathName gives the name as it is), so the second
+    # name is always the empty one.
+    return head + name.encode("cp1252", "replace") + b"\0\0"
+
+
+def item_name(item: bytes) -> str:
+    """The name an item holds: a drive's root, or a folder's or file's long name."""
+    if item[0] == ITEM_DRIVE:
+        return item[1:21].split(b"\0", 1)[0].decode("cp1252")
+    return item[12:].split(b"\0", 1)[0].decode("cp1252")
+
+
 def pidl_for_path(emu, path: str) -> int:
     path = filesystem.full_path(emu, path)
     parts = [x for x in path.split("\\") if x]
     items = [bytes([ITEM_ROOT, 0x50]) + CLSID_MY_COMPUTER]
     for k, part in enumerate(parts):
         if k == 0:
-            items.append(bytes([ITEM_DRIVE]) + (part + "\\").encode("cp1252") + b"\0")
+            items.append(drive_item(part + "\\"))
         else:
             sub = "\\".join(parts[: k + 1])
-            kind = ITEM_FOLDER if filesystem.is_dir(emu, sub) else ITEM_FILE
-            items.append(bytes([kind]) + part.encode("cp1252") + b"\0")
+            items.append(file_item(emu, part, sub, filesystem.is_dir(emu, sub)))
     return make_pidl(emu, items)
 
 
@@ -82,7 +115,7 @@ def path_of(items: List[bytes]) -> Optional[str]:
         if item[0] == ITEM_ROOT:
             continue
         if item[0] in (ITEM_DRIVE, ITEM_FOLDER, ITEM_FILE):
-            names.append(item[1:].split(b"\0", 1)[0].decode("cp1252").rstrip("\\"))
+            names.append(item_name(item).rstrip("\\"))
         elif item[0] == 0xFE:  # a special folder made by SHGetSpecialFolderLocation: its path
             return item[1:].split(b"\0", 1)[0].decode("cp1252")
         else:
@@ -264,11 +297,11 @@ class ShellFolder(MapiObject):
             found.append([bytes([ITEM_ROOT, 0x50]) + CLSID_MY_COMPUTER])
         elif path is None:  # My Computer: the drives
             for d in filesystem.drives(emu):
-                found.append([bytes([ITEM_DRIVE]) + f"{d}:\\".encode() + b"\0"])
+                found.append([drive_item(f"{d}:\\")])
         else:
-            for name, _full, is_dir in filesystem.entries(emu, filesystem.full_path(emu, path)):
+            for name, full, is_dir in filesystem.entries(emu, filesystem.full_path(emu, path)):
                 if (is_dir and flags & SHCONTF_FOLDERS) or (not is_dir and flags & SHCONTF_NONFOLDERS):
-                    found.append([bytes([ITEM_FOLDER if is_dir else ITEM_FILE]) + name.encode("cp1252") + b"\0"])
+                    found.append([file_item(emu, name, full, is_dir)])
         emu.put_u32(p_out, IdListEnum(emu, found).address)
         return S_OK
 
@@ -370,6 +403,9 @@ def _type_name(emu, path: str, is_dir: bool) -> str:
 
 
 def system_image_list(emu, small: bool) -> int:
+    """The system image list, large or small, as Wine's shell makes it (SIC_Initialize in
+    dlls/shell32/iconcache.c): it starts with the generic file icon at index 0, and an icon is appended the first
+    time something asks for it (icon_index)."""
     from . import comctl32
 
     key = "shell_image_list_small" if small else "shell_image_list"
@@ -377,9 +413,32 @@ def system_image_list(emu, small: bool) -> int:
     if not handle:
         size = 16 if small else 32
         handle = emu.state[key] = comctl32.create_list(emu, size, size, 0x21)
-        for _ in range(4):  # a document, a folder, an open folder, a drive
+        for _ in _shell_icons(emu):
             comctl32.ImageList_ReplaceIcon(emu, handle, 0xFFFFFFFF, 0x7F00)
     return handle
+
+
+def _shell_icons(emu) -> list:
+    return emu.state.setdefault("shell_icons", ["file"])
+
+
+def icon_index(emu, path: str, is_dir: bool) -> int:
+    """An item's index in the system image list. Wine's shell asks the item for its icon's location and appends that
+    icon to the list the first time (PidlToSicIndex, SIC_GetIconIndex): a folder's is IDI_SHELL_FOLDER, a drive's
+    IDI_SHELL_DRIVE. A file has no icon location here (no program's DefaultIcon is read), and Wine gives such an
+    item the default, index 0 ("default icon when failed")."""
+    from . import comctl32
+
+    if not is_dir:
+        return 0
+    kind = "drive" if len(path.rstrip("\\")) <= 2 else "folder"
+    icons = _shell_icons(emu)
+    if kind not in icons:
+        icons.append(kind)
+        for key in ("shell_image_list", "shell_image_list_small"):
+            if emu.state.get(key):
+                comctl32.ImageList_ReplaceIcon(emu, emu.state[key], 0xFFFFFFFF, 0x7F00)
+    return icons.index(kind)
 
 
 def _file_info(wide: bool):
@@ -398,13 +457,13 @@ def _file_info(wide: bool):
             path = full or path
         is_dir = bool(path) and filesystem.is_dir(emu, path) if exists else bool(attributes & 0x10)
         name = _display_name(items) if items is not None else (path.rstrip("\\").rsplit("\\", 1)[-1] if path else "")
-        icon_index = 1 if is_dir else 0
+        index = icon_index(emu, path or "", is_dir) if flags & (SHGFI_SYSICONINDEX | SHGFI_ICON) else 0
         chars = 2 if wide else 1
         if p_info:
             info = bytearray(12 + chars * (260 + 80))
             if flags & SHGFI_ICON:
                 struct.pack_into("<I", info, 0, 0x7F00)
-            struct.pack_into("<i", info, 4, icon_index)
+            struct.pack_into("<i", info, 4, index)
             if flags & SHGFI_ATTRIBUTES:
                 struct.pack_into("<I", info, 8, _attributes_of(emu, items if items is not None else
                                                               read_pidl(emu, pidl_for_path(emu, path))))
@@ -548,8 +607,11 @@ def make_hdrop(emu, names: List[str], x: int = 0, y: int = 0) -> int:
 
 
 # ----- other programs and documents ---------------------------------------------------------------------------
-# Nothing else runs: what the program asked for is recorded in emu.events, and the call succeeds when the file is
-# there (or is a URL), as ShellExecute would once it had started the program [Inferred: what a caller needs].
+# ShellExecute finds the command for the file as Wine's SHELL_execute does (dlls/shell32/shlexec.c): a program is
+# run itself; a document by its class's shell\open\command (SE_ERR_NOASSOC without one); a folder by "explorer"
+# with the folder; a URL by its protocol's shell\open\command; "www..." as "http://www...". The command is
+# started as CreateProcess starts one (kernel._start_program), and ShellExecute gives 33 when it starts, else
+# CreateProcess's error.
 
 SE_ERR_FNF, SE_ERR_NOASSOC = 2, 31
 
@@ -572,19 +634,45 @@ def _class_string(emu, key: str) -> Optional[str]:
     return value[1].split(b"\0", 1)[0].decode("cp1252", "replace") or None
 
 
+def _expand(command: str, target: str, params: str) -> str:
+    """A class's command with %1 and %L as the file and %* as the parameters; the file is added, quoted, to a command
+    that has no %1 or %L (Wine's SHELL_ArgifyW)."""
+    if "%1" not in command and "%L" not in command:
+        command += f' "{target}"'
+    return command.replace("%1", target).replace("%L", target).replace("%*", params)
+
+
 def shell_execute(emu, verb: str, file: str, params: str, folder: str, show: int) -> int:
+    from . import kernel
+
     emu.events.append(("ShellExecute", verb, file, params, folder, show))
-    if "://" in file or file.lower().startswith("mailto:"):
-        return 33
     full = filesystem.full_path(emu, file if not folder or ":" in file else folder.rstrip("\\") + "\\" + file)
-    if full not in emu.files and not filesystem.is_dir(emu, full):
+    if full not in emu.files and not filesystem.is_dir(emu, full) and "://" not in file \
+            and not file.lower().startswith("mailto:"):
         found = filesystem.search_path(emu, "", file, ".exe")
-        if not found:
-            return SE_ERR_FNF
-        full = found
-    if full.endswith((".EXE", ".COM", ".BAT")) or filesystem.is_dir(emu, full):
-        return 33
-    return 33 if _association(emu, full) else SE_ERR_NOASSOC
+        full = found or full
+    if full in emu.files:
+        if full.endswith((".EXE", ".COM", ".BAT")):
+            command = f'"{full}" {params}'.rstrip()
+        else:
+            command = _association(emu, full)
+            if not command:
+                return SE_ERR_NOASSOC
+            command = _expand(command, full, params)
+    elif filesystem.is_dir(emu, full):
+        command = f'explorer "{full}"'
+    elif "://" in file or file.lower().startswith("mailto:"):
+        command = _class_string(emu, file.split(":", 1)[0] + "\\shell\\open\\command")
+        if not command:
+            return SE_ERR_NOASSOC
+        command = _expand(command, file, params)
+    elif file.lower().startswith("www"):
+        return shell_execute(emu, verb, "http://" + file, "", "", show)
+    else:
+        return SE_ERR_FNF
+    if kernel._start_program(emu, command) is None:
+        return emu.last_error if 0 < emu.last_error <= 32 else 11  # ERROR_BAD_FORMAT
+    return 33
 
 
 def _shell_execute(wide: bool):

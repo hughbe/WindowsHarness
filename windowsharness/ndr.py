@@ -68,6 +68,8 @@ class StubDataError(Exception):
 class Writer:
     """NDR data being written, with the 4-byte referent IDs of unique pointers counted from 0x20000."""
 
+    code_page = 1252  # the code page of the call's 8-bit strings, where the protocol gives one (MS-OXNSPI 3.1.4.3)
+
     def __init__(self):
         self.data = bytearray()
         self.referent = 0x20000
@@ -114,6 +116,8 @@ class Writer:
 
 
 class Reader:
+    code_page = 1252  # the code page of the call's 8-bit strings, where the protocol gives one (MS-OXNSPI 3.1.4.3)
+
     def __init__(self, data: bytes):
         self.data, self.at = bytes(data), 0
 

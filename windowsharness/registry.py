@@ -858,7 +858,11 @@ def import_registration(emu, text: str, substitutions: Optional[Dict[str, str]] 
 # HrSetupRegistryAdd(file, extra, app name) takes ANSI paths. The file's placeholders are filled in as SelfReg fills
 # them: <product path> is the folder holding the file, <product path short> that folder's short name, <app name>
 # the running program's file name (or the third argument), <windows dir> and <system dir> Windows' folders.
-# A placeholder SelfReg does not know (Outlook's <BuildFlavor>) stays as it is [Inferred].
+# Any other placeholder is left as it is. The only one in Office's .srg files is <BuildFlavor>, in OUTLOOK.SRG's
+# Exchange\Client\Options ExcludeCustomDlls list, in front of WGPOMGR.DLL. SelfReg.dll's own handling of it is not
+# known: the DLL is not one of the approved binaries and is not in the cache, so its code was not read. The list
+# already names WGPOMGR.DLL on its own, and no DLL's name begins with "<", so the DLLs Outlook leaves out are the same
+# whether SelfReg keeps the placeholder, drops it, or drops the entry.
 
 
 def _srg_substitutions(emu, path: str, app: Optional[str]) -> Dict[str, str]:

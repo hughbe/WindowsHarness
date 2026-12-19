@@ -104,10 +104,11 @@ SERVER_SET = {PR_HAS_DAMS}  # set by the server when it makes deferred action me
 PR_RULE_FOLDER_FID = 0x67420014
 PR_USER_ENTRYID, PR_USER_NAME = 0x66190102, 0x661A001E
 PR_MAILBOX_OWNER_ENTRYID, PR_MAILBOX_OWNER_NAME = 0x661B0102, 0x661C001E
-PR_STORE_SUPPORT_MASK, PR_MDB_PROVIDER, PR_RECORD_KEY = 0x340D0003, 0x34140102, 0x0FF90102
-# **[Inferred]** A mailbox's PR_STORE_SUPPORT_MASK: STORE_ENTRYID_UNIQUE, SEARCH_OK, MODIFY_OK, CREATE_OK, ATTACH_OK,
-# OLE_OK, SUBMIT_OK, NOTIFY_OK, MV_PROPS_OK, CATEGORIZE_OK, RTF_OK, RESTRICTION_OK and SORT_OK.
-STORE_SUPPORT = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000
+# The Logon has no PR_STORE_SUPPORT_MASK: no MS-OX document gives the server one, and EMSMDB32 makes the mask itself.
+# Its IMsgStore::GetProps answers PR_STORE_SUPPORT_MASK (0x340D) without a ROP: the switch at 0x6C0A5D1F sets 0x3F61
+# and adds the bits 0x4, 0x2 and 0x80 from its own logon flags (0x6C0A5D5C-0x6C0A5DB5; the same code is at
+# 0x6C0A7FFB and 0x6C0B247F).
+PR_MDB_PROVIDER, PR_RECORD_KEY = 0x34140102, 0x0FF90102
 MDB_PROVIDER_PRIVATE = bytes.fromhex("5494a1c0297f101ba58708002b2a2517")
 
 FOLDER_ROOT, FOLDER_GENERIC, FOLDER_SEARCH = 0, 1, 2
@@ -115,9 +116,12 @@ FOLDER_ROOT, FOLDER_GENERIC, FOLDER_SEARCH = 0, 1, 2
 
 @dataclass
 class Encoded:
-    """A value kept as the client sent it (`raw`), with what it says (`decoded`): a rule's condition or actions."""
+    """A value kept as the client sent it (`raw`), with what it says (`decoded`): a rule's condition or actions, or a
+    search folder's restriction. `code_page` is the code page of the PtypString8 values in `raw`, the sender's
+    session's (`encoded_in` gives it in another)."""
     raw: bytes
     decoded: object
+    code_page: int = 1252
 
 
 def xor(data: bytes) -> bytes:
@@ -148,6 +152,7 @@ class Folder:
     folder_type: int = FOLDER_GENERIC
     rules: List[Dict[int, object]] = field(default_factory=list)
     search: Optional[tuple] = None  # a search folder's (restriction as Encoded, folder IDs, search flags)
+    static_hits: Optional[List[int]] = None  # a static search's message IDs, found when it was started (rop_30)
     # Its permissions list (MS-OXCPERM 2.2.7), {mailbox alias: PidTagMemberRights}, "" the default user's entry;
     # None for a folder the model keeps none for, which then has no PidTagRights.
     permissions: Optional[Dict[str, int]] = None
@@ -249,8 +254,8 @@ def copy_attachments(attachments, message: Message, next_id) -> None:
 
 
 def saved(message: Message, old: Dict[int, object]) -> None:
-    """**[Inferred]** What the store sets on a message it saves, as a MAPI store that says STORE_RTF_OK does
-    (mapistore.sync_saved): PR_DISPLAY_TO, CC and BCC, and the RTF and the plain text kept in step."""
+    """What the store sets on a message it saves (mapistore.sync_saved): PR_DISPLAY_TO, CC and BCC (MS-OXOMSG
+    2.2.1.7-2.2.1.9), and the RTF and the plain text kept in step (MS-OXCMSG 3.2.4.1, 2.2.1.58.5)."""
     from . import mapistore
 
     mapistore.sync_saved(old, message.props, message.recipients)
@@ -339,8 +344,9 @@ class MailboxStore:
         return self.folders.get(folder_id)
 
     def run_rules(self, message: "Message", member_of=None) -> List[tuple]:
-        """**[Inferred]** The server's rules on a message delivered to the Inbox, as this model runs them: each rule
-        that is on (ST_ENABLED), in PR_RULE_SEQUENCE order, whose condition the message passes. OP_MOVE and OP_COPY
+        """The server's rules on a message delivered to the Inbox or posted to a public folder, as MS-OXORULE 3.2.5.1
+        says: each rule that is on (ST_ENABLED), in increasing PR_RULE_SEQUENCE order, whose condition the message
+        passes, with each action done as that section describes it. OP_MOVE and OP_COPY
         to a folder of this store move or copy it; OP_DEFER_ACTION leaves a deferred action message in the
         Deferred Action Folder, one for each rule provider (3.2.5.1.2); OP_DELETE deletes it, after which only Out of Office rules run; OP_TAG sets its
         property; OP_MARK_AS_READ sets MSGFLAG_READ; OP_BOUNCE removes it; other actions are only recorded, and ExchangeServer.deliver does
@@ -645,11 +651,11 @@ class In:
         if kind == PT_SRESTRICTION:
             start = self.at
             decoded = read_restriction(self)
-            return Encoded(self.data[start:self.at], decoded)
+            return Encoded(self.data[start:self.at], decoded, self.code_page)
         if kind == PT_ACTIONS:
             start = self.at
             decoded = read_actions(self)
-            return Encoded(self.data[start:self.at], decoded)
+            return Encoded(self.data[start:self.at], decoded, self.code_page)
         if kind & MV_FLAG:
             return [self.value(kind & ~MV_FLAG) for _ in range(self.u32())]
         raise NotImplementedError(f"property type {kind:#06x}")
@@ -672,6 +678,11 @@ class Out:
     def u32(self, v): self.data += struct.pack("<I", v & 0xFFFFFFFF)
     def u64(self, v): self.data += struct.pack("<Q", v & 0xFFFFFFFFFFFFFFFF)
     def raw(self, b): self.data += b
+
+    def tagged(self, tag: int, value) -> None:
+        """A TaggedPropertyValue: the tag, then the value."""
+        self.u32(tag)
+        self.value(tag & 0xFFFF, value)
 
     def typed_string(self, text: Optional[str]) -> None:
         """A TypedString (MS-OXCDATA 2.11.1.3): type 0 when absent, 1 when empty, else 3 (reduced Unicode: one
@@ -712,7 +723,7 @@ class Out:
         elif kind == PT_NULL:
             pass
         elif kind in (PT_SRESTRICTION, PT_ACTIONS):
-            self.raw(value.raw)
+            self.raw(encoded_in(value, self.code_page))
         else:
             raise NotImplementedError(f"property type {kind:#06x}")
 
@@ -1022,6 +1033,83 @@ def read_restriction(r: In) -> dict:
     elif rt != RES_NONE:
         raise NotImplementedError(f"restriction type {rt}")
     return res
+
+
+def write_restriction(w: "Out", res: dict) -> None:
+    """A restriction in a ROP buffer, as read_restriction reads one, its PtypString8 values in w's code page."""
+    rt = res["rt"]
+    w.u8(rt)
+    if rt in (RES_AND, RES_OR):
+        w.u16(len(res["list"]))
+        for item in res["list"]:
+            write_restriction(w, item)
+    elif rt == RES_NOT:
+        write_restriction(w, res["res"])
+    elif rt == RES_CONTENT:
+        w.u32(res["fuzzy"]), w.u32(res["tag"]), w.tagged(*res["prop"])
+    elif rt == RES_PROPERTY:
+        w.u8(res["op"]), w.u32(res["tag"]), w.tagged(*res["prop"])
+    elif rt == RES_COMPAREPROPS:
+        w.u8(res["op"]), w.u32(res["tag"]), w.u32(res["tag2"])
+    elif rt == RES_BITMASK:
+        w.u8(res["op"]), w.u32(res["tag"]), w.u32(res["mask"])
+    elif rt == RES_SIZE:
+        w.u8(res["op"]), w.u32(res["tag"]), w.u32(res["size"])
+    elif rt == RES_EXIST:
+        w.u32(res["tag"])
+    elif rt == RES_SUB:
+        w.u32(res["tag"])
+        write_restriction(w, res["res"])
+    elif rt == RES_COMMENT:
+        w.u8(len(res["values"]))
+        for tag, value in res["values"]:
+            w.tagged(tag, value)
+        w.u8(1 if res["res"] is not None else 0)
+        if res["res"] is not None:
+            write_restriction(w, res["res"])
+    elif rt == RES_COUNT:
+        w.u32(res["count"])
+        write_restriction(w, res["res"])
+
+
+def encoded_in(value: Encoded, code_page: int) -> bytes:
+    """A rule's condition or actions, or a restriction, as a client on `code_page` reads it. A rule isn't owned by a
+    message, so its PtypString8 values are in the code page of the reader's Logon object, its session's (MS-OXCPRPT
+    3.2.5.1, MS-OXCROPS 3.1.5.4): the server gives the values the uploader's session sent, converted from its code
+    page to the reader's. On the uploader's own code page the bytes are the uploader's."""
+    if value.code_page == code_page:
+        return value.raw
+    w = Out(code_page)
+    if isinstance(value.decoded, dict):
+        write_restriction(w, value.decoded)
+        return bytes(w.data)
+    w.u16(len(value.decoded))
+    for action in value.decoded:
+        data = action_data_in(action, code_page)
+        w.u16(9 + len(data)), w.u8(action["type"]), w.u32(action["flavor"]), w.u32(action["flags"]), w.raw(data)
+    return bytes(w.data)
+
+
+def action_data_in(action: dict, code_page: int) -> bytes:
+    """An action block's ActionData with its PtypString8 values in `code_page`: the TaggedPropertyValues of
+    OP_FORWARD and OP_DELEGATE's RecipientBlockData and of OP_TAG (MS-OXORULE 2.2.5.1.2.4, 2.2.5.1.2.6) are the
+    data with strings. The other actions' data are IDs, entry IDs and codes (2.2.5.1.2.1-2.2.5.1.2.5), kept."""
+    data, source = action["data"], action.get("code_page", 1252)
+    if action["type"] not in (OP_FORWARD, OP_DELEGATE, OP_TAG) or source == code_page:
+        return data
+    r, w = In(data, code_page=source), Out(code_page)
+    if action["type"] == OP_TAG:
+        w.tagged(*r.tagged())
+    else:
+        count = r.u16()
+        w.u16(count)
+        for _ in range(count):
+            w.u8(r.u8())
+            n = r.u16()
+            w.u16(n)
+            for _ in range(n):
+                w.tagged(*r.tagged())
+    return bytes(w.data) + data[r.at:]
 
 
 OP_MOVE, OP_COPY, OP_REPLY, OP_OOF_REPLY, OP_DEFER_ACTION, OP_BOUNCE, OP_FORWARD, OP_DELEGATE, OP_TAG, \
@@ -1522,14 +1610,12 @@ class Session:
             store = obj.store
             written = dict(store.__dict__.get("props", {}))  # what RopSetProperties wrote, e.g. PR_OOF_STATE
             if isinstance(store, PublicStore):
-                return {**written, PR_DISPLAY_NAME: "Public Folders", PR_STORE_SUPPORT_MASK: STORE_SUPPORT & ~0x80,
-                    PR_MDB_PROVIDER: MDB_PROVIDER_PUBLIC, PR_RECORD_KEY: store.guid,
+                return {**written, PR_DISPLAY_NAME: "Public Folders", PR_MDB_PROVIDER: MDB_PROVIDER_PUBLIC, PR_RECORD_KEY: store.guid,
                     PR_USER_ENTRYID: permanent_entry_id(DT_MAILUSER, self.server.dn(self.mailbox)),
                     PR_USER_NAME: self.mailbox.display_name}
             name = next(m.display_name for m in self.server.mailboxes if self.server.dn(m) == store.owner)
             user = self.server.dn(self.mailbox)
-            return {**written, PR_DISPLAY_NAME: f"Mailbox - {name}", PR_STORE_SUPPORT_MASK: STORE_SUPPORT,
-                    PR_MDB_PROVIDER: MDB_PROVIDER_PRIVATE, PR_RECORD_KEY: store.guid,
+            return {**written, PR_DISPLAY_NAME: f"Mailbox - {name}", PR_MDB_PROVIDER: MDB_PROVIDER_PRIVATE, PR_RECORD_KEY: store.guid,
                     PR_USER_ENTRYID: permanent_entry_id(DT_MAILUSER, user), PR_USER_NAME: self.mailbox.display_name,
                     PR_MAILBOX_OWNER_ENTRYID: permanent_entry_id(DT_MAILUSER, store.owner),
                     PR_MAILBOX_OWNER_NAME: name}
@@ -1703,20 +1789,28 @@ class Session:
 
     # ----- tables -------------------------------------------------------------------------------------------
 
+    def search_hits(self, folder: Folder) -> List["Message"]:
+        """The messages a search folder's criteria find now, in its scope (MS-OXCFOLD 3.2.5.4)."""
+        restriction, folder_ids, flags = folder.search
+        store = self.store_of(folder)
+        scope, todo = [], [store.folders[f] for f in folder_ids if f in store.folders]
+        while todo:
+            found = todo.pop(0)
+            scope.append(found)
+            if flags & 0x04:  # RECURSIVE_SEARCH
+                todo.extend(found.children)
+        hits = [m for f in scope for m in f.messages if not m.props.get(PR_ASSOCIATED)]
+        if restriction is not None:
+            hits = [m for m in hits if matches(restriction.decoded, self.properties(m))]
+        return hits
+
     def table_rows(self, table: Table) -> List[Dict[int, object]]:
         """The table's rows, restricted and sorted."""
         if table.kind == "contents" and table.folder.search is not None and not table.flags & 0x02:
-            restriction, folder_ids, flags = table.folder.search
-            store = self.store_of(table.folder)
-            scope, todo = [], [store.folders[f] for f in folder_ids if f in store.folders]
-            while todo:
-                folder = todo.pop(0)
-                scope.append(folder)
-                if flags & 0x04:  # RECURSIVE_SEARCH
-                    todo.extend(folder.children)
-            rows = [self.properties(m) for f in scope for m in f.messages if not m.props.get(PR_ASSOCIATED)]
-            if restriction is not None:
-                rows = [row for row in rows if matches(restriction.decoded, row)]
+            hits = self.search_hits(table.folder)
+            if table.folder.static_hits is not None:
+                hits = [m for m in hits if m.mid in table.folder.static_hits]
+            rows = [self.properties(m) for m in hits]
         elif table.kind == "contents":
             rows = [self.properties(m) for m in table.folder.messages
                     if bool(m.props.get(PR_ASSOCIATED)) == bool(table.flags & 0x02)]
@@ -1733,9 +1827,9 @@ class Session:
             rows = self.permission_rows(table.folder)
         elif table.kind == "attachments":
             # EMSMDB32 asks every table for PidTagMid in place of PR_INSTANCE_KEY and PR_ENTRYID
-            # (0x6C0BB3DD-0x6C0BB4EC), and fails QueryRows without it. **[Inferred]** An attachment row's
-            # is its PidTagAttachNumber, which is unique among the message's attachments as an instance key
-            # is in its table.
+            # (0x6C0BB3DD-0x6C0BB4EC), and fails QueryRows without it. No document gives an attachment
+            # row one; it gets its PidTagAttachNumber, the value that "MUST be unique among the Attachment objects
+            # in a message" (MS-OXCMSG 2.2.2.6), as a PR_INSTANCE_KEY is unique among a table's rows.
             rows = [{**self.properties(a), PR_MID: a.num} for a in table.folder.attachments]
         else:
             # A rule saved without PR_RULE_NAME has the server's default (ExchangeServer.missing_rule_name).
@@ -2354,7 +2448,7 @@ class Session:
             if table.kind == "contents":
                 if table.folder is folder:
                     found.append((handle, table))
-                elif table.folder.search is not None and not table.flags & 0x02:
+                elif table.folder.search is not None and table.folder.static_hits is None and not table.flags & 0x02:
                     _restriction, folder_ids, flags = table.folder.search
                     scope = [folder] + (ancestors if flags & 0x04 else [])  # RECURSIVE_SEARCH
                     if any(f.fid in folder_ids for f in scope):
@@ -2633,7 +2727,10 @@ class Session:
     def rop_0C(self, r: In, w: Out, handles: list) -> None:
         """RopSaveChangesMessage: LogonId, ResponseHandleIndex, InputHandleIndex, SaveFlags. Reply:
         InputHandleIndex, MessageId. Each table that shows the folder, in any session, is told of the change
-        (tables_changed, MS-OXCNOTIF 3.1.4.3): TableRowAdded for a new message, TableRowModified for a changed one."""
+        (tables_changed, MS-OXCNOTIF 3.1.4.3): TableRowAdded for a new message, TableRowModified for a changed one.
+        A new message saved in a public folder has been posted to it, so the folder's rules run on it (MS-OXORULE
+        3.2.5.1, ExchangeServer.posted); a folder associated information message isn't posted, and rules run only on
+        a message's arrival, not when it is saved again."""
         r.u8()
         response_index, index, _flags = r.u8(), r.u8(), r.u8()
         w.u8(0x0C), w.u8(response_index)
@@ -2649,12 +2746,17 @@ class Session:
         if message.container is not None:  # an embedded message goes into its attachment (MS-OXCMSG 3.2.5.16)
             message.container.embedded, message.saved = message, True
         else:
+            posted = False
             if not message.saved:
                 store = self.store_of(message)
                 message.mid, message.saved = store.next_id(), True
                 message.folder.messages.append(message)
+                posted = isinstance(store, PublicStore) and not message.props.get(PR_ASSOCIATED)
+            folder = message.folder
+            if posted:
+                self.server.posted(message, message.props[PR_LAST_MODIFICATION_TIME])
             for session in self.server.all_sessions():
-                session.tables_changed(message.folder)
+                session.tables_changed(folder)
         w.u32(ecNone), w.u8(index), w.u64(message.mid)
 
     def rop_0D(self, r: In, w: Out, handles: list) -> None:
@@ -2842,7 +2944,8 @@ class Session:
         w.u8(len(rows))
         for recipient in rows:
             w.u8(recipient.get(PR_RECIPIENT_TYPE, 1))
-            w.u16(0x0FFF)  # [Inferred] the code page
+            # The code page: the row's strings are in the Logon's, which 0x0FFF names (MS-OXCMSG 2.2.3.1.1)
+            w.u16(0x0FFF)
             w.u16(0)
             body = Out(w.code_page)
             write_recipient_row(body, recipient, columns)
@@ -2877,7 +2980,8 @@ class Session:
 
     def rop_33(self, r: In, w: Out, handles: list) -> None:
         """RopMoveCopyMessages: LogonId, SourceHandleIndex, DestHandleIndex, the message IDs, WantAsynchronous,
-        WantCopy. Reply: PartialCompletion. A move keeps the message's ID; **[Inferred]** a copy gets a new one."""
+        WantCopy. Reply: PartialCompletion. A move keeps the message's ID; a copy gets a new one, as "a Message ID
+        structure uniquely identifies a message in the context of a logon to a Store object" (MS-OXCDATA 2.2.1.2)."""
         logon_id, index, dest_index = r.u8(), r.u8(), r.u8()
         ids = [r.u64() for _ in range(r.u16())]
         _asynchronous, copy = r.u8(), r.u8()
@@ -3299,12 +3403,16 @@ class Session:
 
     def rop_30(self, r: In, w: Out, handles: list) -> None:
         """RopSetSearchCriteria: LogonId, InputHandleIndex, RestrictionDataSize, the restriction, FolderIdCount,
-        the folder IDs, SearchFlags. **[Inferred]** The search is done at once: the folder's contents table is
-        worked out each time it is read."""
+        the folder IDs, SearchFlags. MS-OXCFOLD 3.2.5.4: "the server can return the RopSetSearchCriteria ROP response
+        before the search folder is fully updated"; this server returns it after, and a dynamic search's contents
+        are worked out each time its contents table is read, so they follow messages that start or cease to match.
+        A static search (STATIC_SEARCH) is populated once, when it is started or restarted, and is not updated
+        after that. STOP_SEARCH has no effect on a dynamic search that has finished its first population, which
+        here is every one."""
         r.u8()
         index = r.u8()
         raw = r.take(r.u16())
-        restriction = Encoded(raw, read_restriction(r.part(raw))) if raw else None
+        restriction = Encoded(raw, read_restriction(r.part(raw)), r.code_page) if raw else None
         folder_ids = [r.u64() for _ in range(r.u16())]
         flags = r.u32()
         w.u8(0x30), w.u8(index)
@@ -3313,7 +3421,13 @@ class Session:
             w.u32(ecNullObject)
             return
         old = folder.search
+        if flags & 0x01 and old is not None:  # STOP_SEARCH
+            w.u32(ecNone)
+            return
         folder.search = (restriction if raw or old is None else old[0], folder_ids or (old[1] if old else []), flags)
+        folder.static_hits = None
+        if flags & 0x00040000:  # STATIC_SEARCH
+            folder.static_hits = [m.mid for m in self.search_hits(folder)]
         w.u32(ecNone)
 
     def rop_31(self, r: In, w: Out, handles: list) -> None:
@@ -3326,10 +3440,14 @@ class Session:
             w.u32(ecNullObject)
             return
         restriction, folder_ids, flags = folder.search or (None, [], 0)
-        raw = restriction.raw if restriction is not None and with_restriction else b""
+        raw = encoded_in(restriction, w.code_page) if restriction is not None and with_restriction else b""
         w.u32(ecNone), w.u16(len(raw)), w.raw(raw), w.u8(logon_id)
         ids = folder_ids if with_folders else []
         w.u16(len(ids))
         for folder_id in ids:
             w.u64(folder_id)
-        w.u32(0x1000 if folder.search else 0)  # SEARCH_COMPLETE
+        # SEARCH_COMPLETE, with SEARCH_RECURSIVE and SEARCH_STATIC as the criteria say (MS-OXCFOLD 2.2.1.5.2)
+        state = 0
+        if folder.search:
+            state = 0x1000 | (0x04 if flags & 0x04 else 0) | (0x10000 if folder.static_hits is not None else 0)
+        w.u32(state)

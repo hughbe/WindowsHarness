@@ -214,3 +214,19 @@ def test_a_class_s_user_type_comes_from_the_registry(emu):
 
     assert [user_type(form) for form in (1, 2, 3)] == [(0, "Recipient"), (0, "Name"), (0, "Recipient")]
     assert user_type(1, emu.alloc_bytes(bytes(16))) == (0x80040154, None)
+
+
+def test_a_direct_mode_stream_s_writes_reach_the_backing_as_they_happen(emu):
+    """STGM_DIRECT: "each change to a storage or stream element is written as it occurs". Bytes written to a stream
+    of a direct-mode storage are in its ILockBytes before the stream is released or committed."""
+    from windowsharness import cfb
+
+    lock, root, stream = emu.alloc(4), emu.alloc(4), emu.alloc(4)
+    assert ole32.CreateILockBytesOnHGlobal(emu, 0, 1, lock) == 0
+    assert ole32.StgCreateDocfileOnILockBytes(emu, emu.u32(lock), 0x1012, 0, root) == 0  # direct, read/write
+    assert call_method(emu, emu.u32(root), "IStorage", "CreateStream", _wide(emu, "Notes"), 0x1012, 0, 0,
+                       stream) == 0
+    text = emu.alloc_bytes(b"written now")
+    assert call_method(emu, emu.u32(stream), "IStream", "Write", text, 11, 0) == 0
+    tree = cfb.read(objects(emu)[emu.u32(lock)].read_all())
+    assert bytes(tree.children["NOTES"].data) == b"written now"

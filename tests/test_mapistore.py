@@ -125,37 +125,44 @@ def test_copying_a_message_copies_its_recipients_unless_excluded(emu, store):
     assert copies[1].work.recipients == [] and ms.get(copies[1].work.props, ms.PR_SUBJECT) == "Hello"
 
 
-def test_saving_new_rtf_gives_the_message_its_plain_text(emu, store):
-    """The store says STORE_RTF_OK, so it keeps PR_BODY in step with PR_RTF_COMPRESSED."""
-    from windowsharness import rtf, rtfcomp
-
-    out = emu.alloc(4)
-    ms.open_node(emu, store, folder_named(store, "Inbox"), True).CreateMessage(emu, 0, 0, out)
-    message = mapi.objects(emu)[emu.u32(out)]
-    packed = rtfcomp.compress(rtf.from_text(b"Hi there\rBye", "Arial", 20))
-    message.work.props[ms.PR_RTF_COMPRESSED] = packed
-    assert message.SaveChanges(emu, 0) == 0
-    props = message.node.props
-    assert ms.get(props, ms.PR_BODY) == "Hi there\r\nBye\r\n" and props[ms.PR_RTF_IN_SYNC] == 1
-
-
-def test_a_message_saved_or_delivered_with_only_plain_text_gets_rtf_and_its_display_lines(emu, store):
-    """PR_BODY alone becomes PR_RTF_COMPRESSED too (STORE_RTF_OK), and PR_DISPLAY_TO / _CC / _BCC are the recipients'
-    display names of each PR_RECIPIENT_TYPE, joined with "; ", whether the message is saved or delivered."""
+def test_a_message_saved_or_delivered_keeps_its_one_body_and_gets_its_display_lines(emu, store):
+    """Personal Folders keeps a message saved with only PR_RTF_COMPRESSED, or only PR_BODY, as it is (MSPST32.DLL
+    on real MAPI makes neither from the other), and sets PR_DISPLAY_TO / _CC / _BCC to the recipients' display names
+    of each PR_RECIPIENT_TYPE, joined with "; " as MSPST32 joins them, whether the message is saved or delivered."""
     from windowsharness import rtf, rtfcomp
 
     recipients = [{0x3001001E: "Kim Ellis", 0x0C150003: 1}, {0x3001001E: "Sam Lee", 0x0C150003: 1},
                   {0x3001001E: "Pat Kay", 0x0C150003: 2}]
     delivered = ms.receive_message(emu, {ms.PR_SUBJECT: "Hello", ms.PR_BODY: "Hi there\r\nBye"},
                                    recipients=recipients, data=store)
-    out = emu.alloc(4)
-    ms.open_node(emu, store, folder_named(store, "Inbox"), True).CreateMessage(emu, 0, 0, out)
-    message = mapi.objects(emu)[emu.u32(out)]
-    message.work.props[ms.PR_BODY] = "Hi there\r\nBye"
-    message.work.recipients = [dict(r) for r in recipients]
-    assert message.SaveChanges(emu, 0) == 0
-    for props in (delivered.props, message.node.props):
-        assert rtf.to_text(rtfcomp.decompress(bytes(props[ms.PR_RTF_COMPRESSED]))) == b"Hi there\rBye\r"
-        assert props[ms.PR_RTF_IN_SYNC] == 1
+    saved = []
+    for body in ({ms.PR_BODY: "Hi there\r\nBye"},
+                 {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", "Arial", 20))}):
+        out = emu.alloc(4)
+        ms.open_node(emu, store, folder_named(store, "Inbox"), True).CreateMessage(emu, 0, 0, out)
+        message = mapi.objects(emu)[emu.u32(out)]
+        message.work.props.update(body)
+        message.work.recipients = [dict(r) for r in recipients]
+        assert message.SaveChanges(emu, 0) == 0
+        saved.append(message.node.props)
+    for props in (delivered.props, *saved):
+        assert ms.PR_RTF_IN_SYNC not in props
         assert (ms.get(props, ms.PR_DISPLAY_TO), ms.get(props, ms.PR_DISPLAY_CC), ms.get(props, ms.PR_DISPLAY_BCC)) \
             == ("Kim Ellis; Sam Lee", "Pat Kay", "")
+    assert ms.PR_RTF_COMPRESSED not in delivered.props and ms.PR_RTF_COMPRESSED not in saved[0]
+    assert ms.get(saved[1], ms.PR_BODY) is None
+
+
+def test_the_exchange_store_keeps_the_plain_text_and_the_rtf_in_step():
+    """MS-OXCMSG 3.2.4.1: the server converts the body it has into the format asked for; the Exchange model does it
+    when the message is saved (mapistore.sync_saved). New RTF gives the plain text; plain text alone gives one-font
+    RTF; both set PR_RTF_IN_SYNC (2.2.1.58.5)."""
+    from windowsharness import rtf, rtfcomp
+
+    props = {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", "Arial", 20))}
+    ms.sync_saved({}, props, [])
+    assert ms.get(props, ms.PR_BODY) == "Hi there\r\nBye\r\n" and props[ms.PR_RTF_IN_SYNC] == 1
+    props = {ms.PR_BODY: "Hi there\r\nBye"}
+    ms.sync_saved({}, props, [])
+    assert rtf.to_text(rtfcomp.decompress(bytes(props[ms.PR_RTF_COMPRESSED]))) == b"Hi there\rBye\r"
+    assert props[ms.PR_RTF_IN_SYNC] == 1

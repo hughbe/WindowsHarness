@@ -3562,3 +3562,246 @@ def test_a_session_s_string8_values_are_in_the_code_page_its_client_connected_wi
     decoded = exstore.read_restriction(exstore.In(restriction, code_page=932))
     mail = store.add_message(inbox, {exstore.PR_SUBJECT: "予算報告について"})
     assert exstore.matches(decoded, mail.props)
+
+
+def _forward_rule(address_type, address, rule_id=1):
+    """A rule with no condition whose one action is OP_FORWARD to one recipient (MS-OXORULE 2.2.5.1.2.4)."""
+    import struct
+
+    from windowsharness import exstore
+
+    w = exstore.Out()
+    w.u16(1), w.u8(0), w.u16(3)
+    for tag, value in ((0x3002001E, address_type), (0x3003001E, address), (0x0C150003, 1)):
+        w.tagged(tag, value)
+    data = bytes(w.data)
+    raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_FORWARD, 0, 0) + data
+    return {exstore.PR_RULE_ID: rule_id, exstore.PR_RULE_SEQUENCE: rule_id, exstore.PR_RULE_STATE: 1,
+            exstore.PR_RULE_ACTIONS: exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))}
+
+
+def test_a_message_a_client_saves_in_a_public_folder_runs_the_folder_s_rules():
+    """MS-OXORULE 3.2.5.1: the server evaluates a folder's rules when a message is "posted to a public folder", and
+    a client posts by making a message in the folder and saving it (RopCreateMessage, RopSaveChangesMessage). The
+    folder's forward rule sends the new message on; saving it again, and saving a folder associated information
+    message, run nothing."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, _store, session = _bare_session()
+    public = server.public_store()
+    session.logons[1] = exstore.Logon(public, 1)
+    forum = public.folder("Forum", public.special[1])
+    forum.rules.append(_forward_rule("SMTP", "lee@gmail.com"))
+
+    def save(associated):
+        create = bytes([0x06, 1, 0, 1]) + struct.pack("<HQB", 0xFFF, forum.fid, associated)
+        subject = struct.pack("<HI", 1, exstore.PR_SUBJECT) + b"Posted\0"
+        set_props = bytes([0x0A, 1, 1]) + struct.pack("<H", len(subject)) + subject
+        save = bytes([0x0C, 1, 1, 1, 0])
+        buffer = create + set_props + save
+        session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<II", 0, 0xFFFFFFFF))
+        return forum.messages[-1]
+
+    posted = save(0)
+    assert [m.props[exstore.PR_SUBJECT] for m in forum.messages] == ["Posted"]
+    ((props, _all, (to,)),) = server.connectors["SMTP"]
+    assert props[exstore.PR_SUBJECT] == "Posted" and to[0x3003001E] == "lee@gmail.com"
+    handle = session.add(posted)
+    buffer = bytes([0x0C, 0, 0, 0, 0])
+    session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", handle))
+    save(1)
+    assert len(server.connectors["SMTP"]) == 1
+
+
+def _ndr(server, alias="kim"):
+    from windowsharness import exstore
+
+    inbox = server.store(next(m for m in server.mailboxes if m.alias == alias)).special[exstore.SPECIAL.index("Inbox")]
+    return [m for m in inbox.messages if m.props[exstore.PR_MESSAGE_CLASS].endswith(".NDR")]
+
+
+def test_the_server_sends_a_non_delivery_report_for_recipients_it_can_t_reach():
+    """MS-OXOMSG 1.3.2.4: a non-delivery report is sent to the sender when a message "could not reach an intended
+    recipient". Kim's message to Lee (delivered), to an "EX" address the directory doesn't have, and to a FAX
+    address the server has no connector for gives Kim one report, REPORT.IPM.Note.NDR, whose recipients are the
+    two it couldn't reach with MS-OXCMAIL 2.2.3.7.1.3's codes for RFC 3463's 5.1.1 and 5.4.4, and the message
+    embedded. With PidTagOriginatorNonDeliveryReportRequested false (MS-OXOMSG 2.2.1.21) there is none."""
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis"), exchange.Mailbox("lee", "Lee Park")]))
+    kim, lee = server.mailboxes
+    props = {exstore.PR_SUBJECT: "Plans", exstore.PR_MESSAGE_CLASS: "IPM.Note",
+             **{exstore.SENDER[k]: v for k, v in server.sender(kim).items()}}
+    recipients = [{exstore.PR_ADDRTYPE: "EX", exstore.PR_EMAIL_ADDRESS: server.dn(lee), exchange.PR_DISPLAY_NAME: "Lee",
+                   exchange.PR_RECIPIENT_TYPE: 1},
+                  {exstore.PR_ADDRTYPE: "EX", exstore.PR_EMAIL_ADDRESS: "/o=Example/ou=Site/cn=Recipients/cn=gone",
+                   exchange.PR_DISPLAY_NAME: "Gone", exchange.PR_RECIPIENT_TYPE: 1},
+                  {exstore.PR_ADDRTYPE: "FAX", exstore.PR_EMAIL_ADDRESS: "555-0100", exchange.PR_DISPLAY_NAME: "Fax",
+                   exchange.PR_RECIPIENT_TYPE: 2}]
+    sent = server.send(kim, props, recipients)
+    assert sent == recipients[:1] and _ndr(server, "lee") == []
+    (report,) = _ndr(server)
+    assert report.props[exstore.PR_MESSAGE_CLASS] == "REPORT.IPM.Note.NDR"
+    assert report.props[exstore.PR_SUBJECT] == "Undeliverable: Plans"
+    assert report.props[exstore.SENDER["NAME"]] == "System Administrator"
+    codes = [(r[exchange.PR_DISPLAY_NAME], r[exchange.PR_NDR_STATUS_CODE], r[exchange.PR_NDR_DIAG_CODE],
+              r[exchange.PR_NDR_REASON_CODE]) for r in report.recipients]
+    assert codes == [("Gone", 511, 35, 1), ("Fax", 544, -1, 0)]
+    (attached,) = report.attachments
+    assert attached.embedded.props[exstore.PR_SUBJECT] == "Plans" and len(attached.embedded.recipients) == 3
+
+    props[exchange.PR_ORIGINATOR_NON_DELIVERY_REPORT_REQUESTED] = False
+    server.send(kim, props, recipients[2:])
+    assert len(_ndr(server)) == 1 and len(server.undeliverable) == 2
+
+
+def _nspi_call(server, op, build):
+    """An NSPI method run on the server's NSPI interface: `build(w)` writes the request after the context handle."""
+    from windowsharness import exchange, ndr
+
+    nspi = server.interfaces[exchange.NSPI]
+    request = ndr.Writer()
+    request.context(server.new_handle({"stat": [0] * 9, "flags": 0}))
+    build(request)
+    reply = ndr.Writer()
+    getattr(nspi, f"op{op}")(ndr.Reader(bytes(request.data)), reply)
+    return bytes(reply.data)
+
+
+def test_nspi_strings_are_in_the_code_page_of_the_call_s_stat():
+    """MS-OXNSPI 3.1.4.3.3: a string property asked for as PtypString8 is converted "to an 8-bit character
+    representation in the code page specified by the CodePage field of the pStat parameter". Kim's display name
+    is Shift-JIS for a call on 932 and '?'s for one on 1252, and NspiResolveNames reads its 8-bit names in the
+    STAT's code page (3.1.4.3.4). NspiBind refuses a code page the server won't serve with InvalidCodepage (3.1.4.1.1
+    rule 5)."""
+    import struct
+
+    from windowsharness import exchange
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(mailboxes=[exchange.Mailbox("kim", "金子 Kim")]))
+    entry = server.directory.entries[0]
+
+    def display_name(code_page):
+        def build(w):
+            w.u32(0)  # dwFlags
+            for value in (0, 0, entry.mid, 0, 0, 0, code_page, 0x409, 0x409):
+                w.u32(value)
+            w.pointer(True), w.u32(2), w.u32(1), w.u32(0), w.u32(1), w.u32(exchange.PR_DISPLAY_NAME)
+        return _nspi_call(server, 9, build)
+
+    assert "金子".encode("cp932") in display_name(932)
+    assert b"?? Kim\0" in display_name(1252)
+
+    def resolve(code_page, name):
+        def build(w):
+            w.u32(0)
+            for value in (0, 0, 0, 0, 0, 0, code_page, 0x409, 0x409):
+                w.u32(value)
+            w.pointer(False), w.u32(1), w.u32(1), w.pointer(True), w.cstring(name)  # pPropTags, then paStr
+        reply = _nspi_call(server, 19, build)
+        return struct.unpack_from("<I", reply, 20)[0]  # ppMIds' first MId, after its pointer and array header
+
+    assert resolve(932, "金子".encode("cp932")) == exchange.MID_RESOLVED
+
+    def bind(code_page):
+        from windowsharness import ndr
+
+        request = ndr.Writer()
+        request.u32(0)
+        for value in (0, 0, 0, 0, 0, 0, code_page, 0x409, 0x409):
+            request.u32(value)
+        request.pointer(False)
+        reply = ndr.Writer()
+        server.interfaces[exchange.NSPI].op0(ndr.Reader(bytes(request.data)), reply)
+        return struct.unpack_from("<I", reply.data, len(reply.data) - 4)[0]
+
+    assert bind(1252) == 0 and bind(932) == 0 and bind(1253) == exchange.MAPI_E_UNKNOWN_CPID
+
+
+def test_a_rule_s_strings_are_read_back_in_the_reader_s_code_page():
+    """A rule isn't owned by a message, so its PtypString8 values travel in the code page of the Logon object
+    (MS-OXCPRPT 3.2.5.1, MS-OXCROPS 3.1.5.4), the session's. A condition and actions uploaded on 932 are given
+    back as sent to a 932 session, and converted for a 1252 one: the restriction's string, the forward recipient's
+    display name and the OP_TAG value, with '?' for what 1252 lacks. A move's entry IDs are not text and are
+    kept."""
+    import struct
+
+    from windowsharness import exstore
+
+    condition = (bytes([exstore.RES_CONTENT]) + struct.pack("<II", 0x00010001, exstore.PR_SUBJECT)
+                 + struct.pack("<I", exstore.PR_SUBJECT) + "報告".encode("cp932") + b"\0")
+    w = exstore.Out(932)
+    w.u16(1), w.u8(1), w.u16(2)
+    w.tagged(0x3001001E, "金子"), w.tagged(0x3002001E, "SMTP")
+    forward = bytes(w.data)
+    w = exstore.Out(932)
+    w.tagged(0x0037001E, "件名")
+    tag = bytes(w.data)
+    move = struct.pack("<BH", 1, 0) + struct.pack("<H", 21) + exstore.server_id(0x1234)
+    actions = struct.pack("<H", 3) + b"".join(struct.pack("<HBII", 9 + len(d), kind, 0, 0) + d for kind, d in (
+        (exstore.OP_FORWARD, forward), (exstore.OP_TAG, tag), (exstore.OP_MOVE, move)))
+    stored = [exstore.In(raw, code_page=932).value(kind) for raw, kind in ((condition, exstore.PT_SRESTRICTION),
+                                                                           (actions, exstore.PT_ACTIONS))]
+
+    def given(code_page, value, kind):
+        out = exstore.Out(code_page)
+        out.value(kind, value)
+        return bytes(out.data)
+
+    assert given(932, stored[0], exstore.PT_SRESTRICTION) == condition
+    assert given(932, stored[1], exstore.PT_ACTIONS) == actions
+    read = exstore.read_restriction(exstore.In(given(1252, stored[0], exstore.PT_SRESTRICTION)))
+    assert read["prop"] == (exstore.PR_SUBJECT, "??")
+    (fwd, tagged, moved) = exstore.read_actions(exstore.In(given(1252, stored[1], exstore.PT_ACTIONS)))
+    assert exstore.forward_recipients(fwd["data"])[0][0x3001001E] == "??"
+    assert exstore.In(tagged["data"]).tagged() == (0x0037001E, "??")
+    assert moved["data"] == move and moved["folder"] == 0x1234
+
+
+def test_a_static_search_is_filled_once_and_a_dynamic_one_follows_its_folders():
+    """MS-OXCFOLD 3.2.5.4: a static search (STATIC_SEARCH) is populated once, when it is started, and is not updated
+    when new messages that match arrive; a dynamic one is. STOP_SEARCH has no effect on a search that has finished
+    its first population. RopGetSearchCriteria says SEARCH_COMPLETE, with SEARCH_RECURSIVE and SEARCH_STATIC as the
+    criteria were set (2.2.1.5.2)."""
+    import struct
+
+    from windowsharness import exstore
+
+    server, store, session = _bare_session()
+    inbox = store.special[exstore.SPECIAL.index("Inbox")]
+    store.add_message(inbox, {exstore.PR_SUBJECT: "Budget"})
+    restriction = exstore.Out()
+    exstore.write_restriction(restriction, {"rt": exstore.RES_EXIST, "tag": exstore.PR_SUBJECT})
+    raw = bytes(restriction.data)
+    folders = {flags: store.folder(f"Search {flags:x}", store.special[0], exstore.FOLDER_SEARCH)
+               for flags in (0x2, 0x40002)}
+
+    def run(buffer, handle):
+        session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", handle))
+
+    def set_criteria(folder, flags, rest=raw):
+        run(bytes([0x30, 0, 0]) + struct.pack("<H", len(rest)) + rest + struct.pack("<HQI", 1, inbox.fid, flags),
+            session.add(folder))
+
+    def subjects(folder):
+        return [r[exstore.PR_SUBJECT] for r in session.table_rows(exstore.Table("contents", folder))]
+
+    for flags, folder in folders.items():
+        set_criteria(folder, flags)
+    store.add_message(inbox, {exstore.PR_SUBJECT: "Lunch"})
+    assert subjects(folders[0x2]) == ["Budget", "Lunch"] and subjects(folders[0x40002]) == ["Budget"]
+    set_criteria(folders[0x2], 0x1, b"")  # STOP_SEARCH
+    assert folders[0x2].search[2] == 0x2
+    set_criteria(folders[0x40002], 0x40002)  # restarted
+    assert subjects(folders[0x40002]) == ["Budget", "Lunch"]
+
+    states = []
+    for folder in folders.values():
+        run(bytes([0x31, 0, 0, 0, 0, 0]), session.add(folder))
+        states.append(struct.unpack_from("<I", session.log[-1][1], len(session.log[-1][1]) - 4)[0])
+    assert states == [0x1000, 0x11000]

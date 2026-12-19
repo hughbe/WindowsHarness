@@ -6,15 +6,20 @@ stand-ins keep it in Python, for this process only.
 
 The arguments' meanings come from how OUTLLIB.DLL calls each function, not from OUTLRPC.DLL's code:
     MAPICreateMoniker(key, IMoniker **)
-    MAPICreateMonikerFromProps(10 values describing the item, IMoniker **): one of them points at the item's
-        entry ID as an SBinary (cb, lpb)
+    MAPICreateMonikerFromProps(10 values describing the item, IMoniker **): the fifth and seventh point at
+        SBinary values (cb, lpb), the seventh being the item's entry ID (UpdateMessageMonikerEid replaces it)
     MAPIRegisterMoniker(IUnknown *object, context, IMoniker *, DWORD *registration)
     MAPIRevokeMoniker(registration)
-    MAPIIsRunningMoniker(IMoniker *): S_OK when registered, else S_FALSE [Inferred: Outlook binds to the
-        moniker's object on S_OK]
-    UpdateMessageMonikerEid(IMoniker *, new key)
-A moniker's identity is the values it was made from, with any pointer to an SBinary read as its bytes, so
-two monikers for the same item are equal even when their arguments were copied between calls [Inferred]."""
+    MAPIIsRunningMoniker(IMoniker *): OUTLRPC.DLL's (0x6E43195F) returns the moniker's IsRunning(NULL, NULL,
+        NULL), and its moniker's IsRunning (0x6E431971) returns its running object table's IsRunning for it: S_OK
+        when registered, else S_FALSE (IRunningObjectTable::IsRunning)
+    UpdateMessageMonikerEid(IMoniker *, new entry ID): OUTLRPC.DLL's (0x6E431A20) replaces the seventh value
+Equality is OUTLRPC.DLL's IMoniker::IsEqual (0x6E431A83): only two monikers made by MAPICreateMonikerFromProps can be
+equal (one from MAPICreateMoniker never is), and they are when their fifth values have the same bytes and their
+seventh values (the entry IDs) have the same bytes or, for a registered moniker, when the object registered with it
+says they name the same item: its method 4 gives an object whose method 10 is CompareEntryIDs(cb1, lpb1, cb2, lpb2,
+0, &result) (0x6E431B01-0x6E431B47). MAPIRegisterMoniker keeps the object on the moniker (0x6E43126C). The running
+object table finds a moniker's registration by that equality."""
 
 from __future__ import annotations
 
@@ -37,7 +42,7 @@ INTERFACES.setdefault("IMoniker", _IUNKNOWN + [
 
 
 def _table(emu) -> Dict[int, Tuple[tuple, int, int]]:
-    """registration -> (moniker key, object, context)."""
+    """registration -> (moniker, object, context)."""
     return emu.state.setdefault("outlrpc_rot", {})
 
 
@@ -52,16 +57,67 @@ def _value(emu, v: int):
     return v
 
 
+def _fold(data: bytes) -> int:
+    """OUTLRPC.DLL's hash of an SBinary (0x6E4339D3): its whole DWORDs XORed; then, with two or three bytes left,
+    the next WORD shifted left 8 XORed in; then, with any byte left, the result ANDed with the byte that follows the
+    last whole DWORD, or with three left the byte after that WORD. With exactly two left, the DLL ANDs with the byte
+    after the data, outside the value: the stand-in has no such byte and uses 0."""
+    whole = len(data) // 4 * 4
+    out = 0
+    for i in range(0, whole, 4):
+        out ^= int.from_bytes(data[i:i + 4], "little")
+    rest = data[whole:]
+    if len(rest) >= 2:
+        out ^= int.from_bytes(rest[:2], "little") << 8
+        rest = rest[2:] or b"\0"
+    if rest:
+        out &= rest[0]
+    return out
+
+
 class MapiMoniker(MapiObject):
     interface = "IMoniker"
 
     def __init__(self, emu, key: tuple):
         super().__init__(emu)
         self.key = key
+        self.registered = 0  # the object last registered with this moniker
+
+    def _ids(self):
+        """(fifth value, entry ID) as bytes, or None for a moniker that is never equal to another."""
+        if self.key[0] != "props":
+            return None
+        fifth, eid = self.key[5], self.key[7]
+        if not isinstance(fifth, bytes) or not isinstance(eid, bytes):
+            return None
+        return fifth, eid
+
+    def same(self, other: "MapiMoniker") -> bool:
+        mine, theirs = self._ids(), other._ids()
+        if mine is None or theirs is None or mine[0] != theirs[0]:
+            return False
+        if mine[1] == theirs[1]:
+            return True
+        if not self.registered:
+            return False
+        emu = self.emu
+        out = emu.alloc(4)
+        emu.put_u32(out, 0)
+        if emu.call(emu.u32(emu.u32(self.registered) + 0x10), self.registered, out) & 0x80000000:
+            return False
+        helper = emu.u32(out)
+        if not helper:
+            return False
+        result = emu.alloc(4)
+        emu.put_u32(result, 0)
+        a, b = emu.alloc_bytes(mine[1]), emu.alloc_bytes(theirs[1])
+        hr = emu.call(emu.u32(emu.u32(helper) + 0x28), helper, len(mine[1]), a, len(theirs[1]), b, 0, result)
+        emu.call(emu.u32(emu.u32(helper) + 8), helper)  # Release
+        return not hr & 0x80000000 and emu.u32(result) != 0
 
     def _entry(self):
-        for registration, (key, obj, _) in _table(self.emu).items():
-            if key == self.key:
+        for registration, (moniker, obj, _) in _table(self.emu).items():
+            if moniker is self or moniker.same(self):
                 return registration, obj
         return None, 0
 
@@ -79,11 +135,16 @@ class MapiMoniker(MapiObject):
         return emu.call(emu.u32(emu.u32(obj)), obj, riid, p_out)  # the object's QueryInterface
 
     def IsEqual(self, emu, other):
-        mine = objects(emu).get(other)
-        return S_OK if isinstance(mine, MapiMoniker) and mine.key == self.key else S_FALSE
+        theirs = objects(emu).get(other)
+        return S_OK if isinstance(theirs, MapiMoniker) and self.same(theirs) else S_FALSE
 
     def Hash(self, emu, p_hash):
-        emu.put_u32(p_hash, hash(self.key) & 0xFFFFFFFF)
+        """OUTLRPC.DLL's (0x6E433628): E_FAIL for a moniker not made from props, else the fold of the fifth value
+        XORed with the fold of the entry ID."""
+        ids = self._ids()
+        if ids is None:
+            return 0x80004005  # E_FAIL
+        emu.put_u32(p_hash, _fold(ids[0]) ^ _fold(ids[1]))
         return S_OK
 
     def IsRunning(self, emu, pbc, left, newly):
@@ -139,7 +200,8 @@ def MAPIRegisterMoniker(emu, obj, context, p_moniker, p_registration):
         return MK_E_NOOBJECT
     table = _table(emu)
     registration = max(table, default=0) + 1
-    table[registration] = (moniker.key, obj, context)
+    table[registration] = (moniker, obj, context)
+    moniker.registered = obj
     if obj:
         emu.call(emu.u32(emu.u32(obj) + 4), obj)  # AddRef, as the running object table holds it
     if p_registration:
@@ -170,9 +232,6 @@ def UpdateMessageMonikerEid(emu, p_moniker, key):
     moniker = objects(emu).get(p_moniker)
     if not isinstance(moniker, MapiMoniker):
         return MK_E_NOOBJECT
-    old, moniker.key = moniker.key, moniker.key + (("eid", _value(emu, key)),)
-    table = _table(emu)
-    for registration, (k, obj, context) in list(table.items()):
-        if k == old:
-            table[registration] = (moniker.key, obj, context)
+    if moniker.key[0] == "props":
+        moniker.key = moniker.key[:7] + (_value(emu, key) if key else 0,) + moniker.key[8:]
     return S_OK

@@ -335,3 +335,109 @@ def test_too_many_threads_alive_at_once_ends_the_run():
         threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
     with pytest.raises(Exception, match="threads at once"):
         threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
+
+
+# ----- messages sent between threads -----------------------------------------------------------------------------
+
+
+def _window(emu: Emulator, name: bytes, proc: int) -> int:
+    """A window of the running thread whose procedure is `proc`."""
+    p_name = emu.alloc_bytes(name + b"\0")
+    user32._register(emu, p_name, proc, 0, 0)
+    return user32.create_window(emu, 0, p_name, 0, 0, 0, 0, 100, 100, 0, 0, 0, 0)
+
+
+def _sender(emu: Emulator, hwnd: int) -> int:
+    """A thread procedure: SendMessageA(hwnd, 0x8001, 0, 0), then Mark(what it returned)."""
+    return (Code(emu).push(0).push(0).push(0x8001).push(hwnd).call("SendMessageA").raw(b"\x50").call("Mark")
+            .raw(b"\x31\xC0\xC2\x04\x00").place())
+
+
+def _run_main(emu: Emulator, sender: int) -> None:
+    """The first thread starts the sender, lets it run (Sleep(0)), marks 1, retrieves messages (PeekMessage), marks
+    3, waits for the sender to end and marks 4."""
+    msg = emu.alloc(28)
+    main = (Code(emu).push(0).push(0).push(0).push(sender).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")
+            .push(0).call("Sleep").push(1).call("Mark")
+            .push(1).push(0).push(0).push(0).push(msg).call("PeekMessageA").push(3).call("Mark")
+            .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject").push(4).call("Mark").raw(b"\xC3").place())
+    emu.call(main)
+
+
+def test_a_message_sent_to_another_thread_s_window_waits_until_that_thread_retrieves_messages():
+    """"Messages sent between threads are processed only when the receiving thread executes message retrieval code.
+    The sending thread is blocked until the receiving thread processes the message" (SendMessage's documentation).
+    The first thread's window procedure runs on the first thread, in its PeekMessage, with InSendMessage TRUE, and
+    the sender gets what it returned."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    proc = (Code(emu).call("InSendMessage").raw(b"\x83\xC0\x14\x50").call("Mark")  # Mark(20 + InSendMessage())
+            .raw(b"\xB8\x55\x00\x00\x00\xC2\x10\x00").place())
+    hwnd = _window(emu, b"Receiver", proc)
+    marks.clear()  # what its creation's messages marked
+    _run_main(emu, _sender(emu, hwnd))
+    sender = [t for n, t in marks if n == 0x55][0]
+    assert sender != MAIN_THREAD_ID
+    assert marks == [(1, MAIN_THREAD_ID), (21, MAIN_THREAD_ID), (0x55, sender), (3, MAIN_THREAD_ID),
+                     (4, MAIN_THREAD_ID)]
+
+
+def test_a_thread_waiting_for_its_reply_runs_the_messages_sent_to_it():
+    """"However, the sending thread will process incoming nonqueued messages while waiting for its message to be
+    processed": the first thread's procedure sends to the sender's window, and the sender runs that procedure inside
+    its own SendMessage."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    inner = (Code(emu).push(30).call("Mark").raw(b"\xB8\x07\x00\x00\x00\xC2\x10\x00").place())
+    other = _window(emu, b"SendersWindow", inner)
+    proc = (Code(emu).push(20).call("Mark").push(0).push(0).push(0x8002).push(other).call("SendMessageA")
+            .raw(b"\x50").call("Mark").raw(b"\xB8\x55\x00\x00\x00\xC2\x10\x00").place())
+    hwnd = _window(emu, b"Receiver", proc)
+    t = threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)  # the next thread's ID, for the window it "made"
+    user32.windows(emu)[other].thread = t.id + 4
+    threads._state(emu)["threads"].pop(t.id)
+    marks.clear()
+    _run_main(emu, _sender(emu, hwnd))
+    sender = t.id + 4
+    assert marks == [(1, MAIN_THREAD_ID), (20, MAIN_THREAD_ID), (30, sender), (7, MAIN_THREAD_ID), (0x55, sender),
+                     (3, MAIN_THREAD_ID), (4, MAIN_THREAD_ID)]
+
+
+def test_reply_message_answers_the_sender_before_the_procedure_returns():
+    """ReplyMessage(9): the sender's SendMessage gives 9, and what the procedure returns later (3) is dropped."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    proc = (Code(emu).push(9).call("ReplyMessage").raw(b"\x83\xC0\x28\x50").call("Mark")  # Mark(40 + TRUE)
+            .raw(b"\xB8\x03\x00\x00\x00\xC2\x10\x00").place())
+    hwnd = _window(emu, b"Receiver", proc)
+    marks.clear()
+    _run_main(emu, _sender(emu, hwnd))
+    assert marks[:2] == [(1, MAIN_THREAD_ID), (41, MAIN_THREAD_ID)]
+    assert [n for n, t in marks if t != MAIN_THREAD_ID] == [9]
+
+
+def test_send_notify_message_to_another_thread_s_window_does_not_wait():
+    """SendNotifyMessage to another thread's window "passes the message to the window procedure and returns
+    immediately": it waits, as a sent message, for that thread's next message retrieval (QS_SENDMESSAGE)."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    proc = (Code(emu).raw(b"\xFF\x74\x24\x08").call("Mark")  # Mark(msg)
+            .raw(b"\xB8\x01\x00\x00\x00\xC2\x10\x00").place())  # 1, for WM_NCCREATE
+    hwnd = _window(emu, b"Notified", proc)
+    marks.clear()
+    other = threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
+    user32.windows(emu)[hwnd].thread = other.id  # as if that thread had made it
+    assert user32.SendNotifyMessageA(emu, hwnd, 0x8003, 0, 0) == 1 and not marks
+    assert user32.sent_pending(emu, other.id) and not user32.sent_pending(emu)
+    threads._state(emu)["current"] = other.id  # that thread looks at its queue
+    try:
+        assert user32.GetQueueStatus(emu, user32.QS_SENDMESSAGE) >> 16 == user32.QS_SENDMESSAGE
+        user32.deliver_sent(emu)  # as its next PeekMessage or GetMessage does first
+    finally:
+        threads._state(emu)["current"] = MAIN_THREAD_ID
+    assert marks == [(0x8003, other.id)]  # it ran as that thread
+    assert not user32.sent_pending(emu, other.id) and not emu.state.get("sent_from_other_thread", {}).get(other.id)

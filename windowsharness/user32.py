@@ -180,6 +180,8 @@ def _class_name(emu, ptr: int) -> str:
 
 
 def send(emu, hwnd: int, msg: int, wparam: int = 0, lparam: int = 0) -> int:
+    """SendMessage: to a window of the calling thread, its procedure runs now; to another thread's, in this process or
+    another, the message waits for that thread to retrieve messages (send_to_thread)."""
     win = windows(emu).get(hwnd)
     if win is None:
         return 0
@@ -187,6 +189,16 @@ def send(emu, hwnd: int, msg: int, wparam: int = 0, lparam: int = 0) -> int:
         from . import processes
 
         return processes.send(emu, win, msg, wparam, lparam)
+    if _window_thread(emu, hwnd) != _thread_now(emu):
+        return send_to_thread(emu, emu, win, msg, wparam, lparam)
+    return _deliver(emu, hwnd, msg, wparam, lparam)
+
+
+def _deliver(emu, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+    """A message through the window's procedure, on the running thread."""
+    win = windows(emu).get(hwnd)
+    if win is None:
+        return 0
     observers = win.__dict__.get("observers")
     if observers:
         for observe in list(observers.values()):
@@ -731,6 +743,107 @@ def DefFrameProcA(emu, hwnd, client, msg, wparam, lparam):
     return default_proc(emu, hwnd, msg, wparam, lparam)
 
 
+# ----- messages sent between threads ------------------------------------------------------------------------------
+# "Messages sent between threads are processed only when the receiving thread executes message retrieval code. The
+# sending thread is blocked until the receiving thread processes the message. However, the sending thread will
+# process incoming nonqueued messages while waiting for its message to be processed" (Microsoft's SendMessage). Wine's
+# server/queue.c keeps such a message on the receiver's queue (msg_list[SEND_MESSAGE], which sets QS_SENDMESSAGE);
+# win32u's peek_message, under every PeekMessage and GetMessage, runs them before it looks at posted messages; the
+# sender waits in wait_message_reply, running the messages sent to it meanwhile (process_sent_messages).
+# MsgWaitForMultipleObjects and WaitMessage wake for one (QS_SENDMESSAGE) but don't run it (Wine's wait_message).
+# Here each is a record on the machine's list for the receiving thread (_sent), which every process shares; every
+# message retrieval goes through _take_message, which runs them first (deliver_sent).
+
+
+def _sent(emu) -> dict:
+    """Messages sent to a thread by another, not yet run: (process ID, thread ID) of the receiving thread to
+    records, oldest first. (Each process's emulator has a thread of the first thread's ID that runs no code of the
+    program's: the process ID keeps theirs apart.)"""
+    return _state(emu).setdefault("sent", {})
+
+
+def _sent_key(emu, tid: Optional[int] = None) -> Tuple[int, int]:
+    return emu.__dict__.get("process_id", 1), _thread_now(emu) if tid is None else tid
+
+
+def sent_pending(emu, tid: Optional[int] = None) -> bool:
+    """Whether another thread has sent the running thread (or this process's thread `tid`) a message it hasn't run
+    yet."""
+    return bool(_sent(emu).get(_sent_key(emu, tid)))
+
+
+def deliver_sent(emu) -> None:
+    """The running thread runs the messages other threads sent it, in the order they came, each through its
+    window's procedure; a sender waiting for one takes the procedure's result, unless ReplyMessage gave one first."""
+    tid = _thread_now(emu)
+    key = _sent_key(emu)
+    pending = _sent(emu).get(key)
+    while pending:
+        record = pending.pop(0)
+        counts = emu.state.setdefault("sent_from_other_thread", {})
+        replying = _state(emu).setdefault("replying", {}).setdefault(tid, [])
+        if not record.get("notify"):
+            counts[tid] = counts.get(tid, 0) + 1
+            replying.append(record)
+        result = 0  # what the sender gets when the procedure ends the thread
+        try:
+            result = _deliver(emu, record["hwnd"], record["msg"], record["wparam"], record["lparam"])
+        finally:
+            if not record.get("notify"):
+                counts[tid] -= 1
+                replying.remove(record)
+            if record.get("replied") is None:
+                record["result"] = result
+            record["done"] = True
+    if key in _sent(emu) and not _sent(emu)[key]:
+        del _sent(emu)[key]
+
+
+def send_to_thread(emu, receiver, win, msg: int, wparam: int, lparam: int) -> int:
+    """SendMessage to `win`, a window of another thread (of process `receiver`, `emu`'s own or another): the
+    message goes on that thread's list and this thread waits until the thread has run it, running the messages sent
+    to this one meanwhile. 0 when the receiving thread or its process has ended. The wait parks the thread where it
+    is, even at its own top level (threads.wait's `park`), since the call can't simply run again from its start: a
+    call such as DestroyWindow sends more than one message."""
+    from . import processes, threads
+
+    me = threads.current(emu)
+    tid = _window_thread(receiver, win.hwnd)
+    record = dict(hwnd=win.hwnd, msg=msg, wparam=wparam, lparam=lparam, sender=me.id, result=0, done=False)
+    _sent(emu).setdefault(_sent_key(receiver, tid), []).append(record)
+
+    def gone() -> bool:
+        t = threads._state(receiver)["threads"].get(tid)
+        return t is None or t.state == "done" or processes.process_id(receiver) not in processes.processes(emu)
+
+    def answered() -> bool:
+        return record["done"] or bool(record.get("replied"))
+
+    def driver_waits() -> bool:
+        """The receiver is the first thread, in its wait for input while a driver acts (wait_for_user), with no call
+        of the program's running above it: the sent message wakes that wait, and the thread runs it there, as its
+        message retrieval would, even though the driver's step hasn't returned."""
+        waits = receiver.__dict__.get("input_waits")
+        return (processes.process_id(receiver) == processes.FIRST_PROCESS_ID and tid == threads.MAIN_THREAD_ID
+                and bool(waits) and threads.current_id(receiver) == threads.MAIN_THREAD_ID
+                and receiver.depth == waits[-1])
+
+    what = f"a reply to message 0x{msg:X} sent to window 0x{win.hwnd:X}"
+    while not answered() and not gone():
+        deliver_sent(emu)
+        if driver_waits():
+            deliver_sent(receiver)
+        if answered() or gone():
+            break
+        threads.wait(emu, lambda: answered() or sent_pending(emu, me.id) or gone(), 0xFFFFFFFF, what, park=True)
+    if not answered():
+        waiting = _sent(emu).get(_sent_key(receiver, tid), [])
+        if record in waiting:
+            waiting.remove(record)
+        return 0
+    return record["result"]
+
+
 @api("SendMessageA", 4)
 def SendMessageA(emu, hwnd, msg, wparam, lparam):
     return send(emu, hwnd, msg, wparam, lparam)
@@ -738,15 +851,22 @@ def SendMessageA(emu, hwnd, msg, wparam, lparam):
 
 @api("SendNotifyMessageA", 4)
 def SendNotifyMessageA(emu, hwnd, msg, wparam, lparam):
-    """To a window of the calling thread, as SendMessage; to another thread's window, into its queue without
-    waiting (as a sent message, ahead of posted ones on Windows: here, at the end of the queue). HWND_BROADCAST
-    (0xFFFF) goes to every top-level window."""
+    """To a window of the calling thread, as SendMessage; to another thread's window, a sent message that nobody
+    waits for: "If the window was created by a different thread, SendNotifyMessage passes the message to the window
+    procedure and returns immediately" (its documentation), and the receiving thread runs it, before posted
+    messages, when it next retrieves messages (Wine's MSG_NOTIFY on the SEND_MESSAGE list). HWND_BROADCAST (0xFFFF)
+    goes to every top-level window."""
     targets = ([h for h, w in windows(emu).items() if not w.style & WS_CHILD] if hwnd == 0xFFFF else [hwnd])
     for target in targets:
-        if _window_thread(emu, target) == _thread_now(emu):
+        win = windows(emu).get(target)
+        if win is None:
+            continue
+        if win.process == emu.__dict__.get("process_id", 1) and _window_thread(emu, target) == _thread_now(emu):
             send(emu, target, msg, wparam, lparam)
         else:
-            _state(emu)["queue"].append((target, msg, wparam, lparam))
+            _sent(emu).setdefault((win.process, _window_thread(emu, target)), []).append(
+                dict(hwnd=target, msg=msg, wparam=wparam, lparam=lparam, sender=_thread_now(emu), result=0,
+                     done=True, notify=True))
     return 1
 
 
@@ -818,6 +938,7 @@ def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> 
     WM_PAINT for a window with something to paint (which stays until it is painted), then WM_TIMER. What is in the
     queue of the kinds `looks_at` (QS_ bits, all by default) is no longer new to the thread (_look_at_queue)."""
     looks_at = _QS_ALL if looks_at is None else looks_at
+    deliver_sent(emu)
     _look_at_queue(emu, looks_at)
     queue = _state(emu)["queue"]
     for timers in (False, True):
@@ -870,7 +991,7 @@ def _mouse_activate(emu, target: int, msg: int) -> bool:
 def _input_ready(emu, hwnd=0, low=0, high=0) -> bool:
     from . import threads
 
-    return threads.until(emu, lambda: has_message(emu, hwnd, low, high))
+    return threads.until(emu, lambda: has_message(emu, hwnd, low, high) or sent_pending(emu))
 
 
 def has_message(emu, hwnd=0, low=0, high=0) -> bool:
@@ -894,14 +1015,18 @@ def wait_for_user(emu, resumable: bool = False) -> None:
     emu.resumable_stop = resumable and emu.at_outermost()  # for a driver, and Emulator.resume()
     # What any driver does first, whatever its steps: answer a program's own message box (emu.answer_first, a list
     # of callables that each act and return True when they find one), as MessageBoxA answers Windows' own
-    for answer in getattr(emu, "answer_first", ()):
-        if answer(emu):
+    emu.__dict__.setdefault("input_waits", []).append(emu.depth)  # for send_to_thread
+    try:
+        for answer in getattr(emu, "answer_first", ()):
+            if answer(emu):
+                emu.resumable_stop = False
+                return
+        handler = getattr(emu, "on_idle", None)
+        if handler is not None and handler(emu):
             emu.resumable_stop = False
             return
-    handler = getattr(emu, "on_idle", None)
-    if handler is not None and handler(emu):
-        emu.resumable_stop = False
-        return
+    finally:
+        emu.input_waits.pop()
     raise EmuError("idle", "the program is waiting for input", emu.u32(emu.uc.reg_read(_ESP)))
 
 
@@ -936,7 +1061,7 @@ def PeekMessageA(emu, p, hwnd, low, high, flags):
 
     me = threads.current(emu)
     if any(threads._runnable(t, me) for t in threads.all_threads(emu)):
-        threads.run_others(emu, lambda: has_message(emu, hwnd, low, high))
+        threads.run_others(emu, lambda: has_message(emu, hwnd, low, high) or sent_pending(emu))
         return 1 if _take_message(emu, p, bool(flags & 1), hwnd, low, high, looks_at) else 0
     return 0
 
@@ -3221,10 +3346,12 @@ HANDLERS["SetWindowsHookExW"] = (SetWindowsHookExA, 4)
 
 @api("SetWindowsHookA", 2)
 def SetWindowsHookA(emu, kind, proc):
-    """The 16-bit-style call: no handle comes back that matters, so it returns the proc, which
-    UnhookWindowsHook and DefHookProc go by [Inferred]."""
-    SetWindowsHookExA(emu, kind, proc, 0, 0)
-    return proc
+    """The older call: a hook for the calling thread, whose handle it returns (winuser.h declares it returning an
+    HHOOK; Wine's SetWindowsHookA is SetWindowsHookExA(id, proc, 0, GetCurrentThreadId())). UnhookWindowsHook
+    removes it by kind and procedure."""
+    from . import threads
+
+    return SetWindowsHookExA(emu, kind, proc, 0, threads.current_id(emu))
 
 
 @api("UnhookWindowsHookEx", 1)
@@ -3240,11 +3367,14 @@ def UnhookWindowsHookEx(emu, handle):
 
 @api("UnhookWindowsHook", 2)
 def UnhookWindowsHook(emu, kind, proc):
+    """Removes the hook of that kind with that procedure; with none, fails with ERROR_INVALID_HOOK_HANDLE (Wine's
+    NtUserUnhookWindowsHook)."""
     chain = _hooks(emu)
     for i, hook in enumerate(chain):
         if hook["kind"] == kind and hook["proc"] == proc:
             del chain[i]
             return 1
+    emu.last_error = 1404  # ERROR_INVALID_HOOK_HANDLE
     return 0
 
 
@@ -3260,21 +3390,13 @@ def call_hooks(emu, kind: int, code: int, wparam: int, lparam: int, after: Optio
     return emu.call(chain[0]["proc"], code, wparam, lparam)
 
 
+# DefHookProc is not a USER32 export: winuser.h defines it as CallNextHookEx(*phhk, nCode, wParam, lParam) (Wine's
+# include/winuser.h; user32.spec has no DefHookProc), so a program that uses it calls CallNextHookEx.
 @api("CallNextHookEx", 4)
 def CallNextHookEx(emu, handle, code, wparam, lparam):
     for hook in _hooks(emu):
         if hook["handle"] == handle:
             return call_hooks(emu, hook["kind"], code, wparam, lparam, after=handle)
-    return 0
-
-
-@api("DefHookProc", 4)
-def DefHookProc(emu, code, wparam, lparam, p_hook):
-    """The old call: its last argument points at the variable holding what SetWindowsHook returned."""
-    proc = emu.u32(p_hook) if p_hook else 0
-    for hook in _hooks(emu):
-        if hook["proc"] == proc:
-            return call_hooks(emu, hook["kind"], code, wparam, lparam, after=hook["handle"])
     return 0
 
 
@@ -3292,8 +3414,9 @@ def GetDesktopWindow(emu):
 
 @api("InSendMessage", 0)
 def InSendMessage(emu):
-    """Whether the thread is processing a message another thread sent it (Microsoft's InSendMessage): one another
-    process sent (processes.send, which counts them); a message the thread sent itself, or one posted, is not."""
+    """Whether the thread is processing a message another thread sent it (Microsoft's InSendMessage), in this process
+    or another (deliver_sent, which counts them); a message the thread sent itself, one posted, or one sent with
+    SendNotifyMessage is not (Wine's InSendMessage: ISMEX_SEND without ISMEX_NOTIFY)."""
     from . import threads
 
     thread = _thread_now(emu)
@@ -3303,9 +3426,15 @@ def InSendMessage(emu):
 
 @api("ReplyMessage", 1)
 def ReplyMessage(emu, result):
-    """Answers a message another thread sent before the procedure returns. TRUE when the thread is processing one
-    (InSendMessage), FALSE otherwise, as Microsoft documents. The sender here still waits until the procedure
-    returns and takes the value the procedure returns: `result` isn't passed on early."""
+    """Answers the message another thread sent, which the thread is processing, before its procedure returns: the
+    sender's SendMessage gives `result`, and what the procedure returns later is dropped. TRUE when the thread is
+    processing such a message, FALSE otherwise, as Microsoft documents ("If the message was not sent through
+    SendMessage or if the message was sent by the same thread, ReplyMessage has no effect"). A second reply to the
+    same message does nothing (Wine's reply_message)."""
+    replying = _state(emu).get("replying", {}).get(_thread_now(emu))
+    if replying and replying[-1].get("replied") is None:
+        record = replying[-1]
+        record["result"], record["replied"] = result, True
     return InSendMessage(emu)
 
 
@@ -3411,13 +3540,51 @@ def _muldiv(a: int, b: int, c: int) -> int:
     return (abs(n) + c // 2) // c * (1 if n >= 0 else -1)
 
 
+# The faces Windows 95 and NT 4 give a dialog font name that is a substitute ("Using MS Shell Dlg and MS Shell Dlg
+# 2": MS Shell Dlg maps to MS Sans Serif on both; Wine's wine.inf FontSubstitutes: Helv to MS Sans Serif).
+DIALOG_FONT_SUBSTITUTES = {"MS SHELL DLG": "MS SANS SERIF", "HELV": "MS SANS SERIF"}
+# Bitmap faces, by their strikes at 96 dots per inch: (cell height, internal leading, the width of the 52 letters
+# a-z A-Z). The heights and internal leadings are Windows' (Wine's gdi32 tests, test_bitmap_font_metrics); the widths
+# add up the glyph widths of Wine's copies of the fonts (fonts/ms_sans_serif.sfd, fonts/system.sfd), which hold
+# these strikes. Windows' MS Sans Serif also has 24-, 29- and 37-pixel strikes, which Wine's copy doesn't, so a dialog
+# in MS Sans Serif above 12 points takes the 20-pixel strike here; every dialog template in the programs the harness
+# runs is 8 points, but for OUTLLIB.DLL's dialog 1111 in 12-point Tahoma.
+BITMAP_STRIKES = {"MS SANS SERIF": ((13, 2, 323), (16, 3, 405), (20, 4, 483)), "SYSTEM": ((16, 3, 429),)}
+
+
+def _bitmap_strike(strikes, em: int):
+    """The strike Windows' font mapper picks for a character height of `em` pixels: the largest whose character
+    height (cell height less internal leading) isn't more than `em`, or, when all are more, the smallest (Wine's
+    find_best_matching_face)."""
+    best, best_diff = None, 0
+    for strike in strikes:
+        diff = em - (strike[0] - strike[1])
+        if best is None or (best_diff > 0 and 0 <= diff < best_diff) or (best_diff < 0 and diff > best_diff):
+            best, best_diff = strike, diff
+    return best
+
+
 def dialog_base_units(tmpl) -> Tuple[int, int]:
-    """A dialog's base units: its font's average character width and height. 8-point MS Sans Serif gives 6 and 13;
-    other point sizes in proportion [Inferred]; without DS_SETFONT, the system font's 8 and 16."""
-    if tmpl.font:
-        points = tmpl.font[0] or 8
-        return max(_muldiv(6, points, 8), 1), max(_muldiv(13, points, 8), 1)
-    return 8, 16
+    """A dialog's base units. Without DS_SETFONT, the system font's 8 and 16 (GetDialogBaseUnits). With it, the
+    average character width and the height of the template's font, which Windows makes -MulDiv(points, LOGPIXELSY,
+    72) high: the width is the 52 letters a-z A-Z's extent over 52, rounded ((cx / 26 + 1) / 2), and the height is
+    the font's tmHeight (GetDialogBaseUnits' remarks; Microsoft KB125681; Wine's DIALOG_CreateIndirect and
+    GdiGetCharDimensions). A bitmap face's are its strike's (BITMAP_STRIKES); a TrueType face's are measured with
+    the harness's fonts (fonts.py)."""
+    from . import fonts
+
+    if not tmpl.font:
+        return 8, 16
+    points, face = tmpl.font
+    em = _muldiv(points or 8, 96, 72)
+    name = (face or "").strip().upper()
+    name = DIALOG_FONT_SUBSTITUTES.get(name, name)
+    if name in BITMAP_STRIKES:
+        height, _, letters = _bitmap_strike(BITMAP_STRIKES[name], em)
+        return (letters // 26 + 1) // 2, height
+    f = fonts.face(face or "")
+    m = fonts.metrics(f, -em)
+    return (fonts.text_width(f, m, b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") // 26 + 1) // 2, m.height
 
 
 def dialog_units(rect, units) -> List[int]:
@@ -4992,10 +5159,11 @@ def _look_at_queue(emu, bits: int) -> None:
 
 def _queue_bits(emu, changed: bool = False) -> int:
     """The kinds of input in the running thread's queue (QS_ bits). With `changed`, only those that came after the
-    thread last looked at its queue (_look_at_queue)."""
+    thread last looked at its queue (_look_at_queue). A message another thread sent, not yet run, is always new
+    (QS_SENDMESSAGE): the next message retrieval runs it."""
     seen = _seen(emu) if changed else None
     old = {id(e) for e in seen["entries"]} if changed else ()
-    bits = 0
+    bits = QS_SENDMESSAGE if sent_pending(emu) else 0
     for entry in _state(emu)["queue"]:
         if _mine(emu, entry) and id(entry) not in old:
             bits |= _entry_bit(entry[1])

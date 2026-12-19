@@ -3,10 +3,11 @@
 CreateStreamOnHGlobal and CreateILockBytesOnHGlobal keep their bytes in a moveable global block, as Windows
 does, so a program that takes the block with GetHGlobalFrom… and locks it sees what was written. Storages are
 compound files (cfb.py) kept as a tree of entries. A root storage reads its file or ILockBytes when opened and
-writes the whole tree back when it is committed. In direct mode that is when a stream or storage is released,
-or an element is created, destroyed or renamed. In transacted mode it is only on the root's Commit, and
-Revert rereads the backing [Inferred: Windows writes direct-mode changes in pieces, but the bytes that end up
-in the file are the same]."""
+writes the whole tree back when it is committed. In direct mode (STGM_DIRECT, "each change to a storage or stream
+element is written as it occurs", Microsoft's STGM Constants documentation) that is after every change: a
+stream's Write or SetSize, a stream or storage released, an element created, destroyed or renamed. In transacted
+mode it is only on the root's Commit, and Revert rereads the backing. The file is a compound file as [MS-CFB]
+defines it, holding the same tree; where its sectors lie is cfb.py's choice, which MS-CFB leaves to the writer."""
 
 from __future__ import annotations
 
@@ -431,6 +432,9 @@ class StorageStream(ByteStream):
 
     def _changed(self) -> None:
         self.dirty = True
+        if not self.doc.transacted:
+            self.doc.changed()
+            self.dirty = False
 
     def Commit(self, emu, flags):
         if self.dirty:

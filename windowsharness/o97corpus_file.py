@@ -233,7 +233,7 @@ def _import_cases() -> List[Case]:
              export_to(LOCKED) + [holds_open(LOCKED)]
              + export_dialog(*save_as(LOCKED), *save_as("C:\\Second.rwz")) + [closes(LOCKED)],
              answers={"already exists": IDYES},
-             check=every(shown("This file is in use"), file_is("C:\\Second.rwz", same_as_export=True))),
+             check=every(shown("being used by another process"), file_is("C:\\Second.rwz", same_as_export=True))),
     ]
 
 

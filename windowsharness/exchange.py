@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from . import rpcrt4
+from . import codepages, rpcrt4
 from .ndr import Reader, Writer
 
 NSPI = ("f5cc5a18-4264-101a-8c59-08002b2f8426", (56, 0))
@@ -52,8 +52,10 @@ class ExchangeServer:
     undeliverable: List[tuple] = field(default_factory=list)
     replies: List[tuple] = field(default_factory=list)  # the replies rules sent: (mailbox alias, props, recipients)
     # What the rules table gives for a rule saved without PR_RULE_NAME: MS-OXORULE 3.1.4.1 lets the server return "a
-    # default value or an error". [Inferred] Exchange 5.0 returned "": Outlook 97's Delegates page saves its rule
-    # without a name and then finds it again by PR_RULE_PROVIDER and PR_RULE_NAME "". None gives the error.
+    # default value or an error". The client written for Exchange 5.0 reads "": Outlook 97's Delegate Access
+    # extension (DLGSETP.DLL) saves its rule without a name and finds it again by PR_RULE_PROVIDER and PR_RULE_NAME
+    # "" (its match at 0x6E474B8D compares PR_RULE_NAME by its exact tag with RELOP_EQ, so an error never matches;
+    # OutlookRulesReader spec/Decompilation.md section 17). None gives the error.
     missing_rule_name: Optional[str] = ""
     # The aggregate size of a folder's rules the server allows (exstore.rules_size); None: no limit. MS-OXORULE
     # 3.2.5.2 lets a server limit it, and its note 20 gives 32 KB to 256 KB for Exchange 2003-2019.
@@ -109,11 +111,13 @@ class ExchangeServer:
         return [state["session"] for state in self.handles.values() if isinstance(state, dict) and "session" in state]
 
     def deliver(self, alias: str, props: dict, recipients=(), attachments=()) -> object:
-        """**[Inferred]** Mail for mailbox `alias` arriving at the server: a message in its Inbox with `props` and
-        `recipients` (unread, delivered now, sent then unless `props` says when), the Inbox's server rules run on it
-        (exstore.MailboxStore.run_rules), and each
-        session on the mailbox told: its notifications queued, and its UDP datagram sent when it has registered
-        for push notifications (EcRRegisterPushNotification)."""
+        """Mail for mailbox `alias` arriving at the server: a message in its Inbox with `props` and `recipients`.
+        Unless `props` says otherwise it is unread (mfRead clear, MS-OXCMSG 2.2.1.6), PidTagMessageDeliveryTime is
+        now, "when it receives a message" (MS-OXOMSG 2.2.3.9), and PidTagClientSubmitTime, set "when the e-mail
+        message is submitted" (2.2.3.11), is now too. The Inbox's rules run on it (MS-OXORULE 3.2.5.1,
+        exstore.MailboxStore.run_rules), and each session is told: its notifications queued (a NewMail event,
+        MS-OXCNOTIF 2.2.1.4.1.2), and its UDP datagram sent when it has registered for push notifications
+        (EcRRegisterPushNotification, MS-OXCNOTIF 2.2.1.3.3)."""
         from . import exstore, winapi
 
         mailbox = next(m for m in self.mailboxes if m.alias == alias)
@@ -159,20 +163,33 @@ class ExchangeServer:
         # A new Message object: created, and so last modified, now (MS-OXCMSG 3.2.5.2's table)
         values[exstore.PR_CREATION_TIME] = values[exstore.PR_LAST_MODIFICATION_TIME] = now
         message = store.add_message(folder, values, recipients, attachments)
-        done = store.run_rules(message, self.member_of)
-        made_now(done, message, now)
-        entry = next(e for e in self.directory.objects
-                     if e.props.get(PR_ENTRYID) == folder.props.get(PR_ADDRESS_BOOK_ENTRYID))
-        self.send_for_rules({"ADDRTYPE": "EX", "EMAIL": entry.dn, "ENTRYID": entry.props[PR_ENTRYID],
-                             "NAME": entry.props[PR_DISPLAY_NAME], "SEARCH_KEY": entry.props[PR_SEARCH_KEY]},
-                            None, store, message, done)
-        self.log.append(["post", folder.name, message, done])
+        self.posted(message, now)
         return message
 
-    def send_for_rules(self, owner: dict, mailbox: Optional[Mailbox], store, message, done: list) -> None:
+    def posted(self, message, now: int) -> list:
+        """A message that has arrived in a public folder, by mail (`post`) or saved there by a client
+        (RopSaveChangesMessage): the folder's rules run on it (MS-OXORULE 3.2.5.1: "posted to a public folder"),
+        and what they send goes as the folder (`send_for_rules`), the folder's directory object as the owner.
+        A folder with no directory object (one that isn't mail-enabled, MS-OXCFOLD 2.2.2.2.1.4) has no address
+        for a reply or a non-delivery report to come from, so only its forwarding actions send. Returns what the
+        rules did."""
+        store = self.store_holding(message.folder)
+        done = store.run_rules(message, self.member_of)
+        made_now(done, message, now)
+        folder = message.folder
+        address = folder.props.get(PR_ADDRESS_BOOK_ENTRYID)
+        entry = next((e for e in self.directory.objects if address and e.props.get(PR_ENTRYID) == address), None)
+        owner = None if entry is None else {
+            "ADDRTYPE": "EX", "EMAIL": entry.dn, "ENTRYID": entry.props[PR_ENTRYID],
+            "NAME": entry.props[PR_DISPLAY_NAME], "SEARCH_KEY": entry.props[PR_SEARCH_KEY]}
+        self.send_for_rules(owner, None, store, message, done)
+        self.log.append(["post", folder.name, message, done])
+        return done
+
+    def send_for_rules(self, owner: Optional[dict], mailbox: Optional[Mailbox], store, message, done: list) -> None:
         """What the rules that ran on `message` send: OP_FORWARD, OP_DELEGATE (a mailbox's rules only), OP_REPLY
         and OP_OOF_REPLY, and OP_BOUNCE. `owner` is the rules' mailbox owner or public folder (as `sender` gives
-        one); `mailbox` is None for a public folder's rules."""
+        one), None for a public folder with no directory object; `mailbox` is None for a public folder's rules."""
         from . import exstore
 
         for rule, action, _made in done:
@@ -192,6 +209,8 @@ class ExchangeServer:
                           attachments=message.attachments, source=store)
             elif kind == exstore.OP_DELEGATE and mailbox is not None:
                 self.delegate(mailbox, message, recipients)
+            elif owner is None:
+                continue
             elif kind in (exstore.OP_REPLY, exstore.OP_OOF_REPLY):
                 template = store.reply_template(action)
                 if template is not None:
@@ -219,6 +238,20 @@ class ExchangeServer:
         * the message as an embedded attachment (afEmbeddedMessage, MS-OXCMSG 2.2.2.9) named by its subject
           (PR_ATTACH_FILENAME), at rendering position 0.
         MAPI's report also has a conversation index, which this model doesn't make."""
+        from . import winapi
+
+        row = {PR_DISPLAY_NAME: owner["NAME"], PR_ADDRTYPE: owner["ADDRTYPE"], PR_EMAIL_ADDRESS: owner["EMAIL"],
+               PR_ENTRYID: owner["ENTRYID"], PR_SEARCH_KEY: owner["SEARCH_KEY"], PR_RECIPIENT_TYPE: 1,
+               PR_REPORT_TEXT: BOUNCE_CODES.get(code, ""), PR_NDR_REASON_CODE: 0, PR_NDR_DIAG_CODE: -1,
+               PR_REPORT_TIME: winapi.now_filetime(self.emu)}
+        return self.non_delivery_report(message, [row], owner["EMAIL"], self.store_holding(message.folder))
+
+    def non_delivery_report(self, message, rows: list, about: str, source) -> list:
+        """A non-delivery report on `message` sent to its sender, with `rows` (the recipients it couldn't reach,
+        with their report properties) as its recipient table; `about` names it in `replies`. None when the
+        message's PidTagOriginatorNonDeliveryReportRequested is false (MS-OXOMSG 2.2.1.21) or its
+        PidTagAutoResponseSuppress has 0x2, "Suppress non-delivery reports" (2.2.1.77). The report is as `bounce`
+        describes."""
         from . import exstore, winapi
 
         props = exstore.with_subject(message.props)
@@ -243,17 +276,12 @@ class ExchangeServer:
         administrator = one_off_entry_id(NDR_SENDER, "SYSTEM", NDR_SENDER)
         for names in (exstore.SENDER, exstore.SENT_REPRESENTING):
             report[names["ENTRYID"]], report[names["NAME"]] = administrator, NDR_SENDER
-        row = {PR_DISPLAY_NAME: owner["NAME"], PR_ADDRTYPE: owner["ADDRTYPE"], PR_EMAIL_ADDRESS: owner["EMAIL"],
-               PR_ENTRYID: owner["ENTRYID"], PR_SEARCH_KEY: owner["SEARCH_KEY"], PR_RECIPIENT_TYPE: 1,
-               PR_REPORT_TEXT: BOUNCE_CODES.get(code, ""), PR_NDR_REASON_CODE: 0, PR_NDR_DIAG_CODE: -1,
-               PR_REPORT_TIME: now}
         embedded = exstore.Attachment(0, message, {exstore.PR_ATTACH_METHOD: exstore.ATTACH_EMBEDDED_MSG,
                                                    PR_ATTACH_FILENAME: props.get(exstore.PR_SUBJECT, ""),
                                                    exstore.PR_RENDERING_POSITION: 0}, embedded=message)
         recipients = self.to_sender(message)
-        self.replies.append((owner["EMAIL"], report, recipients))
-        return self.send(None, report, recipients, table=[row], attachments=[embedded],
-                         source=self.store_holding(message.folder))
+        self.replies.append((about, report, recipients))
+        return self.send(None, report, recipients, table=rows, attachments=[embedded], source=source)
 
     def to_sender(self, message) -> list:
         """The message's sender (PidTagSender*) as a MAPI_TO recipient, or none."""
@@ -336,9 +364,8 @@ class ExchangeServer:
           (MS-OXCFOLD 2.2.2.2.1.4), goes to that folder (`post`).
         * Another address type goes to the server's connector for it, if the server has one (`connectors`, where
           the tests read what left the server).
-        * The rest can't be sent to, and are listed in `undeliverable`. MS-OXOMSG 1.3.2.4 says a client or the server
-          sends the sender a non-delivery report; this model doesn't make one, and no test or case reads
-          `undeliverable`.
+        * The rest can't be sent to, and are listed in `undeliverable`. The server sends the sender a non-delivery
+          report on them (MS-OXOMSG 1.3.2.4, `unreachable`).
         The copies leave out what is
         about the sender's copy: its flags, PidTagHasDeferredActionMessages, the Sent Items folder, delete after
         submit. The copies' recipient table is `table`, else `recipients`; each copy has copies of `attachments`.
@@ -378,7 +405,39 @@ class ExchangeServer:
             self.connectors[kind].append((copy, [dict(r) for r in table], [dict(r) for r in theirs]))
         if unrouted:
             self.undeliverable.append((copy, [dict(r) for r in unrouted]))
+            self.unreachable(sender, copy, table, attachments, unrouted, source)
         return sent
+
+    def unreachable(self, sender: Optional[Mailbox], props: dict, table: list, attachments, recipients: list,
+                    source) -> list:
+        """The non-delivery report on a message the transport couldn't send to `recipients` (MS-OXOMSG 1.3.2.4),
+        made as `non_delivery_report` makes one, to the message's sender (PidTagSender*). Each recipient's row has
+        its PidTagNonDeliveryReportStatusCode, ReasonCode and DiagCode (MS-OXOMSG 2.2.2.30-2.2.2.32) as MS-OXCMAIL
+        2.2.3.7.1.3 derives them from an RFC 3463 status: an "EX" address that names nothing in the directory is
+        5.1.1, "Bad destination mailbox address" (status 511, diagnostic 35, reason 1); an address type the server
+        has no connector for is 5.4.4, "Unable to route" (status 544, diagnostic -1, reason 0). PR_REPORT_TIME is
+        now. The original message goes in it as an embedded message with `table` as its recipients."""
+        from . import exstore, winapi
+
+        now = winapi.now_filetime(self.emu)
+        rows = []
+        for recipient in recipients:
+            row = {tag: value for tag, value in recipient.items()
+                   if tag in (PR_DISPLAY_NAME, PR_ADDRTYPE, PR_EMAIL_ADDRESS, PR_ENTRYID, PR_SEARCH_KEY,
+                              PR_RECIPIENT_TYPE)}
+            if recipient.get(exstore.PR_ADDRTYPE, "") == "EX":
+                status, diagnostic, reason = 511, 35, 1
+            else:
+                status, diagnostic, reason = 544, -1, 0
+            row.update({PR_NDR_STATUS_CODE: status, PR_NDR_DIAG_CODE: diagnostic, PR_NDR_REASON_CODE: reason,
+                        PR_REPORT_TIME: now})
+            rows.append(row)
+        original = exstore.Message(0, None, dict(props), [dict(r) for r in table])
+        original.attachments = list(attachments)
+        if source is None and sender is not None:
+            source = self.store(sender)
+        about = ", ".join(str(r.get(exstore.PR_EMAIL_ADDRESS, "")) for r in recipients)
+        return self.non_delivery_report(original, rows, about, source)
 
     def member_of(self, entry_id: bytes, list_entry_id: bytes) -> bool:
         """RELOP_MEMBER_OF_DL (MS-OXCDATA 2.12.5.1): whether the directory object `entry_id` names is in the
@@ -658,7 +717,7 @@ MAIL_USER_TEMPLATE = (
 def template_data(rows, code_page: int) -> bytes:
     """A TRowSet (MS-OXOABKT 2.2.2.1.1): Type 1, cRows, the TRows, then each control's string in the code page, which
     the TRow's ulString gives as an offset from the start of the TRowSet."""
-    strings = [text.encode(f"cp{code_page}") + bytes(1) for *_, text in rows]
+    strings = [codepages.encode(text, code_page)[0] + bytes(1) for *_, text in rows]
     at, out = 8 + 36 * len(rows), [struct.pack("<II", 1, len(rows))]
     for (*fields, _), text in zip(rows, strings):
         out.append(struct.pack("<9I", *fields, at))
@@ -705,6 +764,7 @@ PR_DISPLAY_TO, PR_DISPLAY_CC, PR_DISPLAY_BCC = 0x0E04001E, 0x0E03001E, 0x0E02001
 PR_NORMALIZED_SUBJECT, PR_CONVERSATION_TOPIC = 0x0E1D001E, 0x0070001E
 PR_REPORT_TAG = 0x00310102
 PR_NDR_REASON_CODE, PR_NDR_DIAG_CODE, PR_REPORT_TIME = 0x0C040003, 0x0C050003, 0x00320040
+PR_NDR_STATUS_CODE = 0x0C200003  # PidTagNonDeliveryReportStatusCode (MS-OXPROPS 2.812)
 # A non-delivery report's subject prefix and sender, as MAPI32 writes them (its strings 35 and 36); MS-OXOMSG 2.2.1.60
 # gives the same prefix
 NDR_PREFIX, NDR_SENDER = "Undeliverable: ", "System Administrator"
@@ -734,6 +794,9 @@ GUID_NSPI = bytes([0xDC, 0xA7, 0x40, 0xC8, 0xC0, 0x42, 0x10, 0x1A, 0xB4, 0xB9, 0
 MID_BEGINNING_OF_TABLE, MID_CURRENT, MID_END_OF_TABLE = 0, 1, 2
 MID_UNRESOLVED, MID_AMBIGUOUS, MID_RESOLVED = 0, 1, 2
 CP_WINUNICODE = 0x4B0
+# The code pages whose 8-bit strings the server converts to and from Unicode (codepages.py's tables, and Python's
+# for the double-byte ones), so the code pages it serves NSPI connections in (MS-OXNSPI 3.1.4.1.1 rule 5).
+SERVED_CODE_PAGES = frozenset(codepages.DECODE) | frozenset(codepages.LEAD_BYTES)
 NSPI_UNICODE_STRINGS, NSPI_ADDRESS_CREATION_TEMPLATES = 0x4, 0x2
 MAPI_E_OUT_OF_RESOURCES, MAPI_E_INVALID_BOOKMARK = 0x8007000E, 0x80040405
 
@@ -799,8 +862,8 @@ def put_value(w: Writer, tag: int, value, deferred: list) -> None:
 
 
 def put_pointee(w: Writer, kind: int, value) -> None:
-    if kind == PT_STRING8:
-        w.cstring(value.encode("cp1252"))
+    if kind == PT_STRING8:  # in the call's code page (MS-OXNSPI 3.1.4.3.3)
+        w.cstring(codepages.encode(value, w.code_page)[0])
     elif kind == PT_UNICODE:
         w.wstring(value)
     elif kind == PT_CLSID:
@@ -915,8 +978,8 @@ def get_value(r: Reader, deferred: list) -> list:
 
 
 def get_pointee(r: Reader, kind: int):
-    if kind == PT_STRING8:
-        return r.cstring().decode("cp1252")
+    if kind == PT_STRING8:  # in the call's code page (MS-OXNSPI 3.1.4.3.4)
+        return codepages.decode(r.cstring(), r.code_page)
     if kind == PT_UNICODE:
         return r.wstring()
     if kind == PT_CLSID:
@@ -1022,6 +1085,11 @@ class Nspi(Interface):
         has_guid = r.pointer()
         if has_guid:
             r.bytes(16)
+        if stat[STAT_CODEPAGE] != CP_WINUNICODE and stat[STAT_CODEPAGE] not in SERVED_CODE_PAGES:
+            # Rule 5: "If the server will not service connections using that code page, the server MUST return
+            # the error code "InvalidCodepage"" (rule 1 leaves CP_WINUNICODE undefined; this server binds)
+            w.pointer(False), w.context(bytes(20)), w.u32(MAPI_E_UNKNOWN_CPID)
+            return
         if w.pointer(has_guid):
             w.bytes(self.server.guid)
         w.context(self.server.new_handle({"stat": stat, "flags": flags}))
@@ -1039,6 +1107,7 @@ class Nspi(Interface):
         self.session(r)
         flags = r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         version = r.u32()
         unicode = bool(flags & NSPI_UNICODE_STRINGS) or stat[6] == CP_WINUNICODE
         if flags & NSPI_ADDRESS_CREATION_TEMPLATES:
@@ -1104,6 +1173,13 @@ class Nspi(Interface):
     def unicode(self, stat: List[int]) -> bool:
         return stat[STAT_CODEPAGE] == CP_WINUNICODE
 
+    @staticmethod
+    def strings(r: Reader, w: Writer, code_page: int) -> None:
+        """The call's 8-bit strings, in and out, are in `code_page`, its pStat's CodePage or its dwCodePage (MS-OXNSPI
+        3.1.4.3.3, 3.1.4.3.4). CP_WINUNICODE asks for Unicode strings, and a call that still has 8-bit ones (a
+        restriction's or ANR's PtypString8 value) gets them in 1252, the code page of the server's own text."""
+        r.code_page = w.code_page = code_page if code_page in SERVED_CODE_PAGES else 1252
+
     def entry(self, mid: int) -> Optional[Entry]:
         for entry in self.server.directory.objects:
             if entry.mid == mid:
@@ -1125,9 +1201,10 @@ class Nspi(Interface):
                 value = entry.props[PR_ENTRYID]
             elif isinstance(value, list) and any(t & 0xFFFF0000 == base and t & 0xFFFF == PT_OBJECT
                                                  for t in entry.props):
-                # A PtypEmbeddedTable property: in a row, a single 32-bit value referencing the list (MS-OXNSPI
-                # 2.2.1.1), which NspiGetMatches opens with the object's MId. [Inferred: that MId is the value.]
-                value = entry.mid
+                # A PtypEmbeddedTable property: in a row, PROP_VAL_UNION's lReserved arm, which "All clients and
+                # servers MUST set" to 0 (MS-OXNSPI 2.2.2.11). The list is opened with NspiGetMatches on the object's
+                # MId (pStat's CurrentRec), not with this value.
+                value = 0
             if value is None:
                 out.append((base | PT_ERROR, MAPI_E_NOT_FOUND))
             elif tag & 0xFFFF in (PT_STRING8, PT_UNICODE) or tag & 0xFFFF in (PT_STRING8 | MV_FLAG,
@@ -1178,6 +1255,7 @@ class Nspi(Interface):
         self.session(r)
         r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         get_tags(r)
         r.u32()
         res = get_restriction(r)
@@ -1239,6 +1317,7 @@ class Nspi(Interface):
         self.session(r)
         r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         has_delta = r.pointer()
         if has_delta:
             r.u32()
@@ -1260,6 +1339,7 @@ class Nspi(Interface):
         self.session(r)
         flags = r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         r.u32()
         table = None
         if r.pointer():
@@ -1294,6 +1374,7 @@ class Nspi(Interface):
         self.session(r)
         r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         deferred: list = []
         target = get_value(r, deferred)
         run_deferred(r, deferred)
@@ -1371,11 +1452,12 @@ class Nspi(Interface):
         self.session(r)
         r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         tags = get_tags(r) or self.DEFAULT_COLUMNS
         r.u32()
         count = r.u32()
         present = [r.pointer() for _ in range(count)]
-        names = [r.cstring().decode("cp1252") if p else None for p in present]
+        names = [codepages.decode(r.cstring(), r.code_page) if p else None for p in present]
         if stat[STAT_CONTAINER] not in (0, 1):
             w.pointer(False), w.pointer(False), w.u32(MAPI_E_INVALID_BOOKMARK)
             return
@@ -1398,6 +1480,7 @@ class Nspi(Interface):
         self.session(r)
         flags = r.u32()
         stat = get_stat(r)
+        self.strings(r, w, stat[STAT_CODEPAGE])
         tags = get_tags(r)
         entry = self.entry(stat[STAT_CURRENT])
         if entry is None:
@@ -1420,10 +1503,8 @@ class Nspi(Interface):
         dn = r.cstring().decode("cp1252") if r.pointer() else None
         code_page, locale = r.u32(), r.u32()
         rows = None if dn is not None else self.server.templates.get((kind, locale))
-        try:
-            known = code_page != CP_WINUNICODE and bool("".encode(f"cp{code_page}") is not None)
-        except LookupError:
-            known = False
+        known = code_page in SERVED_CODE_PAGES  # rules 3 and 4: CP_WINUNICODE isn't one
+        self.strings(r, w, code_page)
         if not known or rows is None:
             # Rules 3 and 4, then rule 5: no template object has a DN, and none matches another type or locale.
             w.pointer(False), w.u32(MAPI_E_UNKNOWN_CPID if not known else MAPI_E_UNKNOWN_LCID)

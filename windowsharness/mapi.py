@@ -1843,19 +1843,36 @@ def _write_variant(emu, p: int, value) -> None:
         raise ValueError(f"no VARIANT for {value!r}")
 
 
-def _anr_matches(name: str, props: Dict[int, object]) -> Tuple[bool, bool]:
-    """Ambiguous name resolution as an address book container does it: (matches, exact). A name matches an entry
-    when it starts the display name or one of its words, or is its address or alias; exact when it is the whole
-    display name or address. Case is ignored. [Inferred: the Personal Address Book's prefix rule.]"""
-    want = name.strip().lower()
-    display = str(props.get(PR_DISPLAY_NAME) or props.get(PR_DISPLAY_NAME_W_TAG) or "").lower()
-    address = str(props.get(0x3003001E) or "").lower()
-    alias = str(props.get(0x3A00001E) or "").lower()  # PR_ACCOUNT
-    exact = bool(want) and want in (display, address)
-    words = display.split()
-    matches = exact or bool(want) and (display.startswith(want) or any(w.startswith(want) for w in words)
-                                       or want == alias)
-    return matches, exact
+def _words(text: str) -> List[str]:
+    """A name's words: its runs of letters and digits, lower-cased."""
+    import re
+
+    return [w.lower() for w in re.findall(r"[^\W_]+", text)]
+
+
+def _anr_matches(name: str, props: Dict[int, object]) -> bool:
+    """Ambiguous name resolution as the Personal Address Book (MSPST32.DLL, run on real MAPI32) does it: a name
+    matches an entry when each of its words starts a different word of the entry's display name, case ignored,
+    words being the runs of letters and digits ("Ell", "E Kim" and "Marie" match "Kim Ellis", "Kim Ellis" and
+    "Ann-Marie Lee"; "llis" and "Kim Kim" match nothing). Addresses aren't matched, and a name that is a whole
+    display name is no better a match than one that starts it."""
+    wanted = _words(name)
+    if not wanted:
+        return False
+    left = _words(str(props.get(PR_DISPLAY_NAME) or props.get(PR_DISPLAY_NAME_W_TAG) or ""))
+
+    def place(k: int) -> bool:
+        if k == len(wanted):
+            return True
+        for i, word in enumerate(left):
+            if word is not None and word.startswith(wanted[k]):
+                left[i] = None
+                if place(k + 1):
+                    return True
+                left[i] = word
+        return False
+
+    return place(0)
 
 
 PR_DISPLAY_NAME_W_TAG = 0x3001001F
@@ -1890,10 +1907,11 @@ class ContainerSpec:
 def address_book_root(emu) -> ContainerSpec:
     """The root of the session's address book, as MAPI makes it: no entry ID, no contents, and below it the top
     containers of the profile's address book providers. The providers aren't stood in, so those are
-    emu.state["address_book_containers"] (a list of ContainerSpec), none by default. [Inferred: the root's
-    PR_CONTAINER_FLAGS.]"""
-    return ContainerSpec({PR_ENTRYID: b"", PR_OBJECT_TYPE_TAG: MAPI_ABCONT, PR_CONTAINER_FLAGS: AB_SUBCONTAINERS,
-                          PR_DISPLAY_NAME: ""}, list(emu.state.get("address_book_containers", [])))
+    emu.state["address_book_containers"] (a list of ContainerSpec), none by default. The root has no
+    PR_CONTAINER_FLAGS: real MAPI32's root container (IAddrBook::OpenEntry with no entry ID) answers
+    MAPI_E_NOT_FOUND for it."""
+    return ContainerSpec({PR_ENTRYID: b"", PR_OBJECT_TYPE_TAG: MAPI_ABCONT, PR_DISPLAY_NAME: ""},
+                         list(emu.state.get("address_book_containers", [])))
 
 
 def _find_container(spec: ContainerSpec, entry_id: bytes) -> Optional[ContainerSpec]:
@@ -2036,8 +2054,8 @@ class AddrBook(MapiObject):
 
     def ResolveName(self, emu, ui_param, flags, p_title, p_list):
         """Resolve each entry that has no PR_ENTRYID by its PR_DISPLAY_NAME: the one-off form [type:address]
-        makes a one-off; otherwise the entries of emu.state["address_entries"] that match it (as _anr_matches
-        says) are looked at, and one match, or one exact match among several, resolves it. A resolved entry
+        makes a one-off, and so does an Internet address (one word with an @), as SMTP; otherwise the entries of emu.state["address_entries"] that match it (as _anr_matches
+        says) are looked at, and one match resolves it. A resolved entry
         gets its address-book entry's properties, keeping the ones it had that the entry lacks (such as
         PR_RECIPIENT_TYPE). Several matches leave it ambiguous, none unresolved. With MAPI_DIALOG, MAPI asks the
         user about those (Check Names): emu.state["check_names"] maps a name to the entry ID chosen; with none
@@ -2060,15 +2078,17 @@ class AddrBook(MapiObject):
             names.append(name)
             resolved = None
             one_off = _one_off_syntax(name)
+            if one_off is None and "@" in name and not name.split()[1:]:
+                # An Internet address: real MAPI32 with the Personal Address Book resolves it to an SMTP one-off,
+                # whatever entries the book has
+                one_off = ("SMTP", name.strip())
             if one_off:
                 kind, address = one_off
                 eid = one_off_entry_id(address, kind, address)
                 resolved = one_off_props(eid, address, kind, address, True)
             else:
-                found = [(eid, _anr_matches(name, props)) for eid, props in book.items()]
-                matches = [eid for eid, (m, _) in found if m]
-                exact = [eid for eid, (_, e) in found if e]
-                pick = matches[0] if len(matches) == 1 else exact[0] if len(exact) == 1 else None
+                matches = [eid for eid, props in book.items() if _anr_matches(name, props)]
+                pick = matches[0] if len(matches) == 1 else None
                 if pick is None and flags & MAPI_DIALOG and chosen.get(name) in book:
                     pick = chosen[name]
                 if pick is not None:

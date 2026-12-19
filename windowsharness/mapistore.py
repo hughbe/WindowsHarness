@@ -426,20 +426,29 @@ def default_store(emu) -> Optional[StoreData]:
 PR_DISPLAY_TO, PR_DISPLAY_CC, PR_DISPLAY_BCC = tag(0x0E04, PT_STRING8), tag(0x0E03, PT_STRING8), tag(0x0E02, PT_STRING8)
 
 
-def sync_saved(old: Dict[int, object], props: Dict[int, object], recipients) -> None:
-    """What a store sets on a message it saves, beyond what the client set.
-
-    * PR_DISPLAY_TO, PR_DISPLAY_CC and PR_DISPLAY_BCC: the display names of the recipients of each PR_RECIPIENT_TYPE,
-      joined with "; ".
-    * A store that says STORE_RTF_OK keeps the plain text and the RTF in step. When PR_RTF_COMPRESSED is new or changed
-      and PR_RTF_IN_SYNC isn't set, PR_BODY becomes the RTF's text. When only PR_BODY is new or changed, the RTF
-      becomes that text in one font. Either sets PR_RTF_IN_SYNC. [Inferred: what MAPI's RTFSync does with
-      RTF_SYNC_RTF_CHANGED or RTF_SYNC_BODY_CHANGED, done by the store as STORE_RTF_OK promises.]"""
-    from . import rtf, rtfcomp
-
+def display_lines(props: Dict[int, object], recipients) -> None:
+    """PR_DISPLAY_TO, PR_DISPLAY_CC and PR_DISPLAY_BCC, which a store sets on a message it saves: "a list of the
+    primary recipient display names, separated by semicolons" (MS-OXOMSG 2.2.1.7-2.2.1.9), for each
+    PR_RECIPIENT_TYPE. Personal Folders (MSPST32.DLL, run on real MAPI) joins them with "; " and sets "" when there
+    are none of a type."""
     for kind, display in ((1, PR_DISPLAY_TO), (2, PR_DISPLAY_CC), (3, PR_DISPLAY_BCC)):
         names = [str(get(r, PR_DISPLAY_NAME) or "") for r in recipients if get(r, PR_RECIPIENT_TYPE) == kind]
         put(props, display, "; ".join(names))
+
+
+def sync_saved(old: Dict[int, object], props: Dict[int, object], recipients) -> None:
+    """What the Exchange server's store (exstore.saved) sets on a message it saves: the display lines
+    (`display_lines`), and the plain text and the RTF in step. MS-OXCMSG 3.2.4.1 has the server convert "whatever body
+    property it has for the message into the requested format" and calls the conversion implementation-dependent;
+    PidTagRtfInSync is TRUE when the RTF "has been synchronized with" PidTagBody (2.2.1.58.5). This model converts
+    when the message is saved, so every later read and restriction sees both: when PR_RTF_COMPRESSED is new or
+    changed and PR_RTF_IN_SYNC isn't set, PR_BODY becomes the RTF's text (rtf.to_text); when only PR_BODY is new or
+    changed, the RTF is that text in one font (rtf.from_text, the RTF the harness's Rich Edit writes). Either sets
+    PR_RTF_IN_SYNC. Personal Folders does neither (MSPST32.DLL keeps a message
+    saved with only one of the two as it is), so mapistore's own store sets only the display lines."""
+    from . import rtf, rtfcomp
+
+    display_lines(props, recipients)
     packed, body = get(props, PR_RTF_COMPRESSED), get(props, PR_BODY)
     rtf_changed = packed is not None and packed != get(old, PR_RTF_COMPRESSED)
     if rtf_changed and not get(props, PR_RTF_IN_SYNC):
@@ -480,7 +489,7 @@ def receive_message(emu, props: Dict[int, object], recipients=(), data: Optional
         prefix, normalized = subject_parts(subject)
         put(props, PR_SUBJECT_PREFIX, prefix)
         put(props, PR_NORMALIZED_SUBJECT, normalized)
-    sync_saved({}, props, recipients)
+    display_lines(props, recipients)
     node = data.new_node("message", nid, props)
     node.props.setdefault(PR_SEARCH_KEY, data.uid[:8] + struct.pack("<II", node.nid, 0))
     node.recipients = [{**r, PR_ROWID: i} for i, r in enumerate(recipients)]
@@ -1706,14 +1715,14 @@ class MessageObject(PropObject):
             put(self.work.props, PR_SUBJECT_PREFIX, prefix)
             put(self.work.props, PR_NORMALIZED_SUBJECT, normalized)
 
-    def _sync_body(self) -> None:
-        sync_saved(self.node.props, self.work.props, self.work.recipients)
+    def _display_lines(self) -> None:
+        display_lines(self.work.props, self.work.recipients)
 
     def SaveChanges(self, emu, flags):
         if not self.writable:
             return MAPI_E_NO_ACCESS
         self.work.props[PR_LAST_MODIFICATION_TIME] = filetime_now(emu)
-        self._sync_body()
+        self._display_lines()
         if self.embedded_in is not None:
             self.embedded_in.work.embedded = _clone(self.work, 0, 0)
             return S_OK

@@ -46,10 +46,9 @@ def _opaque(o) -> bool:
 def _views(emu) -> Dict[int, Tuple[int, int, Any]]:
     """The emulator's mapped views of file-mapping sections, by address: (host address, size, the section's buffer).
     Unicorn maps each onto its section's host buffer (winapi.MapViewOfFileEx), shared with the other views."""
-    objects = emu.state.get("kernel_state", {})
     views = {}
-    for base, (handle, offset, length, _) in emu.state.get("mapped_views", {}).items():
-        buffer = objects.get(handle, {}).get("buffer")
+    for base, (section, offset, length, _) in emu.state.get("mapped_views", {}).items():
+        buffer = section.get("buffer")
         if buffer is not None:
             views[base] = (ctypes.addressof(buffer) + offset, length, buffer)
     return views

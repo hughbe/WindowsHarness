@@ -378,9 +378,10 @@ class ProfileSectionObject(MapiObject):
 
     @property
     def props(self):
-        """The section's values, and PR_PROFILE_NAME, which every section gives whether or not it holds it.
-        [Inferred: Outlook 97 reads PR_PROFILE_NAME from its own section {00020D0A-0000-0000-C000-000000000046},
-        which a new profile leaves empty, and uses the value unchecked.]"""
+        """The section's values, and PR_PROFILE_NAME, which every section gives whether or not it holds it, as
+        real MAPI32's do: a section just made by OpenProfileSection with MAPI_MODIFY, Outlook 97's own
+        {00020D0A-0000-0000-C000-000000000046} and the global section each answer the profile's name, and nothing
+        else."""
         if not hasattr(self, "uid"):
             return {}
         values = dict(section(self.emu, self.profile, self.uid))

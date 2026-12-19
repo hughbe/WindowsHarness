@@ -221,8 +221,12 @@ def _query_and_create(emu, factory: int, outer: int, iid: bytes, out: int) -> in
 
 
 def _start_server(emu, clsid: bytes) -> int:
-    """Start the class's local server, as the SCM does, and let the machine run until it has registered the class."""
-    from . import filesystem, processes
+    """Start the class's local server, as the SCM does, and let the machine run until it has registered the class.
+    The caller waits as CoWaitForMultipleHandles does (Wine's rpc_get_local_class_object): in a single-threaded
+    apartment that is "the COM modal loop", which goes on dispatching messages (Microsoft's CoWaitForMultipleHandles),
+    so the thread runs the messages other threads send it meanwhile (user32.deliver_sent): a second Outlook 97
+    started with -Embedding sends its command line to the first one's window and waits for the answer."""
+    from . import filesystem, processes, user32
 
     path = local_server(emu, clsid)
     if path is None:
@@ -234,9 +238,10 @@ def _start_server(emu, clsid: bytes) -> int:
     _, _, pid, _ = processes.create(emu, full, f"{path} -Embedding")
     emu.events.append(("COM", "server started", path, pid))
     for _ in range(STARTUP_TURNS):
+        user32.deliver_sent(emu)
         if _registered(emu, clsid) is not None or _process(emu, pid) is None:
             break
-        if not processes.run_others(emu, ready=lambda: _registered(emu, clsid) is not None):
+        if not processes.run_others(emu, ready=lambda: _registered(emu, clsid) is not None or user32.sent_pending(emu)):
             break
     return S_OK if _registered(emu, clsid) is not None else CO_E_SERVER_EXEC_FAILURE
 
