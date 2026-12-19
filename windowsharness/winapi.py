@@ -659,10 +659,23 @@ MESSAGE_BOX_BUTTONS = {0: (1,), 1: (1, 2), 2: (3, 4, 5), 3: (6, 7, 2), 4: (6, 7)
 @api("MessageBoxA", 4)
 def MessageBoxA(emu, hwnd, text, caption, flags):
     """Record the message, and reply as winapi.answer_message says. With no reply given, the user presses Enter: the
-    default button's, the first unless MB_DEFBUTTON2/3/4 picks another (IDYES in a Yes/No box)."""
+    default button's, the first unless MB_DEFBUTTON2/3/4 picks another (IDYES in a Yes/No box).
+
+    With emu.run_modal_dialogs, where modal dialogs run as on Windows, the box's modal loop first delivers what is
+    already waiting for the thread (user32.deliver_waiting): messages sent from other threads and messages posted
+    before the box was shown are handled before the user can answer, as Windows' MessageBox, a modal dialog, does.
+    A WM_QUIT waiting there ends the box before the user answers, and MessageBox returns 0, as Wine's
+    DIALOG_DoDialogBox returns a dialog's result that nothing set. The box's own window isn't made."""
     buttons = MESSAGE_BOX_BUTTONS.get(flags & 0xF, (IDOK,))
     default = buttons[min((flags >> 8) & 0xF, len(buttons) - 1)]
-    return answer_message(emu, emu.cstr(text).decode("cp1252", "replace") if text else "", default)
+    message = emu.cstr(text).decode("cp1252", "replace") if text else ""
+    if getattr(emu, "run_modal_dialogs", False):
+        from . import user32
+
+        if not user32.deliver_waiting(emu):
+            emu.messages.append(message)
+            return 0
+    return answer_message(emu, message, default)
 
 
 def answer_message(emu, message: str, default: Optional[int] = IDOK) -> Optional[int]:

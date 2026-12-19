@@ -2623,6 +2623,26 @@ def modal_dialog(emu, inst, tmpl, parent, proc, param) -> int:
     return result
 
 
+def deliver_waiting(emu) -> bool:
+    """What a modal loop's first message retrievals do before it waits for the user: the messages other threads
+    have sent, and the messages already posted to the running thread's queue, are delivered in turn until none is
+    left. GetMessage takes sent messages first, then posted messages, then input (GetMessage's remarks), so input
+    stays in the queue. A WM_QUIT stops it and stays in the queue: Wine's DIALOG_DoDialogBox posts it again and ends
+    the dialog. Returns False when it stopped at a WM_QUIT."""
+    p = emu.alloc(28)
+    while True:
+        deliver_sent(emu)
+        queue = _state(emu)["queue"]
+        index = next((i for i, e in enumerate(queue) if _mine(emu, e) and _entry_bit(e[1]) == QS_POSTMESSAGE), None)
+        if index is None:
+            return True
+        if queue[index][1] == WM_QUIT:
+            return False
+        target, msg, wparam, lparam = queue.pop(index)[:4]
+        emu.write(p, struct.pack("<7I", target, msg, wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF, 0, 0, 0))
+        DispatchMessageA(emu, p)
+
+
 @api("CreateDialogParamA", 5)
 def CreateDialogParamA(emu, inst, template, parent, proc, param):
     """A modeless dialog from a module's resources, built as CreateDialogIndirectParamA builds one."""

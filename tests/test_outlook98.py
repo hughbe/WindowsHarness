@@ -1,5 +1,6 @@
-"""Outlook 98 (outlook98.py) installed from its CD and run with its own MAPI: it starts, and the name a user picks for
-an ambiguous name typed in To is kept in its nickname cache, the profile's .NICK file."""
+"""Outlook 98 (outlook98.py) installed from its CD and run with its own MAPI: it starts, the name a user picks for
+an ambiguous name typed in To is kept in its nickname cache, the profile's .NICK file, and a new message closed
+without saving leaves Outlook running, also when Outlook is started again on the same machine."""
 
 import struct
 
@@ -98,3 +99,25 @@ def test_a_name_picked_for_an_ambiguous_name_is_kept_in_the_nickname_file():
     assert menu[:2] == [b"Alice Example (E-mail)", b"Alice Smith (E-mail)"]
     assert outlook98.nickname_path(emu) == "C:\\WINDOWS\\APPLICATION DATA\\Microsoft\\Outlook\\Outlook.NICK"
     assert _rows(outlook98.nickname_cache(emu)) == [(b"Alice", b"asmith@example.com")]
+
+
+def test_a_new_message_closed_without_saving_in_outlook_started_again():
+    """Outlook started, ended and started again on the same machine (outlook97.start_on). In each session a new
+    message is typed in, closed with Esc, and "Do you want to save changes?" answered No. The subject box losing
+    the focus as Outlook disables its windows posts a message to the form; Windows' MessageBox, a modal dialog,
+    handles it before the user answers, while the message's item is still there. Each session then ends with File >
+    Exit."""
+    from windowsharness.o97corpus import keys, typed
+
+    kept = None
+    for _ in range(2):
+        emu = outlook98.emulator()
+        if kept is not None:
+            outlook97.start_on(emu, kept)
+        emu.message_answers = {"Do you want to save changes?": 7}  # IDNO
+        steps = outlook97.drive(emu, [ESC, keys(CTRL, ord("N")), typed("Bob"), keys(TAB), keys(TAB), typed("Hello"),
+                                      ESC, keys(ALT), keys(ord("F")), keys(ord("X"))])
+        stopped = outlook97.start(emu)
+        assert (stopped.kind, str(stopped), steps) == ("exit", "exit at 0x00000000: ExitProcess(0)", []), emu.messages
+        assert emu.messages == ["Do you want to save changes?"]
+        kept = outlook97.machine(emu)

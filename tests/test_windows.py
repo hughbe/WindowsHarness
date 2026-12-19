@@ -933,3 +933,42 @@ def test_set_windows_hook_gives_a_handle_that_passes_the_call_on(emu):
     assert user32.UnhookWindowsHook(emu, 3, 0x2000) == 1 and [h["handle"] for h in user32._hooks(emu)] == [first]
     assert user32.UnhookWindowsHook(emu, 3, 0x2000) == 0 and emu.last_error == 1404  # ERROR_INVALID_HOOK_HANDLE
     assert "DefHookProc" not in HANDLERS
+
+
+def _message_box(emu, text: bytes, flags: int = 4):  # MB_YESNO
+    from windowsharness.winapi import HANDLERS
+
+    return HANDLERS["MessageBoxA"][0](emu, 0, emu.alloc_bytes(text + b"\0"), 0, flags)
+
+
+def test_a_message_box_handles_messages_posted_before_it_before_the_user_answers(emu):
+    """MessageBox is a modal dialog, whose loop takes what is waiting before the user can answer. A message posted
+    before the box is shown reaches its window while the box is up, before MessageBox returns the answer; a key
+    waiting in the queue is input, which GetMessage takes after posted messages, so it is still queued."""
+    handled = []
+
+    def proc(emu, win, msg, wparam, lparam):
+        if msg == 0x043F:
+            handled.append((msg, list(emu.messages)))
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32._state(emu)["classes"]["POSTED"] = user32.WindowClass("POSTED", 0, 0, python_proc=proc)
+    hwnd = make(emu, WS_VISIBLE, cls=b"POSTED")
+    emu.run_modal_dialogs = True
+    emu.message_answers = {"Save changes?": 7}
+    user32._state(emu)["queue"].append((hwnd, 0x0101, 0x1B, 0xC0010001))  # WM_KEYUP, Esc
+    user32.PostMessageA(emu, hwnd, 0x043F, 1, 2)
+    assert _message_box(emu, b"Save changes?") == 7  # IDNO
+    assert handled == [(0x043F, [])]
+    assert user32._state(emu)["queue"] == [(hwnd, 0x0101, 0x1B, 0xC0010001)]
+
+
+def test_a_message_box_ends_at_once_when_wm_quit_is_waiting(emu):
+    """A WM_QUIT waiting in the queue ends the box's modal loop before the user answers: MessageBox returns 0, and
+    WM_QUIT stays for the program's own loop (Wine's DIALOG_DoDialogBox)."""
+    emu.run_modal_dialogs = True
+    emu.message_answers = {"Quit?": 6}
+    user32.PostQuitMessage(emu, 3)
+    assert _message_box(emu, b"Quit?") == 0
+    assert emu.messages == ["Quit?"]
+    assert [e[1:3] for e in user32._state(emu)["queue"]] == [(0x0012, 3)]
