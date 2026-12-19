@@ -813,6 +813,30 @@ class Built:
     errors: List[str]
     descriptions: Optional[List[List[str]]] = None  # Outlook's own, of each rule in the window (describe_rules)
     ended: int = 0  # the machine's clock (clock.now) when the case's steps were done
+    programs: List[dict] = field(default_factory=list)  # the programs the case's steps asked Windows to start
+
+
+def _event_marks(emu) -> dict:
+    """How many events each process on the machine has recorded so far, to find the ones a case adds."""
+    from . import processes
+
+    return {pid: len(other.events) for pid, other in processes.processes(emu).items()}
+
+
+def started_programs(emu, marks: dict) -> List[dict]:
+    """The programs any process asked Windows to start (CreateProcess, WinExec, ShellExecute) since `marks`:
+    the command, the file found for it (None when there was none), whether the run let it run as a process of its
+    own, and the process that asked."""
+    from . import processes
+
+    out = []
+    for pid, other in sorted(processes.processes(emu).items()):
+        for event in other.events[marks.get(pid, 0):]:
+            if event and event[0] == "StartProgram":
+                _, command, path = event
+                out.append({"command": command, "file": path, "ran": bool(path) and processes.may_run(other, path),
+                            "process": processes.process_id(other)})
+    return out
 
 
 def file_problems(case: Case, built: Built) -> List[str]:
@@ -965,6 +989,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
     if start_after is not None:
         clock.advance_to(emu, start_after)
     errors = []
+    marks = _event_marks(emu)
     steps = outlook97.drive(emu, case_steps(case))
     try:
         stopped = outlook97.resume(emu)
@@ -978,6 +1003,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
                       list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu))
         if case.check is not None:  # counted too: a check can work Outlook further (File > Exit, say)
             built.errors += case.check(emu, built)
+        built.programs = started_programs(emu, marks)
     finally:
         if cov is not None:
             cov.stop()
@@ -1626,7 +1652,7 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
     problems = file_problems(case, built)
     if not case.corpus:
         print(f"{'FAIL' if problems else 'ok  '} {stem} (not kept)" + (f"  {problems}" if problems else ""), flush=True)
-        return stem, {"problems": problems, "corpus": False}
+        return stem, {"problems": problems, "corpus": False, "programs": built.programs}
     if built.export is not None:
         open(os.path.join(folder_path, stem + ".rwz"), "wb").write(built.export)
     if built.own is not None:
@@ -1643,6 +1669,8 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
         entry["descriptions"] = built.descriptions
     if case.ansi_code_page is not None:  # the code page of the files' strings
         entry["ansiCodePage"] = case.ansi_code_page
+    if built.programs:
+        entry["programs"] = built.programs
     print(f"{'FAIL' if problems else 'ok  '} {stem}" + (f"  {problems} messages {built.messages[-3:]}"
                                                         if problems else ""), flush=True)
     return stem, entry
@@ -1754,6 +1782,13 @@ def main(argv=None) -> int:
     if blocks is not None:
         with open(args.coverage, "w") as out:
             json.dump({"blocks": {str(a): n for a, n in blocks.items()}}, out)
+    started: Dict[str, List[str]] = {}
+    for stem, entry in manifest.items():
+        for program in entry.get("programs", ()):
+            key = f"{program['file'] or program['command']} ({'ran' if program['ran'] else 'not run'})"
+            started.setdefault(key, []).append(stem)
+    for key, stems in sorted(started.items()):
+        print(f"started {key}: {len(stems)} cases, e.g. {stems[0]}")
     print(f"{len(names) - len(failed)} of {len(names)} cases made")
     return 1 if failed else 0
 

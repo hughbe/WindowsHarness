@@ -54,3 +54,20 @@ def test_a_case_on_another_code_page_gets_a_machine_of_its_own_and_its_manifest_
     _stem, entry = o97corpus._make(japanese, str(tmp_path), None)
     assert entry["ansiCodePage"] == 932
     assert "ansiCodePage" not in o97corpus._make(_case("Plain"), str(tmp_path), None)[1]
+
+
+def test_the_programs_a_case_starts_are_listed_with_whether_they_ran():
+    """Each request to start a program after the marks is listed once, in the order made: a program the run doesn't
+    let run, one that isn't there, and requests made before the marks are left out."""
+    from windowsharness import kernel
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    emu.files["C:\\TOOLS\\RUN.EXE"] = b"MZ"
+    kernel._start_program(emu, "C:\\TOOLS\\RUN.EXE before")
+    marks = o97corpus._event_marks(emu)
+    kernel._start_program(emu, '"C:\\TOOLS\\RUN.EXE" -x')
+    kernel._start_program(emu, "MISSING.EXE")
+    assert o97corpus.started_programs(emu, marks) == [
+        {"command": '"C:\\TOOLS\\RUN.EXE" -x', "file": "C:\\TOOLS\\RUN.EXE", "ran": False, "process": 1},
+        {"command": "MISSING.EXE", "file": None, "ran": False, "process": 1}]

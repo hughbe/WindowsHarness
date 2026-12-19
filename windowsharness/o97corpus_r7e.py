@@ -928,18 +928,22 @@ def posted_in_folder(case: Case, steps: list) -> Case:
 
 
 def post_is(subject: str):
-    """A check: Discussions holds the post with this subject as Outlook 97 saved it: PR_MESSAGE_CLASS "IPM.Post",
+    """A check: Outlook 97 saved one post with this subject in Discussions, with PR_MESSAGE_CLASS "IPM.Post",
     PidTagSender* and PidTagSentRepresenting* Kim's address type, entry ID, display name and search key (EMSMDB32
-    sends them in RopSetProperties, without the email address), and no PR_ACTIVE_USER_ENTRYID."""
+    sends them in RopSetProperties, without the email address), and no PR_ACTIVE_USER_ENTRYID. The post is taken
+    from the server's log of saved posts, as Outlook saved it. Whether it then stays in the folder is left out: the
+    folder's moderator rules test PR_ACTIVE_USER_ENTRYID, which the post doesn't have, and a restriction on a
+    property the message doesn't have has an undefined result (MS-OXCDATA 2.12.9.1)."""
     def check(emu, built: Built) -> List[str]:
         from . import exstore
         from .o97corpus_r6d import _server
 
         server = _server(emu)
-        posts = [m for m in _public(server).messages if m.props.get(0x0070001E) == subject
-                 or m.props.get(0x0E1D001E) == subject]
+        posts = [entry[2] for entry in server.log if entry and entry[0] == "post"
+                 and entry[1] == _public(server).name and (entry[2].props.get(0x0070001E) == subject
+                                                           or entry[2].props.get(0x0E1D001E) == subject)]
         if len(posts) != 1:
-            return [f"{len(posts)} posts with {subject!r} in Discussions"]
+            return [f"{len(posts)} posts with {subject!r} saved in Discussions"]
         props = posts[0].props
         kim = server.sender(next(m for m in server.mailboxes if m.alias == "kim"))
         kim = {key: kim[key] for key in ("ADDRTYPE", "ENTRYID", "NAME", "SEARCH_KEY")}  # Outlook sends no address
