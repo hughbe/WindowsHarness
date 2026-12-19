@@ -275,3 +275,34 @@ def test_an_apc_queued_to_the_first_thread_runs_in_its_alertable_sleep():
             .push(1).push(0xFFFFFFFF).call("SleepEx").raw(b"\x50").call("Mark").raw(b"\xC3").place())
     emu.call(main)
     assert marks == [(7, MAIN_THREAD_ID), (threads.WAIT_IO_COMPLETION, MAIN_THREAD_ID)]
+
+
+def test_a_forked_child_runs_threads_on_its_own_copy_of_memory():
+    """A driver forks the machine to run several files at once (as PstReader's tools do). The child has the parent's
+    idle worker, though not its host thread, and runs a thread to its end on it; what the child writes stays in the
+    child."""
+    import os
+
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    second = Code(emu).push(2).call("Mark").raw(b"\xC2\x04\x00").place()
+    run = (Code(emu).push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread")
+           .push(0xFFFFFFFF).raw(b"\x50").call("WaitForSingleObject").raw(b"\xC3").place())
+    emu.call(run)  # leaves an idle worker
+    assert emu.engine_set.workers
+    cell = emu.alloc_bytes(b"parent")
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            marks.clear()
+            emu.write(cell, b"child!")
+            emu.call(run)
+            os.write(write, repr([n for n, _ in marks]).encode())
+        finally:
+            os._exit(0)
+    os.close(write)
+    os.waitpid(pid, 0)
+    assert os.read(read, 100) == b"[2]"
+    assert bytes(emu.read(cell, 6)) == b"parent"

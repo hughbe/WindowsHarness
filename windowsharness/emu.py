@@ -648,7 +648,9 @@ class Emulator:
         """Map [begin, begin + size) on every engine of the process, onto host memory at `host` (kept alive by
         `keep`), or onto new zeroed host memory."""
         if host is None:
-            keep = mmap.mmap(-1, size)
+            # Private, so a forked child gets its own copy, as it does of the rest of the process. An anonymous mmap
+            # is shared by default, which would let a child's writes reach the parent and its other children.
+            keep = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE)
             host = ctypes.addressof(ctypes.c_char.from_buffer(keep))
         for e in self.engine_set.engines:
             e.raw_mem_map_ptr(begin, size, perms, host)

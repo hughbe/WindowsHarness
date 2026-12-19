@@ -25,6 +25,7 @@ Each thread has its own stack, exception chain (the TEB is swapped), thread-loca
 
 from __future__ import annotations
 
+import os
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -184,6 +185,11 @@ class Worker:
 
     def __init__(self, emu) -> None:
         self.uc, self.counter = emu.worker_engine()
+        self.lost = False  # its thread was parked when the process was forked (_after_fork_in_child)
+        self._start_host()
+        _WORKERS.add(self)
+
+    def _start_host(self) -> None:
         box = self.box = _Mailbox()
         box.go, box.back, box.job, box.ident = threading.Lock(), threading.Lock(), None, None
         box.go.acquire()
@@ -193,6 +199,24 @@ class Worker:
         while box.ident is None:  # set at once by the new host thread
             threading.Event().wait(0.0001)
         weakref.finalize(self, _retire, box)
+
+
+_WORKERS: "weakref.WeakSet[Worker]" = weakref.WeakSet()
+
+
+def _after_fork_in_child() -> None:
+    """os.fork copies only the host thread that calls it, so a forked child has none of the workers' host threads.
+    Each idle worker gets a new one. A thread parked inside a callback keeps its frames on its worker's host thread,
+    so it can't go on in the child: its worker is marked lost, and resuming the thread fails (run_thread)."""
+    held = {id(t.worker) for t in _PARKED.values() if t.worker is not None}
+    for worker in list(_WORKERS):
+        if id(worker) in held:
+            worker.lost = True
+        else:
+            worker._start_host()
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _hand_over(box: _Mailbox) -> None:
@@ -286,6 +310,9 @@ def _take_worker(emu) -> Worker:
 def run_thread(emu, t: Thread) -> None:
     """Run `t` until it ends, waits, or uses up its slice; then come back to the thread that was running. A thread
     parked inside a callback goes on where it parked."""
+    if t.worker is not None and t.worker.lost:
+        raise EmuError("fork", f"thread 0x{t.id:X} was parked inside a callback when the process was forked, so it "
+                       "can't go on in the child", 0)
     me = current(emu)
     state = emu.run_state()
     # A new thread starts with the registers of the thread that lets it run, as it did when threads shared one engine.
