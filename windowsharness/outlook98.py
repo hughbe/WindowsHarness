@@ -54,10 +54,12 @@ OFFICE_FILES = ("OUTLBAR.INF", "OUTFORM.DAT", "WELCOME.MSG")
 _CORE = OFFICE_FILES + ("EXSEC32.DLL", "OUTLOOK.EXE", "OUTLLIB.DLL", "MSO97.DLL", "MSO7ENU.DLL", "OUTLRPC.DLL", "OUTLOOK.SRG", "OUTLSPEC.INI",
          "RICHED20.DLL", "STDOLE2.TLB", "MSOUTL85.OLB", "ASYCFILT.DLL", "DLGSETP.DLL")
 _MPINT = ("MPINT.STF", "MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MAPISP32.EXE", "EMSUIX32.DLL",
-          "WMSUI32.DLL", "RICHED32.DLL", "MSVCRT.DLL", "MINET32.DLL")
-# The extension files in the Addins folder: those Outlook 97's setup copies that Outlook 98's packages also have
+          "WMSUI32.DLL", "RICHED32.DLL", "MSVCRT.DLL", "MINET32.DLL", "EMSABP32.DLL", "EMSMDB32.DLL", "EMSUI32.DLL")
+# The extension files in the Addins folder: those Outlook 97's setup copies that Outlook 98's packages also have, and
+# the Rules Wizard's rwiz1.ecf, which CORE.STF line 56 copies there with the rest of CORE.INF's [OutCore Addins
+# Group]. It names OUTLLIB.DLL's ExchEntryPoint, so Outlook 98's Rules Wizard is OUTLLIB's own code.
 ADDIN_FILES = ("dlgsetp.ecf", "cserve.ecf", "msn.ecf", "EMSUIX.ECF", "MAIL3.ECF", "MSFSMENU.ECF", "MSFSPROP.ECF",
-               "ccmxp.ecf", "minet.ecf", "msspc.ecf", "awfext.ecf")
+               "ccmxp.ecf", "minet.ecf", "msspc.ecf", "awfext.ecf", "rwiz1.ecf")
 
 OUTLOOK98 = outlook97.Release(
     "Outlook 98",

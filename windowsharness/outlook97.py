@@ -209,14 +209,14 @@ def start_on(emu, kept: dict) -> None:
 
 def install_exchange_client(emu) -> None:
     """The Microsoft Exchange Server service's providers, which setup copies to the system folder: EMSUI32.DLL (its
-    configuration and the transport), EMSABP32.DLL (the address book) and EMSMDB32.DLL (the information store). They
-    reach a server over RPC (rpcrt4.py); exchange.py has one."""
+    configuration and the transport), EMSABP32.DLL (the address book) and EMSMDB32.DLL (the information store), the
+    installed release's own copies (installed_copy). They reach a server over RPC (rpcrt4.py); exchange.py has one."""
     from .filesystem import system_directory
 
     folder = system_directory(emu).upper()
     for name in ("EMSMDB32.DLL", "EMSABP32.DLL", "EMSUI32.DLL"):
-        emu.files[folder + "\\" + name] = bytearray(_read(name))
-        emu.__dict__.setdefault("libraries", {})[name] = binary.path(name)
+        emu.files[folder + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
 
 
 # The run-time and system libraries setup copies from the CD (OUTLOOK.STF's system files), which are run in place of

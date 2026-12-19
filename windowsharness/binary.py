@@ -374,6 +374,10 @@ OUTLOOK98_FILES = {
     "OL98/MSFSMENU.ECF": ("mpint", "msfsmenu.ecf", "97c678b52738a108f378b955dbe8ddf322d79fd34dfc4c73d4472887118854a4"),
     "OL98/MSFSPROP.ECF": ("mpint", "msfsprop.ecf", "610cb051b0a488cd43bc671165fee89e37d41d9e45817dd59717c3df41ee3f5c"),
     "OL98/AWFEXT.ECF": ("mpint", "awfext.ecf", "a0633794fa79710ddb395ba15570342270cf37e6bbba8b3a12997409e777963f"),
+    # MPINT.STF lines 492-494, in "Microsoft Exchange Server Support": the Exchange client's providers, version 5.5
+    "OL98/EMSABP32.DLL": ("mpint", "emsabp32.dll", "f12a3296479cdfa56ade507fa88072f6e61ae476267c34b1f2862c50743bd385"),
+    "OL98/EMSMDB32.DLL": ("mpint", "emsmdb32.dll", "0ea3136edc358ba84dfbcda52e416f7b71dccb19d4f83b2825d2b7117783178b"),
+    "OL98/EMSUI32.DLL": ("mpint", "emsui32.dll", "b5c47123091a17e1a81775cfaba70aa80f90afa83b2c516332b10f4c43c3425c"),
 }
 
 
