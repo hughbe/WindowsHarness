@@ -207,6 +207,15 @@ def form(spec: c.FormSpec) -> c.Value:
                    {"name": spec.name, "messageClass": spec.message_class})
 
 
+def deferred_done(emu) -> bool:
+    """Whether Outlook 98 has nothing in hand from the Deferred Action Folder. OUTLLIB handles the folder itself
+    (in Outlook 98, Exchange's Inbox Assistant extension makes no DAFPROCESSORCLASS window): the advise sink on the
+    folder's contents table (0x6E774C4B) handles each row a TABLE_ROW_ADDED or TABLE_ROW_MODIFIED notification
+    brings, and reads the folder again on TABLE_CHANGED and TABLE_RELOAD, as the notification comes, with no timer
+    of its own. So once the server's notifications are fetched and Outlook waits for input, it is done."""
+    return True
+
+
 def wizard_range(module):
     """OUTLLIB.DLL's code that is the Rules Wizard's: not separable by section, so the whole .text."""
     return c.text_section(module)
@@ -241,7 +250,7 @@ OUTLOOK98 = c.Corpus(
     rules_wizard=RULES_WIZARD, wizard_module="OUTLLIB.DLL", wizard_range=wizard_range, offered=_outllib_offered,
     value_point=_outllib_value_point, file_dialog=office_file_dialog, first_page=_first_page, cases=cases,
     timings=os.path.join(CACHE_DIR, "o98corpus-timings.json"), intro=INTRO,
-    sections=SECTIONS)
+    sections=SECTIONS, deferred_done=deferred_done)
 CORPUS = OUTLOOK98
 
 

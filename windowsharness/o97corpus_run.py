@@ -60,11 +60,17 @@ def _mailbox(server, alias: str):
     return next(m for m in server.mailboxes if m.alias == alias)
 
 
-def recipient(server, alias: str, kind: int = 1) -> dict:
+def recipient(server, alias: str, kind: int = 1, resolved: bool = False) -> dict:
     """A mailbox as a row of a delivered message's recipient table: its display name, EX and its DN, and
-    PR_RECIPIENT_TYPE (1 MAPI_TO, 2 MAPI_CC)."""
+    PR_RECIPIENT_TYPE (1 MAPI_TO, 2 MAPI_CC). `resolved` adds the PR_ENTRYID and PR_SEARCH_KEY of its directory
+    entry (as ExchangeServer.sender gives them), which the sender's client puts on a recipient it resolved in the
+    address book."""
     m = _mailbox(server, alias)
-    return {PR_DISPLAY_NAME: m.display_name, PR_ADDRTYPE: "EX", PR_EMAIL_ADDRESS: server.dn(m), PR_RECIPIENT_TYPE: kind}
+    row = {PR_DISPLAY_NAME: m.display_name, PR_ADDRTYPE: "EX", PR_EMAIL_ADDRESS: server.dn(m), PR_RECIPIENT_TYPE: kind}
+    if resolved:
+        entry = server.sender(m)
+        row.update({PR_ENTRYID: entry["ENTRYID"], PR_SEARCH_KEY: entry["SEARCH_KEY"]})
+    return row
 
 
 def received_by(server, alias: str) -> dict:
@@ -82,13 +88,17 @@ def received_by(server, alias: str) -> dict:
 
 
 def arrive(subject: str, sender: str = "bob", to: Sequence[str] = ("kim",), cc: Sequence[str] = (),
-           extra: Optional[Callable] = None, settle: bool = True, then: Optional[Callable] = None):
+           extra: Optional[Callable] = None, settle: bool = True, then: Optional[Callable] = None,
+           attachments: Sequence[dict] = (), resolved: bool = False, rows: Sequence[dict] = ()):
     """A step: mail from mailbox `sender` to Kim arriving at the Exchange server while Outlook runs (its sender and
     represented sender the sender's mailbox, as the server makes them; recipients `to` and `cc`, MAPI_TO and
     MAPI_CC), and, with `settle`, Outlook settled after it (o97corpus.settled: it has taken the new-mail
     notification and run its rules).
-    `extra(server)` gives more properties; `then(server, message)` is done at once after delivery, before Outlook
-    has had the notification. The message is kept in emu.state["arrived"] by its subject."""
+    `resolved` gives each recipient row its entry ID and search key (`recipient`), and `rows` are more recipient
+    rows, after those. `extra(server)` gives more
+    properties; `attachments` are the properties of each of its attachments, numbered
+    from 0; `then(server, message)` is done at once after delivery, before Outlook has had the notification. The
+    message is kept in emu.state["arrived"] by its subject."""
     def step(emu):
         from . import exstore
 
@@ -98,8 +108,10 @@ def arrive(subject: str, sender: str = "bob", to: Sequence[str] = ("kim",), cc: 
             props.update({names[k]: v for k, v in server.sender(_mailbox(server, sender)).items()})
         if extra is not None:
             props.update(extra(server))
-        rows = [recipient(server, a, 1) for a in to] + [recipient(server, a, 2) for a in cc]
-        made = server.deliver("kim", props, rows)
+        table = ([recipient(server, a, 1, resolved) for a in to] + [recipient(server, a, 2, resolved) for a in cc]
+                 + [dict(r) for r in rows])
+        made = server.deliver("kim", props, table,
+                              [exstore.Attachment(n, None, dict(a)) for n, a in enumerate(attachments)])
         emu.state.setdefault("arrived", {})[subject] = made
         if then is not None:
             then(server, made)
@@ -263,8 +275,11 @@ def remembered(title: str, visible: bool = True, minimized: Optional[bool] = Non
 
 def after_ok(*steps: Callable, manually: bool = False) -> List[Callable]:
     """Window steps: (Options, Update server Manually, OK,) OK, which saves the rules (and uploads them when
-    automatic); `steps` while Outlook runs; then Tools > Rules Wizard... again, for the case's export and OK."""
-    return (MANUALLY if manually else []) + [click(IDOK), *steps] + list(RULES_WIZARD)
+    automatic); `steps` while Outlook runs; then the Rules Wizard again (the corpus's way of opening it), for the
+    case's export and OK."""
+    from .o97corpus import current
+
+    return (MANUALLY if manually else []) + [click(IDOK), *steps] + list(current().rules_wizard)
 
 
 def _run_cases() -> List[Case]:

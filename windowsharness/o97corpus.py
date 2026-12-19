@@ -142,6 +142,9 @@ class Corpus:
     timings: str  # the file that keeps how long each case took
     intro: List[str]  # the listing's opening paragraphs
     sections: Dict[str, str]  # each section's description in the listing
+    # deferred_done(emu) -> whether Outlook has nothing in hand from the Deferred Action Folder, for settled(); None
+    # is Outlook 97's: the Inbox Assistant's extension handles the folder on a timer (deferred_actions_handled)
+    deferred_done: Optional[Callable] = None
 
 
 _CURRENT: List[Corpus] = []  # the corpus this process makes (use), the Outlook 97 one unless another is picked
@@ -1507,14 +1510,16 @@ def personal_folders_default(emu) -> None:
 
 def settled():
     """A step: the user waits until Outlook has taken in what the Exchange server told it: every notification
-    fetched (new mail, a table changed), and the Inbox Assistant's extension done with the deferred action messages
-    it handles (outlook97.deferred_actions_handled). The machine runs on, from one thing due to the next, until
-    then: a transport's downloads, the extension's ticks."""
+    fetched (new mail, a table changed), and Outlook done with the deferred action messages it handles
+    (Corpus.deferred_done; for Outlook 97, the Inbox Assistant's extension, outlook97.deferred_actions_handled).
+    The machine runs on, from one thing due to the next, until then: a transport's downloads, the extension's
+    ticks."""
     from . import outlook97
     from .o97corpus_run import server_of
 
-    return outlook97.until(lambda emu: server_of(emu).notifications_fetched()
-                           and outlook97.deferred_actions_handled(emu), "Outlook settled after the server's news")
+    done = current().deferred_done or outlook97.deferred_actions_handled
+    return outlook97.until(lambda emu: server_of(emu).notifications_fetched() and done(emu),
+                           "Outlook settled after the server's news")
 
 
 def assistant_rules(*subjects: str):
