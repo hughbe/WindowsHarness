@@ -1,0 +1,144 @@
+"""CryptoAPI's hashing calls (ADVAPI32.DLL), as the Microsoft Base Cryptographic Provider answers them: a provider
+context without a key container (CRYPT_VERIFYCONTEXT), and MD5 and SHA-1 hashes. Windows NT 4.0 and later, and
+Windows 95 with Internet Explorer 3.02 or later, have them. Provider and hash handles are the provider's own numbers,
+not kernel handles, so they have a table of their own."""
+
+from __future__ import annotations
+
+import hashlib
+
+from .winapi import api
+
+PROV_RSA_FULL = 1
+CRYPT_VERIFYCONTEXT = 0xF0000000
+CALG_MD5 = 0x8003
+CALG_SHA1 = 0x8004
+HP_ALGID, HP_HASHVAL, HP_HASHSIZE = 1, 2, 4
+ALGORITHMS = {CALG_MD5: "md5", CALG_SHA1: "sha1"}
+
+ERROR_INVALID_HANDLE = 6
+ERROR_INVALID_PARAMETER = 87
+ERROR_MORE_DATA = 234
+NTE_BAD_ALGID = 0x80090008
+NTE_BAD_HASH_STATE = 0x8009000C
+NTE_BAD_TYPE = 0x8009000A
+NTE_BAD_FLAGS = 0x80090009
+NTE_BAD_KEYSET = 0x80090016
+NTE_PROV_TYPE_NOT_DEF = 0x80090017
+
+
+def _table(emu) -> dict:
+    """Open providers and hashes, by handle: ("provider",) or ["hash", provider, algorithm, hashlib object, value]."""
+    return emu.state.setdefault("crypt_handles", {})
+
+
+def _new(emu, entry) -> int:
+    counter = emu.state.setdefault("crypt_counter", [0x00C0_0000])
+    handle = counter[0]
+    counter[0] += 8
+    _table(emu)[handle] = entry
+    return handle
+
+
+def _fail(emu, error: int) -> int:
+    emu.last_error = error
+    return 0
+
+
+def _acquire(emu, p_prov, container, provider, prov_type, flags):
+    """Only a verify context: Windows answers NTE_BAD_KEYSET for a key container that doesn't exist, and there are
+    none here."""
+    if prov_type != PROV_RSA_FULL:
+        return _fail(emu, NTE_PROV_TYPE_NOT_DEF)
+    if flags & ~CRYPT_VERIFYCONTEXT:
+        return _fail(emu, NTE_BAD_FLAGS)
+    if not flags & CRYPT_VERIFYCONTEXT:
+        return _fail(emu, NTE_BAD_KEYSET)
+    emu.put_u32(p_prov, _new(emu, ("provider",)))
+    return 1
+
+
+@api("CryptAcquireContextA", 5)
+def CryptAcquireContextA(emu, p_prov, container, provider, prov_type, flags):
+    return _acquire(emu, p_prov, container, provider, prov_type, flags)
+
+
+@api("CryptAcquireContextW", 5)
+def CryptAcquireContextW(emu, p_prov, container, provider, prov_type, flags):
+    return _acquire(emu, p_prov, container, provider, prov_type, flags)
+
+
+@api("CryptReleaseContext", 2)
+def CryptReleaseContext(emu, prov, flags):
+    if _table(emu).get(prov) != ("provider",):
+        return _fail(emu, ERROR_INVALID_HANDLE)
+    if flags:
+        return _fail(emu, NTE_BAD_FLAGS)
+    del _table(emu)[prov]
+    return 1
+
+
+@api("CryptCreateHash", 5)
+def CryptCreateHash(emu, prov, algorithm, key, flags, p_hash):
+    if _table(emu).get(prov) != ("provider",):
+        return _fail(emu, ERROR_INVALID_HANDLE)
+    if algorithm not in ALGORITHMS:
+        return _fail(emu, NTE_BAD_ALGID)
+    if key or flags:
+        return _fail(emu, NTE_BAD_FLAGS if flags else NTE_BAD_ALGID)
+    emu.put_u32(p_hash, _new(emu, ["hash", prov, algorithm, hashlib.new(ALGORITHMS[algorithm]), None]))
+    return 1
+
+
+def _hash(emu, handle):
+    entry = _table(emu).get(handle)
+    return entry if isinstance(entry, list) and entry[0] == "hash" else None
+
+
+@api("CryptHashData", 4)
+def CryptHashData(emu, handle, data, size, flags):
+    """Once the value has been read, the hash is finished and takes no more data."""
+    entry = _hash(emu, handle)
+    if entry is None:
+        return _fail(emu, ERROR_INVALID_HANDLE)
+    if entry[4] is not None:
+        return _fail(emu, NTE_BAD_HASH_STATE)
+    entry[3].update(bytes(emu.read(data, size)) if size else b"")
+    return 1
+
+
+@api("CryptGetHashParam", 5)
+def CryptGetHashParam(emu, handle, param, out, p_size, flags):
+    """HP_ALGID, HP_HASHSIZE, or HP_HASHVAL, which finishes the hash. With no buffer, or one too small (then
+    ERROR_MORE_DATA), it gives only the size needed."""
+    entry = _hash(emu, handle)
+    if entry is None:
+        return _fail(emu, ERROR_INVALID_HANDLE)
+    if flags:
+        return _fail(emu, NTE_BAD_FLAGS)
+    if param == HP_ALGID:
+        value = entry[2].to_bytes(4, "little")
+    elif param == HP_HASHSIZE:
+        value = entry[3].digest_size.to_bytes(4, "little")
+    elif param == HP_HASHVAL:
+        value = entry[4] if entry[4] is not None else entry[3].digest()
+    else:
+        return _fail(emu, NTE_BAD_TYPE)
+    room = emu.u32(p_size)
+    emu.put_u32(p_size, len(value))
+    if not out:
+        return 1
+    if room < len(value):
+        return _fail(emu, ERROR_MORE_DATA)
+    emu.write(out, value)
+    if param == HP_HASHVAL:
+        entry[4] = value
+    return 1
+
+
+@api("CryptDestroyHash", 1)
+def CryptDestroyHash(emu, handle):
+    if _hash(emu, handle) is None:
+        return _fail(emu, ERROR_INVALID_HANDLE)
+    del _table(emu)[handle]
+    return 1

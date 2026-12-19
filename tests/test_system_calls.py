@@ -226,3 +226,30 @@ def test_count_clipboard_formats_counts_what_the_clipboard_holds(emu):
     user32._clipboard(emu).update({1: b"text\0", user32.CF_DIB: b"\0" * 40})
     assert user32.CountClipboardFormats(emu) == 2
     assert user32.EmptyClipboard(emu) == 1 and user32.CountClipboardFormats(emu) == 0
+
+
+# ----- CryptoAPI ----------------------------------------------------------------------------------------------------
+
+
+def test_an_md5_hash_in_a_verify_context(emu):
+    from windowsharness import crypt
+
+    out = emu.alloc(4)
+    assert crypt.CryptAcquireContextA(emu, out, 0, 0, crypt.PROV_RSA_FULL, 0) == 0
+    assert emu.last_error == crypt.NTE_BAD_KEYSET
+    assert crypt.CryptAcquireContextA(emu, out, 0, 0, crypt.PROV_RSA_FULL, crypt.CRYPT_VERIFYCONTEXT) == 1
+    prov = emu.u32(out)
+    assert crypt.CryptCreateHash(emu, prov, 0x1234, 0, 0, out) == 0 and emu.last_error == crypt.NTE_BAD_ALGID
+    assert crypt.CryptCreateHash(emu, prov, crypt.CALG_MD5, 0, 0, out) == 1
+    hash_ = emu.u32(out)
+    data = emu.alloc_bytes(b"abc")
+    assert crypt.CryptHashData(emu, hash_, data, 3, 0) == 1
+    size, value = emu.alloc(4), emu.alloc(16)
+    emu.put_u32(size, 8)
+    assert crypt.CryptGetHashParam(emu, hash_, crypt.HP_HASHVAL, value, size, 0) == 0
+    assert emu.last_error == crypt.ERROR_MORE_DATA and emu.u32(size) == 16
+    assert crypt.CryptGetHashParam(emu, hash_, crypt.HP_HASHVAL, value, size, 0) == 1
+    assert bytes(emu.read(value, 16)).hex() == "900150983cd24fb0d6963f7d28e17f72"
+    assert crypt.CryptHashData(emu, hash_, data, 3, 0) == 0 and emu.last_error == crypt.NTE_BAD_HASH_STATE
+    assert crypt.CryptDestroyHash(emu, hash_) == 1 and crypt.CryptReleaseContext(emu, prov, 0) == 1
+    assert crypt.CryptReleaseContext(emu, prov, 0) == 0 and emu.last_error == crypt.ERROR_INVALID_HANDLE

@@ -414,6 +414,7 @@ class Emulator:
         from . import msi  # noqa: F401  (Windows Installer's lookups of installed files)
         from . import mpr  # noqa: F401  (Windows 95's password cache)
         from . import version  # noqa: F401  (VERSION.DLL: files' version resources)
+        from . import crypt  # noqa: F401  (ADVAPI32.DLL's CryptoAPI hashes)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
