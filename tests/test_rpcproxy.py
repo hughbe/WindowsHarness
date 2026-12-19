@@ -428,6 +428,13 @@ def test_rpc_sm_destroy_client_context_lets_go_of_a_context_handle_without_the_s
     assert rpcrt4.RpcSmDestroyClientContext(emu, p) == rpcrt4.RPC_X_SS_CONTEXT_MISMATCH and emu.u32(p) == 0
 
 
+def test_rpc_mgmt_enable_idle_cleanup_succeeds(emu):
+    """Exchange 5.5's EMSMDB32 calls it as it connects; it takes nothing and returns RPC_S_OK."""
+    from windowsharness import rpcrt4
+
+    assert rpcrt4.RpcMgmtEnableIdleCleanup(emu) == rpcrt4.RPC_S_OK == 0
+
+
 @pytest.mark.timeout(900)
 def test_on_windows_95_a_program_gets_outlook_s_object_model_from_another_process():
     """CreateObject("Outlook.Application") in the spooler's process (MAPISP32) while Outlook runs, on Windows 95, where

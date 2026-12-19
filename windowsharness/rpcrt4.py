@@ -300,6 +300,14 @@ def RpcMgmtSetComTimeout(emu, handle, timeout):
     return RPC_S_OK
 
 
+@api("RpcMgmtEnableIdleCleanup", 0)
+def RpcMgmtEnableIdleCleanup(emu):
+    """Lets the run-time close a client's idle network connections. It has no arguments and returns RPC_S_OK
+    (Microsoft's RpcMgmtEnableIdleCleanup; Wine's rpcrt4 returns RPC_S_OK too). The harness's connections cost
+    nothing while idle, so there is nothing to close."""
+    return RPC_S_OK
+
+
 # ----- context handles ------------------------------------------------------------------------------------------
 # A client context handle is the address of a block the run-time keeps: its 20 bytes on the wire (attributes, then
 # the server's UUID for it) and the binding it was made on.
