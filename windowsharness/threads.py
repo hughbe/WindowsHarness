@@ -426,14 +426,19 @@ DLL_THREAD_ATTACH = 2
 def thread_attach(emu) -> None:
     """As a new thread starts, Windows calls each loaded DLL's entry point on it with DLL_THREAD_ATTACH (in the
     order the DLLs were loaded here), except a DLL that called DisableThreadLibraryCalls. A DLL keeps its
-    per-thread data there (MSO97.DLL its thread-local storage slot)."""
+    per-thread data there (MSO97.DLL its thread-local storage slot). A DLL's TLS callbacks are called just before
+    its entry point, and then the program's own (Wine's loader.c, thread_attach and MODULE_InitDLL)."""
+    from . import tls
+
     skip = emu.__dict__.get("no_thread_calls", set())
     for base, module in list(emu.modules.items()):
         pe = module.pe
-        if (base in skip or pe is None or not pe.FILE_HEADER.Characteristics & 0x2000  # IMAGE_FILE_DLL
-                or not pe.OPTIONAL_HEADER.AddressOfEntryPoint):
+        if base in skip or pe is None or not pe.FILE_HEADER.Characteristics & 0x2000:  # IMAGE_FILE_DLL
             continue
-        emu.call(base + pe.OPTIONAL_HEADER.AddressOfEntryPoint, base, DLL_THREAD_ATTACH, 0)
+        tls.call_callbacks(emu, base, pe, DLL_THREAD_ATTACH)
+        if pe.OPTIONAL_HEADER.AddressOfEntryPoint:
+            emu.call(base + pe.OPTIONAL_HEADER.AddressOfEntryPoint, base, DLL_THREAD_ATTACH, 0)
+    tls.call_callbacks(emu, emu.base, emu.pe, DLL_THREAD_ATTACH)
 
 
 def _finished(emu, t: Thread) -> None:
@@ -664,6 +669,10 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
 
     struct.pack_into("<I", teb, TEB_LAST_ERROR, 0)
     teb[TEB_TLS_SLOTS:TEB_TLS_SLOTS + 4 * TLS_MINIMUM_AVAILABLE] = bytes(4 * TLS_MINIMUM_AVAILABLE)  # every value 0
+    from . import tls
+
+    # its own blocks of the modules' __declspec(thread) data (the creating thread's TEB was copied above)
+    struct.pack_into("<I", teb, tls.TEB_TLS_POINTER, tls.thread_array(emu))
     t.teb = bytes(teb)
     st["threads"][tid] = t
     emu.route_fast()  # x86 routines run outside a counted slice's instruction count: Python handlers from now on

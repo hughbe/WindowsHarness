@@ -513,6 +513,9 @@ class Emulator:
         other.make_com_objects(self)
         seh.install(self)
         winapi.install(self)
+        from . import tls
+
+        tls.module_loaded(self, self.base, self.pe)  # the program's own __declspec(thread) data, if it has any
 
         self._error: Optional[EmuError] = None
         # Off: a bad memory access ends the run (EmuError "bad-memory"). On: it raises an access violation
@@ -961,6 +964,9 @@ class Emulator:
         self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
                                     dict(strings), exports, os.path.basename(path).upper(), preferred)
         self._link_to(self.modules[base])
+        from . import tls
+
+        tls.module_loaded(self, base, pe)  # its __declspec(thread) data, as the loader's fixup_imports sets it up
         return base
 
     def _share_sections(self, pe, base: int, image: bytes, data: bytes) -> None:
@@ -1388,11 +1394,15 @@ class Emulator:
     def dll_main(self, reason: int = 1, base: Optional[int] = None) -> int:
         """Run a DLL's entry point, DllMain(hinstance, reason, NULL): 1 is DLL_PROCESS_ATTACH. This runs the
         C runtime's start-up and the program's static constructors (MFC's application object, for one)."""
+        from . import tls
+
         if base is not None and base in self.modules:
             module = self.modules[base]
+            tls.call_callbacks(self, base, module.pe, reason)  # a module's TLS callbacks run just before its entry
             if not module.pe.OPTIONAL_HEADER.AddressOfEntryPoint:
                 return 1  # a DLL with no entry point: Windows' loader has nothing to call
             return self.call(base + module.pe.OPTIONAL_HEADER.AddressOfEntryPoint, base, reason, 0)
+        tls.call_callbacks(self, self.base, self.pe, reason)
         entry = self.base + self.pe.OPTIONAL_HEADER.AddressOfEntryPoint
         return self.call(entry, self.base, reason, 0)
 
