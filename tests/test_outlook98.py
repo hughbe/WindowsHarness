@@ -5,6 +5,7 @@ without saving leaves Outlook running, also when Outlook is started again on the
 import struct
 
 from windowsharness import outlook97, outlook98, user32
+from windowsharness.o98corpus import to_front
 from windowsharness.emu import Emulator
 
 CTRL, ALT, TAB, ESC = 0x11, 0x12, 0x09, 0x1B
@@ -61,7 +62,9 @@ def test_a_name_picked_for_an_ambiguous_name_is_kept_in_the_nickname_file():
     """Two contacts are named Alice. "Alice" typed in a new message's To box is checked when the cursor leaves it
     and is ambiguous; a right click on it offers both, and Alice Smith is picked. Outlook keeps "Alice" with Alice
     Smith's address in its nickname cache and writes the cache to the profile's .NICK file when it ends: its path
-    in AutoNameCheck's NicknamePath value, in Outlook's folder under Application Data."""
+    in AutoNameCheck's NicknamePath value, in Outlook's folder under Application Data. The message is closed
+    without saving; Outlook disables its windows around "Do you want to save changes?", so none of them is active
+    when the box closes, and Outlook is clicked before File > Exit, as a user would (o98corpus.to_front)."""
     from windowsharness import realmapi as rm
     from windowsharness.o97corpus import keys, typed
 
@@ -93,7 +96,7 @@ def test_a_name_picked_for_an_ambiguous_name_is_kept_in_the_nickname_file():
     emu.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, u: emu.state.__setitem__("checked", True), None, FIND, FIND)
     steps = outlook97.drive(emu, [ESC, contacts, keys(CTRL, ord("N")), typed("Alice"), keys(TAB), keys(TAB),
                                   typed("Hello"), outlook97.until(underlined, "the name check"), pick,
-                                  ESC, keys(ord("N")), keys(ALT), keys(ord("F")), keys(ord("X"))])
+                                  ESC, keys(ord("N")), to_front, keys(ALT), keys(ord("F")), keys(ord("X"))])
     stopped = outlook97.start(emu)
     assert stopped.kind == "exit" and not steps, (stopped, emu.messages)
     assert menu[:2] == [b"Alice Example (E-mail)", b"Alice Smith (E-mail)"]
@@ -105,8 +108,9 @@ def test_a_new_message_closed_without_saving_in_outlook_started_again():
     """Outlook started, ended and started again on the same machine (outlook97.start_on). In each session a new
     message is typed in, closed with Esc, and "Do you want to save changes?" answered No. The subject box losing
     the focus as Outlook disables its windows posts a message to the form; Windows' MessageBox, a modal dialog,
-    handles it before the user answers, while the message's item is still there. Each session then ends with File >
-    Exit."""
+    handles it before the user answers, while the message's item is still there. Outlook disables its windows
+    around the box, so none of them is active when it closes; Outlook is clicked (o98corpus.to_front), and each
+    session then ends with File > Exit."""
     from windowsharness.o97corpus import keys, typed
 
     kept = None
@@ -116,7 +120,7 @@ def test_a_new_message_closed_without_saving_in_outlook_started_again():
             outlook97.start_on(emu, kept)
         emu.message_answers = {"Do you want to save changes?": 7}  # IDNO
         steps = outlook97.drive(emu, [ESC, keys(CTRL, ord("N")), typed("Bob"), keys(TAB), keys(TAB), typed("Hello"),
-                                      ESC, keys(ALT), keys(ord("F")), keys(ord("X"))])
+                                      ESC, to_front, keys(ALT), keys(ord("F")), keys(ord("X"))])
         stopped = outlook97.start(emu)
         assert (stopped.kind, str(stopped), steps) == ("exit", "exit at 0x00000000: ExitProcess(0)", []), emu.messages
         assert emu.messages == ["Do you want to save changes?"]
