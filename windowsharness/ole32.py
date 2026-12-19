@@ -1100,7 +1100,8 @@ class ClipboardData(MapiObject):
             return hr
         data = emu.state["clipboard"][emu.u16(p_fmt)]
         handle = HANDLERS["GlobalAlloc"][0](emu, GMEM_MOVEABLE | 0x40, len(data))  # GMEM_ZEROINIT
-        emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
+        if data:  # an empty block is discarded, with nothing to lock
+            emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
         HANDLERS["GlobalUnlock"][0](emu, handle)
         emu.write(p_medium, struct.pack("<III", TYMED_HGLOBAL, handle, 0))  # STGMEDIUM: the caller frees it
         return S_OK

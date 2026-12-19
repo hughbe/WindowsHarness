@@ -140,9 +140,15 @@ def heap_block(emu, size: int) -> int:
 
 @api("GlobalAlloc", 2)
 def GlobalAlloc(emu, flags, size):
-    ptr = heap_block(emu, size)  # always zeroed, so runs are reproducible
-    if not ptr:
-        return 0
+    """A block of `size` bytes, zeroed so runs are reproducible. A moveable block of 0 bytes has a handle and no
+    memory: it is marked discarded, so GlobalLock gives NULL ("GlobalAlloc", Microsoft Learn; Wine's GlobalAlloc
+    leaves its pointer NULL), until GlobalReAlloc gives it a size."""
+    if flags & GMEM_MOVEABLE and size == 0:
+        ptr = 0
+    else:
+        ptr = heap_block(emu, size)
+        if not ptr:
+            return 0
     if not flags & GMEM_MOVEABLE:
         return ptr
     count = _handle_count(emu) + 1

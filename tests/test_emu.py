@@ -161,6 +161,16 @@ def test_discarded_block_reports_it(emu):
     assert call_import(emu, "GlobalLock", handle) == 0
 
 
+def test_zero_byte_moveable_block_is_discarded_until_realloc(emu):
+    # GlobalAlloc's documentation: GMEM_MOVEABLE with 0 bytes gives a handle to a block marked discarded, which
+    # GlobalLock can't lock (Outlook 98 reads an empty nickname file this way and treats the NULL as a failure)
+    handle = call_import(emu, "GlobalAlloc", 2, 0)
+    assert handle and call_import(emu, "GlobalFlags", handle) & 0x4000
+    assert call_import(emu, "GlobalLock", handle) == 0 and call_import(emu, "GlobalSize", handle) == 0
+    assert call_import(emu, "GlobalReAlloc", handle, 8, 2) == handle
+    assert call_import(emu, "GlobalLock", handle) and call_import(emu, "GlobalSize", handle) == 8
+
+
 def _program_calls(emu, calls):
     """Make each (name, args) call as the program does, through the import's pointer, with ECX and the flags
     set; return what each returned, with ECX and the status flags after it."""
