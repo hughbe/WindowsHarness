@@ -3813,6 +3813,42 @@ class Session:
         logon.spooler = True
         w.u32(ecNone)
 
+    def rop_6D(self, r: In, w: Out, handles: list) -> None:
+        """RopGetTransportFolder (MS-OXCROPS 2.2.7.8): LogonId, InputHandleIndex, a Logon object (MS-OXOMSG
+        2.2.5.2.1). Reply: the FolderId of a folder the client can use to keep messages to be sent until it sends
+        them with RopTransportSend (MS-OXOMSG 3.3.5.5, 3.2.4.8); ecNullObject when the handle isn't a logon. The
+        folder is the store's own, made the first time it is asked for. MS-OXOMSG names no place for it in the
+        folder hierarchy, so it is in none: no hierarchy table lists it."""
+        r.u8()
+        index = r.u8()
+        w.u8(0x6D), w.u8(index)
+        logon = self.logon(handles, index)
+        if logon is None or isinstance(logon.store, PublicStore):
+            w.u32(ecNullObject)
+            return
+        store = logon.store
+        if store.__dict__.get("transport_folder") is None:
+            store.transport_folder = store.folder("", None)
+        w.u32(ecNone), w.u64(store.transport_folder.fid)
+
+    def rop_4A(self, r: In, w: Out, handles: list) -> None:
+        """RopTransportSend (MS-OXCROPS 2.2.7.6): LogonId, InputHandleIndex, the message to send (MS-OXOMSG
+        2.2.5.4). The server sends it to its recipients, setting the R flag (PR_RESPONSIBILITY) on each it could
+        send to (MS-OXOMSG 3.3.5.1.2), as for a RopSubmitMessage without NeedsSpooler. MS-OXOMSG 3.3.5.1.3 lists
+        the properties the server sets only for RopSubmitMessage, so none are set here, and the reply has
+        NoPropertiesReturned 1 (2.2.5.4.2): none returned. Not a message: ecNotSupported (3.3.5.7)."""
+        r.u8()
+        index = r.u8()
+        w.u8(0x4A), w.u8(index)
+        message = self.objects.get(handles[index]) if index < len(handles) else None
+        if not isinstance(message, Message):
+            w.u32(ecNullObject if message is None else ecNotSupported)
+            return
+        for recipient in self.server.send(self.mailbox, message.props, message.recipients,
+                                          attachments=message.attachments, source=self.store_of(message)):
+            recipient[PR_RESPONSIBILITY] = True
+        w.u32(ecNone), w.u8(1)
+
     def rop_57(self, r: In, w: Out, handles: list) -> None:
         """RopUpdateDeferredActionMessages: LogonId, InputHandleIndex, ServerEntryId and ClientEntryId (each
         after its 2-byte size). MS-OXORULE 3.2.5.4: every deferred action message whose
