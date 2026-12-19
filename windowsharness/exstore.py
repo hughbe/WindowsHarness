@@ -156,6 +156,9 @@ class Folder:
     # Its permissions list (MS-OXCPERM 2.2.7), {mailbox alias: PidTagMemberRights}, "" the default user's entry;
     # None for a folder the model keeps none for, which then has no PidTagRights.
     permissions: Optional[Dict[str, int]] = None
+    # Its change number (MS-OXCFXICS 3.1.5.3) as [GLOBCNT, what the folder was when it got it, the time it got it];
+    # None until incremental change synchronization first counts it (Session.folder_change).
+    change: Optional[list] = None
 
 
 @dataclass
@@ -169,6 +172,11 @@ class Message:
     attachments: List["Attachment"] = field(default_factory=list)
     container: Optional["Attachment"] = None  # the attachment an embedded message is in (MS-OXCMSG 2.2.3.16)
     next_attach: int = 0  # the PidTagAttachNumber its next attachment gets
+    # Its change number and the change number of its read state (MS-OXCFXICS 3.1.5.3, 3.2.5.6), each as [GLOBCNT,
+    # what it was when it got it, the time it got it]; None until incremental change synchronization first counts it.
+    change: Optional[list] = None
+    read_change: Optional[list] = None
+    imported_by: Optional[object] = None  # the synchronization upload context it was imported through, until saved
 
     def __post_init__(self):
         # PidTagSearchKey, which every message has and the client can't set: "a unique binary-comparable key that
@@ -1473,6 +1481,167 @@ class FastTransferUpload:
             self.stack.pop()
 
 
+# ----- Incremental Change Synchronization (MS-OXCFXICS 2.2.3.2, 3.2.5.3) ---------------------------------------
+
+INCR_SYNC_CHG, INCR_SYNC_DEL, INCR_SYNC_END = 0x40120003, 0x40130003, 0x40140003  # markers (2.2.4.1.4)
+INCR_SYNC_STATE_BEGIN, INCR_SYNC_STATE_END = 0x403A0003, 0x403B0003
+# The ICS state properties (2.2.1.1). MetaTagIdsetGiven's tag says PtypInteger32, but its value is binary
+# (3.1.5.2.1).
+META_IDSET_GIVEN, META_CNSET_SEEN, META_CNSET_SEEN_FAI, META_CNSET_READ = 0x40170003, 0x67960102, 0x67DA0102, 0x67D20102
+# The meta-properties of the differences (2.2.1.3), REPLID-based IDSETs
+META_IDSET_DELETED, META_IDSET_NO_LONGER_IN_SCOPE = 0x67E50102, 0x40210102
+META_IDSET_READ, META_IDSET_UNREAD = 0x402D0102, 0x402E0102
+INCR_SYNC_MESSAGE, INCR_SYNC_READ = 0x40150003, 0x402F0003
+PR_CHANGE_NUMBER, PR_MESSAGE_SIZE = 0x67A40014, 0x0E080003
+SYNC_IGNORE_NO_LONGER_IN_SCOPE, SYNC_READ_STATE, SYNC_FAI, SYNC_NORMAL = 0x0004, 0x0008, 0x0010, 0x0020
+SYNC_ONLY_SPECIFIED_PROPERTIES, SYNC_IGNORE_SPECIFIED_ON_FAI, SYNC_PROGRESS = 0x0080, 0x4000, 0x8000
+SYNC_EXTRA_MESSAGE_SIZE, SYNC_EXTRA_CN, SYNC_EXTRA_ORDER_BY_DELIVERY_TIME = 0x2, 0x4, 0x8
+PR_MESSAGE_DELIVERY_TIME = 0x0E060040
+PR_SOURCE_KEY, PR_PARENT_SOURCE_KEY = 0x65E00102, 0x65E10102  # 2.2.1.2.5, 2.2.1.2.6
+PR_CHANGE_KEY, PR_PREDECESSOR_CHANGE_LIST = 0x65E20102, 0x65E30102  # 2.2.1.2.7, 2.2.1.2.8
+SYNC_CONTENTS, SYNC_HIERARCHY = 0x01, 0x02  # SynchronizationType (2.2.3.2.1.1.1)
+SYNC_NO_DELETIONS, SYNC_NO_FOREIGN_IDENTIFIERS, SYNC_RESERVED = 0x0002, 0x0100, 0x1000  # SynchronizationFlags
+SYNC_EXTRA_EID = 0x00000001  # SynchronizationExtraFlags
+
+
+def globcnt(ident: int) -> int:
+    """The GLOBCNT of a Folder ID, Message ID or CN (MS-OXCDATA 2.2.1.1): its last 6 bytes, big-endian."""
+    return int.from_bytes(struct.pack("<Q", ident)[2:], "big")
+
+
+def xid(guid: bytes, counter: int) -> bytes:
+    """An XID with a 6-byte LocalId (MS-OXCFXICS 2.2.2.2): a GID (MS-OXCDATA 2.2.1.3)."""
+    return guid + counter.to_bytes(6, "big")
+
+
+def globset(counters) -> bytes:
+    """A GLOBSET (MS-OXCFXICS 2.2.2.6): each run of consecutive GLOBCNTs as a Range command, a single one as a
+    6-byte Push, which the decoder takes off the stack by itself (3.1.5.4.3.1.1), then End."""
+    out = bytearray()
+    values = sorted(set(counters))
+    i = 0
+    while i < len(values):
+        j = i
+        while j + 1 < len(values) and values[j + 1] == values[j] + 1:
+            j += 1
+        low, high = values[i], values[j]
+        out += (b"\x06" + low.to_bytes(6, "big") if low == high
+                else b"\x52" + low.to_bytes(6, "big") + high.to_bytes(6, "big"))
+        i = j + 1
+    return bytes(out + b"\x00")
+
+
+def read_globset(data: bytes, at: int):
+    """The GLOBCNTs a GLOBSET at `at` holds, and where it ends (MS-OXCFXICS 3.1.5.4.3.2): Push adds high-order
+    bytes to the common byte stack (six make a single GLOBCNT and come off again), Pop removes the last Push's,
+    Bitmask adds up to eight low-order bytes under five common ones, Range adds a range, End finishes."""
+    stack: List[bytes] = []
+    out = set()
+    while True:
+        command = data[at]
+        at += 1
+        common = b"".join(stack)
+        if 0x01 <= command <= 0x06:
+            stack.append(data[at:at + command])
+            at += command
+            if len(common) + command == 6:
+                out.add(int.from_bytes(b"".join(stack), "big"))
+                stack.pop()
+        elif command == 0x50:
+            stack.pop()
+        elif command == 0x42:
+            start, mask = data[at], data[at + 1]
+            at += 2
+            lows = [start] + [start + 1 + n for n in range(8) if mask >> n & 1]
+            out.update(int.from_bytes(common + bytes([low]), "big") for low in lows)
+        elif command == 0x52:
+            size = 6 - len(common)
+            low = int.from_bytes(common + data[at:at + size], "big")
+            high = int.from_bytes(common + data[at + size:at + 2 * size], "big")
+            at += 2 * size
+            out.update(range(low, high + 1))
+        elif command == 0x00:
+            return out, at
+        else:
+            raise ValueError(f"GLOBSET command {command:#04x}")
+
+
+def idset(sets: Dict[bytes, set]) -> bytes:
+    """A REPLGUID-based IDSET (MS-OXCFXICS 2.2.2.4.2): each REPLGUID, in ascending byte order, then its GLOBSET."""
+    return b"".join(guid + globset(counters) for guid, counters in sorted(sets.items()) if counters)
+
+
+def replid_idset(sets: Dict[int, set]) -> bytes:
+    """A REPLID-based IDSET (MS-OXCFXICS 2.2.2.4.1): each REPLID, lowest first, then its GLOBSET."""
+    return b"".join(struct.pack("<H", repl) + globset(counters) for repl, counters in sorted(sets.items()) if counters)
+
+
+def read_idset(data: bytes) -> Dict[bytes, set]:
+    """A REPLGUID-based IDSET as {REPLGUID: GLOBCNTs}. A zero-length one, as a client sends on its first
+    synchronization (3.1.5.2), is empty."""
+    out: Dict[bytes, set] = {}
+    at = 0
+    while at < len(data):
+        guid = bytes(data[at:at + 16])
+        counters, at = read_globset(data, at + 16)
+        out.setdefault(guid, set()).update(counters)
+    return out
+
+
+def change_mark(message: "Message") -> str:
+    """What a message is, for telling whether it has changed: its properties, its read state and change tracking
+    aside, its recipients and its attachments."""
+    tracking = {PR_SOURCE_KEY, PR_CHANGE_KEY, PR_PREDECESSOR_CHANGE_LIST, PR_LAST_MODIFICATION_TIME}
+    props = {tag: (value & ~0x01 if tag == PR_MESSAGE_FLAGS else value) for tag, value in message.props.items()
+             if tag not in tracking}
+    return repr((sorted(props.items(), key=lambda item: item[0]), message.recipients,
+                 [(a.num, sorted(a.props.items(), key=lambda item: item[0])) for a in message.attachments]))
+
+
+def merge_pcl(pcl: bytes, change: bytes) -> bytes:
+    """A PredecessorChangeList (MS-OXCFXICS 2.2.2.3) merged with `change`: one SizedXid per NamespaceGuid, the
+    higher LocalId kept, sorted by NamespaceGuid."""
+    xids: Dict[bytes, bytes] = {}
+    at = 0
+    while at < len(pcl):
+        size = pcl[at]
+        item = bytes(pcl[at + 1:at + 1 + size])
+        xids[item[:16]] = item
+        at += 1 + size
+    old = xids.get(change[:16])
+    if old is None or len(old) != len(change) or old[16:] < change[16:]:
+        xids[change[:16]] = change
+    return b"".join(bytes([len(x)]) + x for _, x in sorted(xids.items()))
+
+
+class SyncContext:
+    """A synchronization download context (MS-OXCFXICS 2.2.3.2.1.1): the folder, what RopSynchronizationConfigure
+    asked for, the ICS state properties the client uploaded (3.2.5.9.2: the data of every
+    RopSynchronizationUploadStateStreamContinue for a property, concatenated), and, once the first
+    RopFastTransferSourceGetBuffer has made it, the stream and the final ICS state."""
+
+    def __init__(self, folder: Folder, kind: int, send_options: int, flags: int, extra: int, tags: List[int],
+                 restriction: Optional[dict] = None, upload: bool = False):
+        self.folder, self.kind, self.send_options, self.flags, self.extra = folder, kind, send_options, flags, extra
+        self.tags, self.restriction, self.upload = tags, restriction, upload
+        self.state: Dict[int, bytearray] = {}
+        self.uploading: Optional[int] = None
+        self.download: Optional[FastTransferSource] = None
+        self.final: Dict[int, bytes] = {}
+
+
+def state_stream(names, send_options: int, code_page: int, state: Dict[int, bytes]) -> FastTransferStream:
+    """A state element (MS-OXCFXICS 2.2.4.3.25): IncrSyncStateBegin, the ICS state properties, IncrSyncStateEnd.
+    Each value is binary, MetaTagIdsetGiven's too (3.1.5.2.1)."""
+    stream = FastTransferStream(names, send_options, code_page)
+    stream.marker(INCR_SYNC_STATE_BEGIN)
+    for tag, value in state.items():
+        stream.atoms.append((struct.pack("<II", tag, len(value)), False))
+        stream.atoms.append((bytes(value), True))
+    stream.marker(INCR_SYNC_STATE_END)
+    return stream
+
+
 @dataclass
 class Subscription:
     """A RopRegisterNotification: the events (fnev*), the folder and message, or the whole store, and the logon it
@@ -2753,6 +2922,15 @@ class Session:
                 message.folder.messages.append(message)
                 posted = isinstance(store, PublicStore) and not message.props.get(PR_ASSOCIATED)
             folder = message.folder
+            if message.imported_by is not None:  # a new internal change number, the change key kept (MS-OXCFXICS 3.1.5.3)
+                context, message.imported_by = message.imported_by, None
+                store = self.store_of(message)
+                store.counter += 1
+                message.change = [store.counter, change_mark(message), message.props[PR_LAST_MODIFICATION_TIME]]
+                seen = META_CNSET_SEEN_FAI if message.props.get(PR_ASSOCIATED) else META_CNSET_SEEN
+                state = read_idset(bytes(context.state.get(seen, b"")))
+                state.setdefault(store.repl_guid, set()).add(store.counter)
+                context.state[seen] = bytearray(idset(state))
             if posted:
                 self.server.posted(message, message.props[PR_LAST_MODIFICATION_TIME])
             for session in self.server.all_sessions():
@@ -3223,6 +3401,8 @@ class Session:
             size = min(r.u16(), self.room - 64)
         w.u8(0x4E), w.u8(index)
         source = self.objects.get(handles[index]) if index < len(handles) else None
+        if isinstance(source, SyncContext):
+            source = self.sync_download(source)
         if not isinstance(source, FastTransferSource):
             w.u32(ecNullObject)
             return
@@ -3271,6 +3451,327 @@ class Session:
             return
         upload.put(data)
         w.u32(ecNone), w.u16(0x0001), w.u16(0), w.u16(0), w.u8(0), w.u16(len(data))
+
+    def rop_70(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationConfigure: LogonId, InputHandleIndex, OutputHandleIndex, SynchronizationType,
+        SendOptions, SynchronizationFlags, RestrictionDataSize, RestrictionData, SynchronizationExtraFlags,
+        PropertyTagCount, PropertyTags. Reply: ReturnValue; the output object is a synchronization download
+        context on the folder (MS-OXCFXICS 2.2.3.2.1.1). An unknown SynchronizationType or the Reserved flag
+        fails the ROP (3.2.5.9.1.1)."""
+        logon_id, index, out_index, kind, send_options = r.u8(), r.u8(), r.u8(), r.u8(), r.u8()
+        flags = r.u16()
+        raw = r.take(r.u16())  # RestrictionData: for a content synchronization only
+        restriction = read_restriction(r.part(raw)) if raw else None
+        extra = r.u32()
+        tags = r.tags(r.u16())
+        w.u8(0x70), w.u8(out_index)
+        folder = self.objects.get(handles[index]) if index < len(handles) else None
+        if not isinstance(folder, Folder) or self.logons.get(logon_id) is None:
+            w.u32(ecNullObject)
+            return
+        if kind not in (SYNC_CONTENTS, SYNC_HIERARCHY) or flags & SYNC_RESERVED:
+            w.u32(ecInvalidParam)
+            return
+        handles[out_index] = self.add(SyncContext(folder, kind, send_options, flags, extra, tags, restriction))
+        w.u32(ecNone)
+
+    def rop_7E(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationOpenCollector: LogonId, InputHandleIndex, OutputHandleIndex, IsContentsCollector.
+        The output object is a synchronization upload context on the folder (MS-OXCFXICS 2.2.3.2.4.1), for
+        contents or for the hierarchy."""
+        logon_id, index, out_index, contents = r.u8(), r.u8(), r.u8(), r.u8()
+        w.u8(0x7E), w.u8(out_index)
+        folder = self.objects.get(handles[index]) if index < len(handles) else None
+        if not isinstance(folder, Folder) or self.logons.get(logon_id) is None:
+            w.u32(ecNullObject)
+            return
+        kind = SYNC_CONTENTS if contents else SYNC_HIERARCHY
+        handles[out_index] = self.add(SyncContext(folder, kind, 0, 0, 0, [], upload=True))
+        w.u32(ecNone)
+
+    def sync_context(self, handles: list, index: int) -> Optional[SyncContext]:
+        obj = self.objects.get(handles[index]) if index < len(handles) else None
+        return obj if isinstance(obj, SyncContext) else None
+
+    def rop_75(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationUploadStateStreamBegin: LogonId, InputHandleIndex, StateProperty,
+        TransferBufferSize. The ICS state property's value starts again empty (MS-OXCFXICS 3.2.5.9.2.1)."""
+        r.u8()
+        index, tag, _size = r.u8(), r.u32(), r.u32()
+        w.u8(0x75), w.u8(index)
+        context = self.sync_context(handles, index)
+        if context is None:
+            w.u32(ecNullObject)
+            return
+        context.uploading = tag
+        context.state[tag] = bytearray()
+        w.u32(ecNone)
+
+    def rop_76(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationUploadStateStreamContinue: LogonId, InputHandleIndex, StreamDataSize (4 bytes),
+        StreamData, added to the property being uploaded (MS-OXCFXICS 3.2.5.9.2.2)."""
+        r.u8()
+        index = r.u8()
+        data = r.take(r.u32())
+        w.u8(0x76), w.u8(index)
+        context = self.sync_context(handles, index)
+        if context is None or context.uploading is None:
+            w.u32(ecNullObject)
+            return
+        context.state[context.uploading] += data
+        w.u32(ecNone)
+
+    def rop_77(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationUploadStateStreamEnd: LogonId, InputHandleIndex (MS-OXCFXICS 3.2.5.9.2.3)."""
+        r.u8()
+        index = r.u8()
+        w.u8(0x77), w.u8(index)
+        context = self.sync_context(handles, index)
+        if context is None:
+            w.u32(ecNullObject)
+            return
+        context.uploading = None
+        w.u32(ecNone)
+
+    def rop_82(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationGetTransferState: LogonId, InputHandleIndex, OutputHandleIndex. The output object is
+        a FastTransfer download context whose stream is a state element (MS-OXCFXICS 2.2.3.2.3.1): the initial
+        ICS state until the download's stream has all gone, then the final state (3.2.5.9.3.1)."""
+        logon_id, index, out_index = r.u8(), r.u8(), r.u8()
+        w.u8(0x82), w.u8(out_index)
+        context = self.sync_context(handles, index)
+        logon = self.logons.get(logon_id)
+        if context is None or logon is None:
+            w.u32(ecNullObject)
+            return
+        done = context.download is not None and not context.download.stream.atoms
+        state = context.final if done else {tag: bytes(value) for tag, value in context.state.items()}
+        if context.upload:  # the checkpoint state, which leaves out MetaTagIdsetGiven (3.1.5.2.1)
+            state = {tag: value for tag, value in state.items() if tag >> 16 != META_IDSET_GIVEN >> 16}
+        stream = state_stream(logon.store.names, context.send_options, self.code_page, state)
+        handles[out_index] = self.add(FastTransferSource(stream, sum(len(a) for a, _ in stream.atoms)))
+        w.u32(ecNone)
+
+    def folder_change(self, store, folder: Folder) -> tuple:
+        """A folder's change number (its GLOBCNT) and last modification time. The folder gets one when this is
+        first asked, and a new one whenever its name, parent or own properties have changed since: "a new change
+        number is assigned to a messaging object each time it is modified" (MS-OXCFXICS 3.1.5.3)."""
+        from . import winapi
+
+        mark = (folder.name, folder.parent.fid if folder.parent else 0,
+                repr(sorted(folder.props.items(), key=lambda item: item[0])))
+        if folder.change is None or folder.change[1] != mark:
+            store.counter += 1
+            folder.change = [store.counter, mark, winapi.now_filetime(self.server.emu)]
+        return folder.change[0], folder.change[2]
+
+    def sync_download(self, context: SyncContext) -> FastTransferSource:
+        """The download stream of a synchronization context, made once, from the ICS state the client uploaded
+        (MS-OXCFXICS 3.2.5.3). A hierarchy synchronization is a hierarchySync (2.2.4.3.9): a folderChange for
+        each folder under the context's folder whose change number MetaTagCnsetSeen doesn't hold, parents before
+        children; deletions for the Folder IDs MetaTagIdsetGiven holds that are no longer there, unless
+        NoDeletions; then the final ICS state: every Folder ID there now, and the change numbers seen with
+        those just sent."""
+        if context.download is not None:
+            return context.download
+        if context.kind == SYNC_CONTENTS:
+            return self.contents_download(context)
+        store = self.store_of(context.folder)
+        guid = store.repl_guid
+        stream = FastTransferStream(store.names, context.send_options, self.code_page)
+        given = read_idset(bytes(context.state.get(META_IDSET_GIVEN, b"")))
+        seen = read_idset(bytes(context.state.get(META_CNSET_SEEN, b"")))
+        excluded = {tag >> 16 for tag in context.tags}
+        folders, todo = [], list(reversed(context.folder.children))
+        while todo:  # depth first, a parent before its children
+            folder = todo.pop()
+            folders.append(folder)
+            todo.extend(reversed(folder.children))
+        for folder in folders:
+            cn, when = self.folder_change(store, folder)
+            seen.setdefault(guid, set())
+            if cn in seen[guid]:
+                continue
+            seen[guid].add(cn)
+            own = folder.props.get(PR_SOURCE_KEY) if not context.flags & SYNC_NO_FOREIGN_IDENTIFIERS else None
+            parent = (b"" if folder.parent is context.folder
+                      else (folder.parent.props.get(PR_SOURCE_KEY) if not context.flags & SYNC_NO_FOREIGN_IDENTIFIERS
+                            else None) or xid(guid, globcnt(folder.parent.fid)))
+            change = xid(guid, cn)
+            stream.marker(INCR_SYNC_CHG)
+            stream.prop(PR_PARENT_SOURCE_KEY, parent)
+            stream.prop(PR_SOURCE_KEY, own or xid(guid, globcnt(folder.fid)))
+            stream.prop(PR_LAST_MODIFICATION_TIME, folder.props.get(PR_LAST_MODIFICATION_TIME, when))
+            stream.prop(PR_CHANGE_KEY, change)
+            stream.prop(PR_PREDECESSOR_CHANGE_LIST, bytes([len(change)]) + change)
+            stream.prop(PR_DISPLAY_NAME, folder.props.get(PR_DISPLAY_NAME, folder.name))
+            if context.extra & SYNC_EXTRA_EID:
+                stream.prop(PR_FID, folder.fid)
+            if context.flags & SYNC_NO_FOREIGN_IDENTIFIERS or context.extra & SYNC_EXTRA_EID:
+                stream.prop(PR_PARENT_FID, folder.parent.fid)
+            fixed = {PR_PARENT_SOURCE_KEY, PR_SOURCE_KEY, PR_LAST_MODIFICATION_TIME, PR_CHANGE_KEY,
+                     PR_PREDECESSOR_CHANGE_LIST, PR_FID, PR_PARENT_FID}
+            stream.props({tag: value for tag, value in self.properties(folder).items()
+                          if tag >> 16 not in excluded and tag not in fixed and tag >> 16 != PR_DISPLAY_NAME >> 16})
+        now = {globcnt(folder.fid) for folder in folders}
+        gone = given.get(guid, set()) - now
+        if gone and not context.flags & SYNC_NO_DELETIONS:
+            stream.marker(INCR_SYNC_DEL)
+            stream.prop(META_IDSET_DELETED, replid_idset({store.replicas[guid]: gone}))
+        context.final = {META_IDSET_GIVEN: idset({guid: now}), META_CNSET_SEEN: idset(seen)}
+        stream.atoms += state_stream(store.names, context.send_options, self.code_page, context.final).atoms
+        stream.marker(INCR_SYNC_END)
+        context.download = FastTransferSource(stream, sum(len(a) for a, _ in stream.atoms))
+        return context.download
+
+    def rop_72(self, r: In, w: Out, handles: list) -> None:
+        """RopSynchronizationImportMessageChange: LogonId, InputHandleIndex, OutputHandleIndex, ImportFlag
+        (Associated 0x10, FailOnConflict 0x40), PropertyValueCount, PropertyValues (PidTagSourceKey,
+        PidTagLastModificationTime, PidTagChangeKey, PidTagPredecessorChangeList). Reply: ReturnValue, MessageId
+        (0). The output object is the message to fill, empty; nothing is kept until RopSaveChangesMessage
+        (MS-OXCFXICS 2.2.3.2.4.2, 3.2.5.9.4.2), which keeps the change key and PCL given here (3.1.5.3)."""
+        logon_id, index, out_index, flags = r.u8(), r.u8(), r.u8(), r.u8()
+        values = dict(r.tagged() for _ in range(r.u16()))
+        w.u8(0x72), w.u8(out_index)
+        context = self.sync_context(handles, index)
+        if context is None or not context.upload or context.kind != SYNC_CONTENTS:
+            w.u32(ecNullObject)
+            return
+        if flags & ~0x50:
+            w.u32(ecInvalidParam)
+            return
+        store = self.store_of(context.folder)
+        source = values.get(PR_SOURCE_KEY)
+        existing = [m for m in context.folder.messages
+                    if m.props.get(PR_SOURCE_KEY, xid(store.repl_guid, globcnt(m.mid))) == source]
+        if existing:
+            raise NotImplementedError("importing a change to a message the server has")
+        from . import winapi
+
+        now = winapi.now_filetime(self.server.emu)
+        message = Message(0, context.folder, {PR_ASSOCIATED: bool(flags & 0x10), PR_CREATION_TIME: now, **values},
+                          saved=False, imported_by=context)
+        handles[out_index] = self.add(message)
+        w.u32(ecNone), w.u64(0)
+
+    def message_change(self, store, message: Message) -> tuple:
+        """A message's change number, the time it got it, and the change number of its read state. The message
+        gets a new change number whenever its properties, recipients or attachments have changed, its read state
+        aside, which has its own (MS-OXCFXICS 3.1.5.3, 3.2.5.6)."""
+        from . import winapi
+
+        now = winapi.now_filetime(self.server.emu)
+        mark = change_mark(message)
+        if message.change is None or message.change[1] != mark:
+            store.counter += 1
+            message.change = [store.counter, mark, now]
+            # A change made here: its change key is made from the new change number, and the PCL merged with it
+            # (2.2.1.2.7, 3.1.5.3)
+            change = xid(store.repl_guid, store.counter)
+            message.props.pop(PR_CHANGE_KEY, None)
+            message.props[PR_PREDECESSOR_CHANGE_LIST] = merge_pcl(message.props.get(PR_PREDECESSOR_CHANGE_LIST, b""),
+                                                                   change)
+        read = bool(message.props.get(PR_MESSAGE_FLAGS, 0) & 0x01)
+        if message.read_change is None or message.read_change[1] != read:
+            store.counter += 1
+            message.read_change = [store.counter, read, now]
+        return message.change[0], message.change[2], message.read_change[0]
+
+    def contents_download(self, context: SyncContext) -> FastTransferSource:
+        """A content synchronization's contentsSync (MS-OXCFXICS 2.2.4.3.2, 3.2.5.3): a messageChangeFull for
+        each message in scope, normal ones with the Normal flag, FAI ones with the FAI flag, whose change number
+        the matching CNSET doesn't hold; deletions for the Message IDs MetaTagIdsetGiven holds that are gone or,
+        unless IgnoreNoLongerInScope, no longer match the restriction; with ReadState, the read state changes
+        the client hasn't had; then the final ICS state."""
+        store = self.store_of(context.folder)
+        guid, repl = store.repl_guid, store.replicas[store.repl_guid]
+        stream = FastTransferStream(store.names, context.send_options, self.code_page)
+        state = {tag: read_idset(bytes(context.state.get(tag, b""))) for tag in
+                 (META_IDSET_GIVEN, META_CNSET_SEEN, META_CNSET_SEEN_FAI, META_CNSET_READ)}
+        given = state[META_IDSET_GIVEN].get(guid, set())
+        for tag in (META_CNSET_SEEN, META_CNSET_SEEN_FAI, META_CNSET_READ):
+            state[tag].setdefault(guid, set())
+        excluded = {tag >> 16 for tag in context.tags}
+        only = context.flags & SYNC_ONLY_SPECIFIED_PROPERTIES
+        everything = [m for m in context.folder.messages if m.saved and m.container is None]
+        kinds = [m for m in everything if (context.flags & SYNC_FAI if m.props.get(PR_ASSOCIATED)
+                                           else context.flags & SYNC_NORMAL)]
+        scope = [m for m in kinds if context.restriction is None or matches(context.restriction, self.properties(m))]
+        if context.extra & SYNC_EXTRA_ORDER_BY_DELIVERY_TIME:  # newest first (3.2.5.9.1.1)
+            scope.sort(key=lambda m: m.props.get(PR_MESSAGE_DELIVERY_TIME, m.props.get(PR_LAST_MODIFICATION_TIME, 0)),
+                       reverse=True)
+        downloaded, read, unread = set(), set(), set()
+        for message in scope:
+            cn, when, read_cn = self.message_change(store, message)
+            fai = bool(message.props.get(PR_ASSOCIATED))
+            seen = state[META_CNSET_SEEN_FAI if fai else META_CNSET_SEEN][guid]
+            if cn in seen:
+                continue
+            seen.add(cn)
+            downloaded.add(message.mid)
+            own = message.props.get(PR_SOURCE_KEY) if not context.flags & SYNC_NO_FOREIGN_IDENTIFIERS else None
+            change = message.props.get(PR_CHANGE_KEY, xid(guid, cn))
+            stream.marker(INCR_SYNC_CHG)
+            stream.prop(PR_SOURCE_KEY, own or xid(guid, globcnt(message.mid)))
+            stream.prop(PR_LAST_MODIFICATION_TIME, message.props.get(PR_LAST_MODIFICATION_TIME, when))
+            stream.prop(PR_CHANGE_KEY, change)
+            stream.prop(PR_PREDECESSOR_CHANGE_LIST,
+                        message.props.get(PR_PREDECESSOR_CHANGE_LIST, bytes([len(change)]) + change))
+            stream.prop(PR_ASSOCIATED, fai)
+            if context.extra & SYNC_EXTRA_EID:
+                stream.prop(PR_MID, message.mid)
+            if context.extra & SYNC_EXTRA_MESSAGE_SIZE:  # the store keeps no PidTagMessageSize
+                raise NotImplementedError("PidTagMessageSize in a message change header")
+            if context.extra & SYNC_EXTRA_CN:
+                stream.prop(PR_CHANGE_NUMBER, fid(repl, cn))
+            stream.marker(INCR_SYNC_MESSAGE)
+            props = self.properties(message)
+            if only and not (fai and context.flags & SYNC_IGNORE_SPECIFIED_ON_FAI):
+                keep = {tag >> 16 for tag in context.tags}
+                leave = {tag for tag in props if tag >> 16 not in keep}
+                leave |= {t for t in (PR_MESSAGE_RECIPIENTS, PR_MESSAGE_ATTACHMENTS) if t >> 16 not in keep}
+            elif only:
+                leave = set()
+            else:
+                leave = {tag for tag in props if tag >> 16 in excluded}
+                leave |= {t for t in (PR_MESSAGE_RECIPIENTS, PR_MESSAGE_ATTACHMENTS) if t >> 16 in excluded}
+            leave |= {PR_SOURCE_KEY, PR_CHANGE_KEY, PR_PREDECESSOR_CHANGE_LIST, PR_LAST_MODIFICATION_TIME, PR_ASSOCIATED,
+                      PR_MID}
+            content = Message(message.mid, message.folder, {t: v for t, v in props.items() if t not in leave},
+                              message.recipients, attachments=message.attachments)
+            stream.message_content(content, leave)
+        now = {globcnt(m.mid) for m in scope}
+        if not context.flags & SYNC_NO_DELETIONS:
+            present = {globcnt(m.mid) for m in kinds}
+            gone, out = given - present, set()
+            if not context.flags & SYNC_IGNORE_NO_LONGER_IN_SCOPE:
+                out = (given & present) - now
+            if gone or out:
+                stream.marker(INCR_SYNC_DEL)
+                if gone:
+                    stream.prop(META_IDSET_DELETED, replid_idset({repl: gone}))
+                if out:
+                    stream.prop(META_IDSET_NO_LONGER_IN_SCOPE, replid_idset({repl: out}))
+        for message in scope:
+            _cn, _when, read_cn = self.message_change(store, message)
+            if message.props.get(PR_ASSOCIATED) or read_cn in state[META_CNSET_READ][guid]:
+                continue
+            state[META_CNSET_READ][guid].add(read_cn)
+            if message.mid not in downloaded:
+                (read if message.props.get(PR_MESSAGE_FLAGS, 0) & 0x01 else unread).add(globcnt(message.mid))
+        if context.flags & SYNC_READ_STATE and (read or unread):
+            stream.marker(INCR_SYNC_READ)
+            if read:
+                stream.prop(META_IDSET_READ, replid_idset({repl: read}))
+            if unread:
+                stream.prop(META_IDSET_UNREAD, replid_idset({repl: unread}))
+        context.final = {META_IDSET_GIVEN: idset({guid: now}), META_CNSET_SEEN: idset(state[META_CNSET_SEEN]),
+                         META_CNSET_SEEN_FAI: idset(state[META_CNSET_SEEN_FAI]),
+                         META_CNSET_READ: idset(state[META_CNSET_READ])}
+        stream.atoms += state_stream(store.names, context.send_options, self.code_page, context.final).atoms
+        stream.marker(INCR_SYNC_END)
+        context.download = FastTransferSource(stream, sum(len(a) for a, _ in stream.atoms))
+        return context.download
 
     def rop_86(self, r: In, w: Out, handles: list) -> None:
         """RopTellVersion: LogonId, InputHandleIndex, Version (three 16-bit numbers): the other server's
