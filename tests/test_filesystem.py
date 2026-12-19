@@ -86,3 +86,28 @@ def test_a_locked_range_refuses_reads_and_writes_through_other_opens(emu):
     assert winapi.UnlockFile(emu, mine, 4, 0, 2, 0) == 1
     winapi.SetFilePointer(emu, other, 4, 0, 0)
     assert winapi.ReadFile(emu, other, buf, 2, done, 0) == 1
+
+
+def test_a_read_at_the_end_of_the_file_fails_only_with_an_overlapped(emu):
+    """ReadFile at or past the end of a file: with no OVERLAPPED it succeeds and reads nothing; with one, as Outlook
+    2010's MSPST32 reads, it fails with ERROR_HANDLE_EOF and leaves the OVERLAPPED and its event alone."""
+    import struct
+
+    emu.files["C:\\SHORT.DAT"] = bytearray(b"0123456789")
+    h = HANDLERS["CreateFileA"][0](emu, _str(emu, "C:\\SHORT.DAT"), 0x80000000, 3, 0, 3, 0x40000080, 0)
+    buf, done = emu.alloc(16), emu.alloc(4)
+    winapi.SetFilePointer(emu, h, 10, 0, 0)
+    assert winapi.ReadFile(emu, h, buf, 4, done, 0) == 1 and emu.u32(done) == 0
+    event = HANDLERS["CreateEventA"][0](emu, 0, 1, 0, 0)
+    for offset, result in ((6, 4), (10, None), (0xFFFFFFFE, None)):
+        ov = emu.alloc_bytes(struct.pack("<5I", 0x103, 0x55, offset, 0, event))
+        emu.put_u32(done, 0x77)
+        if result is None:
+            assert winapi.ReadFile(emu, h, buf, 4, done, ov) == 0
+            assert emu.last_error == winapi.ERROR_HANDLE_EOF and emu.u32(done) == 0
+            assert struct.unpack("<2I", emu.read(ov, 8)) == (0x103, 0x55)
+            assert HANDLERS["WaitForSingleObject"][0](emu, event, 0) == 0x102  # WAIT_TIMEOUT
+        else:
+            assert winapi.ReadFile(emu, h, buf, 4, done, ov) == 1 and emu.u32(done) == result
+            assert emu.read(buf, 4) == b"6789"
+            HANDLERS["ResetEvent"][0](emu, event)

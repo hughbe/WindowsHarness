@@ -767,15 +767,26 @@ def _seek(emu, handle, offset, origin) -> int:
     return emu.handles[handle][1]
 
 
+ERROR_HANDLE_EOF = 38
+
+
 @api("ReadFile", 5)
 def ReadFile(emu, handle, buf, count, p_read, overlapped):
-    """Reads at the file pointer, or with an OVERLAPPED at its offset (_start_overlapped)."""
+    """Reads at the file pointer, or with an OVERLAPPED at its offset (_start_overlapped). At or past the end of the
+    file, a read without an OVERLAPPED succeeds with no bytes, and one with an OVERLAPPED fails with ERROR_HANDLE_EOF,
+    as Microsoft's documentation of ReadFile says. The file system fails that read before it starts, so the OVERLAPPED
+    isn't written and its event isn't signalled."""
     if handle not in emu.handles:
         return 0
     _start_overlapped(emu, handle, overlapped)
     if locked_against(emu, handle, count):
         if p_read:
             emu.put_u32(p_read, 0)
+        return 0
+    if overlapped and count and emu.handles[handle][1] >= len(emu.files[emu.handles[handle][0]]):
+        if p_read:
+            emu.put_u32(p_read, 0)
+        emu.last_error = ERROR_HANDLE_EOF
         return 0
     n = _read(emu, handle, buf, count)
     if p_read:
