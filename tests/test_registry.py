@@ -2,9 +2,11 @@
 KEY_READ, and the access each call checks ("Registry Key Security and Access Rights", Microsoft Learn; Wine's
 advapi32 and server/registry.c)."""
 
+import os
+
 import pytest
 
-from windowsharness import registry
+from windowsharness import binary, registry
 from windowsharness.emu import Emulator
 from windowsharness.winapi import HANDLERS
 
@@ -85,3 +87,31 @@ def test_other_keys_keep_full_access(emu):
     assert err == 0
     value = emu.alloc_bytes(b"1\0")
     assert call(emu, "RegSetValueExA", key, text(emu, "x"), 0, registry.REG_SZ, value, 2) == 0
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(binary.CACHE_DIR, "SELFREG.DLL"))
+                    and not os.path.exists(binary.OUTLOOK97_ISO), reason="needs the Outlook 97 CD image (OUTLOOK97_ISO)")
+def test_office_s_selfreg_dll_merges_an_srg_file_and_takes_it_out():
+    """The CD's SelfReg.dll, which MSO97.DLL loads to register Office's .SRG files, run on one: RegistryAdd (a wide
+    path) writes its keys, putting the file's folder for <product path> and the running program's name for
+    <app name>, and leaving <BuildFlavor> as it is, as in OUTLOOK.SRG's ExcludeCustomDlls list; RegistryDelete
+    takes the keys out again. Both return 0."""
+    from windowsharness import winapi
+
+    emu = Emulator()
+    emu.libraries = {"SELFREG.DLL": binary.path("SELFREG.DLL")}
+    emu.module_path = b"C:\\OFFICE\\OUTLOOK.EXE"
+    assert winapi.load_library_now(emu, "SELFREG.DLL", emu.libraries["SELFREG.DLL"])
+    exports = emu.module_named("SELFREG.DLL").exports
+    emu.files["C:\\OFFICE\\T.SRG"] = bytearray(
+        b'REGEDIT4\r\n[HKEY_CLASSES_ROOT\\CLSID\\{0006F005-0000-0000-C000-000000000046}\\LocalServer32]\r\n'
+        b'@="<product path>\\\\OUTLOOK.EXE"\r\n[HKEY_LOCAL_MACHINE\\Software\\Test]\r\n'
+        b'"List"="REG_SZ:A.DLL;<BuildFlavor>B.DLL"\r\n"App"="<app name>"\r\n')
+    path = emu.alloc_bytes("C:\\Office\\T.SRG\0".encode("utf-16-le"))
+    assert emu.call(exports["RegistryAdd"], path, 0) == 0
+    server = (0x80000000, "CLSID\\{0006F005-0000-0000-C000-000000000046}\\LocalServer32")
+    assert registry.table(emu)[server] == {"": (registry.REG_SZ, b"C:\\Office\\OUTLOOK.EXE\0")}
+    assert registry.table(emu)[(0x80000002, "Software\\Test")] == {
+        "List": (registry.REG_SZ, b"A.DLL;<BuildFlavor>B.DLL\0"), "App": (registry.REG_SZ, b"OUTLOOK.EXE\0")}
+    assert emu.call(exports["RegistryDelete"], path, 0) == 0
+    assert server not in registry.table(emu) and (0x80000002, "Software\\Test") not in registry.table(emu)

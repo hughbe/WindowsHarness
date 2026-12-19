@@ -1,8 +1,9 @@
-"""Rich Text Format as a plain-text control needs it: writing text in one font as RTF, and reading the text back out
-of RTF. Formatting other than the one font is not kept."""
+"""Rich Text Format as a plain-text control needs it: text written as RTF by the real Rich Edit 2.0 (from_text), and
+the text read back out of RTF (to_text). Formatting is not kept."""
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Optional
 
@@ -85,45 +86,77 @@ def to_text(rtf: bytes) -> bytes:
     return bytes(out)
 
 
-def _escape(text: bytes) -> bytes:
-    out = bytearray()
-    for b in text:
-        ch = bytes([b])
-        if ch in b"\\{}":
-            out += b"\\" + ch
-        elif ch == b"\t":
-            out += b"\\tab "
-        elif ch == b"\r":
-            out += b"\\par\r\n"
-        elif b >= 0x80:
-            out += b"\\'%02x" % b
-        elif b >= 0x20:
-            out += ch
-    return bytes(out)
+# Rich Edit 2.0's messages and styles (richedit.h, winuser.h)
+WM_SETTEXT, EM_EXLIMITTEXT, EM_SETCHARFORMAT, EM_STREAMOUT = 0x000C, 0x0435, 0x0444, 0x044A
+SCF_ALL, SF_RTF = 0x0004, 0x0002
+ES_MULTILINE, WS_POPUP = 0x0004, 0x80000000
+CFM_BOLD, CFM_ITALIC, CFM_UNDERLINE, CFM_FACE, CFM_SIZE = 0x1, 0x2, 0x4, 0x20000000, 0x80000000
+
+_writers: dict = {}  # an emulator running RICHED20.DLL, by ANSI code page
 
 
-def from_text(text: bytes, face: str = "MS Sans Serif", half_points: int = 20, bold: bool = False,
-              italic: bool = False, underline: bool = False, family: str = "fswiss", codepage: int = 1252,
-              final_paragraph: bool = True) -> bytes:
-    """Text (paragraphs ending in CR) in one font, written as Rich Edit 2.0 writes it: the header, the font and
-    colour tables, then the paragraphs. [Inferred: the layout follows Wine's riched20 writer.]"""
-    effects = (b"\\b" if bold else b"") + (b"\\i" if italic else b"") + (b"\\ul" if underline else b"")
-    body = _escape(text)
-    if final_paragraph and not text.endswith(b"\r"):
-        body += b"\\par\r\n"
-    return (b"{\\rtf1\\ansi\\ansicpg%d\\deff0\\deftab720{\\fonttbl{\\f0\\%s %s;}}\r\n"
-            b"{\\colortbl\\red0\\green0\\blue0;}\r\n"
-            b"\\pard\\plain\\f0\\fs%d%s " % (codepage, family.encode(), face.encode("cp1252"), half_points, effects)
-            + body + b"}")
-
-
-def face_of(charformat: bytes) -> Optional[tuple]:
-    """(face, half-points, bold, italic, underline) from a CHARFORMAT's bytes, for the parts its mask gives."""
-    if len(charformat) < 60:
-        return None
+def charformat(face: str, half_points: int, bold: bool = False, italic: bool = False, underline: bool = False,
+               pitch_and_family: int = 0, charset: int = 0) -> bytes:
+    """A CHARFORMATA (richedit.h) giving the face, the size (yHeight in twips, ten to a half-point) and bold,
+    italic and underline."""
     import struct
 
-    _, mask, effects, height = struct.unpack_from("<IIIi", charformat)
-    face = charformat[26:58].split(b"\0", 1)[0].decode("cp1252") if mask & 0x20000000 else None
-    size = height // 10 if mask & 0x80000000 and height > 0 else None  # twips to half-points
-    return face, size, bool(effects & mask & 1), bool(effects & mask & 2), bool(effects & mask & 4)
+    effects = (CFM_BOLD if bold else 0) | (CFM_ITALIC if italic else 0) | (CFM_UNDERLINE if underline else 0)
+    return struct.pack("<IIIiiIBB32s2x", 60, CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE, effects,
+                       half_points * 10, 0, 0, charset, pitch_and_family, face.encode("cp1252"))
+
+
+def _writer(code_page: int):
+    """An emulator with the CD's RICHED20.DLL loaded and its DllMain run, so its window classes are registered: the
+    real Rich Edit 2.0, kept for every later from_text in that code page."""
+    emu = _writers.get(code_page)
+    if emu is None:
+        from . import binary, codepages, winapi
+        from .emu import Emulator
+
+        emu = Emulator()
+        if code_page != 1252:
+            codepages.set_ansi_code_page(emu, code_page)
+        emu.libraries = {"RICHED20.DLL": binary.path("RICHED20.DLL")}
+        if not winapi.load_library_now(emu, "RICHED20.DLL", emu.libraries["RICHED20.DLL"]):
+            raise RuntimeError("RICHED20.DLL's DllMain failed")
+        emu.rtf_written = []
+
+        def write(emu, cookie, buf, count, p_done):  # the EDITSTREAM callback: it takes all it is given
+            emu.rtf_written.append(emu.read(buf, count))
+            emu.put_u32(p_done, count)
+            return 0
+
+        emu.rtf_callback = emu.add_stub("RTF", "from_text", write, 4)
+        _writers[code_page] = emu
+    return emu
+
+
+@functools.lru_cache(maxsize=256)
+def from_text(text: bytes, font: Optional[bytes] = None, code_page: int = 1252) -> bytes:
+    """Text (paragraphs ending in CR, or CR LF) as RTF, as Rich Edit 2.0 writes it: the CD's RICHED20.DLL is run on
+    it, as in a program that keeps its text in a Rich Edit control. A multi-line RichEdit20A control is made
+    (ES_MULTILINE), its text limit raised past the text's length (EM_EXLIMITTEXT), the font set on all its text when
+    `font` gives a CHARFORMAT (EM_SETCHARFORMAT, SCF_ALL; see charformat), the text set (WM_SETTEXT), and the
+    control's RTF streamed out (EM_STREAMOUT, SF_RTF). With no font, the control keeps the font it starts with.
+    Every byte comes from RICHED20.DLL, the NUL it writes after the closing brace included. `code_page` is the
+    machine's ANSI code page, which the text is in."""
+    import struct
+
+    from . import user32
+
+    emu = _writer(code_page)
+    hwnd = user32.create_window(emu, 0, emu.alloc_bytes(b"RichEdit20A\0"), emu.alloc_bytes(b"\0"),
+                                WS_POPUP | ES_MULTILINE, 0, 0, 400, 300, 0, 0, 0, 0)
+    if not hwnd:
+        raise RuntimeError("RICHED20.DLL's RichEdit20A window wasn't made")
+    emu.rtf_written = []
+    try:
+        user32.send(emu, hwnd, EM_EXLIMITTEXT, 0, max(len(text) + 1, 32767))
+        if font is not None:
+            user32.send(emu, hwnd, EM_SETCHARFORMAT, SCF_ALL, emu.alloc_bytes(font))
+        user32.send(emu, hwnd, WM_SETTEXT, 0, emu.alloc_bytes(text + b"\0"))
+        user32.send(emu, hwnd, EM_STREAMOUT, SF_RTF, emu.alloc_bytes(struct.pack("<III", 0, 0, emu.rtf_callback)))
+    finally:
+        user32.destroy_window(emu, hwnd)
+    return b"".join(emu.rtf_written)

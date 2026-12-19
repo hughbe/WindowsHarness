@@ -162,6 +162,10 @@ OUTLOOK97_FILES = {
     "EMSMDB32.DLL": ("OS/System/emsmdb32.dll", "bdc9c145858af3771fedd1218719851a9f6952b1cb08ca35475fe57098508566"),
     "EMSABP32.DLL": ("OS/System/emsabp32.dll", "5480fd4e9ee721a7899f01f6cedc584f87c0a6b4c1956c16a1735133dc418786"),
     "EMSUI32.DLL": ("OS/System/emsui32.dll", "15b6e87e67fcc6decd140151e7e76f1a5676a560c1778b320f488f908c73c1dc"),
+    # Office's self-registration DLL, which setup copies to the system folder (OUTLOOK.STF line 219, InstallSysFile
+    # "Office DLLs1,selfreg_dll"). MSO97.DLL's MsoFRegistryAdd and MsoFRegistryDelete load it to merge the .SRG files
+    # into the registry and take them out again.
+    "SELFREG.DLL": ("selfreg.dll", "8878e1e600abeb4bd7324a8435f8ffcaea438743bdc9e0da154bdcf8ecc879a3"),
     # The Office Assistant's characters, which MSO97.DLL reads (Outlook.inf's [Office Assistant ACT Files]).
     "CLIPPIT.ACT": ("Office/Actors/clippit.act", "47026de14f910ac2c51e6e509a043ac8e43fd24e0de8266e8feeeadbf65cac4b"),
     "LOGO.ACT": ("Office/Actors/logo.act", "37b09750ba6163b167aa273227902b2f6c27a721ca367a77d01620cfa79d8a4e"),

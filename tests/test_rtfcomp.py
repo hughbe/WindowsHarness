@@ -32,10 +32,22 @@ def test_uncompressed_form_and_a_bad_crc():
 
 
 def test_text_written_as_rtf_reads_back():
+    """rtf.from_text runs the CD's RICHED20.DLL: these are the bytes its EM_STREAMOUT writes for a multi-line
+    control holding the text in 10-point Arial, braces and the backslash escaped, the tab as \\tab and \xe9 as \\'e9,
+    each paragraph ending in \\par and CR LF, the last paragraph's mark included, and a NUL after the closing brace."""
     text = b"Caf\xe9 {1}\tback\\slash\rsecond"
-    written = rtf.from_text(text, "Arial", 20)
-    assert written.startswith(b"{\\rtf1\\ansi") and b"{\\fonttbl{\\f0\\fswiss Arial;}}" in written
+    written = rtf.from_text(text, rtf.charformat("Arial", 20))
+    assert written == (b"{\\rtf1\\ansi\\ansicpg1252\\deff0\\deflang1033{\\fonttbl {\\f0\\fnil\\fcharset0 Arial;}}\r\n"
+                       b"\\uc1\\pard\\f0\\fs20 Caf\\'e9 \\{1\\}\\tab back\\\\slash\\par\r\nsecond\\par\r\n}\r\n\0")
     assert rtf.to_text(written) == text + b"\r"  # the last paragraph's mark
+
+
+def test_rich_edit_writes_its_own_font_without_one_given():
+    """With no CHARFORMAT, the control keeps the font it starts with, and RICHED20 writes that one; a CR LF in the
+    text is one paragraph mark, and a text ending in one has an empty last paragraph."""
+    written = rtf.from_text(b"One\r\nTwo\r\n")
+    assert written.endswith(b"\\pard\\f0\\fs20 One\\par\r\nTwo\\par\r\n\\par\r\n}\r\n\0")
+    assert rtf.to_text(written) == b"One\rTwo\r\r"
 
 
 def test_reading_rtf_skips_destinations_and_keeps_special_characters():

@@ -396,8 +396,9 @@ def _char(emu, win, ch: int) -> int:
 
 
 def _stream(emu, win, flags: int, p_stream: int, out: bool) -> int:
-    """EM_STREAMIN and EM_STREAMOUT, as plain text or RTF (rtf.py: one font, the control's): the program's callback is called with the cookie until it
-    gives (or takes) no more."""
+    """EM_STREAMIN and EM_STREAMOUT, as plain text or RTF: the program's callback is called with the cookie until it
+    gives (or takes) no more. RTF out is what the real RICHED20.DLL writes for the control's text, in the
+    CHARFORMAT the program last set (rtf.from_text); RTF in is read for its text (rtf.to_text)."""
     cookie, _, callback = struct.unpack("<III", emu.read(p_stream, 12))
     is_rtf = flags & 0x3 in (SF_RTF, SF_RTFNOOBJS)
     if not flags & 0x3 or flags & SF_UNICODE:
@@ -407,8 +408,9 @@ def _stream(emu, win, flags: int, p_stream: int, out: bool) -> int:
     if out:
         start, end = st["sel"] if flags & SFF_SELECTION else (0, len(win.text))
         if is_rtf:
-            face, size, bold, italic, underline = rtf.face_of(st["charformat"]) or (None, None, False, False, False)
-            data = rtf.from_text(win.text[start:end], face or "MS Sans Serif", size or 20, bold, italic, underline)
+            from .codepages import ansi
+
+            data = rtf.from_text(bytes(win.text[start:end]), bytes(st["charformat"]) or None, ansi(emu))
         else:
             data = win.text[start:end].replace(b"\r", b"\r\n")
         done = 0

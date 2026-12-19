@@ -23,7 +23,6 @@ KEY_ENUMERATE_SUB_KEYS, RegNotifyChangeKeyValue KEY_NOTIFY, and RegDeleteKey DEL
 from __future__ import annotations
 
 import struct
-import types
 from typing import Dict, Optional, Tuple
 
 from .winapi import HANDLERS, api, const
@@ -849,97 +848,3 @@ def import_registration(emu, text: str, substitutions: Optional[Dict[str, str]] 
         if old is not None:
             del values[old]
         values[name] = (kind, data)
-
-
-# ----- SelfReg.dll: Office's registration of its .srg files ------------------------------------------------------
-# Office 97 ships SelfReg.dll, which Office programs load when they find themselves unregistered (MSO97's
-# MsoFRegistryAdd/MsoFRegistryDelete). It is not one of the program's own files, so it is not run: this stands in.
-# RegistryAdd(file, extra) and RegistryDelete(file, extra) take wide paths and give a Win32 error (0 for success);
-# HrSetupRegistryAdd(file, extra, app name) takes ANSI paths. The file's placeholders are filled in as SelfReg fills
-# them: <product path> is the folder holding the file, <product path short> that folder's short name, <app name>
-# the running program's file name (or the third argument), <windows dir> and <system dir> Windows' folders.
-# Any other placeholder is left as it is. The only one in Office's .srg files is <BuildFlavor>, in OUTLOOK.SRG's
-# Exchange\Client\Options ExcludeCustomDlls list, in front of WGPOMGR.DLL. SelfReg.dll's own handling of it is not
-# known: the DLL is not one of the approved binaries and is not in the cache, so its code was not read. The list
-# already names WGPOMGR.DLL on its own, and no DLL's name begins with "<", so the DLLs Outlook leaves out are the same
-# whether SelfReg keeps the placeholder, drops it, or drops the entry.
-
-
-def _srg_substitutions(emu, path: str, app: Optional[str]) -> Dict[str, str]:
-    from . import filesystem
-
-    folder = filesystem.parent(path)
-    if app is None:
-        module = getattr(emu, "module_path", b"")
-        module = module.decode("cp1252") if isinstance(module, bytes) else module
-        app = module.replace("/", "\\").rsplit("\\", 1)[-1]
-    return {"<product path>": folder, "<product path short>": folder, "<app name>": app,
-            "<windows dir>": filesystem.windows_directory(emu), "<system dir>": filesystem.system_directory(emu)}
-
-
-def _srg_text(emu, path: str) -> Optional[str]:
-    from . import filesystem
-
-    data = emu.files.get(filesystem.full_path(emu, path))
-    return None if data is None else bytes(data).decode("cp1252", "replace")
-
-
-def registry_add(emu, path: str, app: Optional[str] = None) -> int:
-    from . import filesystem
-
-    text = _srg_text(emu, path)
-    log(emu, "RegistryAdd", path)
-    if text is None:
-        return ERROR_FILE_NOT_FOUND
-    import_registration(emu, text, _srg_substitutions(emu, filesystem.full_path(emu, path), app))
-    return ERROR_SUCCESS
-
-
-def registry_delete(emu, path: str) -> int:
-    """Remove what the file added: each value it names, then each of its keys left with no values or subkeys."""
-    from . import filesystem
-
-    text = _srg_text(emu, path)
-    log(emu, "RegistryDelete", path)
-    if text is None:
-        return ERROR_FILE_NOT_FOUND
-    scratch = types.SimpleNamespace(state={})  # the file's keys and values, read into a registry of their own
-    import_registration(scratch, text, _srg_substitutions(emu, filesystem.full_path(emu, path), None))
-    for key, values in table(scratch).items():
-        found = _find(emu, key)
-        if found is None or found not in table(emu):
-            continue
-        mine = table(emu)[found]
-        for name in values:
-            old, _ = _value(mine, name)
-            if old is not None:
-                del mine[old]
-    for key in sorted(table(scratch), key=lambda k: -len(k[1])):
-        found = _find(emu, key)
-        if found in table(emu) and not table(emu)[found] and not list(_subkeys(emu, found)):
-            del table(emu)[found]
-    return ERROR_SUCCESS
-
-
-def _wide_arg(emu, p) -> str:
-    return _text(emu, p, True) if p else ""
-
-
-def _selfreg_add(emu, p_file, p_extra):
-    return registry_add(emu, _wide_arg(emu, p_file))
-
-
-def _selfreg_delete(emu, p_file, p_extra):
-    return registry_delete(emu, _wide_arg(emu, p_file))
-
-
-def _selfreg_setup_add(emu, p_file, p_extra, p_app):
-    app = emu.cstr(p_app).decode("cp1252") if p_app else None
-    return registry_add(emu, emu.cstr(p_file).decode("cp1252") if p_file else "", app)
-
-
-from .winapi import FAKE_MODULES  # noqa: E402
-
-FAKE_MODULES["SELFREG.DLL"] = {"HrSetupRegistryAdd": (_selfreg_setup_add, 3), 5: (_selfreg_setup_add, 3),
-                               "RegistryAdd": (_selfreg_add, 2), 3: (_selfreg_add, 2),
-                               "RegistryDelete": (_selfreg_delete, 2), 4: (_selfreg_delete, 2)}

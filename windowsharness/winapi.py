@@ -1741,7 +1741,9 @@ def _windows_code_page(emu, cp: int) -> Optional[int]:
 @api("MultiByteToWideChar", 6)
 def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
     """`src` in code page `cp` as UTF-16. With no source string, or a length of 0, Windows fails with
-    ERROR_INVALID_PARAMETER and returns 0."""
+    ERROR_INVALID_PARAMETER and returns 0. When the text is longer than `size`, it fails with
+    ERROR_INSUFFICIENT_BUFFER and returns 0 (Microsoft's MultiByteToWideChar page); the buffer is filled as far as it
+    goes, as Wine's does (dlls/kernelbase/locale.c, mbstowcs_sbcs)."""
     from . import codepages
 
     if not src or n == 0:
@@ -1753,13 +1755,20 @@ def MultiByteToWideChar(emu, cp, flags, src, n, dst, size):
     count = len(text) // 2
     if size == 0:
         return count
-    count = min(count, size)
-    emu.write(dst, text[: 2 * count])
-    return count
+    emu.write(dst, text[: 2 * min(count, size)])
+    return count if count <= size else _insufficient_buffer(emu)
+
+
+def _insufficient_buffer(emu) -> int:
+    emu.last_error = 122  # ERROR_INSUFFICIENT_BUFFER
+    return 0
 
 
 @api("WideCharToMultiByte", 8)
 def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
+    """`src`, UTF-16, in code page `cp`. As MultiByteToWideChar, it fails with ERROR_INVALID_PARAMETER with no source
+    string or a length of 0, and with ERROR_INSUFFICIENT_BUFFER, returning 0, when the text is longer than `size`
+    (Microsoft's WideCharToMultiByte page), the buffer filled as far as it goes (Wine's wcstombs_sbcs)."""
     if not src or n == 0:  # as MultiByteToWideChar
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
@@ -1786,9 +1795,8 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
         text = wide.encode(_codec(emu, cp), "replace")
     if size == 0:
         return len(text)
-    text = text[:size]
-    emu.write(dst, text)
-    return len(text)
+    emu.write(dst, text[:size])
+    return len(text) if len(text) <= size else _insufficient_buffer(emu)
 
 
 # DLLs a program loads at run time: none can be, except the fake ones in FAKE_MODULES, whose functions are stubs.
@@ -2927,14 +2935,9 @@ def FormatMessageA(emu, flags, source, message, language, buf, size, args):
 def GetDateFormatA(emu, lcid, flags, p_date, fmt, buf, size):
     """US English dates: the short form (M/d/yy) unless DATE_LONGDATE (2), "dddd, MMMM dd, yyyy"."""
     year, month, _, day = struct.unpack("<4H", emu.read(p_date, 8)) if p_date else (1996, 1, 0, 1)
-    found = calendar_date(year, month, day)
-    if found is None or not 1601 <= year <= 30827:
-        # Not a date: a SYSTEMTIME's year is 1601-30827 (SYSTEMTIME's documentation); GetDateFormat fails with
-        # ERROR_INVALID_PARAMETER when a parameter is invalid (its documentation). Wine's get_date_format checks the
-        # date with SystemTimeToFileTime, so every year to 30827 is formatted, "yyyy" giving all its digits.
-        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+    d = date_to_format(emu, year, month, day)
+    if d is None:
         return 0
-    d = found[0]
     if fmt:
         text = _date_picture(emu.cstr(fmt).decode("cp1252"), d, year)
     elif flags & 2:
@@ -2948,6 +2951,19 @@ def GetDateFormatA(emu, lcid, flags, p_date, fmt, buf, size):
         return 0
     emu.write(buf, out + b"\0")
     return len(out) + 1
+
+
+def date_to_format(emu, year: int, month: int, day: int):
+    """The datetime.date GetDateFormatA and GetDateFormatW fill a picture from (_date_picture, with the year itself),
+    or None, ERROR_INVALID_PARAMETER set, when the SYSTEMTIME's date isn't one. A SYSTEMTIME's year is 1601-30827
+    (SYSTEMTIME's documentation); GetDateFormat fails with ERROR_INVALID_PARAMETER when a parameter is invalid (its
+    documentation). Wine's get_date_format checks the date with SystemTimeToFileTime, so every year to 30827 is
+    formatted, "yyyy" giving all its digits; a year after 9999 is given by calendar_date."""
+    found = calendar_date(year, month, day)
+    if found is None or not 1601 <= year <= 30827:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return None
+    return found[0]
 
 
 def _date_picture(picture: str, d, year: Optional[int] = None) -> str:

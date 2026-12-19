@@ -185,7 +185,7 @@ def install_exchange_client(emu) -> None:
 # SHELL32, RPCRT4 and so on) aren't on the CD and stay Python models.
 CD_LIBRARIES = {"MSVCRT40.DLL": None, "MSVCRT.DLL": None, "RICHED20.DLL": None, "RICHED32.DLL": None,
                 "VBSCRIPT.DLL": None, "ASYCFILT.DLL": None, "OLEPRO32.DLL": None, "OLEAUT32.DLL": None,
-                "OUTLRPC.DLL": OFFICE}  # None: the system folder
+                "OUTLRPC.DLL": OFFICE, "SELFREG.DLL": None}  # None: the system folder
 # The CD's OLE32.DLL (Office/WMS/Common) isn't among them: setup installs it, with OLETHK32 and COMPOBJ, only on
 # Windows 95 (OUTLOOK.STF line 740, "Depend 9", line 9 being OSEqual Win95). On the Windows NT 4.0 the harness reports,
 # NT's own OLE32 runs, so ole32.py stands in for it. MSVCRT20.DLL is copied on every system (line 3802), but only that

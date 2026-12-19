@@ -137,7 +137,7 @@ def test_a_message_saved_or_delivered_keeps_its_one_body_and_gets_its_display_li
                                    recipients=recipients, data=store)
     saved = []
     for body in ({ms.PR_BODY: "Hi there\r\nBye"},
-                 {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", "Arial", 20))}):
+                 {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", rtf.charformat("Arial", 20)))}):
         out = emu.alloc(4)
         ms.open_node(emu, store, folder_named(store, "Inbox"), True).CreateMessage(emu, 0, 0, out)
         message = mapi.objects(emu)[emu.u32(out)]
@@ -159,7 +159,7 @@ def test_the_exchange_store_keeps_the_plain_text_and_the_rtf_in_step():
     RTF; both set PR_RTF_IN_SYNC (2.2.1.58.5)."""
     from windowsharness import rtf, rtfcomp
 
-    props = {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", "Arial", 20))}
+    props = {ms.PR_RTF_COMPRESSED: rtfcomp.compress(rtf.from_text(b"Hi there\rBye", rtf.charformat("Arial", 20)))}
     ms.sync_saved({}, props, [])
     assert ms.get(props, ms.PR_BODY) == "Hi there\r\nBye\r\n" and props[ms.PR_RTF_IN_SYNC] == 1
     props = {ms.PR_BODY: "Hi there\r\nBye"}

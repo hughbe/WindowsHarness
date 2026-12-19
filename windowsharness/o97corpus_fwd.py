@@ -112,11 +112,18 @@ def header(subject: bytes, sender: bytes = b"Lee Park", font: int = 1, to: bytes
             % (font, sender, b" " + to if to else b"", b" " + cc if cc else b"", subject))
 
 
-# The start of the RTF the harness's store makes of a plain-text body (rtf.from_text), with the font RULESWIZ adds
-# for its header, Arial, as \f1; and the CR LF it writes in place of the space that ended "\fs20".
-PLAIN_START = (b"{\\rtf1\\ansi\\ansicpg1252\\deff0\\deftab720{\\fonttbl{\\f0\\fswiss MS Sans Serif;}"
-               b"{\\f1\\fswiss\\fcharset0 Arial;}}\r\n{\\colortbl\\red0\\green0\\blue0;}\r\n"
-               b"\\pard\\plain\\f0\\fs20\r\n")
+# The start of the RTF the harness's store makes of a plain-text body (rtf.from_text: RICHED20.DLL's RTF, in the font
+# a Rich Edit control starts with), as RULESWIZ writes it again: its font table with the font RULESWIZ adds for its
+# header, Arial, as \f1, and the CR LF it writes in place of the space that ended "\fs20".
+PLAIN_START = (b"{\\rtf1\\ansi\\ansicpg1252\\deff0\\deflang1033{\\fonttbl{\\f0\\fnil\\fcharset0 System;}"
+               b"{\\f1\\fswiss\\fcharset0 Arial;}}\r\n\\uc1\\pard\\f0\\fs20\r\n")
+
+
+def rich_edit_text(rtf_text: bytes) -> bytes:
+    """The part of RICHED20's RTF that RULESWIZ keeps as it was after its header: from after the space that ends
+    "\\fs20" to the closing "}", without the CR LF and NUL RICHED20 writes after it."""
+    start = rtf_text.index(b"\\fs20 ") + len(b"\\fs20 ")
+    return rtf_text[start:rtf_text.rindex(b"}") + 1]
 
 
 def forwarded(rtf_text: Optional[bytes], subject: tuple, more: Optional[Callable] = None,
@@ -265,7 +272,7 @@ def cases() -> List[Case]:
         PR_ATTACH_METHOD: ATTACH_BY_VALUE, PR_ATTACH_DATA_BIN: b"notes\r\n", PR_ATTACH_FILENAME: "NOTES.TXT",
         PR_ATTACH_LONG_FILENAME: "notes.txt", PR_ATTACH_EXTENSION: ".txt", PR_DISPLAY_NAME: "notes.txt",
         PR_RENDERING_POSITION: 9, PR_ATTACH_SIZE: 7})
-    with_attachment = rtf.from_text(b"See this: \r").replace(b"this: ", b"this:{\\objattph  }")
+    with_attachment = rtf.from_text(b"See this: ").replace(b"this: ", b"this:{\\objattph  }")
 
     def moved(emu, forward):
         """The attachment moved past the header RULESWIZ puts first: 100 characters of PR_BODY, and the Sent time's"""
@@ -291,7 +298,8 @@ def cases() -> List[Case]:
              "PR_RTF_COMPRESSED and PR_BODY as NotEnoughMemory and they are read as streams) forwarded: the "
              "header is put in, and the rest of the RTF is as it was",
              deliver(rtf_message(rtf.from_text(long_text()), {PR_SUBJECT: "Long"})),
-             forwarded(PLAIN_START + header(b"Long") + rtf._escape(long_text()) + b"}", ("", "FW: Long"))),
+             forwarded(PLAIN_START + header(b"Long") + rich_edit_text(rtf.from_text(long_text())),
+                       ("", "FW: Long"))),
         case("Forward_Attachment", "a message with an attachment (\\objattph in its RTF, rendering position 9) "
              "forwarded: the header is put in before it, and the forward's attachment is moved to 106",
              deliver(rtf_message(with_attachment, {PR_SUBJECT: "Attached", PR_HASATTACH: True}),
@@ -341,7 +349,7 @@ def cases() -> List[Case]:
         case("Forward_UncompressedRtf", "a message whose PR_RTF_COMPRESSED is uncompressed (\"MELA\") forwarded: "
              "RULESWIZ's own RTF code doesn't read it, and the forward's PR_RTF_COMPRESSED is left as 16 bytes of 0 "
              "(the header it writes first); its PR_BODY is the original's",
-             deliver(rtf_message(rtf.from_text(b"Hi there\r"), {PR_SUBJECT: "Mela"}, "MELA")),
+             deliver(rtf_message(rtf.from_text(b"Hi there"), {PR_SUBJECT: "Mela"}, "MELA")),
              forwarded(None, ("", "FW: Mela"), body_kept, raw=bytes(16))),
         case("Forward_RePrefix", "a message with the subject \"RE: FW: Hi\", to Kim and Cc Zoë, forwarded: the "
              "forward's subject is \"FW: \" (PR_SUBJECT_PREFIX) and \"RE: FW: Hi\"; the header's To and Cc name "

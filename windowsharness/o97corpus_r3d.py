@@ -335,9 +335,10 @@ def _forward_cases() -> List[Case]:
         return Case(name, "Options", covers, [], starts_with=STARTS_WITH, server_setup=setup, check=check,
                     expect=_expect())
 
-    see_this = rtf.from_text(b"See this: \r")
+    see_this = rtf.from_text(b"See this: ")
     first = PLAIN_HEAD + b"{\\objattph  } See this\\par\r\n}"
-    unclosed = rtf.from_text(b"Hi there\r")[:-1]
+    hi_there = rtf.from_text(b"Hi there")
+    unclosed = hi_there[:hi_there.rindex(b"}")]  # RICHED20's RTF up to its last "}"
     malformed = [(packed_message(rtfcomp.compress(text), f"Bad {key}", body), []) for key, (text, body) in
                  MALFORMED.items()]
     refills = []

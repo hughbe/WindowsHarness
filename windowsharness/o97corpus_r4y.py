@@ -312,7 +312,7 @@ def _forward_cases() -> List[Case]:
     from .o97corpus_fwd import PR_HASATTACH, STARTS_WITH, _expect, rtf_message
     from .o97corpus_r3d import attachment, deliver_each, forwards
 
-    see_this = rtf.from_text(b"See this: \r")
+    see_this = rtf.from_text(b"See this: ")
     return [
         Case("Y_Forward_ManyAttachments", "Options", f"ForwardCategory_Upload's world; a message with "
              f"{MANY_ATTACHMENTS} attachments (none placed in its RTF) delivered while Outlook isn't running, and "

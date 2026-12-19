@@ -443,7 +443,8 @@ def sync_saved(old: Dict[int, object], props: Dict[int, object], recipients) -> 
     PidTagRtfInSync is TRUE when the RTF "has been synchronized with" PidTagBody (2.2.1.58.5). This model converts
     when the message is saved, so every later read and restriction sees both: when PR_RTF_COMPRESSED is new or
     changed and PR_RTF_IN_SYNC isn't set, PR_BODY becomes the RTF's text (rtf.to_text); when only PR_BODY is new or
-    changed, the RTF is that text in one font (rtf.from_text, the RTF the harness's Rich Edit writes). Either sets
+    changed, the RTF is that text as the CD's RICHED20.DLL writes it (rtf.from_text), in the font a Rich Edit control
+    starts with, as no document gives the server a font. Either sets
     PR_RTF_IN_SYNC. Personal Folders does neither (MSPST32.DLL keeps a message
     saved with only one of the two as it is), so mapistore's own store sets only the display lines."""
     from . import rtf, rtfcomp

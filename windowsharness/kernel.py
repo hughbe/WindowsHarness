@@ -380,18 +380,20 @@ HANDLERS["GetTimeFormatW"] = (_time_format(True), 6)
 
 @api("GetDateFormatW", 6)
 def GetDateFormatW(emu, lcid, flags, p_date, p_format, buf, size):
-    import datetime
-
-    from .winapi import _date_picture
+    """GetDateFormatA's date check and picture (winapi.date_to_format, winapi._date_picture), with the format given,
+    or the locale's long (DATE_LONGDATE, 2) or short date picture: every year to 30827."""
+    from .winapi import _date_picture, date_to_format
 
     year, month, _, day = struct.unpack("<4H", emu.read(p_date, 8)) if p_date else _systemtime(emu, 0)[:4]
-    d = datetime.date(year, month, day)
+    d = date_to_format(emu, year, month, day)
+    if d is None:
+        return 0
     if p_format:
-        text = _date_picture(_w(emu, p_format), d)
+        text = _date_picture(_w(emu, p_format), d, year)
     elif flags & 2:
-        text = _date_picture(_locale_value(0x20), d)
+        text = _date_picture(_locale_value(0x20), d, year)
     else:
-        text = _date_picture(_locale_value(0x1F), d)
+        text = _date_picture(_locale_value(0x1F), d, year)
     n = len(text) + 1
     if size == 0:
         return n
@@ -651,8 +653,12 @@ def EnumResourceNamesA(emu, module, kind, callback, param):
 
 # ----- other programs ---------------------------------------------------------------------------------------------
 # A request to start a program is recorded in emu.events. A program the run lets programs start (emu.programs) runs
-# as another process on the machine (processes.py). Any other succeeds when the program's file is there, and the
-# process made for it has already ended, with exit code 0 [Inferred: what a caller needs to carry on].
+# as another process on the machine (processes.py). When the program's file isn't there, CreateProcess fails with
+# ERROR_FILE_NOT_FOUND, as on Windows. The harness runs no other program: that is its own policy, so that only the
+# approved, hash-checked files run, and not Windows behaviour. For such a program whose file is there, the call
+# succeeds and the harness gives a process (and its first thread) that has already ended with exit code 0, so that a
+# caller waiting for the process or reading its exit code goes on. What the program would have done is left out, and
+# the event in emu.events shows the run that it was asked for.
 
 
 def _start_program(emu, command: str) -> Optional[Tuple[int, int, int, int]]:

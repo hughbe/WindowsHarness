@@ -187,8 +187,9 @@ def test_streaming_out_rtf_and_back_in(emu):
     edit_out = emu.alloc_bytes(struct.pack("<III", 0, 0, emu.add_stub("TEST", "out", stream_out, 4)))
     send(emu, re_.EM_STREAMOUT, re_.SF_RTF, edit_out)
     rtf_text = b"".join(written)
-    assert rtf_text.startswith(b"{\\rtf1") and b"{\\f0\\fswiss Arial;}" in rtf_text
-    assert b"\\fs24 Hi \\{there\\}\\par" in rtf_text
+    # RICHED20's own RTF (rtf.from_text): 12 points is RTF's default size (\\fs24), which it doesn't write
+    assert rtf_text.startswith(b"{\\rtf1") and b"{\\f0\\fnil\\fcharset0 Arial;}" in rtf_text
+    assert b"\\pard\\f0 Hi \\{there\\}\\par" in rtf_text
     source[:] = b"{\\rtf1{\\fonttbl{\\f0 Arial;}}\\pard One\\par Two\\par}"
     edit_in = emu.alloc_bytes(struct.pack("<III", 0, 0, emu.add_stub("TEST", "in", stream_in, 4)))
     send(emu, re_.EM_STREAMIN, re_.SF_RTF, edit_in)

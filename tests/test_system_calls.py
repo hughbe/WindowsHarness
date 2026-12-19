@@ -187,6 +187,23 @@ def test_code_page_conversions_use_the_code_page_asked_for(emu):
             assert emu.read(wide, 2) == "é".encode("utf-16-le")
 
 
+def test_a_conversion_into_too_small_a_buffer_fails(emu):
+    """Microsoft's MultiByteToWideChar and WideCharToMultiByte pages: a buffer too small for the converted text makes
+    the call fail with ERROR_INSUFFICIENT_BUFFER and return 0. The buffer holds as much as fits, as Wine fills it
+    (RICHED20's WM_SETTEXT converts into a 520-character buffer first and takes a larger one when that fails)."""
+    from windowsharness import winapi
+
+    src, wide, out = emu.alloc_bytes(b"abcdef\0"), emu.alloc(16), emu.alloc(8)
+    emu.last_error = 0
+    assert winapi.MultiByteToWideChar(emu, 0, 0, src, -1 & 0xFFFFFFFF, wide, 3) == 0
+    assert emu.last_error == 122 and emu.read(wide, 6) == "abc".encode("utf-16-le")
+    assert winapi.MultiByteToWideChar(emu, 0, 0, src, -1 & 0xFFFFFFFF, wide, 7) == 7
+    emu.last_error = 0
+    assert winapi.WideCharToMultiByte(emu, 0, 0, wide, 6, out, 4, 0, 0) == 0
+    assert emu.last_error == 122 and emu.read(out, 4) == b"abcd"
+    assert winapi.WideCharToMultiByte(emu, 0, 0, wide, 6, out, 6, 0, 0) == 6
+
+
 def test_a_character_the_code_page_lacks_takes_its_best_fit(emu):
     """codepages: Windows encodes a character 1252 or 437 lacks as a similar one, unless asked not to
     (WC_NO_BEST_FIT_CHARS), and only then as the default character, saying so. OemToCharA and CharToOemA convert the
@@ -282,6 +299,26 @@ def test_a_date_after_9999_is_a_date():
     winapi.FileTimeToSystemTime(emu, ft, st)
     assert struct.unpack("<8H", emu.read(st, 16)) == (30827, 12, 5, 31, 23, 0, 0, 0)  # a Friday
     assert not winapi.SystemTimeToFileTime(emu, _systemtime(emu, 30828, 1, 1), ft)
+
+
+def test_get_date_format_w_takes_the_same_years():
+    """GetDateFormatW checks and fills its picture as GetDateFormatA does (winapi.date_to_format): a year after 9999
+    is formatted with all its digits, and a year past 30827 or a day that isn't a date fails with
+    ERROR_INVALID_PARAMETER."""
+    from windowsharness import kernel
+
+    emu = Emulator()
+    out = emu.alloc(128)
+    picture = emu.alloc_bytes("dddd d MMMM yyyy\0".encode("utf-16-le"))
+    assert kernel.GetDateFormatW(emu, 0, 0, _systemtime(emu, 10000, 2, 29), picture, out, 64) == 26
+    assert emu.read(out, 52).decode("utf-16-le") == "Tuesday 29 February 10000\0"
+    assert kernel.GetDateFormatW(emu, 0, 0, _systemtime(emu, 30827, 12, 31), 0, out, 64)
+    assert emu.read(out, 18).decode("utf-16-le") == "12/31/27\0"
+    emu.last_error = 0
+    assert kernel.GetDateFormatW(emu, 0, 0, _systemtime(emu, 30828, 1, 1), 0, out, 64) == 0 and emu.last_error == 87
+    emu.last_error = 0
+    assert kernel.GetDateFormatW(emu, 0, 0, _systemtime(emu, 10001, 2, 29), 0, out, 64) == 0
+    assert emu.last_error == 87
 
 
 def test_the_utc_zone_has_tzres_names():

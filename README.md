@@ -102,7 +102,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `registry` | The Windows registry (ADVAPI32's Reg… calls), kept in Python. |
 | `richedit` | Rich Edit 2.0 (RICHED20.DLL), which Outlook loads for its edit boxes and message text: loading it registers its window classes, RichEdit20A and RichEdit20W. |
 | `rpcrt4` | Windows NT 4.0's RPC run-time (RPCRT4.DLL): bindings to servers on the machine's network, and calls through the interpreted NDR stubs MIDL generates (NdrClientCall) or through the helpers its inline stubs call (ndr.py). |
-| `rtf` | Rich Text Format as a plain-text control needs it: writing text in one font as RTF, and reading the text back out of RTF. |
+| `rtf` | Rich Text Format as a plain-text control needs it: text written as RTF by the real Rich Edit 2.0 (the CD's RICHED20.DLL, run in an emulator of its own), and the text read back out of RTF. |
 | `rtfcomp` | Compressed RTF, as PR_RTF_COMPRESSED holds it ([MS-OXRTFCP]): a 16-byte header (the size after the first field, the raw size, the type, a CRC) and then either the RTF itself ("MELA") or LZFu tokens that copy from a 4096-byte dictionary which starts with a fixed run of RTF text. |
 | `ruleswiz` | Outlook 97's Rules Wizard (RULESWIZ.DLL, 97.04.30), run headless. |
 | `rwzparity` | Parity fuzzing: the OutlookRulesReader library against Outlook 97's own Rules Wizard. |
