@@ -39,7 +39,7 @@ STILL_ACTIVE = 259
 CREATE_SUSPENDED = 0x4
 DEFAULT_STACK = 0x40000
 SLICE = 50_000_000  # instructions a thread may run before the others get a turn
-MAX_THREADS = 120
+MAX_THREADS = 120  # at once: each has its own return address below THREAD_EXIT_TOP
 
 
 @dataclass
@@ -57,6 +57,7 @@ class Thread:
     stack: int = 0
     stack_size: int = 0
     exit_address: int = 0
+    slot: int = 0  # which of the MAX_THREADS return addresses it ends at
     base_depth: int = 0  # emu.depth while it runs at its own top level
     retried: bool = False  # resumed to look at its wait again
     deadline: Optional[int] = None  # when its sleep or timed wait ends (clock µs), while it waits
@@ -619,15 +620,26 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
     from . import system
 
     st = _state(emu)
+    # A thread that has ended gives back its stack and the return address it ended at, as Windows frees a thread's
+    # stack when it ends, so a program that starts a short-lived thread again and again can go on doing so.
+    taken = set()
+    for old in st["threads"].values():
+        if old.state == "done" and old.worker is None:
+            if old.stack:
+                emu.free(old.stack)
+                old.stack = 0
+        else:
+            taken.add(old.slot)
+    slot = next((k for k in range(1, MAX_THREADS + 1) if k not in taken), None)
+    if slot is None:
+        raise EmuError("threads", f"more than {MAX_THREADS} threads at once", start)
     st["count"] += 1
-    if st["count"] > MAX_THREADS:
-        raise EmuError("threads", "too many threads", start)
     tid = emu.__dict__.get("thread_id_base", MAIN_THREAD_ID) + 4 * st["count"]
     handle = system._create(emu, "thread", 0, signalled=False)
     size = min(max(stack_size or DEFAULT_STACK, 0x10000), 0x100000)
     stack = emu.alloc(size)
     t = Thread(tid, handle, start, param, stack=stack, stack_size=size,
-               exit_address=THREAD_EXIT_TOP - 4 * st["count"], cdecl=cdecl,
+               exit_address=THREAD_EXIT_TOP - 4 * slot, slot=slot, cdecl=cdecl,
                suspend_count=1 if flags & CREATE_SUSPENDED else 0, emu=emu)
     # The new thread's TEB: no exception frame yet, its own stack, no last error and every TLS value 0.
     import struct

@@ -306,3 +306,32 @@ def test_a_forked_child_runs_threads_on_its_own_copy_of_memory():
     os.waitpid(pid, 0)
     assert os.read(read, 100) == b"[2]"
     assert bytes(emu.read(cell, 6)) == b"parent"
+
+
+def test_threads_that_have_ended_give_back_their_place():
+    """A program that starts a short-lived thread again and again, as Outlook 2010's MSPST32 does, can start more
+    than MAX_THREADS of them in all. Only threads alive at once are limited."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    second = Code(emu).raw(b"\xFF\x74\x24\x04").call("Mark").raw(b"\x31\xC0\xC2\x04\x00").place()  # Mark(param)
+    # for 200 times: WaitForSingleObject(CreateThread(0, 0, second, i, 0, 0), INFINITE); CloseHandle(it)
+    loop = (Code(emu).raw(b"\x31\xDB")  # xor ebx, ebx
+            .push(0).push(0).raw(b"\x53").push(second).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")
+            .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject").raw(b"\x56").call("CloseHandle")
+            .raw(b"\x43\x81\xFB\xC8\x00\x00\x00")  # inc ebx; cmp ebx, 200
+            )
+    body = b"".join(loop.parts)
+    # jne back to the first push, just after xor ebx, ebx; then ret
+    code = emu.alloc_bytes(body + b"\x75" + struct.pack("<b", 2 - (len(body) + 2)) + b"\xC3")
+    emu.call(code)
+    assert [n for n, _ in marks] == list(range(200))
+    assert len({tid for _, tid in marks}) == 200
+
+
+def test_too_many_threads_alive_at_once_ends_the_run():
+    emu = machine()
+    for _ in range(threads.MAX_THREADS):
+        threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
+    with pytest.raises(Exception, match="threads at once"):
+        threads.create(emu, 0, 0, threads.CREATE_SUSPENDED)
