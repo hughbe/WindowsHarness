@@ -230,3 +230,48 @@ def test_a_direct_mode_stream_s_writes_reach_the_backing_as_they_happen(emu):
     assert call_method(emu, emu.u32(stream), "IStream", "Write", text, 11, 0) == 0
     tree = cfb.read(objects(emu)[emu.u32(lock)].read_all())
     assert bytes(tree.children["NOTES"].data) == b"written now"
+
+
+class _Offer(ole32.ClipboardData):
+    """A data object of a program's own: each format it offers, rendered from its own data when asked."""
+
+    def __init__(self, emu, data):
+        super().__init__(emu)
+        self.data, self.asked = data, []
+
+    def _formats(self, emu):
+        return list(self.data)
+
+    def GetData(self, emu, p_fmt, p_medium):
+        fmt = emu.u16(p_fmt)
+        self.asked.append(fmt)
+        if fmt not in self.data:
+            return ole32.DV_E_FORMATETC
+        handle = HANDLERS["GlobalAlloc"][0](emu, 0x42, len(self.data[fmt]))
+        emu.write(HANDLERS["GlobalLock"][0](emu, handle), self.data[fmt])
+        HANDLERS["GlobalUnlock"][0](emu, handle)
+        emu.write(p_medium, struct.pack("<III", ole32.TYMED_HGLOBAL, handle, 0))
+        return 0
+
+
+def test_a_data_object_on_the_clipboard_offers_its_formats_on_the_windows_clipboard(emu):
+    """OleSetClipboard empties the Windows clipboard and offers each format the object's EnumFormatEtc gives, so a
+    program's menu finds them with IsClipboardFormatAvailable; the data is rendered by GetData only when asked for."""
+    _call(emu, "SetClipboardData", 1, 0)
+    offer = _Offer(emu, {0xC001: b"\0\0", 0xC004: b"chart"})
+    assert _call(emu, "OleSetClipboard", offer.address) == 0
+    assert _call(emu, "IsClipboardFormatAvailable", 0xC001) and _call(emu, "IsClipboardFormatAvailable", 0xC004)
+    assert not _call(emu, "IsClipboardFormatAvailable", 1) and offer.asked == []
+    assert _call(emu, "EnumClipboardFormats", 0) == 0xC001 and _call(emu, "EnumClipboardFormats", 0xC001) == 0xC004
+    assert _call(emu, "EnumClipboardFormats", 0xC004) == 0
+    handle = _call(emu, "GetClipboardData", 0xC004)
+    assert offer.asked == [0xC004]
+    assert emu.read(_call(emu, "GlobalLock", handle), 5) == b"chart"
+
+
+def test_emptying_the_clipboard_takes_a_data_object_off_it(emu):
+    """EmptyClipboard ends a data object's ownership: OleGetClipboard then gives the Windows clipboard's formats."""
+    offer = _Offer(emu, {0xC001: b"\0\0"})
+    _call(emu, "OleSetClipboard", offer.address)
+    _call(emu, "EmptyClipboard")
+    assert emu.state.get("ole_clipboard") is None and not _call(emu, "IsClipboardFormatAvailable", 0xC001)

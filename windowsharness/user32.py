@@ -2892,13 +2892,38 @@ def GetScrollInfo(emu, hwnd, bar, p):
 # as a fresh global block; what the program puts there is kept too. The formats that are
 # GDI objects (CF_BITMAP, CF_PALETTE, CF_ENHMETAFILE) hold the object's handle (an int)
 # instead, made with gdi32.device_bitmap or gdi32.new_palette. Nothing is converted from
-# one format to another: a program finds only the formats put there.
+# one format to another: a program finds only the formats put there. A format a data object
+# offers (OleSetClipboard) is held as Delayed until a program asks for it, as Windows'
+# delayed rendering does.
 CF_BITMAP, CF_DIB, CF_PALETTE, CF_ENHMETAFILE = 2, 8, 9, 14
 HANDLE_FORMATS = (CF_BITMAP, CF_PALETTE, CF_ENHMETAFILE)
 
 
+class Delayed:
+    """A format the clipboard's data object offers, in the storage medium it named (a TYMED_ value), to be rendered
+    by the object's GetData when a program asks for it."""
+
+    def __init__(self, tymed: int) -> None:
+        self.tymed = tymed
+
+
 def _clipboard(emu) -> dict:
     return emu.state.setdefault("clipboard", {})
+
+
+def clipboard_data(emu, fmt: int):
+    """A format's data on the clipboard: its bytes, a GDI object's handle, or None. A delayed format is rendered by
+    the data object that offered it, once, and the clipboard keeps the result."""
+    data = _clipboard(emu).get(fmt)
+    if isinstance(data, Delayed):
+        from . import ole32
+
+        data = ole32.render_clipboard_format(emu, fmt, data.tymed)
+        if data is None:
+            _clipboard(emu).pop(fmt, None)
+        else:
+            _clipboard(emu)[fmt] = data
+    return data
 
 
 @api("OpenClipboard", 1)
@@ -2923,7 +2948,12 @@ def GetOpenClipboardWindow(emu):
 
 @api("EmptyClipboard", 0)
 def EmptyClipboard(emu):
+    """Empties the clipboard; a data object put there with OleSetClipboard no longer owns it."""
     _clipboard(emu).clear()
+    if obj := emu.state.pop("ole_clipboard", None):
+        from .mapi import call_method
+
+        call_method(emu, obj, "IUnknown", "Release")
     return 1
 
 
@@ -2940,7 +2970,7 @@ def CountClipboardFormats(emu):
 
 @api("GetClipboardData", 1)
 def GetClipboardData(emu, fmt):
-    data = _clipboard(emu).get(fmt)
+    data = clipboard_data(emu, fmt)
     if data is None:
         return 0
     emu.events.append(("GetClipboardData", fmt))
@@ -5803,9 +5833,11 @@ def GetNextDlgGroupItem(emu, dlg, ctl, previous):
 
 @api("EnumClipboardFormats", 1)
 def EnumClipboardFormats(emu, fmt):
-    formats = sorted(_clipboard(emu).get("data", {}).keys()) if isinstance(_clipboard(emu).get("data"), dict) else []
-    later = [f for f in formats if f > fmt]
-    return later[0] if later else 0
+    """The format after `fmt` (0 for the first), in the order they were put on the clipboard; 0 after the last."""
+    formats = list(_clipboard(emu))
+    if not fmt:
+        return formats[0] if formats else 0
+    return formats[formats.index(fmt) + 1] if fmt in formats and formats.index(fmt) + 1 < len(formats) else 0
 
 
 # ----- DDE: no other program is listening -------------------------------------------------------------------------

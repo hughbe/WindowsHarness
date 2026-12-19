@@ -97,3 +97,39 @@ def test_get_file_title_keeps_the_extension_and_refuses_folders_and_wildcards(em
     assert title(b"A:Office.rwz") == 0 and emu.cstr(buffer) == b"Office.rwz"
     assert title(b"C:\\RULES\\Office.rwz", 5) == 11
     assert [title(p) for p in (b"", b"C:\\RULES\\", b"C:", b"C:\\*.rwz")] == [0xFFFFFFFF] * 4
+
+
+def test_choose_font_clears_the_no_selection_flags_for_what_the_script_picks():
+    """CF_NOFACESEL (0x80000), CF_NOSTYLESEL (0x100000) and CF_NOSIZESEL (0x200000) stay set for a part of the font
+    the script doesn't name, and are cleared for one it does."""
+    from windowsharness import other
+
+    emu = Emulator()
+    logfont = emu.alloc_bytes(bytes(60))
+    flags = 0x80000 | 0x100000 | 0x200000
+
+    def choose(choice):
+        cf = emu.alloc_bytes(struct.pack("<3I2iI", 0x3C, 0, 0, logfont, 120, flags) + bytes(0x3C - 24))
+        emu.state.setdefault("dialog_scripts", {})["CHOOSEFONT"] = lambda current: dict(choice)
+        assert other.ChooseFontA(emu, cf) == 1
+        return emu.u32(cf + 20)
+
+    assert choose({"face": "Arial"}) == 0x100000 | 0x200000
+    assert choose({"points": 10}) == 0x80000 | 0x100000
+    assert choose({"bold": True}) == 0x80000 | 0x200000
+    assert choose({"face": "Arial", "points": 10, "italic": False}) == 0
+
+
+def test_choose_font_keeps_what_the_script_doesn_t_name():
+    """A script that names only the size leaves the face, weight and italic the dialog opened with."""
+    from windowsharness import other
+
+    emu = Emulator()
+    logfont = emu.alloc_bytes(struct.pack("<5i8B", -19, 0, 0, 0, 700, 1, 0, 0, 0, 3, 2, 1, 0x22) + b"Times New Roman" + bytes(17))
+    cf = emu.alloc_bytes(struct.pack("<3I2iI", 0x3C, 0, 0, logfont, 140, 0) + bytes(0x3C - 24))
+    emu.state.setdefault("dialog_scripts", {})["CHOOSEFONT"] = lambda current: {"points": 20}
+    assert other.ChooseFontA(emu, cf) == 1
+    chosen = emu.read(logfont, 60)
+    assert struct.unpack_from("<i", chosen, 16)[0] == 700 and chosen[20] == 1
+    assert chosen[28:].split(b"\0")[0] == b"Times New Roman"
+    assert emu.u32(cf + 16) == 200

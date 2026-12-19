@@ -1098,7 +1098,11 @@ class ClipboardData(MapiObject):
         hr = self._check(emu, p_fmt)
         if hr != S_OK:
             return hr
-        data = emu.state["clipboard"][emu.u16(p_fmt)]
+        from .user32 import clipboard_data
+
+        data = clipboard_data(emu, emu.u16(p_fmt))
+        if not isinstance(data, bytes):
+            return DV_E_TYMED
         handle = HANDLERS["GlobalAlloc"][0](emu, GMEM_MOVEABLE | 0x40, len(data))  # GMEM_ZEROINIT
         if data:  # an empty block is discarded, with nothing to lock
             emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
@@ -1167,6 +1171,46 @@ class FormatEnumerator(MapiObject):
     def Clone(self, emu, p_out):
         emu.put_u32(p_out, FormatEnumerator(emu, self.formats, self.at).address)
         return S_OK
+
+
+def offer_clipboard_formats(emu, data_object: int) -> None:
+    """What OleSetClipboard does with the Windows clipboard: empties it, then offers each format the data object's
+    EnumFormatEtc gives (DATADIR_GET), for delayed rendering."""
+    from .user32 import Delayed, _clipboard
+
+    clipboard = _clipboard(emu)
+    clipboard.clear()
+    if not data_object:
+        return
+    p_enum = emu.alloc_bytes(bytes(4))
+    if call_method(emu, data_object, "IDataObject", "EnumFormatEtc", 1, p_enum) != S_OK or not emu.u32(p_enum):
+        return
+    enum = emu.u32(p_enum)
+    p_format, p_fetched = emu.alloc_bytes(bytes(20)), emu.alloc_bytes(bytes(4))
+    while call_method(emu, enum, "IEnumFORMATETC", "Next", 1, p_format, p_fetched) == S_OK and emu.u32(p_fetched) == 1:
+        fmt, _ptd, _aspect, _index, tymed = struct.unpack("<HxxIIiI", emu.read(p_format, 20))
+        clipboard.setdefault(fmt, Delayed(tymed))
+    call_method(emu, enum, "IUnknown", "Release")
+
+
+def render_clipboard_format(emu, fmt: int, tymed: int):
+    """A delayed format rendered by the data object on the clipboard (OleSetClipboard): a global block's bytes, or for
+    TYMED_GDI and TYMED_ENHMF the object's handle. None when there is no object or it refuses."""
+    obj = emu.state.get("ole_clipboard")
+    if not obj:
+        return None
+    p_format = emu.alloc_bytes(struct.pack("<HHIIiI", fmt, 0, 0, 1, -1, tymed))  # DVASPECT_CONTENT
+    p_medium = emu.alloc_bytes(bytes(12))
+    if call_method(emu, obj, "IDataObject", "GetData", p_format, p_medium) != S_OK:
+        return None
+    kind, handle = struct.unpack("<II", emu.read(p_medium, 8))
+    if kind in (0x10, 0x40):  # TYMED_GDI, TYMED_ENHMF: the clipboard owns the object
+        return handle
+    size = HANDLERS["GlobalSize"][0](emu, handle) if handle else 0
+    data = emu.read(HANDLERS["GlobalLock"][0](emu, handle), size) if size else b""
+    if size:
+        HANDLERS["GlobalUnlock"][0](emu, handle)
+    return data
 
 
 @api("OleGetClipboard", 1)

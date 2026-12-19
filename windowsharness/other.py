@@ -63,13 +63,29 @@ def ChooseFontA(emu, p):
                          colour=emu.u32(p + 24)))
     if not choice:
         return 0
-    points = choice.get("points", 12)
-    face = choice.get("face", "Arial").encode("cp1252")[:31]
-    logfont = struct.pack("<5i8B", -round(points * 96 / 72), 0, 0, 0, 700 if choice.get("bold") else 400,
-                          1 if choice.get("italic") else 0, 1 if choice.get("underline") else 0,
-                          1 if choice.get("strikeout") else 0, 0, 3, 2, 1, 0x22) + face + bytes(32 - len(face))
+    # What the script doesn't name stays as the dialog opened with it.
+    points = choice.get("points", struct.unpack_from("<i", emu.read(p + 16, 4))[0] // 10 or 12)
+    face = choice.get("face", current[28:].split(b"\0")[0].decode("cp1252") or "Arial").encode("cp1252")[:31]
+    bold = choice["bold"] if "bold" in choice else struct.unpack_from("<i", current, 16)[0] > 400
+    italic = choice["italic"] if "italic" in choice else current[20] != 0
+    underline = choice["underline"] if "underline" in choice else current[21] != 0
+    strikeout = choice["strikeout"] if "strikeout" in choice else current[22] != 0
+    logfont = struct.pack("<5i8B", -round(points * 96 / 72), 0, 0, 0, 700 if bold else 400, 1 if italic else 0,
+                          1 if underline else 0, 1 if strikeout else 0, 0, 3, 2, 1, 0x22) + face + bytes(32 - len(face))
     emu.write(p_logfont, logfont)
     emu.write(p + 16, struct.pack("<i", points * 10))
+    # A program passes CF_NOFACESEL, CF_NOSTYLESEL or CF_NOSIZESEL when its selection has no single face, style or
+    # size, and on return reads a flag still set as "the user left this alone" (Microsoft Organization Chart 2.0's
+    # 0x4DF081 keeps the selection's styles then). Windows' dialog clears each flag whose box the user picks in; Wine's
+    # doesn't model them. The script picks in a box when it names that part of the font.
+    flags = emu.u32(p + 20)
+    if "face" in choice:
+        flags &= ~0x80000
+    if "points" in choice:
+        flags &= ~0x200000
+    if "bold" in choice or "italic" in choice:
+        flags &= ~0x100000
+    emu.put_u32(p + 20, flags)
     if "colour" in choice:
         emu.write(p + 24, struct.pack("<I", choice["colour"]))
     return 1
@@ -213,10 +229,20 @@ for _name, _nargs, _out in (
 
 @api("OleSetClipboard", 1)
 def OleSetClipboard(emu, data_object):
-    """The program puts an IDataObject of its own on the clipboard; keep it so a driver can ask it for data
-    (ui.UI.clipboard_object_data), as a pasting application would."""
+    """The program puts an IDataObject of its own on the clipboard (or NULL to take it off). As OLE does, the Windows
+    clipboard is emptied and offers each format the object gives, rendered by its GetData when asked for; and the
+    object is kept so a driver can ask it for data (ui.UI.clipboard_object_data), as a pasting application would."""
+    from .mapi import call_method
+    from .ole32 import offer_clipboard_formats
+
     emu.events.append(("OleSetClipboard", (data_object,)))
+    old = emu.state.get("ole_clipboard")
+    if data_object:
+        call_method(emu, data_object, "IUnknown", "AddRef")
     emu.state["ole_clipboard"] = data_object
+    if old:
+        call_method(emu, old, "IUnknown", "Release")
+    offer_clipboard_formats(emu, data_object)
     return S_OK
 
 
