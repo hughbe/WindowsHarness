@@ -1813,6 +1813,20 @@ FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it do
 # The fake modules that are part of Windows only from a version on: {module name: (major, minor)}. LoadLibrary
 # doesn't find them on earlier versions.
 FAKE_MODULE_FIRST_IN: Dict[str, Tuple[int, int]] = {}
+# The fake modules that come with a component installed on top of Windows rather than with Windows itself: {module
+# name: component}. LoadLibrary finds them only on a machine where the component is installed (install_component).
+FAKE_MODULE_INSTALLED_WITH: Dict[str, str] = {}
+
+
+def install_component(emu, name: str) -> None:
+    """Record that a component (Internet Explorer 4.0, say) is installed on the machine, so LoadLibrary finds the
+    fake modules it brings (FAKE_MODULE_INSTALLED_WITH)."""
+    emu.state.setdefault("components", set()).add(name)
+
+
+def _installed(emu, module: str) -> bool:
+    component = FAKE_MODULE_INSTALLED_WITH.get(module)
+    return component is None or component in emu.state.get("components", ())
 
 
 def _fake_module_handle(name: str) -> int:
@@ -1908,7 +1922,7 @@ def LoadLibraryA(emu, name):
     if path is not None:
         return load_library_now(emu, base, path)
     handle = _fake_module_handle(base)
-    if handle and windows_version(emu)[:2] < FAKE_MODULE_FIRST_IN.get(base, (0, 0)):
+    if handle and (windows_version(emu)[:2] < FAKE_MODULE_FIRST_IN.get(base, (0, 0)) or not _installed(emu, base)):
         handle = 0
     if handle:
         loaded = emu.state.setdefault("fake_modules_loaded", set())
