@@ -139,6 +139,23 @@ def test_each_process_has_its_own_handle_table(emu):
     assert not [k for k in system._named(emu) if k[1] == "SHARED EVENT"]  # the last handle went, and the name
 
 
+def test_a_process_that_ends_closes_its_handles(emu):
+    """ExitProcess: "All of the object handles opened by the process are closed." A named object that only the
+    ended process held goes, and its name with it, so opening it by name fails with ERROR_FILE_NOT_FOUND (MAPI's
+    notification engine finds a process gone this way); one that another process also holds stays."""
+    open_semaphore = winapi.HANDLERS["OpenSemaphoreA"][0]
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    alone = system.CreateSemaphoreA(child, 0, 0, 10, _text(child, "Child's alone"))
+    shared = system.CreateSemaphoreA(child, 0, 0, 10, _text(child, "Child's shared"))
+    kept = open_semaphore(emu, 2, 0, _text(emu, "Child's shared"))
+    assert alone and shared and kept
+    processes.end(emu, child, 0)
+    assert not system.objects(child)
+    assert open_semaphore(emu, 2, 0, _text(emu, "Child's alone")) == 0 and emu.last_error == 2
+    assert open_semaphore(emu, 2, 0, _text(emu, "Child's shared")) and system.objects(emu)[kept]["refs"] == 2
+
+
 def test_duplicating_the_current_process_and_thread_gives_real_handles(emu):
     """DuplicateHandle "converts" GetCurrentProcess's and GetCurrentThread's pseudo handles "to a real handle"."""
     p = emu.alloc(4)

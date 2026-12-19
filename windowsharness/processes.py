@@ -158,7 +158,10 @@ def _threads_of(other):
 
 
 def end(emu, other, code: int, failure: Optional[EmuError] = None) -> None:
-    """Process `other` has ended with `code`: its handle is signalled, its windows and queued messages go."""
+    """Process `other` has ended with `code`: its handle is signalled, its windows and queued messages go, and its
+    handles are closed. Microsoft's ExitProcess: "All of the object handles opened by the process are closed." An
+    object goes with the last handle to it, and its name with it, so another process can no longer open it by name
+    (Wine's server: process_killed calls close_process_handles)."""
     from . import user32
 
     pid = process_id(other)
@@ -174,6 +177,8 @@ def end(emu, other, code: int, failure: Optional[EmuError] = None) -> None:
     queue = user32._state(emu)["queue"]
     queue[:] = [e for e in queue if user32._queue_thread(emu, e) not in ids]
     winapi.release_locks(emu, pid)
+    for handle in list(system.objects(other)):
+        system.close(other, handle)
     for sock in other.state.get("sockets", {}).values():
         network.unbind(emu, sock)
     emu.events.append(("ProcessExit", pid, code, str(failure) if failure is not None else None))
