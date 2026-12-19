@@ -161,6 +161,17 @@ def test_discarded_block_reports_it(emu):
     assert call_import(emu, "GlobalLock", handle) == 0
 
 
+def test_a_freed_moveable_handle_cannot_be_locked(emu):
+    # Windows' GlobalLock gives NULL and ERROR_INVALID_HANDLE for a freed handle. ORGCHART's drag (0x479491) locks a
+    # handle it has freed and goes on when the lock fails; a pointer would send it into memory that isn't there.
+    handle = call_import(emu, "GlobalAlloc", 2, 16)
+    assert call_import(emu, "GlobalFree", handle) == 0
+    assert call_import(emu, "GlobalLock", handle) == 0 and emu.last_error == 6
+    assert call_import(emu, "GlobalFlags", handle) == 0 and call_import(emu, "GlobalSize", handle) == 0
+    fixed = call_import(emu, "GlobalAlloc", 0, 16)
+    assert call_import(emu, "GlobalLock", fixed) == fixed  # a fixed block's handle is its address
+
+
 def test_zero_byte_moveable_block_is_discarded_until_realloc(emu):
     # GlobalAlloc's documentation: GMEM_MOVEABLE with 0 bytes gives a handle to a block marked discarded, which
     # GlobalLock can't lock (Outlook 98 reads an empty nickname file this way and treats the NULL as a failure)

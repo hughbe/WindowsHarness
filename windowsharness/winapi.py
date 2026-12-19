@@ -202,10 +202,24 @@ def GlobalReAlloc(emu, handle, size, flags):
         return 0
 
 
+def _freed(emu, handle) -> bool:
+    """Whether handle was a moveable block's and has been freed."""
+    k, rest = divmod(handle - HANDLE_BASE, 8)
+    return not rest and 1 <= k <= _handle_count(emu) and _entry(emu, handle) is None
+
+
+ERROR_INVALID_HANDLE = 6
+
+
 @api("GlobalLock", 1)
 def GlobalLock(emu, handle):
+    """The block's memory. A freed moveable block's handle gives NULL and ERROR_INVALID_HANDLE, as on Windows:
+    ORGCHART's drag (0x479491) locks a handle it has freed and goes on when the lock fails."""
     block = _moveable(emu, handle)
     if block is None:
+        if _freed(emu, handle):
+            emu.last_error = ERROR_INVALID_HANDLE
+            return 0
         return handle
     ptr, size, flags, locks = block
     if not ptr:
@@ -308,7 +322,7 @@ SAVED_ECX, SAVED_EAX, SAVED_FLAGS, SAVED_RESULT = (HANDLE_TABLE + 4 * k for k in
 def _routine(answer):
     """The x86 routine for a one-argument call on a handle: it keeps ECX and the flags, finds the handle's table
     entry as _entry does, and lets `answer(asm)` set EAX with the entry's address in ECX. A handle that isn't a
-    live moveable block's goes to the label "other", which `answer` also defines."""
+    moveable block's goes to the label "other", and a freed one's to "freed", which `answer` also defines."""
 
     def restore_flags(a):
         a("a1", SAVED_FLAGS)  # mov eax, [SAVED_FLAGS]: AH from lahf, AL from seto
@@ -329,7 +343,7 @@ def _routine(answer):
         a("3b0d", HANDLE_TABLE).jump(JA, "other")  # cmp ecx, [count]
         a("c1e105")  # shl ecx, 5
         a("81c1", HANDLE_TABLE)  # add ecx, HANDLE_TABLE: the entry
-        a("83791000").jump(JE, "other")  # cmp dword [ecx+16], 0: not live
+        a("83791000").jump(JE, "freed")  # cmp dword [ecx+16], 0: freed
         answer(a)
         a.label("return")("a3", SAVED_RESULT)  # mov [SAVED_RESULT], eax
         restore_flags(a)
@@ -350,6 +364,7 @@ def _lock(a):
     a("8b01")  # mov eax, [ecx]: the pointer
     a("85c0").jump(JE, "return")  # discarded: 0, and no lock
     a("ff410c").jump("e9", "return")  # inc dword [ecx+12]
+    a.label("freed").jump("e9", "python")  # NULL and ERROR_INVALID_HANDLE, from the handler
     a.label("other").jump("e9", "return")  # the handle itself, already in EAX
 
 
@@ -359,7 +374,7 @@ def _unlock(a):
     a("48")  # dec eax
     a("89410c").jump(JE, "return")  # mov [ecx+12], eax; 0 when it reached 0
     a("b8", 1).jump("e9", "return")  # mov eax, 1
-    a.label("other")("31c0").jump("e9", "return")  # xor eax, eax
+    a.label("freed").label("other")("31c0").jump("e9", "return")  # xor eax, eax
 
 
 def _flags(a):
@@ -370,12 +385,12 @@ def _flags(a):
     a("0d", GMEM_DISCARDABLE)  # or eax
     a.label("kept")("833900").jump(JNE, "return")  # cmp dword [ecx], 0
     a("0d", GMEM_DISCARDED).jump("e9", "return")  # or eax
-    a.label("other")("31c0").jump("e9", "return")  # xor eax, eax
+    a.label("freed").label("other")("31c0").jump("e9", "return")  # xor eax, eax
 
 
 def _size(a):
     a("8b4104").jump("e9", "return")  # mov eax, [ecx+4]
-    a.label("other").jump("e9", "python")  # a fixed block's size is in emu.heap_sizes
+    a.label("freed").label("other").jump("e9", "python")  # a fixed block's size is in emu.heap_sizes
 
 
 ROUTINES = {"GlobalLock": (GlobalLock, _lock), "GlobalUnlock": (GlobalUnlock, _unlock),
