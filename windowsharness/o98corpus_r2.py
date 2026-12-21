@@ -295,8 +295,9 @@ def tests() -> List[Test]:
              note="PR_MESSAGE_DELIVERY_TIME is 1 June 1998 and 2 January 1997 (the machine's clock is in 1996)"),
         Test(0xE4, Mail("Vacation", props={PR_MESSAGE_CLASS: "IPM.Note.Vacation"}), Mail("Lunch plans"),
              first=Mail("Hello"),
-             note="\"Hello\" arrives first: in Personal Folders, no rule ran on the first message that arrived after "
-                  "OK saved a rule with this condition, whatever its class"),
+             note="\"Hello\" arrives first: Outlook registers for Personal Folders' new-mail "
+                  "notifications in a task its idle scheduler runs about 6 seconds after Outlook starts, and runs no "
+                  "rule on mail delivered before then; here the first message came that early"),
         Test(0xEB, Mail("Junk", props={JUNK_PROPERTY: 1}), Mail("Lunch plans"),
              note="the junk-mail property 0x1083 is 1 on the first"),
         Test(0xEC, Mail("Adult", props={JUNK_PROPERTY: 2}), Mail("Lunch plans"),
