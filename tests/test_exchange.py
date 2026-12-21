@@ -3723,6 +3723,34 @@ def test_nspi_strings_are_in_the_code_page_of_the_call_s_stat():
     assert bind(1252) == 0 and bind(932) == 0 and bind(1253) == exchange.MAPI_E_UNKNOWN_CPID
 
 
+def test_nspi_resolve_names_resolves_a_mailbox_s_dn_whole():
+    """NspiResolveNames on a recipient's DN, as Outlook 98 sends it for the sender of a message from an Exchange
+    mailbox when a rule replies with a template: ANR matches the legacyExchangeDN exactly and without regard to case
+    (MS-ADTS, Ambiguous Name Resolution; MS-ADA1, legacyExchangeDN, fANR), so the DN is MID_RESOLVED. Only the whole
+    DN matches: a leading part of it is MID_UNRESOLVED."""
+    import struct
+
+    from windowsharness import exchange
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(mailboxes=[exchange.Mailbox("kim", "Kim Ellis"),
+                                                                             exchange.Mailbox("bob", "Bob Jones")]))
+    bob = server.directory.entries[1]
+
+    def resolve(name):
+        def build(w):
+            w.u32(0)
+            for value in (0, 0, 0, 0, 0, 0, 1252, 0x409, 0x409):
+                w.u32(value)
+            w.pointer(False), w.u32(1), w.u32(1), w.pointer(True), w.cstring(name)  # pPropTags, then paStr
+        reply = _nspi_call(server, 19, build)
+        return struct.unpack_from("<I", reply, 20)[0]
+
+    assert resolve(bob.dn.encode("cp1252")) == exchange.MID_RESOLVED
+    assert resolve(bob.dn.upper().encode("cp1252")) == exchange.MID_RESOLVED
+    assert resolve(bob.dn.rsplit("/", 1)[0].encode("cp1252")) == exchange.MID_UNRESOLVED
+
+
 def test_a_rule_s_strings_are_read_back_in_the_reader_s_code_page():
     """A rule isn't owned by a message, so its PtypString8 values travel in the code page of the Logon object
     (MS-OXCPRPT 3.2.5.1, MS-OXCROPS 3.1.5.4), the session's. A condition and actions uploaded on 932 are given

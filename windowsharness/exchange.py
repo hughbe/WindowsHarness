@@ -1228,7 +1228,13 @@ class Nspi(Interface):
             return any(t & 0xFFFF0000 == res["tag"] & 0xFFFF0000 for t in entry.props)
         if rt == RES_PROPERTY and res["tag"] & 0xFFFF0000 == PR_ANR & 0xFFFF0000:
             # Ambiguous name resolution: a prefix of the display name, a word in it, the alias or the address.
+            # The entry's DN (legacyExchangeDN) matches only whole: MS-NSPI's glossary defines ANR as the LDAP
+            # (anr=value) search; MS-ADTS's "Ambiguous Name Resolution" rewrites it with "an exact match ... on the
+            # legacyExchangeDN attribute" when that attribute is in the ANR set; and MS-ADA1's legacyExchangeDN has
+            # fANR in its searchFlags and syntax 2.5.5.4 (String(Teletex)), which compares without regard to case.
             text = (res["prop"][1] or "").lower()
+            if text and text == entry.dn.lower():
+                return True
             names = [entry.props.get(PR_DISPLAY_NAME, ""), entry.props.get(PR_ACCOUNT, ""),
                      entry.props.get(PR_SMTP_ADDRESS, "")]
             words = [w for n in names for w in n.lower().replace("@", " ").split()]
