@@ -192,7 +192,7 @@ class Mail:
         the message's own properties."""
         store = server.store(server.mailboxes[0])
         props = {**received_by(server, "kim"), PR_MESSAGE_TO_ME: self.me == 1, PR_MESSAGE_CC_ME: self.me == 2,
-                 PR_MESSAGE_RECIP_ME: True}
+                 PR_MESSAGE_RECIP_ME: self.me in (1, 2)}
         if self.smtp_sender:
             entry = internet(self.smtp_sender)
             for names in (exstore.SENDER, exstore.SENT_REPRESENTING):
@@ -261,9 +261,9 @@ def tests() -> List[Test]:
         Test(0xC8, Mail("To me"), Mail("Cc me", to=("bob",), cc=("kim",), me=2)),
         Test(0xC9, Mail("Only me"), Mail("Me and Bob", to=("kim", "bob"))),
         Test(0xE2, Mail("Cc me", to=("bob",), cc=("kim",), me=2), Mail("To me")),
-        Test(0xE3, Mail("To me"), Mail("Bcc me", to=("bob",), me=None), server="both",
-             server_note="its server form tests PR_MESSAGE_RECIP_ME, which MS-OXOMSG 2.2.1.19 makes true for a Bcc "
-                         "recipient too, so both messages match on the server"),
+        Test(0xE3, Mail("To me"), Mail("Bcc me", to=("bob",), me=None),
+             server_note="its server form tests PR_MESSAGE_RECIP_ME, which MS-OXOMSG 2.2.1.19 makes true only for "
+                         "a To or Cc recipient, so on the server only the first matches"),
         Test(0xCA, Mail("Cc me", to=("bob",), cc=("kim",), me=2), Mail("To me")),
         Test(0xCB, Mail("From Bob"), Mail("From Zoe", sender="zoe"), bob, "the value is Bob Jones"),
         Test(0xCC, Mail("To Bob", to=("kim", "bob")), Mail("To Kim"), bob, "the value is Bob Jones"),
@@ -576,12 +576,14 @@ def action_cases(pst: bool) -> List[Case]:
     # the reply's other senders: Bob's mailbox (an Exchange address), and an Internet sender named Postmaster, which
     # the reply code (0x6E77145A) compares with "Postmaster", "Postman" and "Postoffice"
     postmaster = deliveries([replace(budget, smtp_sender="Postmaster@example.com")], pst)
-    replies = [("0x012F_FromExchange", deliver, "the mail from Bob Jones's mailbox (an Exchange address)"),
-               ("0x012F_FromPostmaster", postmaster, "the mail from Postmaster@example.com")]
+    # The reply to Bob goes to his mailbox: Outlook resolves his DN with NspiResolveNames
+    replies = [("0x012F_FromExchange", deliver, "the mail from Bob Jones's mailbox (an Exchange address)",
+                sent_subject("RE: Budget review")),
+               ("0x012F_FromPostmaster", postmaster, "the mail from Postmaster@example.com", None)]
     out = []
     for element, value, before, steps, then, text, *called in [row + (None,) for row in table] + [
-            (0x12F, None, [template_saved(TEMPLATE)], steps, None, f"reply using {TEMPLATE}; {text}", n)
-            for n, steps, text in replies]:
+            (0x12F, None, [template_saved(TEMPLATE)], steps, then, f"reply using {TEMPLATE}; {text}", n)
+            for n, steps, text, then in replies]:
         name = (called[0] or f"0x{element:04X}") + ("" if pst else "_Server")
         stem = f"{o98corpus.OUTLOOK98.prefix}_Actions_{name}"
         rule = RuleSpec([BUDGET], [(element, value if value is not None else plain(element))],

@@ -65,3 +65,23 @@ def test_a_later_session_finds_the_files_left_in_the_users_outlook_folder(monkey
         pass
     assert machine.files[o97corpus.USER_FILES + "OUTLOOK.OST"] == b"ost"
     assert machine.files[o98corpus.RULES_FILE.upper()] == b"rules"
+
+
+def test_a_message_s_to_me_properties_follow_ms_oxomsg():
+    """PidTagMessageToMe, PidTagMessageCcMe and PidTagMessageRecipientMe as MS-OXOMSG 2.2.1.17-2.2.1.19 define them
+    for the receiving mailbox owner: PidTagMessageRecipientMe is 0x01 for a To or Cc recipient, and 0x00 for one who
+    is neither, such as a Bcc recipient."""
+    from windowsharness import exchange, o98corpus_r2
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(mailboxes=[exchange.Mailbox("kim", "Kim Ellis"),
+                                                                             exchange.Mailbox("bob", "Bob Jones")]))
+    tags = (o98corpus_r2.PR_MESSAGE_TO_ME, o98corpus_r2.PR_MESSAGE_CC_ME, o98corpus_r2.PR_MESSAGE_RECIP_ME)
+
+    def flags(mail):
+        props = mail.extra(server)
+        return tuple(props[t] for t in tags)
+
+    assert flags(o98corpus_r2.Mail("To me")) == (True, False, True)
+    assert flags(o98corpus_r2.Mail("Cc me", to=("bob",), cc=("kim",), me=2)) == (False, True, True)
+    assert flags(o98corpus_r2.Mail("Bcc me", to=("bob",), me=None)) == (False, False, False)
