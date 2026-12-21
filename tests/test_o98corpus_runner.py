@@ -85,3 +85,22 @@ def test_a_message_s_to_me_properties_follow_ms_oxomsg():
     assert flags(o98corpus_r2.Mail("To me")) == (True, False, True)
     assert flags(o98corpus_r2.Mail("Cc me", to=("bob",), cc=("kim",), me=2)) == (False, True, True)
     assert flags(o98corpus_r2.Mail("Bcc me", to=("bob",), me=None)) == (False, False, False)
+
+
+def test_a_reply_case_waits_for_the_spooler_to_send_the_reply(monkeypatch):
+    """With Personal Folders the default store, Outlook submits a rule's reply to the store's Outbox and MAPI's
+    spooler sends it later: sent_out waits until the server has the mail, and 0x012F_FromPostmaster waits for its
+    reply before the Rules Wizard opens again."""
+    from windowsharness import o98corpus_r2
+
+    got = []
+    monkeypatch.setattr(o98corpus_r2, "mail_sent", lambda emu: got)
+    step = o98corpus_r2.sent_out("RE: Budget review")
+    assert not step.until(None)
+    got.append({"subject": "RE: Budget review"})
+    assert step.until(None)
+
+    monkeypatch.setattr(o97corpus, "_CURRENT", [])
+    o97corpus.use(o98corpus_r2.ROUND2)
+    case = next(c for c in o98corpus_r2.cases() if c.name == "0x012F_FromPostmaster")
+    assert any(getattr(s, "what", "") == "'RE: Budget review' sent" for s in case.window)

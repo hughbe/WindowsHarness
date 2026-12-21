@@ -482,6 +482,17 @@ def sent_subject(*subjects: str):
     return check
 
 
+def sent_out(*subjects: str):
+    """A step: the user waits until mail with each subject has left through the server (mail_sent). MAPI's spooler
+    sends what Outlook submits to Personal Folders' Outbox some time after the submission."""
+    from . import outlook97
+
+    def done(emu) -> bool:
+        got = [m["subject"] for m in mail_sent(emu)]
+        return all(s in got for s in subjects)
+    return outlook97.until(done, f"{', '.join(map(repr, subjects))} sent")
+
+
 def sound_played(path: str):
     def check(emu, built) -> List[str]:
         got = [w for w, _ in emu.state.get("sounds_played", [])]
@@ -579,7 +590,8 @@ def action_cases(pst: bool) -> List[Case]:
     # The reply to Bob goes to his mailbox: Outlook resolves his DN with NspiResolveNames
     replies = [("0x012F_FromExchange", deliver, "the mail from Bob Jones's mailbox (an Exchange address)",
                 sent_subject("RE: Budget review")),
-               ("0x012F_FromPostmaster", postmaster, "the mail from Postmaster@example.com", None)]
+               ("0x012F_FromPostmaster", postmaster + [sent_out("RE: Budget review")],
+                "the mail from Postmaster@example.com", sent_subject("RE: Budget review"))]
     out = []
     for element, value, before, steps, then, text, *called in [row + (None,) for row in table] + [
             (0x12F, None, [template_saved(TEMPLATE)], steps, then, f"reply using {TEMPLATE}; {text}", n)
