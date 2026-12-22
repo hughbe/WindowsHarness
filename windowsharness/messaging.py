@@ -291,6 +291,10 @@ OUTLOOK2010_FILES: Dict[str, Tuple[str, str, str]] = {
                     "e16bc9b66642151de612ee045c2810ca6146975015bd9679a354567f56da2099"),
     "MSVCP90.DLL": (_O2K10_OFFICE2, "nosxs_msvcp90.dll" + _VC90,
                     "4608beedd8cf9c3fc5ab03716b4ab6f01c7b7d65a7c072af04f514ffb0e02d01"),
+    # Outlook's own code and English texts, for outlook2010_rules.py.
+    "OUTLOOK.EXE": (_O2K10_OFFICE2, "OUTLOOK.EXE", "2ed8f1d59b4ececd25873aea5d8932e99ad5231f0af4dd53ae4677f8e057d2e8"),
+    "OUTLLIBR.DLL": (_O2K10_ENGLISH, "OUTLLIBR.DLL_1033",
+                     "1e10ca6d6fa9872127529a71c618fe142ff7e3e989447ff7164af010c7d469ea"),
 }
 # Office 2010's folder, with the same keys as Office 2007's, and the components its packages publish.
 OUTLOOK2010_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE14"

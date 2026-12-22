@@ -1205,6 +1205,93 @@ def _version_info(emu, p, wide: bool) -> int:
     return 1
 
 
+# VerSetConditionMask's types, by the place each one's three bits have in the mask, and the conditions.
+VER_MINORVERSION, VER_MAJORVERSION, VER_BUILDNUMBER, VER_PLATFORMID = 0x1, 0x2, 0x4, 0x8
+VER_SERVICEPACKMINOR, VER_SERVICEPACKMAJOR, VER_SUITENAME, VER_PRODUCT_TYPE = 0x10, 0x20, 0x40, 0x80
+VER_EQUAL, VER_GREATER, VER_GREATER_EQUAL, VER_LESS, VER_LESS_EQUAL, VER_AND, VER_OR = range(1, 8)
+ERROR_BAD_ARGUMENTS, ERROR_OLD_WIN_VERSION = 160, 1150
+
+
+def _condition_mask(emu, args) -> tuple:
+    """A 64-bit argument and those after it: two words on a 32-bit machine and one register on a 64-bit one."""
+    return (args[0], *args[1:]) if emu.arch.bits == 64 else (args[0] | args[1] << 32, *args[2:])
+
+
+@api("VerSetConditionMask", 4)
+def VerSetConditionMask(emu, *args):
+    """The mask with a condition added for one type of version information: the highest one named, as Wine's takes it.
+    Windows 2000 and later."""
+    mask, types, condition = _condition_mask(emu, args)[:3]
+    if types & 0xFF:
+        mask |= (condition & 7) << 3 * ((types & 0xFF).bit_length() - 1)
+    return emu.result64(mask)
+
+
+def _compares(actual: int, wanted: int, condition: int) -> bool:
+    return {VER_EQUAL: actual == wanted, VER_GREATER: actual > wanted, VER_GREATER_EQUAL: actual >= wanted,
+            VER_LESS: actual < wanted, VER_LESS_EQUAL: actual <= wanted}.get(condition, False)
+
+
+def _next_condition(last: int, condition: int) -> tuple:
+    """The condition for the next part of a version, and the one to remember: once a part has asked for greater or
+    less, a later part can't ask for the opposite, and is compared as the earlier one was (Wine's
+    version_update_condition)."""
+    if last == 0 or last == VER_EQUAL and VER_EQUAL <= condition <= VER_LESS_EQUAL:
+        return (condition, condition) if condition else (0, 0x10)
+    allowed = {VER_GREATER: (VER_EQUAL, VER_GREATER, VER_GREATER_EQUAL), VER_LESS: (VER_EQUAL, VER_LESS, VER_LESS_EQUAL)}
+    allowed[VER_GREATER_EQUAL], allowed[VER_LESS_EQUAL] = allowed[VER_GREATER], allowed[VER_LESS]
+    if condition in allowed.get(last, ()):
+        return condition, last
+    return last & 0xF, last if condition else last | 0x10
+
+
+def _verify_version(emu, p, types: int, mask: int, wide: bool) -> int:
+    """VerifyVersionInfo as Wine's RtlVerifyVersionInfo does it: the product type, suites, platform and build must
+    each meet their condition; then the major and minor versions and the service pack's are compared in that order,
+    the next one only when the one before is equal. ERROR_OLD_WIN_VERSION when the machine doesn't meet them."""
+    def bits(kind):
+        return mask >> 3 * (kind.bit_length() - 1) & 7
+
+    def fail(error):
+        emu.last_error = error
+        return 0
+
+    if not types or not mask:
+        return fail(ERROR_BAD_ARGUMENTS)
+    major, minor, build, _, service_pack = windows_version(emu)
+    wanted = struct.unpack("<IIII", emu.read(p + 4, 16))
+    pack_major, pack_minor, suites, product = struct.unpack("<HHHB", emu.read(p + (276 if wide else 148), 7))
+    if types & VER_PRODUCT_TYPE and not _compares(1, product, bits(VER_PRODUCT_TYPE)):  # VER_NT_WORKSTATION
+        return fail(ERROR_OLD_WIN_VERSION)
+    if types & VER_SUITENAME:  # the machine has no suites
+        if bits(VER_SUITENAME) not in (VER_AND, VER_OR):
+            return fail(ERROR_BAD_ARGUMENTS)
+        if suites:
+            return fail(ERROR_OLD_WIN_VERSION)
+    for kind, actual, value in ((VER_PLATFORMID, windows_platform(emu), wanted[3]), (VER_BUILDNUMBER, build, wanted[2])):
+        if types & kind and not _compares(actual, value, bits(kind)):
+            return fail(ERROR_OLD_WIN_VERSION)
+    met, last = True, 0
+    for kind, actual, value in ((VER_MAJORVERSION, major, wanted[0]), (VER_MINORVERSION, minor, wanted[1]),
+                                (VER_SERVICEPACKMAJOR, service_pack, pack_major), (VER_SERVICEPACKMINOR, 0, pack_minor)):
+        if types & kind:
+            condition, last = _next_condition(last, bits(kind))
+            met = _compares(actual, value, condition)
+            if actual != value or not VER_EQUAL <= condition <= VER_LESS_EQUAL:
+                break
+    return 1 if met else fail(ERROR_OLD_WIN_VERSION)
+
+
+@api("VerifyVersionInfoA", 4)
+def VerifyVersionInfoA(emu, p, types, *mask):
+    return _verify_version(emu, p, types, _condition_mask(emu, mask)[0], False)
+
+
+@api("VerifyVersionInfoW", 4)
+def VerifyVersionInfoW(emu, p, types, *mask):
+    return _verify_version(emu, p, types, _condition_mask(emu, mask)[0], True)
+
+
 PRODUCT_PROFESSIONAL = 0x30
 
 
