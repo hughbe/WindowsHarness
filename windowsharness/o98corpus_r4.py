@@ -41,9 +41,9 @@ def flags_are(**wanted):
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r4a, o98corpus_r4b
+    from . import o98corpus_r4a, o98corpus_r4b, o98corpus_r4c
 
-    modules = (o98corpus_r4a, o98corpus_r4b)
+    modules = (o98corpus_r4a, o98corpus_r4b, o98corpus_r4c)
     return [r3._with_note(case) for module in modules for case in module.cases()]
 
 
@@ -53,6 +53,8 @@ SECTIONS = {
                   "\"suspected to be junk e-mail\" and \"containing adult content\" with it on and off.",
     "ServerActions": "Server rules with an out-of-office reply or a bounce, which Outlook 98 has no action for: converted "
                      "from the Inbox Assistant, and read back with Server in the conflict dialog.",
+    "Assistants": "The Exchange client's Inbox Assistant and Out of Office Assistant opened from Outlook 98's Tools menu, the rows they "
+                  "write, and the switch between the Inbox Assistant and the Rules Wizard in the Add-In Manager.",
 }
 
 INTRO = list(o98corpus.INTRO) + [
