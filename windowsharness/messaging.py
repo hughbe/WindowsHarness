@@ -209,6 +209,10 @@ OUTLOOK2007_FILES: Dict[str, Tuple[str, object, str]] = {
     "MSMAPI32.DLL": (_O2K7_ENGLISH, "MSMAPI32.DLL_0001_1033",
                      "be053d2653806ea97b5c8a35c8e6fe21de1c475036bb1ce76ed947438e58fe71"),
     "MAPIR.DLL": (_O2K7_ENGLISH, "MAPIR.DLL_1033", "977f436417936a4f3eccc9061801d539f5fd8a48848015558840ea0105785d85"),
+    # Outlook's own code and English texts, for outlook2007_rules.py.
+    "OUTLOOK.EXE": (_O2K7_OFFICE, "OUTLOOK.EXE", "0ca1c4ac482b9265274023a90afb82df1d1eda6d8c064083e456bde030ce9786"),
+    "OUTLLIBR.DLL": (_O2K7_ENGLISH, "OUTLLIBR.DLL_1033",
+                     "9d7274ac40ced916d8692ac86eb8f91c480221a41b107530e5e83051d29adf23"),
     "MSVCR80.DLL": ("Office.en-us/msvcr80.dll", None, "120cd25f5d6002ffd9069cf9550bc16c682bcd3323053b95146e7cd3ba2215ac"),
 }
 # Office 2007's folder, and the keys its setup writes: App Paths' entry for OUTLOOK.EXE, and the mail client whose
@@ -1040,14 +1044,15 @@ def _install_ie5(emu, version: str) -> None:
         raise EmuError("setup", f"MLANG.DLL's DllRegisterServer failed: {hr:#x}", 0)
 
 
-def emulator(version: str = "97"):
+def emulator(version: str = "97", program: str = "SCANPST.EXE"):
     """A machine with a version's Windows Messaging installed and nothing else of Outlook's: its MAPI (install_mapi),
     the run-time libraries its CD installs with it, and the MAPISVC.INF its setup writes. The program it holds is
-    the version's Inbox Repair Tool, which MAPI doesn't depend on: a program calls MAPI in it as any client does."""
+    the version's Inbox Repair Tool, which MAPI doesn't depend on: a program calls MAPI in it as any client does.
+    `program` names another of the version's programs to hold instead."""
     from .emu import Emulator
 
-    program = scanpst_exe(version)
-    emu = Emulator(data=program)
+    image = scanpst_exe(version) if program == "SCANPST.EXE" else read(version, program)
+    emu = Emulator(data=image)
     # After the machine: making it imports these modules in the order they depend on each other.
     from . import mapisvc, registry
     from .filesystem import system_directory
@@ -1066,8 +1071,8 @@ def emulator(version: str = "97"):
     # MAPI's runs, of hundreds of millions of blocks, run uncounted, as Outlook's do (emu.BLOCKS_PER_STUB_CALL).
     emu.uncounted_over = 20_000_000
     folder = system_directory(emu).upper()
-    emu.module_path = (folder + "\\SCANPST.EXE").encode()
-    emu.files[folder + "\\SCANPST.EXE"] = bytearray(program)
+    emu.module_path = f"{folder}\\{program}".encode()
+    emu.files[f"{folder}\\{program}"] = bytearray(image)
     registry.install_windows_keys(emu)
     if version in X64_VERSIONS:
         mlang.install(emu)
