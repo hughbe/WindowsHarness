@@ -581,18 +581,38 @@ def stop_case(pst: bool, budget: Mail, end: str) -> Case:
 
 # ----- rules for sent mail -------------------------------------------------------------------------------------------
 
-def object_model_send(to: str, subject: str) -> Callable:
+def object_model_send(to: str, subject: str, *prepare: Callable, body: str = "Hi there") -> Callable:
     """A step: a message made and sent by a program through Outlook's own object model: CreateItem(olMailItem), To,
     Subject, Body, Send. Outlook 98's round typed it in Outlook's form (o97corpus_run.send), but the licence
-    verification ends Outlook 2000 when its message window opens."""
+    verification ends Outlook 2000 when its message window opens. Each of `prepare` is given the item before Send."""
     def step(emu) -> None:
         from . import com
 
         item = com.create_object(emu, "Outlook.Application").call("CreateItem", 0)
-        for name, value in (("To", to), ("Subject", subject), ("Body", "Hi there")):
+        for name, value in (("To", to), ("Subject", subject), ("Body", body)):
             item.put(name, value)
+        for change in prepare:
+            change(item)
         item.call("Send")
     return step
+
+
+def item_put(name: str, value) -> Callable:
+    """The item's property `name` set (Importance, Sensitivity, Categories, MessageClass: MailItem's, in Outlook 2000's
+    object model)."""
+    return lambda item: item.put(name, value)
+
+
+def notes_attached(item) -> None:
+    """Attachments.Add of a text file."""
+    item.emu.files["C:\\NOTES.TXT"] = bytearray(b"Notes")
+    item.get("Attachments").call("Add", "C:\\NOTES.TXT")
+
+
+def by(author: str) -> Callable:
+    """UserProperties.Add("Author", olText = 1, AddToFolderFields = False, DisplayFormat = 1) and its value: a named
+    property of the message (PS_PUBLIC_STRINGS)."""
+    return lambda item: item.get("UserProperties").call("Add", "Author", 1, False, 1).put("Value", author)
 
 
 def sent_with(subject: str, tag: int, value) -> Check:
@@ -639,12 +659,13 @@ def sent_cases() -> List[Case]:
     exception and "mark it as High importance"; two messages sent through Outlook's object model."""
     out = []
 
-    def add(element: int, rule: RuleSpec, text: str, mails, checks, **more) -> None:
+    def add(element: int, rule: RuleSpec, text: str, mails, checks, options={}, **more) -> None:
         name = f"Run_0x{element:04X}_Sent"
-        steps = [step for to, subject in mails for step in (object_model_send(to, subject), c.settled())]
+        steps = [step for to, subject, *how in mails
+                 for step in (object_model_send(to, subject, *how, **options.get(subject, {})), c.settled())]
         stem = f"{PREFIX}_SentRules_{name}"
         out.append(running(name, "SentRules", f"a rule for sent messages, {text}; " + " and ".join(
-            f"\"{subject}\" to {to}" for to, subject in mails) + " sent through Outlook's object model", [rule], False,
+            f"\"{subject}\" to {to}" for to, subject, *_ in mails) + " sent through Outlook's object model", [rule], False,
             [session(stem, "Mail", [], False, checks, after=steps, **more)]))
 
     both = [(SENT_TO, "Budget numbers"), (SENT_TO, "Lunch plans")]
@@ -668,19 +689,46 @@ def sent_cases() -> List[Case]:
         # sender before it is submitted: an access violation, which ends Outlook
         checks, more = ([went, check], {}) if element != 0x13F else ([], {"ends": "ExitProcess(3221225477)"})
         add(element, rule, f"\"with Budget in the subject, {text}\"", both, checks + [action_ran(element)], **more)
-    high = (0x137, c.importance(2))
-    for element, exception, value, yes, no in [
+    high, confidential = (0x137, c.importance(2)), (0x138, r1.plain(0x138))
+    report, long_ = {"Numbers": {"body": "The report is attached."}}, {"Long": {"body": r2.LONG_BODY}}
+    lunch = (SENT_TO, "Lunch plans")
+    for element, exception, value, yes, no, *options in [
             (0xCC, 0x1F8, c.people(c.BOB), ("bob", "To Bob"), (SENT_TO, "To Lee")),
             (0xE5, 0x211, c.words("example.org"), ("lee@example.org", "To Lee org"), (SENT_TO, "To Lee com")),
             (0xCD, 0x1F9, None, (SENT_TO, "Monthly report"), (SENT_TO, "Lunch plans")),
-            (0xCF, 0x1FB, None, (SENT_TO, "Monthly report"), (SENT_TO, "Lunch plans"))]:
+            (0xCF, 0x1FB, None, (SENT_TO, "Monthly report"), (SENT_TO, "Lunch plans")),
+            (0xCE, 0x1FA, None, (SENT_TO, "Numbers"), lunch, report),
+            (0xD2, 0x1FE, None, (SENT_TO, "High", item_put("Importance", 2)), lunch),
+            (0xD3, 0x1FF, None, (SENT_TO, "Confidential", item_put("Sensitivity", 3)), lunch),
+            (0xD7, 0x203, None, (SENT_TO, "Business", item_put("Categories", "Business")), lunch),
+            (0xDE, 0x20A, None, (SENT_TO, "Attached", notes_attached), lunch),
+            (0xDF, 0x20B, None, (SENT_TO, "By Kim", by("Kim Ellis")), (SENT_TO, "By Bob", by("Bob Jones"))),
+            (0xE0, 0x20C, None, (SENT_TO, "Long"), lunch),
+            (0xE4, 0x210, None, (SENT_TO, "Vacation", item_put("MessageClass", "IPM.Note.Vacation")), lunch)]:
         for ident in (element, exception):
             under_test = (ident, value if value is not None else r1.plain(ident))
-            rule = RuleSpec([under_test] if ident == element else [], [high], [] if ident == element else [under_test],
+            # A rule on the importance marks the sensitivity, and any other rule the importance
+            action, tag, mark, none, text = (
+                (confidential, r2.PR_SENSITIVITY, 3, 0, "Confidential") if element == 0xD2 else
+                (high, PR_IMPORTANCE, 2, 1, "High importance"))
+            rule = RuleSpec([under_test] if ident == element else [], [action], [] if ident == element else [under_test],
                             event="sent", name=f"Element 0x{ident:04X}")
             marked, plain_ = (yes, no) if ident == element else (no, yes)
-            add(ident, rule, f"`0x{ident:04X}` and \"mark it as High importance\"", [yes, no],
-                [sent_with(marked[1], PR_IMPORTANCE, 2), sent_with(plain_[1], PR_IMPORTANCE, 1), tested(ident)])
+            if element == 0xE0:
+                # The condition reads PR_MESSAGE_SIZE, which the model server doesn't keep (o98corpus_r2's Test 0xE0), and
+                # MSPST32.DLL does: Personal Folders is the default store, and each message is sent in its own session
+                name = f"Run_0x{ident:04X}_Sent"
+                out.append(running(name, "SentRules", f"a rule for sent messages, `0x{ident:04X}` and \"mark it as {text}\"; "
+                                   "\"Long\", with a body of about 20 KB, and \"Lunch plans\" sent through Outlook's object "
+                                   "model, in a session each", [rule], True, [
+                                       session(f"{PREFIX}_SentRules_{name}", subject.split()[0], [], True,
+                                               [prop_is(subject, tag, mark if subject == marked[1] else none), tested(ident)],
+                                               after=[object_model_send(to, subject, **how), c.settled()])
+                                       for (to, subject), how in ((yes, long_["Long"]), (no, {}))]))
+                continue
+            add(ident, rule, f"`0x{ident:04X}` and \"mark it as {text}\"", [yes, no],
+                [sent_with(marked[1], tag, mark), sent_with(plain_[1], tag, none), tested(ident)],
+                options=options[0] if options else {})
     return out
 
 
@@ -806,6 +854,11 @@ def server_cases() -> List[Case]:
         again("Start_Conflict_Server", "Update_Automatically", "with Upload_Copy's server (\"move a copy to Projects\", "
               "uploaded in another session): the client's and the server's rules differ when the Rules Wizard opens; Server",
               start=wizard + [c.click(c.CONFLICT_SERVER)], server_from="Upload_Copy", expect=[c.expected(copy)]),
+        # Client left the local rules and the server's with the time of rules never saved (-109205.0)
+        again("Start_After_Client", "Start_Conflict_Client", "with the rules it uploaded for Client on the server: whether "
+              "the Rules Wizard opens with no question", expect=[c.expected(move)]),
+        again("Start_After_Server", "Start_Conflict_Server", "with the rules it uploaded for Server on the server: whether "
+              "the Rules Wizard opens with no question", expect=[c.expected(copy)]),
     ]
 
 
