@@ -37,7 +37,7 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import exchange, threads, user32
 from .binary import CACHE_DIR
@@ -165,6 +165,10 @@ class Corpus:
     case_seconds: Optional[float] = 1800.0
     every_case: Optional[Callable] = None  # every_case(emu, built) -> problems, checked after each case, as Case.check
     first_steps: Optional[List[Callable]] = None  # what the user does in Outlook to make the world; None: [_contact]
+    # ends_itself(stopped) -> whether Outlook ended the way it does on a machine as the corpus has it, whatever the user
+    # does (Outlook 2000's licence verification). A session it ends once its own steps are done hasn't failed: the
+    # case's `ended` says so, and the files are the last ones that were finished.
+    ends_itself: Optional[Callable] = None
 
 
 _CURRENT: List[Corpus] = []  # the corpus this process makes (use), the Outlook 97 one unless another is picked
@@ -866,6 +870,24 @@ class Case:
     # The machine's ANSI code page, its system locale's, when not 1252 (932: Japanese Windows NT 4.0); Outlook is
     # started afresh on such a machine for the case
     ansi_code_page: Optional[int] = None
+    later: Sequence["Session"] = ()  # sessions of Outlook after the one that makes the rules (Session)
+
+
+@dataclass
+class Session:
+    """A session of Outlook after the one that made a case's rules, for what is short enough to do in one (Outlook
+    2000 without a product key is ended soon after it starts). Outlook starts the next day on a new machine with what
+    the case's first session left (_left), and `steps` are taken; then, with `export`, the Rules Wizard is opened
+    again and Export Rules and OK make the files that take the place of the case's. Every session starts from the
+    first one's leftovers, so none depends on another."""
+    name: str
+    steps: Sequence[Callable]
+    check: Optional[Callable] = None  # check(emu, built) -> problems, for this session
+    export: bool = True
+    may_leave: int = 0  # how many of `steps` may not have been taken when Outlook ends itself (Corpus.ends_itself)
+    server_setup: Optional[Callable] = None  # server_setup(server): what happened there since the first session
+    setup: Optional[Callable] = None  # setup(emu): done on the machine before Outlook starts (a file deleted, say)
+    start: Optional[List[Callable]] = None  # what opens the Rules Wizard for the export, when not the corpus's way
 
 
 def _page_steps(elements: Sequence[Element]) -> List[Callable]:
@@ -914,6 +936,7 @@ class Built:
     descriptions: Optional[List[List[str]]] = None  # Outlook's own, of each rule in the window (describe_rules)
     ended: int = 0  # the machine's clock (clock.now) when the case's steps were done
     programs: List[dict] = field(default_factory=list)  # the programs the case's steps asked Windows to start
+    cut: List[str] = field(default_factory=list)  # the sessions Outlook ended itself (Corpus.ends_itself), and when
 
 
 def _event_marks(emu) -> dict:
@@ -967,13 +990,16 @@ def case_steps(case: Case) -> List[Callable]:
     steps: List[Callable] = list(case.start) if case.start is not None else list(current().rules_wizard)
     for spec in case.rules:
         steps += rule_steps(spec)
-    steps += list(case.window or [])
+    return steps + list(case.window or []) + export_steps(case.options)
 
+
+def export_steps(options: Optional[List[Callable]] = None) -> List[Callable]:
+    """From the Rules Wizard window: Options, Export Rules (to EXPORT_FILE) and Cancel, or `options` and OK; and the
+    window's OK."""
     def export(emu):
         emu.files.pop(EXPORT_FILE.upper(), None)
-    steps += [describe_rules, click(OPTIONS), export] + current().file_dialog(EXPORT_FILE, EXPORT_RULES)
-    steps += list(case.options or []) + [click(IDOK if case.options else IDCANCEL)]
-    return steps + [click(IDOK)]
+    steps = [describe_rules, click(OPTIONS), export] + current().file_dialog(EXPORT_FILE, EXPORT_RULES)
+    return steps + list(options or []) + [click(IDOK if options else IDCANCEL), click(IDOK)]
 
 
 def text_section(module) -> Tuple[int, int]:
@@ -1012,22 +1038,38 @@ def _fresh(case: Case) -> bool:
             or case.ansi_code_page is not None)
 
 
-def _left_by(source: str, start_after: Optional[int] = None, windows95: bool = False):
-    """Case `source` made as usual (its steps taken after `start_after` on the machine's clock, if given), and what
-    it left: Outlook's own copy of the rules, the profile's registry keys, a copy of the server
-    (exchange.snapshot), the clock when its steps were done, and the other files in the user's Outlook folder
-    (USER_FILES: Outlook 98's offline folder file, which the profile names)."""
+class _Left(NamedTuple):
+    """What a session of Outlook left (_left): the rules file, the registry's profile keys, a copy of the server
+    (exchange.snapshot), the clock when its steps were done, and the user's other files."""
+    own: Optional[bytes] = None
+    profile: dict = {}
+    server: Optional[object] = None
+    ended: Optional[int] = None
+    files: Dict[str, bytes] = {}
+
+
+def _left(built: "Built", emu, server, personal: bool = False) -> _Left:
+    """What a built case's session left: Outlook's own copy of the rules, the profile's registry keys, a copy of the
+    server, the clock when its steps were done, and the other files in the user's Outlook folder (USER_FILES: Outlook
+    98's offline folder file, which the profile names), and with `personal` the Personal Folders file."""
     from . import registry
 
+    profiles = "Windows Messaging Subsystem\\Profiles\\"
+    profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
+    files = {name: bytes(data) for name, data in emu.files.items()
+             if name.startswith(USER_FILES) or personal and name == PST_FILE.upper()}
+    return _Left(built.own, profile, exchange.snapshot(server), built.ended, files)
+
+
+def _left_by(source: str, start_after: Optional[int] = None, windows95: bool = False) -> _Left:
+    """Case `source` made as usual (its steps taken after `start_after` on the machine's clock, if given), and what
+    it left (_left)."""
     case = replace(next(c for c in current().cases() if c.name == source), windows95=windows95)
     built = build(case, start_after=start_after)
     if built.own is None:
         raise RuntimeError(f"{source} saved no rules to start with")
     emu, server = (_FRESH["emu"], _FRESH["server"]) if _fresh(case) else world(windows95)[:2]
-    profiles = "Windows Messaging Subsystem\\Profiles\\"
-    profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
-    files = {name: bytes(data) for name, data in emu.files.items() if name.startswith(USER_FILES)}
-    return built.own, profile, exchange.snapshot(server), built.ended, files
+    return _left(built, emu, server)
 
 
 def _started_with(case: Case, coverage: Optional[dict]):
@@ -1038,36 +1080,44 @@ def _started_with(case: Case, coverage: Optional[dict]):
     rules file only for a profile with its rules' section, which it makes when it first saves rules
     (ruleswiz.RulesWizard.load). With `coverage`, RULESWIZ.DLL's coverage is taken from when it is loaded. Returns
     (the emulator, the coverage)."""
-    from . import clock, outlook97, registry
-
-    own, profile, server, ended, files = (_left_by(case.starts_with, windows95=case.windows95) if case.starts_with
-                                          else (None, {}, None, None, {}))
+    left = _Left(*_left_by(case.starts_with, windows95=case.windows95)) if case.starts_with else _Left()
     if case.server_from is not None:
         # the server's rules were saved in a session of their own, the day after the one that left the profile
         if case.server_from:
-            server, ended = _left_by(case.server_from, start_after=_later(ended), windows95=case.windows95)[2:4]
+            other = _Left(*_left_by(case.server_from, start_after=_later(left.ended), windows95=case.windows95))
+            left = left._replace(server=other.server, ended=other.ended)
         else:
-            server = None
-    emu, made = current().new_world(exchange.restore(server) if server is not None else None, case.mailbox,
+            left = left._replace(server=None)
+    return _start_from(case, left, coverage, case.server_setup, case.profile_setup)
+
+
+def _start_from(case: Case, left: _Left, coverage: Optional[dict], server_setup: Optional[Callable],
+                setup: Optional[Callable]):
+    """Outlook started on a new machine with what `left` holds, the day after the session that left it, with
+    `server_setup` done to the server and `setup` to the machine first. Returns (the emulator, the coverage)."""
+    from . import clock, outlook97, registry
+
+    emu, made = current().new_world(exchange.restore(left.server) if left.server is not None else None, case.mailbox,
                                     case.windows95, case.ansi_code_page)
     _FRESH.update(emu=emu, server=made)
-    if ended is not None:  # this session follows the ones whose leftovers it starts with, the next day
-        clock.advance_to(emu, _later(ended))
+    if left.ended is not None:  # this session follows the ones whose leftovers it starts with, the next day
+        clock.advance_to(emu, _later(left.ended))
     emu.message_answers = dict(ANSWERS)
-    for name, data in files.items():
+    for name, data in left.files.items():
         emu.files[name] = bytearray(data)
-    if own is not None:
-        emu.files[current().rules_file.upper()] = bytearray(own)
-    registry.table(emu).update(profile)
-    if case.server_setup is not None:
-        case.server_setup(made)
-    if case.profile_setup is not None:
-        case.profile_setup(emu)
+    if left.own is not None:
+        emu.files[current().rules_file.upper()] = bytearray(left.own)
+    registry.table(emu).update(left.profile)
+    if server_setup is not None:
+        server_setup(made)
+    if setup is not None:
+        setup(emu)
     started = {}
     if coverage is not None:
         _count_from_load(emu, started)
     # a server a case left has Alice already; a profile without the mailbox has no Contacts on the server
-    outlook97.drive(emu, [] if server is not None or not case.mailbox else [_contact])
+    has_alice = left.server is not None or not case.mailbox
+    outlook97.drive(emu, [s for s in current().first_steps or [_contact] if s is not _contact or not has_alice])
     stopped = outlook97.start(emu)
     if stopped.kind != "idle":
         raise RuntimeError(f"Outlook didn't start: {stopped}")
@@ -1095,6 +1145,7 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
         COUNT_STARTUP[0] = True
     if fresh:
         emu, cov = _started_with(case, coverage)
+        server = _FRESH["server"]
     else:
         emu, server, saved = world(case.windows95)
         if coverage is not None:  # Outlook's start, which world() made it at
@@ -1119,14 +1170,15 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
     emu.set_deadline(case_seconds(), f"case {case.name}")
     try:
         stopped = outlook97.resume(emu)
-        if stopped.kind != "idle":
+        cut = ["the first session, once OK was pressed"] if not steps and _ended_itself(stopped) else []
+        if stopped.kind != "idle" and not cut:
             errors.append(str(stopped))
         if steps:
             shown = user32.windows(emu).get(user32.GetActiveWindow(emu))
             errors.append(f"{len(steps)} steps not taken; Outlook shows {shown.text if shown else None!r}")
         export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(current().rules_file.upper())
         built = Built(bytes(export) if export is not None else None, bytes(own) if own is not None else None,
-                      list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu))
+                      list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu), cut=cut)
         if current().every_case is not None:
             built.errors += current().every_case(emu, built)
         if case.check is not None:  # counted too: a check can work Outlook further (File > Exit, say)
@@ -1138,7 +1190,65 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
             cov.stop()
             for address, n in cov.blocks.items():
                 coverage[address] = max(coverage.get(address, 0), n)
+    if case.later and built.own is not None:
+        left = _left(built, emu, server, personal=True)
+        for session in case.later:
+            _later_session(case, session, left, built, coverage)
     return built
+
+
+def _ended_itself(stopped) -> bool:
+    return current().ends_itself is not None and current().ends_itself(stopped)
+
+
+def _later_session(case: Case, session: Session, left: _Left, built: Built, coverage: Optional[dict]) -> None:
+    """One of the case's later sessions (Session), from what its first one left. Its problems are added to `built`,
+    and with `export` its files take the place of `built`'s; the messages it showed are added too."""
+    from . import outlook97
+
+    try:
+        emu, cov = _start_from(case, left, coverage, session.server_setup, session.setup)
+    except RuntimeError as failed:
+        built.errors.append(f"{session.name}: {failed}")
+        return
+    for fragment, answer in case.answers.items():
+        emu.message_answers[fragment] = answer
+    emu.files.pop(EXPORT_FILE.upper(), None)
+    marks = _event_marks(emu)
+    after = (list(session.start if session.start is not None else current().rules_wizard) + export_steps()
+             if session.export else [])
+    steps = list(session.steps) + after
+    here = Built(None, None, emu.messages, [])
+    steps = outlook97.drive(emu, steps)
+    emu.set_deadline(case_seconds(), f"case {case.name}, {session.name}")
+    try:
+        stopped = outlook97.resume(emu)
+        cut = _ended_itself(stopped) and len(steps) <= len(after) + session.may_leave
+        if cut:
+            built.cut.append(f"{session.name}, " + (f"with {len(steps)} steps left" if steps else "at its end"))
+        elif stopped.kind != "idle":
+            here.errors.append(str(stopped))
+        if steps and not cut:
+            shown = user32.windows(emu).get(user32.GetActiveWindow(emu))
+            here.errors.append(f"{len(steps)} steps not taken; Outlook shows {shown.text if shown else None!r}")
+        export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(current().rules_file.upper())
+        here.export, here.own = bytes(export) if export is not None else None, bytes(own) if own is not None else None
+        if current().every_case is not None:
+            here.errors += current().every_case(emu, here)
+        if session.check is not None:
+            here.errors += session.check(emu, here)
+        here.programs = started_programs(emu, marks)
+    finally:
+        emu.set_deadline(None)
+        if cov is not None:
+            cov.stop()
+            for address, n in cov.blocks.items():
+                coverage[address] = max(coverage.get(address, 0), n)
+    if session.export and here.export is not None and here.own is not None and not steps:
+        built.export, built.own, built.descriptions = here.export, here.own, emu.state.get("descriptions")
+    built.messages += [m for m in here.messages if m not in built.messages]
+    built.programs += here.programs
+    built.errors += [f"{session.name}: {problem}" for problem in here.errors]
 
 
 # ----- the window's own buttons ------------------------------------------------------------------------------------
@@ -1809,8 +1919,11 @@ def _make(case: Case, out_dir: str, blocks: Optional[dict]) -> Tuple[str, dict]:
         entry["ansiCodePage"] = case.ansi_code_page
     if built.programs:
         entry["programs"] = built.programs
-    print(f"{'FAIL' if problems else 'ok  '} {stem}" + (f"  {problems} messages {built.messages[-3:]}"
-                                                        if problems else ""), flush=True)
+    if built.cut:
+        entry["endedItself"] = built.cut
+    print(f"{'FAIL' if problems else 'ok  '} {stem}" + (f"  {problems} messages {built.messages[-3:]}" if problems
+                                                        else "") + (f"  ended itself: {built.cut}" if built.cut
+                                                                    else ""), flush=True)
     return stem, entry
 
 

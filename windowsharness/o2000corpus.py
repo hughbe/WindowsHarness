@@ -36,9 +36,26 @@ def new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = 
 DEFINITIONS = o98corpus.Definitions(0x3A420000, ((0x3A497648, 29), (0x3A497AD0, 28), (0x3A497F30, 24)), "OUTLLIBR.DLL")
 
 
+def assistant_seen(emu) -> None:
+    """A step: assistant_shown's answer now, kept for a case in which Outlook may have ended by the time it is
+    checked."""
+    emu.state["assistant"] = _assistant_problems(emu)
+
+
 def assistant_shown(emu, _built) -> List[str]:
-    """What is wrong when the Office Assistant isn't shown: its server (AGENTSVR.EXE, Microsoft Agent) runs as a
-    process of its own, and the character is its visible AGENTANIM window."""
+    """What is wrong when the Office Assistant isn't shown."""
+    return emu.state["assistant"] if "assistant" in emu.state else _assistant_problems(emu)
+
+
+def ended_by_licence_check(stopped) -> bool:
+    """Whether Outlook was ended by Office's licence verification, which finds no registry information made from a
+    product key (outlook2000.REGISTERED_TO): MSO9.DLL's idle task calls TerminateProcess with 1."""
+    return stopped.kind == "exit" and "TerminateProcess(1)" in str(stopped)
+
+
+def _assistant_problems(emu) -> List[str]:
+    """The Assistant's server (AGENTSVR.EXE, Microsoft Agent) runs as a process of its own, and the character is its
+    visible AGENTANIM window."""
     running = [p for p in processes.processes(emu).values() if (p.module_path or b"").upper().endswith(b"AGENTSVR.EXE")
                and not getattr(p, "ended", False)]
     shown = [w for w in user32.windows(emu).values() if w.cls.name.upper() == "AGENTANIM" and w.visible]
@@ -78,7 +95,7 @@ SECTIONS = {
 OUTLOOK2000 = dataclasses.replace(
     o98corpus.OUTLOOK98, prefix="Outlook2000", module="windowsharness.o2000corpus", new_world=new_world,
     offered=partial(o98corpus._outllib_offered, layout=DEFINITIONS), cases=cases,
-    first_steps=[c.install_forms, c._contact], every_case=assistant_shown, intro=INTRO,
+    first_steps=[c.install_forms, c._contact], every_case=assistant_shown, ends_itself=ended_by_licence_check, intro=INTRO,
     sections=SECTIONS, timings=os.path.join(CACHE_DIR, "o2000corpus-timings.json"))
 CORPUS = OUTLOOK2000
 
