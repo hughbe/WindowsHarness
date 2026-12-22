@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from windowsharness import directx, threads, user32
+from windowsharness import directx, threads, user32, winapi
 from windowsharness.arch import X64
 from windowsharness.emu import MODULES_64, PEB_BASE, PROGRAM_64, TEB_BASE, Emulator
 
@@ -292,3 +292,90 @@ def test_an_exception_unwinds_to_the_frame_whose_handler_takes_it():
     code(emu, "f6410406 752f 4883ec38 4989c8 4889d1 ba" + number(target) + "41b977000000 48c7442420"
          + number(emu.alloc(1232)) + "48c744242800000000 ff1425{RtlUnwindEx} cc b801000000 c3", emu.base + handler)
     assert emu.call(emu.base + function) == 0x77
+
+
+def test_a_breakpoint_is_an_exception_that_a_handler_can_take():
+    """DebugBreak's exception reaches the frame's handler with its code, and the handler unwinds to the frame."""
+    function, handler = CODE, CODE + 0x40
+    unwind = bytes.fromhex("19040100 04420000") + struct.pack("<I", handler) + bytes.fromhex("010A0100 0A620000")
+    emu = program([(function, handler, UNWIND), (handler, handler + 0x40, UNWIND + 12)], unwind)
+    breaks = emu.add_stub("TEST", "DebugBreak", *emu.handlers["DebugBreak"])
+    # sub rsp, 28h; call [DebugBreak]; mov eax, 5; add rsp, 28h; ret
+    code(emu, "4883ec28 ff1425" + number(emu.alloc_bytes(struct.pack("<Q", breaks))) + "b805000000 4883c428 c3",
+         emu.base + function)
+    target, seen = emu.base + function + 0x10, emu.alloc(8)
+    # test byte [rcx+4], 6; jnz: mov eax, 1; ret; else mov eax, [rcx]; mov [seen], eax;
+    # RtlUnwindEx(frame, target, record, 77h, context, NULL)
+    code(emu, "f6410406 7538 8b01 890425" + number(seen) + "4883ec38 4989c8 4889d1 ba" + number(target)
+         + "41b977000000 48c7442420" + number(emu.alloc(1232)) + "48c744242800000000 ff1425{RtlUnwindEx} cc b801000000 c3",
+         emu.base + handler)
+    assert emu.call(emu.base + function) == 0x77
+    assert emu.u32(seen) == 0x80000003  # STATUS_BREAKPOINT
+
+
+def test_a_singly_linked_list_has_a_16_byte_header(emu):
+    """SLIST_HEADER is the depth and a sequence number in one 8-byte half, and the first entry in the other."""
+    head, a, b = emu.alloc(16), emu.alloc(16), emu.alloc(16)
+    call = lambda name, *args: emu.handlers[name][0](emu, *args)  # noqa: E731
+    emu.write(head, b"\xCC" * 16)
+    call("InitializeSListHead", head)
+    assert emu.uc.read_bytes(head, 16) == bytes(16)
+    assert call("InterlockedPushEntrySList", head, a) == 0
+    assert call("InterlockedPushEntrySList", head, b) == a
+    assert emu.unpack("P", b) == (a,)
+    depth, first = struct.unpack("<2Q", emu.uc.read_bytes(head, 16))
+    assert (depth & 0xFFFF, depth >> 16, first) == (2, 2, b)
+    assert call("InterlockedPopEntrySList", head) == b
+    assert call("QueryDepthSList", head) == 1
+    assert call("InterlockedFlushSList", head) == a
+    assert call("InterlockedPopEntrySList", head) == 0
+
+
+def test_a_critical_section_has_64_bit_pointers(emu):
+    """RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore and SpinCount."""
+    section = emu.alloc(48)
+    emu.write(section, b"\xCC" * 48)
+    call = lambda name: emu.handlers[name][0](emu, section)  # noqa: E731
+    call("InitializeCriticalSection")
+    assert struct.unpack("<QiiQQQ", emu.uc.read_bytes(section, 40))[1:] == (-1, 0, 0, 0, 0)
+    assert emu.uc.read_bytes(section + 40, 8) == b"\xCC" * 8
+    call("EnterCriticalSection")
+    call("EnterCriticalSection")
+    assert struct.unpack("<QiiQQQ", emu.uc.read_bytes(section, 40))[1:4] == (1, 2, threads.current_id(emu))
+    call("LeaveCriticalSection")
+    call("LeaveCriticalSection")
+    assert struct.unpack("<QiiQQQ", emu.uc.read_bytes(section, 40))[1:4] == (-1, 0, 0)
+
+
+def test_the_user_in_a_token_follows_a_64_bit_pointer(emu):
+    """TOKEN_USER is a SID_AND_ATTRIBUTES, 16 bytes, and the SID it points to follows it."""
+    call = lambda *args: emu.handlers["GetTokenInformation"][0](emu, 0, 1, *args)  # noqa: E731
+    needed = emu.alloc(4)
+    assert call(0, 0, needed) == 0
+    size = emu.u32(needed)
+    buf = emu.alloc(size)
+    assert call(buf, size, needed) == 1
+    sid, attributes = struct.unpack("<QI", emu.uc.read_bytes(buf, 12))
+    assert (sid, attributes) == (buf + 16, 0)
+    assert emu.handlers["GetLengthSid"][0](emu, sid) == size - 16
+
+
+def test_a_c_runtime_api_set_is_ucrtbase():
+    assert winapi.api_set_host("api-ms-win-crt-runtime-l1-1-0.dll") == "UCRTBASE.DLL"
+    assert winapi.api_set_host("KERNEL32.dll") == "KERNEL32.dll"
+
+
+def test_a_module_s_name_is_found_through_kernel32_s_psapi_functions(emu):
+    buf = emu.alloc(520)
+    name = emu.handlers["GetModuleFileNameW"][0](emu, 0, buf, 260), emu.uc.read_bytes(buf, 520)
+    emu.write(buf, bytes(520))
+    call = emu.handlers["K32GetModuleFileNameExW"][0]
+    assert (call(emu, 0xFFFFFFFF, 0, buf, 260), emu.uc.read_bytes(buf, 520)) == name
+    with pytest.raises(NotImplementedError):
+        call(emu, 0x1234, 0, buf, 260)
+
+
+def test_a_user_outside_a_domain_has_no_display_name(emu):
+    size = emu.alloc_bytes(struct.pack("<I", 100))
+    assert emu.handlers["GetUserNameExW"][0](emu, 3, emu.alloc(200), size) == 0  # NameDisplay
+    assert emu.last_error == 1332  # ERROR_NONE_MAPPED
