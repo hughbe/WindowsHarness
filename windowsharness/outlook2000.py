@@ -22,7 +22,7 @@ from typing import Dict, Optional, Tuple
 
 from . import binary, messaging, outlook97, registry
 from .emu import Emulator
-from .msipackage import Package
+from .msipackage import Package, install_cached
 
 PROGRAMS = "C:\\Program Files"
 OFFICE = PROGRAMS + "\\Microsoft Office\\Office"
@@ -42,10 +42,9 @@ PROPERTIES = {
     "BINUSERNAME": "Kim Ellis\0".encode("utf-16-le").hex(), "BINUSERINITIALS": "KE\0".encode("utf-16-le").hex(),
 }
 # Features the user's first run installs (Office's "install on first use"): the user's own settings. The package
-# marks them to be advertised (the Attributes bit msidbFeatureAttributesFavorAdvertise), and Outlook installs them
+# marks them to be advertised (msipackage.FAVOR_ADVERTISE), and Outlook installs them
 # when HKEY_CURRENT_USER's UserData value isn't there.
 USER_FEATURES = ("OfficeUserData", "OutlookUserData")
-FAVOR_ADVERTISE = 4
 
 
 @lru_cache(maxsize=1)
@@ -67,24 +66,9 @@ REGISTERED_TO = ("Kim Ellis", "", "50609-000-0000000-00000")
 
 @lru_cache(maxsize=1)
 def features() -> Tuple[tuple, tuple]:
-    """(the features Install Now puts on the disk, those it advertises): the features whose level, by the Condition
-    table for this machine, is at most the package's INSTALLLEVEL, except any below one that isn't installed."""
-    found, advertised, p = [], [], package()
-    limit = int(p.properties["INSTALLLEVEL"])
-    parents = {row["Feature"]: row["Feature_Parent"] for row in p.table("Feature")}
-    conditions = p.table("Condition")
-    for row in p.table("Feature"):
-        level = row["Level"] or 0
-        for condition in conditions:
-            if condition["Feature_"] == row["Feature"] and p.holds(condition["Condition"]):
-                level = condition["Level"] or 0
-        if 0 < level <= limit:
-            (advertised if (row["Attributes"] or 0) & FAVOR_ADVERTISE else found).append(row["Feature"])
-    while True:
-        kept = [f for f in found if not parents[f] or parents[f] in found]
-        if kept == found:
-            return tuple(found) + USER_FEATURES, tuple(f for f in advertised if f not in USER_FEATURES)
-        found = kept
+    """(the features Install Now puts on the disk, with the user's own (USER_FEATURES), and those it advertises)."""
+    found, advertised = package().default_features()
+    return found + USER_FEATURES, tuple(f for f in advertised if f not in USER_FEATURES)
 
 
 @lru_cache(maxsize=1)
@@ -105,28 +89,7 @@ def path(file: str) -> Optional[str]:
 def install(emu: Emulator, chosen: bool = True) -> None:
     """What Outlook 2000's setup puts on the machine, and with `chosen` what the Startup wizard leaves when the user
     chooses Corporate or Workgroup in it (STARTUP_WIZARD), so that Outlook starts without it."""
-    p = package()
-
-    def read(file: str) -> Optional[bytes]:
-        cached = path(file)
-        if cached is None:
-            return None
-        with open(cached, "rb") as f:
-            return f.read()
-    components = p.install(emu, features()[0], read, features()[1], REGISTERED_TO)
-    libraries = emu.__dict__.setdefault("libraries", {})
-    programs = emu.__dict__.setdefault("programs", set())
-    for component in components:
-        for file in p.files_of[component]:
-            cached = path(file)
-            name = p.path(file).rsplit("\\", 1)[-1].upper()
-            if cached is None:
-                continue
-            if name.endswith((".DLL", ".CPL")):
-                libraries.setdefault(name, cached)
-                libraries[p.path(file).upper()] = cached  # the same name can be in two folders (EXSEC32.DLL)
-            elif name.endswith(".EXE"):
-                programs.add(name)
+    components = install_cached(emu, package(), features()[0], path, features()[1], REGISTERED_TO)
     _custom_actions(emu)
     registry.import_registration(emu, OUTLOOK_EXPRESS)
     _mlang(emu)

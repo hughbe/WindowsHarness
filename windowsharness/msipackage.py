@@ -19,6 +19,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import cfb
 
+FAVOR_ADVERTISE = 4  # msidbFeatureAttributesFavorAdvertise, in a Feature row's Attributes
+
 _NAME_CHARACTERS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
 
 
@@ -202,6 +204,27 @@ class Package:
         return re.sub(r"\[(\\.|[^\[\]]+)\]", one, text)
 
     # ----- installing -----------------------------------------------------------------------------------------------
+    def default_features(self) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        """(the features a default installation puts on the disk, those it advertises): the features whose level, by
+        the Condition table for this machine, is at most the package's INSTALLLEVEL, except any below one that isn't
+        installed."""
+        found, advertised = [], []
+        limit = int(self.properties["INSTALLLEVEL"])
+        parents = {row["Feature"]: row["Feature_Parent"] for row in self.table("Feature")}
+        conditions = self.table("Condition")
+        for row in self.table("Feature"):
+            level = row["Level"] or 0
+            for condition in conditions:
+                if condition["Feature_"] == row["Feature"] and self.holds(condition["Condition"]):
+                    level = condition["Level"] or 0
+            if 0 < level <= limit:
+                (advertised if (row["Attributes"] or 0) & FAVOR_ADVERTISE else found).append(row["Feature"])
+        while True:
+            kept = [f for f in found if not parents[f] or parents[f] in found]
+            if kept == found:
+                return tuple(found), tuple(advertised)
+            found = kept
+
     def installed_components(self, features: Iterable[str]) -> List[str]:
         """The components that installing `features` puts on the machine: those whose condition holds."""
         found = []
@@ -335,6 +358,35 @@ class Package:
                 path = self.folder(row["DirProperty"]) + "\\" + path
             kernel.write_profile_string(emu, kernel.ini_path(emu, path), self.formatted(row["Section"]),
                                         self.formatted(row["Key"]), self.formatted(row["Value"]))
+
+
+def install_cached(emu, package: Package, features: Sequence[str], path: Callable[[str], Optional[str]],
+                   advertised: Sequence[str] = (), user: Optional[Tuple[str, str, str]] = None) -> List[str]:
+    """Package.install with the files that are cached on this computer (`path(file)` gives where a File row's file is,
+    or None for one to leave out), and the installed DLLs and programs made ones the emulator may load and run.
+    Returns the components installed."""
+
+    def read(file: str) -> Optional[bytes]:
+        cached = path(file)
+        if cached is None:
+            return None
+        with open(cached, "rb") as f:
+            return f.read()
+    components = package.install(emu, features, read, advertised, user)
+    libraries = emu.__dict__.setdefault("libraries", {})
+    programs = emu.__dict__.setdefault("programs", set())
+    for component in components:
+        for file in package.files_of[component]:
+            cached = path(file)
+            name = package.path(file).rsplit("\\", 1)[-1].upper()
+            if cached is None:
+                continue
+            if name.endswith((".DLL", ".CPL")):
+                libraries.setdefault(name, cached)
+                libraries[package.path(file).upper()] = cached  # one name can be in two folders (EXSEC32.DLL)
+            elif name.endswith(".EXE"):
+                programs.add(name)
+    return components
 
 
 def _text(value: str) -> Tuple[int, bytes]:
