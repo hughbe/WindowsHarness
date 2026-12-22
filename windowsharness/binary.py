@@ -986,6 +986,10 @@ def path(name: str = "ORGCHART.EXE") -> str:
             _extract_outlook2000_ie5()
         elif name.startswith("OL2000/") and name[len("OL2000/"):] in OUTLOOK2000_FILES:
             _extract_outlook2000(name)
+        elif name.startswith("OL2002/"):
+            from . import outlook2002_files
+
+            outlook2002_files.extract(name[len("OL2002/"):])
         else:
             _extract()
     return target
