@@ -992,10 +992,10 @@ def _enum_structs(emu, name: str, charset: Optional[Tuple[int, str]] = None):
 DEFAULT_CHARSET = 1
 
 
-def _enumerate(emu, proc, lparam, wanted: Optional[str], charset: Optional[int] = None) -> int:
+def _enumerate(emu, proc, lparam, wanted: Optional[str], charset: Optional[int] = None, wide: bool = False) -> int:
     """Call proc for each family, or the one named. Without charset (EnumFonts, EnumFontFamilies) a family comes
     once; with one (EnumFontFamiliesEx), once in each character set it covers for DEFAULT_CHARSET, and otherwise
-    once in that character set if it covers it."""
+    once in that character set if it covers it. With `wide`, the structures are the W functions'."""
     from . import fonts
 
     result = 1
@@ -1007,43 +1007,34 @@ def _enumerate(emu, proc, lparam, wanted: Optional[str], charset: Optional[int] 
         else:
             sets = [c for c in fonts.charsets(name) if charset == DEFAULT_CHARSET or c[0] == charset]
         for c in sets:
-            elf, ntm = _enum_structs(emu, name, c)
+            elf, ntm = (_enum_structs_w if wide else _enum_structs)(emu, name, c)
             result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
             if result == 0:
                 return result
     return result
 
 
-def _enum_structs_w(emu, name: str):
-    """ENUMLOGFONTW and NEWTEXTMETRICW for a family: _enum_structs' values with the names in UTF-16 and the
+def _enum_structs_w(emu, name: str, charset: Optional[Tuple[int, str]] = None):
+    """ENUMLOGFONTEXW and NEWTEXTMETRICEXW for a family: _enum_structs' values with the names in UTF-16 and the
     TEXTMETRIC's four characters (first, last, default, break) as WCHARs."""
-    elf_a, ntm_a = _enum_structs(emu, name)
+    elf_a, ntm_a = _enum_structs(emu, name, charset)
     a = emu.read(elf_a, 28 + 32 + 64 + 32)
     wide = lambda raw, n: raw.split(b"\0")[0].decode("cp1252").encode("utf-16-le")[:2 * (n - 1)].ljust(2 * n, b"\0")
     elf = emu.alloc_bytes(a[:28] + wide(a[28:60], 32) + wide(a[60:124], 64) + wide(a[124:156], 32))
-    t = emu.read(ntm_a, 56 + 16)
+    t = emu.read(ntm_a, 56 + 16 + 24)  # with NEWTEXTMETRICEX's FONTSIGNATURE
     first, last, default, brk = t[44:48]
     ntm = emu.alloc_bytes(t[:44] + struct.pack("<4H", first, 0xFFFF if last == 0xFF else last, default, brk) +
-                          t[48:53] + bytes(3) + t[56:72])
+                          t[48:53] + bytes(3) + t[56:])
     return elf, ntm
 
 
 @api("EnumFontFamiliesW", 4)
 def EnumFontFamiliesW(emu, hdc, face, proc, lparam):
     """EnumFontFamiliesA with wide structures and face name."""
-    from . import fonts
     from .winapi import lstrlenW
 
     wanted = emu.read(face, 2 * lstrlenW(emu, face)).decode("utf-16-le") if face else ""
-    result = 1
-    for name in fonts.families():
-        if wanted and name.upper() != wanted.upper():
-            continue
-        elf, ntm = _enum_structs_w(emu, name)
-        result = emu.call(proc, elf, ntm, 4, lparam)  # TRUETYPE_FONTTYPE
-        if result == 0:
-            break
-    return result
+    return _enumerate(emu, proc, lparam, wanted or None, wide=True)
 
 
 @api("EnumFontFamiliesExA", 5)
@@ -1051,6 +1042,17 @@ def EnumFontFamiliesExA(emu, hdc, p_logfont, proc, lparam, flags):
     wanted = emu.cstr(p_logfont + 28).decode("cp1252") if p_logfont else ""
     charset = emu.read(p_logfont + 23, 1)[0] if p_logfont else DEFAULT_CHARSET
     return _enumerate(emu, proc, lparam, wanted or None, charset)
+
+
+@api("EnumFontFamiliesExW", 5)
+def EnumFontFamiliesExW(emu, hdc, p_logfont, proc, lparam, flags):
+    """EnumFontFamiliesExA with wide structures: LOGFONTW has LOGFONTA's fields, then the face name in UTF-16."""
+    from .winapi import lstrlenW
+
+    face = p_logfont + 28
+    wanted = emu.read(face, 2 * lstrlenW(emu, face)).decode("utf-16-le") if p_logfont else ""
+    charset = emu.read(p_logfont + 23, 1)[0] if p_logfont else DEFAULT_CHARSET
+    return _enumerate(emu, proc, lparam, wanted or None, charset, wide=True)
 
 
 @api("EnumFontsA", 4)
@@ -1880,6 +1882,11 @@ def GetTextCharsetInfo(emu, hdc, p_sig, flags):
     if p_sig:
         emu.write(p_sig, struct.pack("<6I", 0x80000003, 0, 0, 0, 1, 0))  # FONTSIGNATURE: Latin 1
     return charset
+
+
+@api("GetTextCharset", 1)
+def GetTextCharset(emu, hdc):
+    return GetTextCharsetInfo(emu, hdc, 0, 0)  # Microsoft documents the two calls as the same
 
 
 @api("TranslateCharsetInfo", 3)

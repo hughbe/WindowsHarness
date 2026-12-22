@@ -33,7 +33,7 @@ def new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = 
 
 
 # OUTLLIB 9.0.0.2711's definition tables: conditions, actions, exceptions. The texts are in OUTLLIBR.DLL.
-DEFINITIONS = o98corpus.Definitions(0x3A420000, ((0x3A497670, 28), (0x3A497AD0, 28), (0x3A497F30, 24)), "OUTLLIBR.DLL")
+DEFINITIONS = o98corpus.Definitions(0x3A420000, ((0x3A497648, 29), (0x3A497AD0, 28), (0x3A497F30, 24)), "OUTLLIBR.DLL")
 
 
 def cases() -> List[c.Case]:

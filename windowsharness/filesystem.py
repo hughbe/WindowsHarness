@@ -375,6 +375,8 @@ HANDLERS["SetCurrentDirectoryW"] = ((lambda emu, n: set_cwd(emu, _text(emu, n, T
 def _full_name(wide):
     def fn(emu, name, size, buf, p_part):
         text = _text(emu, name, wide)
+        if not text:
+            return 0  # an empty name has no full path (Wine's RtlGetFullPathName_U)
         path = full_path(emu, text)
         if text.endswith(("\\", "/")) and not path.endswith("\\"):
             path += "\\"

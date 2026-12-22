@@ -2241,12 +2241,86 @@ def _atom_name(emu, atom, buf, size):
     return 0
 
 
-HANDLERS["AddAtomA"] = (_add_atom, 1)
 HANDLERS["GlobalAddAtomA"] = (_add_atom, 1)
-HANDLERS["GetAtomNameA"] = (_atom_name, 3)
 HANDLERS["GlobalGetAtomNameA"] = (_atom_name, 3)
-const("DeleteAtom", 1, 0)
 const("GlobalDeleteAtom", 1, 0)
+
+
+# Each process has a local atom table of its own. An atom counts how often its string was added, and goes with the last
+# DeleteAtom; names are compared without case, and kept as first added (Microsoft's "About Atom Tables").
+
+
+def _local_atoms(emu) -> Dict[int, list]:
+    """The process's atoms: [the string, its reference count] by atom."""
+    return emu.state.setdefault("local_atoms", {})
+
+
+def _integer_atom(emu, name: int) -> Optional[int]:
+    """The atom of an integer given as MAKEINTATOM(n) or as the string "#n", or None for a string's name."""
+    if name < 0x10000:
+        return name
+    text = emu.cstr(name)
+    return int(text[1:]) if text[:1] == b"#" and text[1:].isdigit() else None
+
+
+def _find_atom(emu, text: bytes) -> int:
+    atom = next((a for a, (held, _count) in _local_atoms(emu).items() if held.upper() == text.upper()), 0)
+    if not atom:
+        emu.last_error = ERROR_FILE_NOT_FOUND
+    return atom
+
+
+@api("FindAtomA", 1)
+def FindAtomA(emu, name):
+    atom = _integer_atom(emu, name)
+    return _find_atom(emu, emu.cstr(name)) if atom is None else atom
+
+
+@api("FindAtomW", 1)
+def FindAtomW(emu, name):
+    if name < 0x10000:
+        return name
+    text = emu.read(name, 2 * lstrlenW(emu, name)).decode("utf-16-le").encode("cp1252", "replace")
+    return int(text[1:]) if text[:1] == b"#" and text[1:].isdigit() else _find_atom(emu, text)
+
+
+@api("AddAtomA", 1)
+def AddAtomA(emu, name):
+    table, atom = _local_atoms(emu), _integer_atom(emu, name)
+    if atom is not None:
+        return atom
+    text = emu.cstr(name)
+    for atom, entry in table.items():
+        if entry[0].upper() == text.upper():
+            entry[1] += 1
+            return atom
+    atom = next(a for a in range(0xC000, 0x10000) if a not in table)
+    table[atom] = [text, 1]
+    return atom
+
+
+@api("DeleteAtom", 1)
+def DeleteAtom(emu, atom):
+    if atom < 0xC000:
+        return 0
+    entry = _local_atoms(emu).get(atom)
+    if entry is None:
+        emu.last_error = ERROR_INVALID_HANDLE
+        return atom
+    entry[1] -= 1
+    if not entry[1]:
+        del _local_atoms(emu)[atom]
+    return 0
+
+
+@api("GetAtomNameA", 3)
+def GetAtomNameA(emu, atom, buf, size):
+    held = b"#%d" % atom if 0 < atom < 0xC000 else _local_atoms(emu).get(atom, (None,))[0]
+    if held is None or not size:
+        emu.last_error = ERROR_INVALID_HANDLE
+        return 0
+    emu.write(buf, held[: size - 1] + b"\0")
+    return len(held[: size - 1])
 
 
 # ----- C runtime and MFC start-up --------------------------------------------

@@ -237,7 +237,17 @@ def _first_page(spec: c.RuleSpec) -> List[Callable]:
     return [c.click(c.TEMPLATES), c.keys(c.HOME)] + [c.keys(c.DOWN)] * index
 
 
-FILE_NAME = 39  # the Office file dialog's File name box (a RICHEDIT20W)
+FILE_NAME = 39  # the File name box of MSO97's Office file dialog (a RICHEDIT20W)
+
+
+def file_name_box(emu) -> int:
+    """The ID of the File name box in the Office file dialog in front, or 0 when none is: the dialog's only
+    RICHEDIT20W, which is 39 in MSO97's dialog (FILE_NAME) and 48 in MSO9's."""
+    ws = user32.windows(emu)
+    active = ws.get(user32.GetActiveWindow(emu))
+    if active is None or active.cls.name.upper() != "BOSA_SDM_MSO96":
+        return 0
+    return next((ws[h].menu for h in active.children if ws[h].cls.name.upper() == "RICHEDIT20W" and ws[h].visible), 0)
 
 
 def office_file_dialog(path: str, button: int) -> List[Callable]:
@@ -245,8 +255,8 @@ def office_file_dialog(path: str, button: int) -> List[Callable]:
     from"), then `path` typed over what its File name box holds, and Enter. When Outlook shows a message instead of
     the dialog ("There are no rules defined for export."), nothing is typed."""
     def give_path(emu):
-        if c.has_control(emu, FILE_NAME):
-            emu.on_idle.steps[0:0] = c.replace_text(FILE_NAME, path) + [c.keys(c.ENTER)]
+        if file_name_box(emu):
+            emu.on_idle.steps[0:0] = c.replace_text(file_name_box, path) + [c.keys(c.ENTER)]
     return [c.click(button), give_path]
 
 
@@ -255,7 +265,7 @@ def office_file(path: str) -> c.Value:
     is put on the disk first, then its path typed into File name, and Enter."""
     def ready(emu):
         emu.files[path.upper()] = bytearray(b"x")
-    return c.Value(c.replace_text(FILE_NAME, path) + [c.keys(c.ENTER)], {"path": path}, [ready])
+    return c.Value(c.replace_text(file_name_box, path) + [c.keys(c.ENTER)], {"path": path}, [ready])
 
 
 # Outlook 98's own Choose Form dialog: its list of libraries and the forms of the one shown (a list view)
