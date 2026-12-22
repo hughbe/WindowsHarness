@@ -14,13 +14,26 @@ RECEIVED = (r1.RECEIVED[0], [0x12C, 0x139, 0x12D, 0x14A, 0x12E, 0x147, 0x148, 0x
 SENT = r1.SENT
 
 
+def server_reply(subject: str, body: str) -> c.Value:
+    """The message window Outlook opens for "have server reply using a specific message": the subject (Alt+J), Tab to
+    the body, and Esc, which asks to save the changes."""
+    return c.Value([c.keys(c.ALT, ord("J")), c.typed(subject), c.keys(0x09), c.typed(body), c.keys(0x1B)],
+                   {"subject": subject})
+
+
 def plain(element: int) -> Optional[c.Value]:
     if element in (0x147, 0x144):
         return c.people(c.ALICE)
+    if element == 0x146:
+        return server_reply("Away", "Back soon")
     if element == 0x149:
         return o98corpus.office_file("C:\\WINDOWS\\NOTEPAD.EXE")
     return r1.plain(element)
 
 
 def cases() -> List[c.Case]:
-    return c._element_cases(RECEIVED, SENT, plain)
+    elements = c._element_cases(RECEIVED, SENT, plain)
+    for case in elements:
+        if case.name == "0x0146":
+            case.answers = {"save changes": c.IDYES}
+    return elements

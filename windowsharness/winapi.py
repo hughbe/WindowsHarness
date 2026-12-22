@@ -2014,7 +2014,8 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
 # DLLs a program loads at run time: none can be, except the fake ones in FAKE_MODULES, whose functions are stubs.
 # Each is {function name: (handler, stdcall argument count)}; GetProcAddress gives a stub for each.
 FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
-FAKE_MODULE_BASE = 0x00E00000
+FAKE_MODULE_BASE = 0x00E00000  # the first 16; SYSTEM_MODULE_BASE is after them
+MORE_FAKE_MODULES_BASE = 0x00D80000  # and those after the 16th
 FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it does, run once
 # The fake modules that are part of Windows only from a version on: {module name: (major, minor)}. LoadLibrary
 # doesn't find them on earlier versions.
@@ -2037,7 +2038,10 @@ def _installed(emu, module: str) -> bool:
 
 def _fake_module_handle(name: str) -> int:
     names = list(FAKE_MODULES)  # in the order they were added, so adding one never moves another
-    return FAKE_MODULE_BASE + 0x10000 * names.index(name) if name in names else 0
+    if name not in names:
+        return 0
+    index = names.index(name)
+    return FAKE_MODULE_BASE + 0x10000 * index if index < 16 else MORE_FAKE_MODULES_BASE + 0x10000 * (index - 16)
 
 
 # Windows' own DLLs, which every program has loaded. Each has a handle of its own, and GetProcAddress on it gives a
