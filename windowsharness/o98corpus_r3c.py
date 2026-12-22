@@ -101,6 +101,48 @@ def spaced(setup: Callable, unconverted=()) -> Callable:
     return go
 
 
+# What the server has left of a case's rows once OK has saved, by name, with their PR_RULE_STATE. Outlook 98 deletes the
+# rows it converted, and OK turns off the others, up to a row it can't copy.
+STOPPED = "Delete gamma"
+LEFT = {"NotSupported": {"Two nots": 0}, "TooComplex": {"Forms": 0}, "FormConditions": {"Class": 0},
+        "Advanced": {"Hello world": 0}, "ByName_Several": {"Author": 0}, "GuidValue": {"Linked contact": 0},
+        "Unusual": {"People by name": 0}, "EmptyComment": {"Empty comment": 0, STOPPED: 0},
+        "EmptyOr": {"Empty or": 0, STOPPED: 0}, "AndEmptyOr": {"And empty or": 0, STOPPED: 0},
+        "OrEmptyOr": {"Or empty or": 0, STOPPED: 0}, "NotEmptyOr": {"Not empty or": 0, STOPPED: 0},
+        "CommentNoRestriction": {"Comment only": 0, STOPPED: 0}, "DeferNoData": {"Defer nothing": 0, STOPPED: 0},
+        "ServerIdValue": {"Server id": 0, STOPPED: 0}, "ServerIdContent": {"Server id prefix": 0, STOPPED: 0},
+        "Count": {"Count": 1, STOPPED: 1}, "MoveNoFolder": {"Move nowhere": 1, STOPPED: 1},
+        "No": {"Delete alpha": 1}, "DontPrompt": {"Delete alpha": 1},
+        "Ten": {f"Delete word{n}": 0 for n in range(1, 10, 2)}, "Fifty": {f"Delete word{n}": 0 for n in range(1, 50, 2)},
+        "NotMatch": dict.fromkeys(["Not to", "Not high", "Not private", "Not size", "Not March", "Not attachments"], 0)}
+
+
+def left_on_server(name: str):
+    """A check: LEFT's rows for the case, and nothing else but the fillers (spaced), are on the server."""
+    def check(emu, built) -> List[str]:
+        got = {k: v for k, v in assistant_rows(emu).items() if not k.startswith("filler")}
+        want = LEFT.get(name, {})
+        return [] if got == want else [f"the server's Inbox Assistant rules are {got}, not {want}"]
+    return check
+
+
+def covers_98(name: str, covers: str) -> str:
+    """An Outlook 97 case's description, with what Outlook 98 does differently to the server's rules."""
+    end = " on the server, turned on" if "on the server, turned on" in covers else ""
+    covers = covers.replace("Yes converts the first and turns it off, then stops", "Yes converts the first and deletes it "
+                            "from the server, then stops")
+    if end:
+        after = "OK turns off neither" if name in ("Count", "MoveNoFolder") else "OK turns both off"
+        covers = covers.replace(end, " on the server, where " + after)
+    covers = covers.replace(", and turns off only the one in the right case", "")
+    covers = covers.replace("not supported, and turns all three off on the server", "not supported, and OK turns that one off")
+    covers = covers.replace("; both rows are turned off", "")
+    covers = covers.replace("the first rule has been turned off", "the first rule has been deleted from the server")
+    if name not in NOT_SPACED:
+        covers += " (each followed by one more rule, which Outlook 98 passes over)"
+    return covers
+
+
 def outlook_97_conversions() -> List[Case]:
     from . import o97corpus_r3b, o97corpus_r4e, o97corpus_r4x, o97corpus_r5c, o97corpus_r6c, o97corpus_r7g
 
@@ -125,7 +167,10 @@ def outlook_97_conversions() -> List[Case]:
             case = replace(case, server_setup=spaced(case.server_setup, UNCONVERTED.get(name, ())))
         elif name in ("Ten", "Fifty"):
             case = replace(case, expect=case.expect[::2])
-        out.append(replace(case, name=name, section="Conversion", start=start, window=window, check=check))
+        if check is None:
+            check = left_on_server(name)
+        out.append(replace(case, name=name, section="Conversion", covers=covers_98(name, case.covers), start=start,
+                           window=window, check=check))
     return out
 
 
