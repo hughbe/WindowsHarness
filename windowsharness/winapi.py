@@ -637,6 +637,7 @@ def install(emu) -> None:
         emu.add_routine(name, HANDLERS[name][0], build)
     for name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
         emu.add_routine(name, _bad_block, _bad_block_routine(emu))
+    emu.add_routine("GetProcessHeap", GetProcessHeap, _plain("b8" + struct.pack("<I", process_heap(emu)).hex() + _ret(0)))
     for name, (handler, nargs, value) in CONSTS.items():
         if HANDLERS[name][0] is handler:  # not replaced since by a handler of its own
             emu.add_routine(name, handler, _plain("b8" + struct.pack("<I", value & 0xFFFFFFFF).hex() + _ret(4 * nargs)))
@@ -1075,6 +1076,9 @@ WINDOWS_9X = (WIN95,)
 # The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
 # machine that reports that Windows or a later one.
 FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0),
+            "AddClipboardFormatListener": (6, 0), "RemoveClipboardFormatListener": (6, 0),
+            "RegisterApplicationRecoveryCallback": (6, 0), "UnregisterApplicationRecoveryCallback": (6, 0),
+            "RegisterApplicationRestart": (6, 0), "UnregisterApplicationRestart": (6, 0),
             **{name: (5, 1) for name in ("CredReadA", "CredReadW", "CredEnumerateA", "CredEnumerateW", "CredFree")},
             "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
             "GetUserDefaultUILanguage": (5, 0), "QueueUserWorkItem": (5, 0),
@@ -1740,6 +1744,8 @@ const("VirtualUnlock", 2, 1)
 
 @api("VirtualProtect", 4)
 def VirtualProtect(emu, addr, size, protect, p_old):
+    if protect & 0xCC:  # one of the four that allow writing
+        emu.writable_stubs(addr, addr + size)
     region = _region(emu, addr)
     old = region[2].get(addr & ~0xFFF, 0) if region else 0x40
     if region:
@@ -2447,7 +2453,20 @@ HEAP_REALLOC_IN_PLACE_ONLY = 0x10
 
 const("HeapDestroy", 1, 1)
 PROCESS_HEAP = 0x00B00000  # its handle, which the PEB holds too
-const("GetProcessHeap", 0, PROCESS_HEAP)
+PROCESS_HEAP_LOW = 0x00140000  # its handle for a program mapped over PROCESS_HEAP: where Windows XP puts it
+
+
+def process_heap(emu) -> int:
+    """The process heap's handle, which is below the program if the program covers its usual address."""
+    end = emu.base + emu.pe.OPTIONAL_HEADER.SizeOfImage
+    return PROCESS_HEAP_LOW if emu.base <= PROCESS_HEAP < end else PROCESS_HEAP
+
+
+@api("GetProcessHeap", 0)
+def GetProcessHeap(emu):
+    return process_heap(emu)
+
+
 # Windows 95's shared heap: HeapCreate with HEAP_SHARED (0x04000000, a Windows 95 flag) gives a heap in the shared
 # arena above 2 GB, which every process sees at the same address. Wine makes it as its "system heap": a section
 # named "__wine_system_heap" mapped at 0x80000000, 16 MB (Wine 4.0's kernel32/heap.c, HEAP_CreateSystemHeap).
@@ -2464,6 +2483,30 @@ const("WerUnregisterMemoryBlock", 1, 0)
 const("WerSetFlags", 1, 0)
 const("WerRegisterRuntimeExceptionModule", 2, 0)
 const("WerUnregisterRuntimeExceptionModule", 2, 0)
+# The order in which Windows ends programs when it shuts down, which it never does here: the level and flags are kept.
+# A process starts at level 0x280 with no flags.
+
+
+@api("SetProcessShutdownParameters", 2)
+def SetProcessShutdownParameters(emu, level, flags):
+    emu.state["shutdown_parameters"] = (level, flags)
+    return 1
+
+
+@api("GetProcessShutdownParameters", 2)
+def GetProcessShutdownParameters(emu, p_level, p_flags):
+    level, flags = emu.state.get("shutdown_parameters", (0x280, 0))
+    emu.put_u32(p_level, level)
+    emu.put_u32(p_flags, flags)
+    return 1
+
+
+# What Windows should do for the program after a crash or an update: call it to save its data, and start it again.
+# Neither happens here, so each only succeeds (S_OK).
+const("RegisterApplicationRecoveryCallback", 4, 0)
+const("UnregisterApplicationRecoveryCallback", 0, 0)
+const("RegisterApplicationRestart", 2, 0)
+const("UnregisterApplicationRestart", 0, 0)
 
 
 # HeapSetInformation: turning on the low-fragmentation heap or termination on corruption changes nothing a program sees
@@ -2473,11 +2516,11 @@ const("HeapSetInformation", 4, 1)
 
 @api("HeapCreate", 3)
 def HeapCreate(emu, flags, initial, maximum):
-    """One heap: every Heap* call uses the emulated heap (PROCESS_HEAP), except Windows 95's shared heap
+    """One heap: every Heap* call uses the emulated heap (process_heap), except Windows 95's shared heap
     (HEAP_SHARED), which is system_heap's."""
     if flags & HEAP_SHARED and is_windows95(emu):
         return system_heap(emu)
-    return PROCESS_HEAP
+    return process_heap(emu)
 
 
 def _system_heap_state(emu) -> dict:

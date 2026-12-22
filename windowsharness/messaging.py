@@ -347,6 +347,10 @@ OUTLOOK2013_FILES: Dict[str, Tuple[str, str, str]] = {
                      "60c06e0fa4449314da3a0a87c1a9d9577df99226f943637e06f61188e5862efa"),
     "MSVCP100.DLL": (_O2K13_OFFICE, "F_CENTRAL_msvcp100_x86" + _VC100,
                      "d769fafa2b3232de9fa7153212ba287f68e745257f1c00fafb511e7a02de7adf"),
+    # Outlook's own code and English texts, for outlook2013_rules.py.
+    "OUTLOOK.EXE": (_O2K13_OFFICE2, "OUTLOOK.EXE", "127e6ecf2866ec6447eb9237b7c106c6fa9756c67759bb7bb62e8a759d673b8e"),
+    "OUTLLIBR.DLL": (_O2K13_ENGLISH, "OUTLLIBR.DLL_1033",
+                     "8df392a4189c42731c5eb503d4a26c35cc3b708200f089e90fe54473855168d8"),
 }
 # Office 2013's folder, with the same components as Office 2010's, and the English resources for MSO.DLL that the
 # English language pack (`office.en-us/officemui.msi`) publishes as Global_Office_Intl.x86.1033.

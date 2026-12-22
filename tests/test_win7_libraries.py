@@ -6,8 +6,8 @@ import struct
 import pytest
 
 from test_win64 import image
-from windowsharness import directx, shlwapi, standin, winapi
-from windowsharness.emu import Emulator
+from windowsharness import com, directx, shlwapi, standin, user32, winapi
+from windowsharness.emu import PEB_BASE, Emulator
 
 S_FALSE = 1
 
@@ -219,3 +219,71 @@ def test_a_stream_and_lock_bytes_take_64_bit_numbers(emu):
     lock = emu.ptr(out)
     assert emu.vcall(lock, 4, *quad(2), data, 10, moved) == 0 and emu.u32(moved) == 10  # WriteAt
     assert emu.vcall(lock, 3, *quad(4), buffer, 3, moved) == 0 and emu.read(buffer, 3) == b"234"  # ReadAt
+
+
+def test_the_process_heap_is_below_a_program_that_covers_its_usual_address():
+    """Outlook 2013's image is 17 MB from 0x400000."""
+    emu = Emulator(data=image(winapi.PROCESS_HEAP, dll=False))
+    assert call(emu, "GetProcessHeap") == winapi.PROCESS_HEAP_LOW
+    assert emu.ptr(PEB_BASE + emu.arch.peb_heap) == winapi.PROCESS_HEAP_LOW
+    assert emu.read(winapi.PROCESS_HEAP_LOW, 4) == bytes(4)
+    assert call(Emulator(), "GetProcessHeap") == winapi.PROCESS_HEAP
+
+
+def test_a_function_a_program_writes_over_runs_the_program_s_code():
+    """Office 2013's MSO.DLL puts a jump at the start of SetUnhandledExceptionFilter."""
+    emu = Emulator()
+    calls = []
+    function = emu.add_stub("KERNEL32.dll", "Patched", lambda emu, argument: calls.append(argument) or 7, 1)
+    emu.add_stub("KERNEL32.dll", "After", lambda emu: 0, 0)
+    assert emu.call(function, 1) == 7
+    old = emu.alloc(4)
+    assert call(emu, "VirtualProtect", function, 5, 0x40, old) == 1
+    assert emu.call(function, 2) == 7 and calls == [1, 2]  # writable, and not written to
+    mine = emu.alloc_bytes(bytes.fromhex("b82a000000c20400"))  # mov eax, 42; ret 4
+    emu.write(function, b"\xe9" + struct.pack("<i", mine - function - 5))
+    emu.drop_code(function, function + 5)
+    assert emu.call(function, 3) == 42 and calls == [1, 2]
+
+
+def test_a_program_s_place_in_the_shutdown_order_is_kept(emu):
+    level, flags = emu.alloc(4), emu.alloc(4)
+    assert call(emu, "GetProcessShutdownParameters", level, flags) == 1
+    assert (emu.u32(level), emu.u32(flags)) == (0x280, 0)
+    assert call(emu, "SetProcessShutdownParameters", 0x3FF, 1) == 1
+    assert call(emu, "GetProcessShutdownParameters", level, flags) == 1
+    assert (emu.u32(level), emu.u32(flags)) == (0x3FF, 1)
+
+
+def test_clipboard_listeners_hear_of_a_change_when_the_clipboard_closes(emu):
+    windows = user32._state(emu)["windows"]
+    windows[0x20010] = windows[0x20020] = None
+    queue = user32._state(emu)["queue"]
+    assert call(emu, "AddClipboardFormatListener", 0x20010) == 1
+    assert call(emu, "AddClipboardFormatListener", 0x20010) == 0 and emu.last_error == 87
+    assert call(emu, "AddClipboardFormatListener", 0x20099) == 0 and emu.last_error == 1400
+    assert call(emu, "AddClipboardFormatListener", 0x20020) == 1
+    assert call(emu, "RemoveClipboardFormatListener", 0x20020) == 1
+    assert call(emu, "RemoveClipboardFormatListener", 0x20020) == 0
+    call(emu, "OpenClipboard", 0)
+    call(emu, "CloseClipboard")
+    assert not queue  # nothing changed
+    call(emu, "OpenClipboard", 0)
+    call(emu, "EmptyClipboard")
+    assert not queue
+    call(emu, "CloseClipboard")
+    assert [tuple(message[:4]) for message in queue] == [(0x20010, 0x31D, 0, 0)]
+
+
+def test_a_server_s_classes_are_suspended_when_its_last_reference_goes():
+    emu = Emulator()
+    winapi.report_windows(emu, winapi.WIN7_SP1)
+    methods = [emu.add_stub("test", f"Method{i}", lambda emu, *a: 1, n) for i, n in enumerate((3, 1, 1))]
+    unknown = emu.alloc_bytes(struct.pack("<I", emu.alloc_bytes(struct.pack("<3I", *methods))))
+    clsid = com.guid_bytes("{0006F033-0000-0000-C000-000000000046}")
+    com.register(emu, clsid, unknown, com.CLSCTX_LOCAL_SERVER, com.REGCLS_SUSPENDED)
+    assert com._registered(emu, clsid) is None
+    assert call(emu, "CoResumeClassObjects") == 0 and com._registered(emu, clsid)["object"] == unknown
+    assert [call(emu, "CoAddRefServerProcess"), call(emu, "CoAddRefServerProcess")] == [1, 2]
+    assert call(emu, "CoReleaseServerProcess") == 1 and com._registered(emu, clsid)
+    assert call(emu, "CoReleaseServerProcess") == 0 and com._registered(emu, clsid) is None

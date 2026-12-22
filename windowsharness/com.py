@@ -56,6 +56,9 @@ def classes(emu) -> Dict[int, dict]:
     return emu.state.setdefault("com_classes", {})
 
 
+REGCLS_SUSPENDED = 4  # the class can't be activated until CoResumeClassObjects
+
+
 def register(emu, clsid: bytes, unknown: int, context: int, flags: int) -> int:
     """CoRegisterClassObject: the object is AddRef'd, as COM keeps a reference while it is registered."""
     from . import processes, threads
@@ -63,7 +66,7 @@ def register(emu, clsid: bytes, unknown: int, context: int, flags: int) -> int:
     table = classes(emu)
     cookie = max(table, default=0) + 1
     table[cookie] = {"clsid": clsid, "process": processes.process_id(emu), "thread": threads.current(emu).id,
-                     "object": unknown, "context": context, "flags": flags}
+                     "object": unknown, "context": context, "flags": flags, "suspended": bool(flags & REGCLS_SUSPENDED)}
     emu.vcall(unknown, 1)
     emu.events.append(("CoRegisterClassObject", guid_text(clsid), hex(context), cookie))
     return cookie
@@ -79,10 +82,31 @@ def revoke(emu, cookie: int) -> int:
     return S_OK
 
 
+def suspend(emu, suspended: bool) -> int:
+    """CoSuspendClassObjects and CoResumeClassObjects: whether the SCM may activate the classes this process has
+    registered."""
+    from . import processes
+
+    for entry in classes(emu).values():
+        if entry["process"] == processes.process_id(emu):
+            entry["suspended"] = suspended
+    return S_OK
+
+
+def server_process_reference(emu, change: int) -> int:
+    """CoAddRefServerProcess and CoReleaseServerProcess: a count for the whole process of the objects and locks that
+    keep a local server running. Both return the new count, and when it falls to zero COM suspends the process's
+    classes, so no client can activate one while the server shuts down."""
+    count = emu.state["com_server_references"] = emu.state.get("com_server_references", 0) + change
+    if change < 0 and not count:
+        suspend(emu, True)
+    return count & 0xFFFFFFFF
+
+
 def _registered(emu, clsid: bytes) -> Optional[dict]:
     from . import processes
 
-    found = [e for e in classes(emu).values() if e["clsid"] == clsid and _process(emu, e["process"]) is not None]
+    found = [e for e in classes(emu).values() if e["clsid"] == clsid and not e["suspended"] and _process(emu, e["process"]) is not None]
     mine = [e for e in found if e["process"] == processes.process_id(emu)]
     return (mine or found or [None])[0]
 

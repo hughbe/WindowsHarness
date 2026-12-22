@@ -253,6 +253,34 @@ def CoRegisterClassObject(emu, p_clsid, unknown, context, flags, p_cookie):
     return S_OK
 
 
+@api("CoSuspendClassObjects", 0)
+def CoSuspendClassObjects(emu):
+    from . import com
+
+    return com.suspend(emu, True)
+
+
+@api("CoResumeClassObjects", 0)
+def CoResumeClassObjects(emu):
+    from . import com
+
+    return com.suspend(emu, False)
+
+
+@api("CoAddRefServerProcess", 0)
+def CoAddRefServerProcess(emu):
+    from . import com
+
+    return com.server_process_reference(emu, 1)
+
+
+@api("CoReleaseServerProcess", 0)
+def CoReleaseServerProcess(emu):
+    from . import com
+
+    return com.server_process_reference(emu, -1)
+
+
 @api("CoRevokeClassObject", 1)
 def CoRevokeClassObject(emu, cookie):
     from . import com

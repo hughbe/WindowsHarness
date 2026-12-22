@@ -3012,6 +3012,9 @@ class Delayed:
         self.tymed = tymed
 
 
+WM_CLIPBOARDUPDATE = 0x031D
+
+
 def _clipboard(emu) -> dict:
     return emu.state.setdefault("clipboard", {})
 
@@ -3040,7 +3043,37 @@ def OpenClipboard(emu, hwnd):
 
 @api("CloseClipboard", 0)
 def CloseClipboard(emu):
+    """If the clipboard's contents changed while it was open, each window on the listener list gets a
+    WM_CLIPBOARDUPDATE in its queue."""
     emu.state.pop("clipboard_open", None)
+    if emu.state.pop("clipboard_changed", None):
+        for hwnd in emu.state.get("clipboard_listeners", ()):
+            if hwnd in _state(emu)["windows"]:
+                HANDLERS["PostMessageA"][0](emu, hwnd, WM_CLIPBOARDUPDATE, 0, 0)
+    return 1
+
+
+@api("AddClipboardFormatListener", 1)
+def AddClipboardFormatListener(emu, hwnd):
+    """Puts the window on the clipboard's listener list (Windows Vista). It can be there only once."""
+    listeners = emu.state.setdefault("clipboard_listeners", [])
+    if hwnd not in _state(emu)["windows"]:
+        emu.last_error = 1400  # ERROR_INVALID_WINDOW_HANDLE
+        return 0
+    if hwnd in listeners:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    listeners.append(hwnd)
+    return 1
+
+
+@api("RemoveClipboardFormatListener", 1)
+def RemoveClipboardFormatListener(emu, hwnd):
+    listeners = emu.state.setdefault("clipboard_listeners", [])
+    if hwnd not in listeners:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    listeners.remove(hwnd)
     return 1
 
 
@@ -3055,6 +3088,7 @@ def GetOpenClipboardWindow(emu):
 def EmptyClipboard(emu):
     """Empties the clipboard; a data object put there with OleSetClipboard no longer owns it."""
     _clipboard(emu).clear()
+    emu.state["clipboard_changed"] = True
     if obj := emu.state.pop("ole_clipboard", None):
         from .mapi import call_method
 
@@ -3090,6 +3124,7 @@ def GetClipboardData(emu, fmt):
 @api("SetClipboardData", 2)
 def SetClipboardData(emu, fmt, handle):
     emu.events.append(("SetClipboardData", (fmt, handle)))
+    emu.state["clipboard_changed"] = True
     if fmt in HANDLE_FORMATS:
         if handle:
             _clipboard(emu)[fmt] = handle

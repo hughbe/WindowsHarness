@@ -89,6 +89,9 @@ NO_LIMIT = (1 << 64) - 1  # the block limit of an uncounted run
 MAX_DEPTH = 48  # nested calls (stubs calling back into the program) before giving up
 RETURN_FLOOR = RETURN_ADDR - 0x400  # nested calls return a little lower; threads lower still (threads.py)
 THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4 * k when it ends
+# The functions programs write a jump over (5 bytes), so their stubs take two slots: Office 2013's MSO.DLL does it to
+# SetUnhandledExceptionFilter, so that nothing replaces its own filter.
+PATCHED_BY_PROGRAMS = {"SetUnhandledExceptionFilter"}
 ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
 ROUTINE_SIZE = 0x10000
 # Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds
@@ -529,6 +532,8 @@ class Emulator:
         # {DLL name: the imports (names or ordinals) that may link to the real DLL once it is loaded}: a DLL named here
         # supplies only those, and the program's other imports from it keep their stand-ins (_may_link).
         self.link_only: Dict[str, set] = {}
+        # The stubs a program has asked to write to, with the return each held then (writable_stubs).
+        self.writable_slots: Dict[int, bytes] = {}
         self.slot_pops: Dict[int, int] = {}  # what each stub slot's RET pops (_write_slot)
         # Each import bound to a stub: [(address of its pointer, slot)] by name, for route_fast.
         self.iat: Dict[str, List[Tuple[int, int]]] = {}
@@ -625,12 +630,12 @@ class Emulator:
         # The PEB, with the fields that programs read themselves rather than through a call: the image's base, the
         # process heap, one processor, no debugger and no global flags, and Windows NT 4.0's version, as GetVersionEx
         # gives it until winapi.report_windows reports another.
-        from .winapi import PROCESS_HEAP
+        from .winapi import process_heap
 
         self.map_memory(PEB_BASE, PAGE)
         peb = bytearray(PAGE)
         pointer(peb, a.peb_image, self.base)  # ImageBaseAddress
-        pointer(peb, a.peb_heap, PROCESS_HEAP)  # ProcessHeap
+        pointer(peb, a.peb_heap, process_heap(self))  # ProcessHeap
         struct.pack_into("<I", peb, a.peb_processors, 1)  # NumberOfProcessors
         # OS version 4.0.1381, Service Pack 6, NT
         struct.pack_into("<IIHHI", peb, a.peb_version, 4, 0, 1381, 0x0600, 2)
@@ -638,7 +643,7 @@ class Emulator:
         # The process heap's handle is an address in the process, as Wine's is (ntdll's RtlCreateHeap returns its
         # HEAP structure's address), so a program that reads through it as a pointer reads memory rather than
         # faulting. Wine's structure starts with fields it zeroes; nothing here keeps the heap's own data there.
-        self.map_memory(PROCESS_HEAP, PAGE)
+        self.map_memory(process_heap(self), PAGE)
         if a.bits == 64:
             self.uc.reg_write(UC_X86_REG_GS_BASE, TEB_BASE)  # GS's base is a register of its own
             return
@@ -873,7 +878,7 @@ class Emulator:
                 # Remembered, so a DLL loaded later can still be linked to (_link_to).
                 self.__dict__.setdefault("stub_imports", []).append(
                     (address, dll_name, imp.name.decode() if imp.name else imp.ordinal))
-                slot += 4
+                slot += 8 if name in PATCHED_BY_PROGRAMS else 4
         assert slot < RETURN_FLOOR
         self.next_slot = slot
 
@@ -885,6 +890,13 @@ class Emulator:
         self.slot_pops[slot] = self.arch.popped(nargs)
         self.uc.mem_write(slot, self.arch.slot(nargs))
         self.drop_code(slot, slot + 4)
+
+    def writable_stubs(self, begin: int, end: int) -> None:
+        """A program has made [begin, end) writable. A stub in it that the program then writes over, as one that
+        patches a Windows function does, runs the program's code rather than the function (_on_stub)."""
+        for slot in range(max(begin & ~3, STUB_BASE), min(end, RETURN_FLOOR), 4):
+            if slot in self.slot_pops:
+                self.writable_slots.setdefault(slot, bytes(self.uc.mem_read(slot, 4)))
 
     def _rewrite_slots(self) -> None:
         """Write every slot's return again, after memory is restored from a snapshot taken before some existed."""
@@ -1391,6 +1403,8 @@ class Emulator:
     def _on_stub(self, uc: Uc, address: int, size: int, _user) -> None:
         if address >= RETURN_FLOOR:
             return
+        if self.writable_slots and self.writable_slots.get(address) not in (None, uc.read_bytes(address, 4)):
+            return  # the program has put code of its own here, which runs instead
         self.stub_calls += 1
         imported = self.imports.get(address)
         dll, name = imported if imported is not None else ("?", f"stub 0x{address:08X}")
