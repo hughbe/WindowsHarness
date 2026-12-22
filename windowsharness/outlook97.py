@@ -642,16 +642,41 @@ def balloon_text(emu, hwnd: int) -> Tuple[str, List[str]]:
     """What an Office Assistant balloon (MSOBALLOON) shows, which MSO97.DLL draws rather than keeping in windows:
     its heading (the bold lines) and its body (the rest, the lines it wrapped the text into, each a word apart),
     read from the drawing the balloon does when painted."""
+    heading, body = [], []
+    for _x, _y, text, bold in _balloon_lines(emu, hwnd):
+        (heading if bold else body).append(text)
+    return " ".join(heading), body
+
+
+def _balloon_lines(emu, hwnd: int) -> List[Tuple[int, int, str, bool]]:
+    """The lines a balloon draws when painted: (x, y, text, whether it is bold). Office 2000's balloon belongs to
+    Microsoft Agent's server, which answers WM_PAINT by posting Office's window (MSODARTAGNAN) a message, and
+    OBALLOON.DLL draws the text when Office handles that: here it handles it at once."""
     from . import user32
 
+    ws = user32.windows(emu)
     user32.invalidate(emu, hwnd)
     start = len(emu.gdi_log)
+    queue = user32._state(emu)["queue"]
+    waiting = len(queue)
     user32.send(emu, hwnd, 0x000F)  # WM_PAINT
-    heading, body = [], []
-    for name, _hdc, args, _transform in emu.gdi_log[start:]:
-        if name == "Text" and args[1].strip():
-            (heading if args[2].get("weight", 400) >= 700 else body).append(args[1].decode("cp1252", "replace"))
-    return " ".join(heading), body
+    for entry in [e for e in queue[waiting:] if ws.get(e[0]) is not None
+                  and ws[e[0]].cls.name.upper() == "MSODARTAGNAN"]:
+        queue.remove(entry)
+        user32.send(emu, *entry[:4])
+    return [(*args[0], args[1].decode("cp1252", "replace"), args[2].get("weight", 400) >= 700)
+            for name, _hdc, args, _transform in emu.gdi_log[start:] if name == "Text" and args[1].strip()]
+
+
+def balloon_controls(emu, hwnd: int) -> List[int]:
+    """A balloon's buttons: its children, or in Office 2000 those of the window OBALLOON.DLL puts in the balloon
+    (MSOBALLOONCHILD), as the balloon itself is another process's."""
+    from . import user32
+
+    ws = user32.windows(emu)
+    children = ws[hwnd].children
+    inner = next((c for c in children if ws[c].cls.name.upper() == "MSOBALLOONCHILD"), None)
+    return ws[inner].children if inner is not None else children
 
 
 def office_message(emu):
@@ -669,7 +694,7 @@ def office_message(emu):
         return None
     balloon = ws[hwnd].cls.name.upper() == "MSOBALLOON"
     icon, own, texts, buttons, default = False, False, [], {}, 0
-    for c in ws[hwnd].children:
+    for c in balloon_controls(emu, hwnd) if balloon else ws[hwnd].children:
         child = ws[c]
         if not child.visible:
             continue
@@ -703,7 +728,7 @@ def focus_within(emu, hwnd: int) -> int:
     from . import user32
 
     focus = user32._state(emu)["focus"]
-    return focus if focus in user32.windows(emu)[hwnd].children else 0
+    return focus if focus in balloon_controls(emu, hwnd) else 0
 
 
 def answer_office_message(emu) -> bool:
@@ -728,14 +753,16 @@ WELCOME = "Welcome to Microsoft Outlook!"
 def close_welcome(emu) -> bool:
     """The Office Assistant's welcome, which Outlook 97 shows the first time it starts (while the profile's
     First-Run value is missing or "True"): a balloon of choices that Outlook asks MSO97.DLL not to close on Esc.
-    The user clicks its OK, which ends it. Returns whether it was shown."""
+    The user clicks its OK, which ends it; Outlook 2000's has no OK, and the user clicks its last choice, "Start using
+    Microsoft Outlook". Returns whether it was shown."""
     from . import user32
 
     ws = user32.windows(emu)
     hwnd = user32.GetActiveWindow(emu)
     if hwnd not in ws or ws[hwnd].cls.name.upper() != "MSOBALLOON" or balloon_text(emu, hwnd)[0] != WELCOME:
         return False
-    ok = next(c for c in ws[hwnd].children if ws[c].text == b"OK")
+    controls = balloon_controls(emu, hwnd)
+    ok = next((c for c in controls if ws[c].text == b"OK"), None) or max(controls, key=lambda c: ws[c].rect[1])
     w, h = ws[ok].client_size
     user32.click(emu, ok, w // 2, h // 2)
     return True
