@@ -350,11 +350,14 @@ def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inh
 
 @api("TerminateProcess", 2)
 def TerminateProcess(emu, handle, code):
-    """Ends the process at once. A program that terminates itself ends the run, as ExitProcess does."""
+    """Ends the process at once. A program that terminates itself ends the run, as ExitProcess does; the EmuError's
+    `caller` is the address the call returns to, which says what ended the program."""
     obj = system.objects(emu).get(handle)
     if handle == 0xFFFFFFFF or obj is process_object(emu, process_id(emu)):
         emu.exit_code = code
-        raise EmuError("exit", f"TerminateProcess({code})", 0)
+        ended = EmuError("exit", f"TerminateProcess({code})", 0)
+        ended.caller = emu.u32(emu.reg("esp"))
+        raise ended
     if obj is None or obj["kind"] != "process":
         emu.last_error = 6  # ERROR_INVALID_HANDLE
         return 0

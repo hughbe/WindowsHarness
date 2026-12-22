@@ -47,10 +47,16 @@ def assistant_shown(emu, _built) -> List[str]:
     return emu.state["assistant"] if "assistant" in emu.state else _assistant_problems(emu)
 
 
+# Where MSO9.DLL's licence verification ends the program: its idle task 0x30946E2D calls 0x30CD0E95, whose
+# TerminateProcess (at 0x30CD0ED4) returns here. MSO9.DLL has one more TerminateProcess, at 0x30BA6A27.
+LICENCE_CHECK_ENDS = 0x30CD0EDA
+
+
 def ended_by_licence_check(stopped) -> bool:
     """Whether Outlook was ended by Office's licence verification, which finds no registry information made from a
-    product key (outlook2000.REGISTERED_TO): MSO9.DLL's idle task calls TerminateProcess with 1."""
-    return stopped.kind == "exit" and "TerminateProcess(1)" in str(stopped)
+    product key (outlook2000.REGISTERED_TO): by TerminateProcess(1), called from that check."""
+    return (stopped.kind == "exit" and "TerminateProcess(1)" in str(stopped)
+            and getattr(stopped, "caller", 0) == LICENCE_CHECK_ENDS)
 
 
 def _assistant_problems(emu) -> List[str]:

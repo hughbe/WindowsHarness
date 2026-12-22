@@ -356,6 +356,7 @@ class EmuError(RuntimeError):
         super().__init__(f"{kind} at 0x{eip:08X}: {message}")
         self.kind = kind
         self.eip = eip
+        self.caller = 0  # where the call that stopped the run came from, when what raised this says
 
 
 @dataclass

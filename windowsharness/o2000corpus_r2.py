@@ -366,6 +366,13 @@ def redirected(data: bytes) -> bytes:
     return data.replace(old, new)
 
 
+def templates_folder(emu) -> None:
+    """A step: the folder of the reply template, which the session's new machine doesn't have."""
+    from .winapi import HANDLERS
+
+    HANDLERS["CreateDirectoryA"][0](emu, emu.alloc_bytes(TEMPLATE.rsplit("\\", 1)[0].encode() + b"\0"), 0)
+
+
 def program_there(emu) -> None:
     """A step: a file at the path of the program the rule starts. It is one byte, and nothing runs it."""
     emu.files[PROGRAM] = bytearray(b"x")
@@ -400,11 +407,13 @@ def action_cases(pst: bool) -> List[Case]:
         (0x12D, None, [], budget, [holds(**{"Deleted Items": ["Budget review"], "Inbox": []})], "delete it"),
         (0x14A, None, [], budget, [holds(**{"Deleted Items": [], "Inbox": []}), action_ran(0x14A)],
          "permanently delete it"),
-        (0x12E, None, [], budget, [forwarded, stays], "forward it to Alice Example (an SMTP contact)"),
+        # Outlook is ended before MSPST32.DLL has written Alice's contact to the Personal Folders file
+        (0x12E, c.people(c.BOB if pst else c.ALICE), [], budget, [forwarded, stays],
+         "forward it to " + ("Bob Jones" if pst else "Alice Example (an SMTP contact)")),
         (0x147, c.people(c.BOB), [], budget, [stays], "forward it to Bob Jones as an attachment"),
         (0x148, None, [], budget, [stays, action_ran(0x148)], "print it, with no printer on the machine"),
         (0x144, c.people(c.BOB), [], budget, [], "redirect it to Bob Jones"),
-        (0x12F, None, [template_saved(TEMPLATE)], from_lee, [stays, action_ran(0x12F)],
+        (0x12F, None, [templates_folder, template_saved(TEMPLATE)], from_lee, [stays, action_ran(0x12F)],
          f"reply using {TEMPLATE}, an Outlook template saved by Outlook's object model before the mail, which comes from "
          "lee@example.com, an Internet sender"),
         (0x130, None, [], budget, [stays, action_ran(0x130)], "notify me using \"New mail from the boss\""),
@@ -608,11 +617,34 @@ def cases() -> List[Case]:
 
 
 SECTIONS = {
-    "Conditions": "x",
-    "Exceptions": "x",
+    "Conditions": "Each received condition in a rule that moves the message. In the plain cases Personal Folders is "
+                  "the default store, so Outlook 2000 downloads the mail and runs the rule there; Update server is "
+                  "Manually, and a message that matches goes to Archive. In the `_Server` cases the mailbox is the "
+                  "default store and the rule is uploaded: the server runs it, or sends a deferred action message that "
+                  "Outlook runs, and a message that matches goes to Projects. The `Run_Words` cases have a condition "
+                  "with two words.",
+    "Actions": "Each received action in a rule \"with Budget in the subject\", in Personal Folders (run by Outlook "
+               "2000) and, in the `_Server` cases, in the mailbox with the rules uploaded; \"Budget review\" arrives.",
+    "SentRules": "Rules for sent messages: messages written in Outlook 2000's own form and sent through the Exchange "
+                 "server.",
+    "RulesInError": "Rules whose action fails as Outlook 2000 or the server runs it: what Outlook shows, and the "
+                    "rule's Enabled and RunError in the rules file, when Outlook lived long enough to save it again.",
+    "Server": "The rules on the Exchange server: what each \"Update server\" setting uploads, Outlook started again "
+              "with the server's rules, with none or with others there, and a deferred action message left while it "
+              "wasn't running.",
+    "Exceptions": "Each received exception, run as the conditions are, in a rule \"with Budget in the subject\": the "
+                  "message the exception matches stays in the Inbox, and the other is moved.",
 }
 
-INTRO = list(o2000corpus.INTRO)
+INTRO = list(o2000corpus.INTRO) + [
+    "This is the second round: Outlook 2000's rules run on mail that arrives and mail it sends, and what it puts on "
+    "the Exchange server. Each case's `check` says what happened to the messages.", "",
+    "There is no product key, so Office's licence verification ends Outlook 2000 (MSO9.DLL's TerminateProcess) a few "
+    "seconds of the machine's time after it starts to work, and the harness doesn't change that. The rules of a case "
+    "are made and saved in one session of Outlook, and the mail arrives in later ones, each started on a new machine "
+    "with the rules file, profile, Personal Folders file and server the first left. `endedItself` lists the sessions "
+    "the verification ended. The files are the first session's, or a later one's when Outlook lived long enough to "
+    "export the rules and save them again after the mail.", ""]
 
 ROUND2 = replace(o2000corpus.OUTLOOK2000, module="windowsharness.o2000corpus_r2", cases=cases, intro=INTRO,
                  sections=SECTIONS)
