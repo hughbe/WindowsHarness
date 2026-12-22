@@ -135,7 +135,7 @@ def create_profile(emu, name: str, pst_path: str, display: str = "Personal Folde
     services = emu.u32(out)
     check("CreateMsgService", vcall(emu, services, SERVICEADMIN_CREATE, _text(emu, "MSPST MS"), _text(emu, display), 0, 0))
     check("GetMsgServiceTable", vcall(emu, services, SERVICEADMIN_GET_TABLE, 0, out))
-    uid = next(r[PR_SERVICE_UID] for r in all_rows(emu, emu.u32(out)) if r.get(PR_DISPLAY_NAME) == display)
+    uid = next(r[PR_SERVICE_UID] for r in all_rows(emu, emu.u32(out)) if r.get(PR_SERVICE_NAME) == "MSPST MS")
     values = emu.alloc(32)
     emu.write(values, struct.pack("<IIII", PR_PST_PATH, 0, _text(emu, pst_path), 0)
               + struct.pack("<IIII", PR_DISPLAY_NAME, 0, _text(emu, display), 0))
