@@ -118,13 +118,15 @@ STALE_CODE_LIMIT = 4096  # pages kept for an engine that isn't running before it
 
 
 _BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
+_EXCEPTION = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"]
 
 
 def _parse_pe(data: bytes) -> pefile.PE:
     """Parse a PE without its base relocation table, which is only needed to move the image and is most of what
     pefile's full parse spends its time on. `_relocated_image` reads it when the image is moved."""
     pe = pefile.PE(data=data, fast_load=True)
-    pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY)) if i != _BASERELOC])
+    pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY))
+                                           if i not in (_BASERELOC, _EXCEPTION)])
     return pe
 
 
