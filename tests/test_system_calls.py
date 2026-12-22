@@ -330,3 +330,57 @@ def test_the_utc_zone_has_tzres_names():
     values = registry.table(emu)[(0x80000002, winapi.TIME_ZONES + "\\UTC")]
     assert values["Display"][1] == b"(UTC) Coordinated Universal Time\0"
     assert values["Std"][1] == values["Dlt"][1] == b"Coordinated Universal Time\0"
+
+
+# ----- a process's own atoms, its locale, hot keys and module handles -----------------------------------------------
+
+
+def test_a_local_atom_goes_with_its_last_delete(emu):
+    """Microsoft's "About Atom Tables": names are compared without case and counted, and an integer atom isn't kept."""
+    from windowsharness import winapi
+
+    name, other_case, buf = emu.alloc_bytes(b"Hello\0"), emu.alloc_bytes(b"HELLO\0"), emu.alloc(16)
+    assert winapi.FindAtomA(emu, name) == 0 and emu.last_error == 2  # ERROR_FILE_NOT_FOUND
+    atom = winapi.AddAtomA(emu, name)
+    assert atom >= 0xC000 and winapi.AddAtomA(emu, other_case) == atom
+    assert winapi.GetAtomNameA(emu, atom, buf, 16) == 5 and emu.cstr(buf) == b"Hello"
+    assert winapi.DeleteAtom(emu, atom) == 0 and winapi.FindAtomA(emu, name) == atom
+    assert winapi.FindAtomW(emu, emu.alloc_bytes("hello\0".encode("utf-16-le"))) == atom
+    assert winapi.DeleteAtom(emu, atom) == 0 and winapi.FindAtomA(emu, name) == 0
+    assert winapi.DeleteAtom(emu, atom) == atom and emu.last_error == 6  # ERROR_INVALID_HANDLE
+    assert winapi.AddAtomA(emu, emu.alloc_bytes(b"#1234\0")) == 1234 == winapi.FindAtomA(emu, 1234)
+
+
+def test_a_thread_s_locale_is_set_only_to_one_the_machine_has(emu):
+    from windowsharness import winapi
+
+    assert winapi.SetThreadLocale(emu, 0x400) == 1 and winapi.SetThreadLocale(emu, 0x9) == 1
+    assert winapi.GetThreadLocale(emu) == 0x409
+    assert winapi.SetThreadLocale(emu, 0x7F7F) == 0 and emu.last_error == 87  # ERROR_INVALID_PARAMETER
+
+
+def test_a_hot_key_is_registered_once(emu):
+    from windowsharness import user32
+
+    assert user32.RegisterHotKey(emu, 0, 1, 2, 0x41) == 1
+    assert user32.RegisterHotKey(emu, 0, 2, 2, 0x41) == 0 and emu.last_error == 1409
+    assert user32.UnregisterHotKey(emu, 0, 1) == 1
+    assert user32.UnregisterHotKey(emu, 0, 1) == 0 and emu.last_error == 1419
+
+
+def test_threads_are_attached_and_detached_as_a_pair(emu):
+    from windowsharness import user32
+    from windowsharness.emu import MAIN_THREAD_ID
+
+    assert user32.AttachThreadInput(emu, MAIN_THREAD_ID, MAIN_THREAD_ID, 1) == 0
+    assert user32.AttachThreadInput(emu, MAIN_THREAD_ID, 0x9999, 1) == 0 and emu.last_error == 87
+
+
+def test_each_module_modelled_in_python_has_a_handle_of_its_own():
+    """Also those after the 16th, whose handles must not meet KERNEL32's and the other system modules'."""
+    from windowsharness import winapi
+
+    names = list(winapi.FAKE_MODULES)
+    source = [winapi.FAKE_MODULE_BASE + 0x10000 * i if i < 16 else winapi.MORE_FAKE_MODULES_BASE + 0x10000 * (i - 16)
+              for i in range(len(names))]
+    assert len(set(source)) == len(names) and max(source) < winapi.SYSTEM_MODULE_BASE

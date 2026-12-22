@@ -66,3 +66,21 @@ def test_a_page_s_template_may_end_where_the_program_s_memory_does(emu):
     emu.uc.mem_write(page + 0x1000 - len(data), data)
     template = dialogs.template_at(emu, page + 0x1000 - len(data))
     assert (template.title, template.rect, template.controls) == ("Other", (1, 2, 30, 40), [])
+
+
+def test_a_page_that_answers_minus_1_as_it_is_shown_is_passed_over(emu, monkeypatch):
+    """PSN_SETACTIVE's -1 shows the next page, or the one before when the user goes back; a resource ID shows that
+    page (Microsoft's PSN_SETACTIVE, Wine's PROPSHEET_SetCurSel)."""
+    sheet, _buttons = sheet_with(emu, (1,))
+    sheet.pages, answers = [0, 1, 2, 3], {1: -1}
+    monkeypatch.setattr(sheet, "_create", lambda i: sheet.page_windows.setdefault(i, sheet.hwnd), raising=False)
+    monkeypatch.setattr(sheet, "notify", lambda code, index=None: answers.get(sheet.current, 0))
+    monkeypatch.setattr(sheet, "template_id", lambda i: 100 + i)
+    sheet.show(0)
+    sheet.show(1)
+    assert sheet.current == 2
+    sheet.show(1, -1)
+    assert sheet.current == 0
+    answers[1] = 103
+    sheet.show(1)
+    assert sheet.current == 3

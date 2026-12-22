@@ -347,3 +347,27 @@ def test_a_dib_sections_colour_table_is_read_and_set_through_its_dc(emu):
     assert call(emu, "SetDIBColorTable", hdc, 3, 1, white) == 1
     assert call(emu, "GetDIBColorTable", hdc, 2, 3, out) == 3
     assert emu.read(out, 12) == colours[2] + b"\xff\xff\xff\0" + colours[4]
+
+
+def test_fonts_are_enumerated_with_wide_names(emu):
+    """EnumFontFamiliesExW gives an ENUMLOGFONTEXW: a 92-byte LOGFONTW with the face name at 28, then the full name."""
+    seen = []
+    proc = emu.add_stub("TEST", "FontProc", lambda e, font, metric, kind, param: seen.append(
+        (e.read(font + 28, 64).decode("utf-16-le").split("\0")[0], param)) or 1, 4)
+    logfont = emu.alloc_bytes(bytes(92))
+    emu.write(logfont + 23, b"\1")  # DEFAULT_CHARSET
+    hdc = call(emu, "CreateCompatibleDC", 0)
+    assert call(emu, "EnumFontFamiliesExW", hdc, logfont, proc, 7, 0) == 1
+    narrow = []
+    proc_a = emu.add_stub("TEST", "FontProcA", lambda e, font, metric, kind, param: narrow.append(
+        e.cstr(font + 28).decode("cp1252")) or 1, 4)
+    emu.write(logfont, bytes(60))
+    emu.write(logfont + 23, b"\1")
+    call(emu, "EnumFontFamiliesExA", hdc, logfont, proc_a, 0, 0)
+    assert seen and {name for name, _ in seen} == set(narrow) and {p for _, p in seen} == {7}
+
+
+def test_a_dc_s_character_set_is_its_font_s(emu):
+    """GetTextCharset is GetTextCharsetInfo(hdc, NULL, 0), as Microsoft documents it."""
+    hdc = call(emu, "CreateCompatibleDC", 0)
+    assert call(emu, "GetTextCharset", hdc) == call(emu, "GetTextCharsetInfo", hdc, 0, 0)

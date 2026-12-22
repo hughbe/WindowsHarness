@@ -111,3 +111,12 @@ def test_a_read_at_the_end_of_the_file_fails_only_with_an_overlapped(emu):
             assert winapi.ReadFile(emu, h, buf, 4, done, ov) == 1 and emu.u32(done) == result
             assert emu.read(buf, 4) == b"6789"
             HANDLERS["ResetEvent"][0](emu, event)
+
+
+def test_an_empty_name_has_no_full_path(emu):
+    """GetFullPathName gives 0 for an empty name (Wine's RtlGetFullPathName_U), not the current directory."""
+    from windowsharness.winapi import HANDLERS
+
+    buf = emu.alloc(520)
+    assert HANDLERS["GetFullPathNameA"][0](emu, _str(emu, ""), 260, buf, 0) == 0
+    assert HANDLERS["GetFullPathNameW"][0](emu, emu.alloc_bytes(b"\0\0"), 260, buf, 0) == 0

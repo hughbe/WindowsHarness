@@ -2,6 +2,7 @@
 type libraries in the SLTG format, which Office 97's .olb files use (typelib.parse_sltg)."""
 
 import os
+import uuid
 
 import pytest
 
@@ -68,3 +69,19 @@ def test_outlook_97_s_object_library_is_read_from_its_sltg_layout():
         ("TemplatePath", ("vt", typelib.VT_BSTR), typelib.PARAMFLAG_FIN),
         ("InFolder", ("vt", typelib.VT_VARIANT), typelib.PARAMFLAG_FIN | typelib.PARAMFLAG_FOPT),
         ("Item", ("ptr", ("vt", typelib.VT_DISPATCH)), typelib.PARAMFLAG_FOUT | typelib.PARAMFLAG_FRETVAL)]
+
+
+def test_an_interface_marshalled_for_a_thread_of_its_own_apartment_is_the_object_itself():
+    """CoMarshalInterThreadInterfaceInStream and CoGetInterfaceAndReleaseStream (Microsoft): unmarshalled in the
+    object's own apartment, the interface is the pointer that was marshalled."""
+    from windowsharness import ole32
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    iid = emu.alloc_bytes(uuid.UUID("0000000c-0000-0000-C000-000000000046").bytes_le)  # IID_IStream
+    held = ole32.HGlobalStream(emu, ole32._new_hglobal(emu, 0), True)
+    out = emu.alloc(4)
+    assert ole32.CoMarshalInterThreadInterfaceInStream(emu, iid, held.address, out) == 0
+    stream = emu.u32(out)
+    assert stream and ole32.CoGetInterfaceAndReleaseStream(emu, stream, iid, out) == 0
+    assert emu.u32(out) == held.address

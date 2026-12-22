@@ -483,3 +483,23 @@ def test_a_script_interrupted_while_another_thread_runs_ends_cleanly(kind):
     script = CLOSING.format(paths=[os.path.dirname(here), here], kind=kind)
     done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=120)
     assert (done.returncode, done.stdout.split("\n")[:-1]) == (0, ["KeyboardInterrupt", "7"]), done.stderr[-2000:]
+
+
+def test_a_sleep_ends_at_its_time_although_another_process_s_timer_is_late():
+    """The other process's thread waits in a call and takes no messages, so its timer stays due; the first process's
+    Sleep(10) still ends 10 ms later."""
+    from test_processes import BASE, IMPORTS, make_program
+    from windowsharness import clock
+
+    emu = machine()
+    entry = b"\x6A\xFF\xFF\x15" + struct.pack("<I", BASE + IMPORTS + 0x40 + 4 * 2)  # Sleep(INFINITE)
+    path = "C:\\CHILD.EXE"
+    emu.files[path] = bytearray(make_program(entry, ["Sleep"], b""))
+    _, _, pid, child_tid = processes.create(emu, path, path)
+    child = processes.processes(emu)[pid]
+    threads.Sleep(emu, 1)  # the child runs up to its wait
+    user32._timer_due(child)[(0, 1)] = [clock.now(emu), 0, child_tid, None]
+    user32._state(child)["timers"][(0, 1)] = 10
+    before = clock.now(emu)
+    threads.Sleep(emu, 10)
+    assert clock.now(emu) - before == 10_000
