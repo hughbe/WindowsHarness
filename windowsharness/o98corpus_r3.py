@@ -5,8 +5,8 @@ client's rules, the Inbox Assistant conversion, and what was known only from Out
     python -m windowsharness.o98corpus_r3 --out DIR [--only NAME...] [--coverage FILE] [--jobs N]
 
 The cases are in one module per area: o98corpus_r3a (the wizard, the window and Create Rule), o98corpus_r3b (files),
-o98corpus_r3c (the server and the conversion) and o98corpus_r3d (values, failing actions and Outlook 97's bugs). This
-module has what they share. Outlook 97's cases (o97corpus's modules) are used where their steps are the same in
+o98corpus_r3c (the server and the conversion), o98corpus_r3d (values and failing actions) and o98corpus_r3e (Outlook 97's
+bugs). This module has what they share. Outlook 97's cases (o97corpus's modules) are used where their steps are the same in
 Outlook 98.
 
 What each case saw (every message Outlook showed, the descriptions, the rules files on the disk, the server's rows, and what
@@ -146,9 +146,10 @@ def _with_note(case: c.Case) -> c.Case:
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d
+    from . import o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d, o98corpus_r3e
 
-    return [_with_note(case) for module in (o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d)
+    return [_with_note(case) for module in (o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d,
+                                                  o98corpus_r3e)
             for case in module.cases()]
 
 
@@ -169,6 +170,7 @@ SECTIONS = {
     "Running": "Rules as mail arrives: the date span with messages at its edges, and actions that fail.",
     "Loaded": "Rules files with elements the Rules Wizard can't make: those Outlook 98 defines but doesn't offer, and "
               "those it doesn't define.",
+    "OldBugs": "What makes Outlook 97's bugs appear (OutlookBugs.md), done in Outlook 98.",
 }
 
 INTRO = list(o98corpus.INTRO) + [
