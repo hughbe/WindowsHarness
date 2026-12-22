@@ -2,7 +2,9 @@
 Startup wizard leaves what the harness gives a machine where it has run, and Outlook opens its Rules Wizard with the
 Office Assistant shown."""
 
-from windowsharness import o97corpus as c, o2000corpus, outlook97, outlook2000, registry, user32
+import hashlib
+
+from windowsharness import binary, o97corpus as c, o2000corpus, outlook97, outlook2000, registry, user32
 from windowsharness.emu import Emulator
 
 
@@ -25,6 +27,17 @@ def test_install_writes_the_package_s_registry_and_files():
     assert "MAILSUPPORT" in mail
     assert (outlook2000.OFFICE + "\\OUTLOOK.EXE").upper() in {f.upper() for f in emu.files}
     assert (outlook2000.SYSTEM + "\\MAPI32.DLL").upper() in {f.upper() for f in emu.files}
+
+
+def test_mlang_is_internet_explorer_5_s_own_and_registers_itself():
+    """RTFHTML.DLL makes MLang's CMultiLanguage ({275C23E2-3747-11D0-9FEA-00AA003F8646}) when a message is forwarded."""
+    with open(binary.path("OL2000/IE5/MLANG.DLL"), "rb") as f:
+        assert hashlib.sha256(f.read()).hexdigest() == binary.OUTLOOK2000_IE5_FILES["MLANG.DLL"]
+    emu = Emulator()
+    outlook2000.install(emu)
+    keys = {key[1].upper(): values for key, values in registry.table(emu).items()}
+    server = next(v for k, v in keys.items() if k.endswith("{275C23E2-3747-11D0-9FEA-00AA003F8646}\\INPROCSERVER32"))
+    assert "MLANG.DLL" in str(server).upper()
 
 
 def _click(text: bytes):

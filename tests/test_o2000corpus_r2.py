@@ -65,7 +65,7 @@ def test_terminate_process_says_where_it_was_called_from():
     assert ended.value.caller == 0x12345678 and str(ended.value) == "exit at 0x00000000: TerminateProcess(1)"
 
 
-def _run(monkeypatch, stopped, left: int, may_leave: int, export: bool = True):
+def _run(monkeypatch, stopped, left: int, may_leave: int, export: bool = True, ends=None):
     """_later_session with Outlook replaced: it stops as `stopped` says with `left` of its steps not taken."""
     from windowsharness import outlook97
 
@@ -84,7 +84,7 @@ def _run(monkeypatch, stopped, left: int, may_leave: int, export: bool = True):
     monkeypatch.setattr(outlook97, "drive", lambda emu, steps: list(steps)[len(steps) - left:])
     monkeypatch.setattr(outlook97, "resume", resume)
     built = o97corpus.Built(b"first", b"own first", [], [])
-    session = o97corpus.Session("Mail", [lambda emu: None] * 5, export=export, may_leave=may_leave)
+    session = o97corpus.Session("Mail", [lambda emu: None] * 5, export=export, may_leave=may_leave, ends=ends)
     o97corpus._later_session(o97corpus.Case("A", "Actions", "", []), session, None, built, None)
     return built
 
@@ -109,3 +109,23 @@ def test_a_session_that_ends_before_its_steps_are_done_is_a_failure(monkeypatch)
 def test_a_session_that_takes_every_step_gives_the_case_its_files(monkeypatch):
     built = _run(monkeypatch, SimpleNamespace(kind="idle"), left=0, may_leave=0)
     assert (built.export, built.own, built.errors, built.cut) == (b"later", b"own later", [], [])
+
+
+def test_a_session_a_rule_is_to_end_must_end_that_way(monkeypatch):
+    """A custom action that ends Outlook: the case keeps the first session's files."""
+    built = _run(monkeypatch, EmuError("exit", "ExitProcess(3)", 0), left=4, may_leave=0, ends="ExitProcess(3)")
+    assert (built.export, built.errors, built.cut) == (b"first", [], ["Mail, by ExitProcess(3)"])
+    built = _run(monkeypatch, _licence(), left=4, may_leave=0, ends="ExitProcess(3)")
+    assert built.errors and "not ExitProcess(3)" in built.errors[0]
+
+
+def test_checks_of_what_was_sent():
+    subject = "0037001E"
+    numbers = {subject: "Budget numbers", "00390040": 0, "000F0040": 30 * 600_000_000 + 1, "80010101E": ["Business"]}
+    lunch = {subject: "Lunch plans", "00390040": 0}
+    got = {"sent_messages": [{"props": numbers}, {"props": lunch}],
+           "sent": [{"subject": "Budget numbers", "to": ["Bob Jones"]}, {"subject": "Lunch plans", "to": []}]}
+    assert r2.deferred_30_minutes(got) == r2.only_budget_categorised(got) == r2.copied_to_bob(got) == []
+    lunch["80010101E"] = ["Business"]
+    got["sent"][1]["to"] = ["Bob Jones"]
+    assert r2.only_budget_categorised(got) and r2.copied_to_bob(got)

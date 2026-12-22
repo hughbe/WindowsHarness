@@ -94,9 +94,9 @@ def _recipients(emu, message: int) -> List[dict]:
 
 
 def result(emu, pst: bool) -> dict:
-    """What the rules did in the session: with `pst`, the messages in Personal Folders (personal_folders); the messages in Kim's mailbox, what was sent, the server's rules, the Deferred Action
-    Folder's messages; the elements tested and run (watching); Outlook's result windows and dialogs, and the sounds
-    and programs asked for."""
+    """What the rules did in the session: with `pst`, the messages in Personal Folders (personal_folders); the messages
+    in Kim's mailbox, what was sent, the server's rules, the Deferred Action Folder's messages; the elements tested and
+    run (watching); Outlook's result windows and dialogs, and the sounds and programs asked for."""
     server = server_of(emu)
     deferred = server.store(server.mailboxes[0]).special[exstore.SPECIAL.index("Deferred Action")]
     if pst:
@@ -109,8 +109,9 @@ def result(emu, pst: bool) -> dict:
                     for m in f.messages}
         messages = [{"subject": s, **m} for s in sorted(subjects) for m in r2.mailbox_messages(emu, s)]
     folders: Dict[str, List[str]] = {}
-    for m in messages:
-        folders.setdefault(m["folder"], []).append(str(m["subject"]))
+    for m in messages:  # PidTagAssociated: kept in the folder, but not among its messages (a server's reply template)
+        where = m["folder"] + (" (associated)" if m["props"].get("67AA000B") else "")
+        folders.setdefault(where, []).append(str(m["subject"]))
     out = r2.mail_sent(emu)
     return {"folders": folders, "messages": [m for m in messages if not is_outlooks_own(m["subject"])],
             "sent": out, "sent_messages": [m for s in sorted({str(m["subject"]) for m in out})
@@ -362,6 +363,34 @@ def played(path: str) -> Check:
     return check
 
 
+def in_error(text: str) -> Check:
+    """The Rules in Error window opened with one row, and this in its text."""
+    def check(got) -> List[str]:
+        rows = got["result_windows"].get("Rules in Error", (None, None, []))[2]
+        return [] if len(rows) == 1 and text in rows[0][1] else [f"Rules in Error has {rows}"]
+    return check
+
+
+def no_error(got) -> List[str]:
+    """The Rules in Error window didn't open."""
+    return ["Rules in Error opened"] if "Rules in Error" in got["result_windows"] else []
+
+
+def sent_as_attachment(got) -> List[str]:
+    """The server sent Bob one new message (the model's; nothing says what subject a server gives it)."""
+    to_bob = [m for m in got["sent"] if m["via"] == "bob" and m["class"] == "IPM.Note"]
+    return [] if len(got["sent"]) == len(to_bob) == 1 else [f"sent {got['sent']}"]
+
+
+def typed_reply(subject: str) -> c.Value:
+    """o2000corpus_r1.server_reply with the subject alone, typed ahead in one go: a user who types quickly. The licence
+    verification ends Outlook 2000 soon after the message window opens, and ended round 1's slower case."""
+    def step(emu) -> None:
+        for press in (c.keys(c.ALT, ord("J")), c.typed(subject), c.keys(0x1B)):
+            press(emu)
+    return c.Value([step], {"subject": subject})
+
+
 TEMPLATE = "C:\\TEMPLATES\\REPLY.OFT"
 PROGRAM = "C:\\WINDOWS\\NOTEPAD.EXE"
 
@@ -417,17 +446,21 @@ def action_cases(pst: bool) -> List[Case]:
         # Outlook is ended before MSPST32.DLL has written Alice's contact to the Personal Folders file
         (0x12E, c.people(c.BOB if pst else c.ALICE), [], budget, [forwarded, stays],
          "forward it to " + ("Bob Jones" if pst else "Alice Example (an SMTP contact)")),
-        (0x147, c.people(c.BOB), [], budget, [stays], "forward it to Bob Jones as an attachment"),
-        (0x148, None, [], budget, [stays, action_ran(0x148)], "print it, with no printer on the machine"),
-        (0x144, c.people(c.BOB), [], budget, [], "redirect it to Bob Jones"),
-        (0x12F, None, [templates_folder, template_saved(TEMPLATE)], from_lee, [stays, action_ran(0x12F)],
+        (0x147, c.people(c.BOB), [], budget, [stays, no_error, in_the_outbox("FW: Budget review") if pst else sent_as_attachment],
+         "forward it to Bob Jones as an attachment"),
+        (0x148, None, [], budget, [stays, action_ran(0x148), in_error("There are no printers set up")], "print it, with no printer on the machine"),
+        (0x144, c.people(c.BOB), [], budget, [stays, in_error("The redirect action is not currently supported") if pst
+                                             else sent("Budget review")], "redirect it to Bob Jones"),
+        (0x12F, None, [templates_folder, template_saved(TEMPLATE)], from_lee,
+         [stays, action_ran(0x12F), in_the_outbox("RE: Budget review")],
          f"reply using {TEMPLATE}, an Outlook template saved by Outlook's object model before the mail, which comes from "
          "lee@example.com, an Internet sender"),
         (0x130, None, [], budget, [stays, action_ran(0x130)], "notify me using \"New mail from the boss\""),
         (0x131, None, [], budget, [prop_is("Budget review", PR_FLAG_STATUS, 2)], "flag it for Follow up in 3 days"),
         (0x132, None, [], flagged, [prop_is("Budget review", PR_FLAG_STATUS, None)],
          "clear the Message flag, on Budget mail that arrives flagged (PR_FLAG_STATUS 2, PidLidFlagRequest \"Follow up\")"),
-        (0x133, None, [], budget, [stays, action_ran(0x133), categorised("Budget review", "Business")], "assign it to the Business category"),
+        (0x133, None, [], budget, [stays, action_ran(0x133), categorised("Budget review", "Business")],
+         "assign it to the Business category"),
         (0x136, None, [], budget, [stays, played("C:\\WINDOWS\\MEDIA\\DING.WAV")], "play C:\\WINDOWS\\MEDIA\\DING.WAV"),
         (0x149, None, [program_there], budget, [stays, asked_to_start(PROGRAM)],
          f"start {PROGRAM}, a file of one byte, which the harness doesn't let run"),
@@ -436,6 +469,10 @@ def action_cases(pst: bool) -> List[Case]:
          "AdContac)"),
         (0x142, None, [], budget, [stays], "stop processing more rules, alone"),
     ]
+    if not pst:  # offered only where there are server rules
+        table.append((0x146, typed_reply("Away"), [], from_lee, [
+            stays, holds(**{"Inbox (associated)": ["Away"]}), sent("Away")], "have server reply using a message "
+                      "with the subject \"Away\"; the mail comes from lee@example.com, an Internet sender"))
     out = []
     for element, value, before, mail, checks, text in table:
         name = f"Run_0x{element:04X}{end}"
@@ -448,6 +485,8 @@ def action_cases(pst: bool) -> List[Case]:
             # the same parameter, and comes from a file changed to 0x0144
             rule, imported = RuleSpec([BUDGET], [(0x147, value)], name=rule.name), c.expected(rule)
             window, more = imported_as(redirected), {"expect": [imported]}
+        elif element == 0x146:
+            more = {"answers": {"save changes": c.IDYES}}
         # New Messages of Interest stays in front; a click in the explorer gives it the activation back
         after = [] if pst else [windows_kept] + ([click_main_window] if element == 0x130 else [])
         ends = {}
@@ -625,10 +664,13 @@ def error_cases() -> List[Case]:
             if pst and before == gone:
                 before, more = [], {"setup": archive_deleted}
             stays = holds(Inbox=["Budget review"])
+            shown = no_error if name == "MissingTemplate" else in_error(
+                f'to the "{where}" folder.' if pst or name.endswith("Category")  # a client-only rule: Outlook runs it
+                else "Folder to move/copy to doesn't exist")
             off = {} if pst or name == "MissingTemplate" else dict(expect=[c.expected(rule) | {"enabled": False}],
                                                                    expect_own=[c.expected(rule)])
             out.append(running(case, "RulesInError", f"\"with Budget in the subject, {text}, then Budget mail arrives",
-                               [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, [stays], before=before,
+                               [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, [stays, shown], before=before,
                                                      after=after, **more)], **off))
     return out
 
