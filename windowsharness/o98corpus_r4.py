@@ -41,9 +41,9 @@ def flags_are(**wanted):
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r4a, o98corpus_r4b, o98corpus_r4c
+    from . import o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d
 
-    modules = (o98corpus_r4a, o98corpus_r4b, o98corpus_r4c)
+    modules = (o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d)
     return [r3._with_note(case) for module in modules for case in module.cases()]
 
 
@@ -55,6 +55,7 @@ SECTIONS = {
                      "from the Inbox Assistant, and read back with Server in the conflict dialog.",
     "Assistants": "The Exchange client's Inbox Assistant and Out of Office Assistant opened from Outlook 98's Tools menu, the rows they "
                   "write, and the switch between the Inbox Assistant and the Rules Wizard in the Add-In Manager.",
+    "SizeBounds": "Mail exactly at the bounds of \"with a size in a specific range\" and of its exception.",
 }
 
 INTRO = list(o98corpus.INTRO) + [
