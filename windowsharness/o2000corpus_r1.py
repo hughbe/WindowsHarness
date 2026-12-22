@@ -93,6 +93,14 @@ def holds(*words: str):
     return check
 
 
+def repeated(word: str):
+    """A check: the export holds this string, as a String8, more than once."""
+    def check(_emu, built) -> List[str]:
+        count = built.export.count(bytes([len(word)]) + word.encode("ascii"))
+        return [] if count > 1 else [f"the export has {word!r} {count} times"]
+    return check
+
+
 def export_for_98(path: str) -> List[Callable]:
     """Options, Export Rules, "Outlook 98 Compatible Rules Wizard rules (*.rwz)" picked from Save as type (Alt+T and
     the Down arrow), the path typed, Enter, and Cancel."""
@@ -204,6 +212,14 @@ def version_cases() -> List[c.Case]:
     add("Import_Outlook98", "five of Outlook 98's exports imported: " + ", ".join(OUTLOOK98_FILES), [],
         [step for name in OUTLOOK98_FILES for step in [put_file(SAVED, outlook98_file(name))] + c.import_from(SAVED)],
         expect=[rule for name in OUTLOOK98_FILES for rule in outlook98_rules(name)], check=stamps(OLD, OLD))
+
+    # Outlook 2000 adds the list's name to the element again and again while the rule is made. A file stamped 980413
+    # holds every copy; one stamped 970812 holds the first alone, as the Conditions cases do
+    for ident, name in ((0xEB, "Junk Senders"), (0xEC, "Adult Content Senders")):
+        add(f"Repeated_0x{ident:04X}", f"`0x{ident:04X}` and \"print it\", which needs the stamp 980413: the element "
+            f"holds the name \"{name}\" several times",
+            [c.RuleSpec([(ident, None)], [PRINT], name=f"Repeated 0x{ident:04X}")],
+            check=every(stamps(NEW, NEW), repeated(name)))
 
     # The rule exported by Outlook 2000 itself, then changed on the disk, deleted in the window, and imported
     save = c.export_to(SAVED)
