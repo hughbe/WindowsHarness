@@ -60,6 +60,11 @@ class ExchangeServer:
     # The aggregate size of a folder's rules the server allows (exstore.rules_size); None: no limit. MS-OXORULE
     # 3.2.5.2 lets a server limit it, and its note 20 gives 32 KB to 256 KB for Exchange 2003-2019.
     rules_size_limit: Optional[int] = None
+    # Whether an open rules table keeps the rows it had when it was opened until it is closed, whatever ModifyRules does
+    # meanwhile. Without it a deleted row leaves the table at once and an added one shows in it, as MS-OXCTABL 1.3.1 and 3.1.1
+    # have tables ("Tables are dynamic"). They cover Exchange 2003 and later, and no document found says which of the two
+    # Exchange 5.5's rules table does, so this is the other possible behavior, for seeing what a client does with it.
+    rules_tables_keep_rows: bool = False
     # The server's template objects (MS-OXOABKT 3.2.1.1), by (display type, LCID). The choice of template is "local
     # policy"; the one the docs give is MS-OXOABKT 4.2's, for a mail user.
     templates: Dict[tuple, tuple] = field(default_factory=lambda: {(DT_MAILUSER, 0x409): MAIL_USER_TEMPLATE})

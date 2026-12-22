@@ -725,13 +725,14 @@ CONFLICT = (b"Rules created in this profile conflict with rules on the Microsoft
             b"can be saved.  Which rules do you want to save?")
 
 
-def _conflict(rwz, server_rules, keys):
+def _conflict(rwz, server_rules, keys, keep_rows=False):
     """Outlook 97 with `rwz` as its rules file and `server_rules` added to the Inbox's server rules (new rule
-    IDs), the Rules Wizard opened, then `keys`. Returns the server's rules, the rules file, Outlook's messages and,
+    IDs), the Rules Wizard opened, then `keys`; with `keep_rows`, a rules table keeps its rows while it is open. Returns the server's rules, the rules file, Outlook's messages and,
     for each step that is the string "look", the text of the active window's controls."""
     from windowsharness import exstore, outlook97, user32
 
     emu, server = _exchange(rules=rwz)
+    server.rules_tables_keep_rows = keep_rows
     store = server.store(server.mailboxes[0])
     inbox = store.special[exstore.SPECIAL.index("Inbox")]
     store.add_rules(inbox, server_rules)
@@ -812,6 +813,23 @@ def test_rules_uploaded_with_the_file_s_timestamp_don_t_conflict():
     rules, _, messages, seen = _conflict(rwz, uploaded, ["look", HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER])
     assert messages == [] and CONFLICT not in seen[0]
     assert [rule[exstore.PR_RULE_NAME] for rule in rules] == ["category", "Display", "category"]
+
+
+@pytest.mark.timeout(1800)
+def test_against_a_table_that_keeps_its_rows_outlook_97_removes_every_old_rule():
+    """The two uploads above on a server whose rules table keeps the rows it had when it was opened (ExchangeServer.
+    rules_tables_keep_rows): seeking row 0, then row 1, Outlook removes both old rules, and the server ends with Outlook's
+    rules alone: the four in the list after Server, and the two of the file saved again."""
+    from windowsharness import exstore
+
+    uploaded, saved = _uploaded_forward_and_category()
+    rules, rwz, messages, _ = _conflict(_samples(), uploaded, ["look", (ALT, ord("S")), ENTER], keep_rows=True)
+    assert messages == []
+    assert [rule[exstore.PR_RULE_NAME] for rule in rules] == ["Display", "category", "Display", "category"]
+    rules, _, messages, seen = _conflict(saved, uploaded, ["look", HOME, (ALT, ord("W")), (ALT, ord("U")), ENTER],
+                                         keep_rows=True)
+    assert messages == [] and CONFLICT not in seen[0]
+    assert [rule[exstore.PR_RULE_NAME] for rule in rules] == ["Display", "category"]
 
 
 CTRL, TAB, END, RIGHT, UP = 0x11, 0x09, 0x23, 0x27, 0x26
@@ -2673,6 +2691,81 @@ def test_set_receive_folder_follows_ms_oxcstor():
     assert set_class(1, outbox, b"IPM.Note") == 0x80040102
 
 
+def test_an_id_becomes_its_long_term_id_and_back():
+    """RopLongTermIdFromId gives an ID's LongTermID, the store's REPLGUID, the ID's 48-bit counter and 2 bytes of padding,
+    whether or not there is such an object, and 0x8004010F for a replica ID the store doesn't know (MS-OXCSTOR 3.2.5.8);
+    RopIdFromLongTermId gives the ID back."""
+    import struct
+
+    from windowsharness import exstore
+
+    _emu, server = _exchange(rules_wizard=False)
+    session = exstore.Session(server, server.mailboxes[0])
+    store = server.store(server.mailboxes[0])
+    logon = session.objects[1] = exstore.Logon(store, 0)
+    session.logons[0] = logon
+
+    def call(rop, body):
+        buffer = bytes([rop, 0, 0]) + body
+        return session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", 1))[2:-4]
+    for ident in (store.folders[store.receive["ipm"]].fid, 0x0000123456780001):
+        reply = call(0x43, struct.pack("<Q", ident))
+        assert reply == b"\x43\0" + bytes(4) + store.repl_guid + struct.pack("<Q", ident)[2:] + b"\0\0"
+        assert call(0x44, reply[6:]) == b"\x44\0" + bytes(4) + struct.pack("<Q", ident)
+    assert call(0x43, struct.pack("<Q", 0x4001)) == b"\x43\0" + struct.pack("<I", 0x8004010F)
+
+
+def test_a_rules_table_can_keep_the_rows_it_had_when_it_was_opened():
+    """ExchangeServer.rules_tables_keep_rows, which no document decides for Exchange 5.5. By default a rule removed with
+    RopModifyRules leaves an open rules table at once (MS-OXCTABL 3.1.1), so a client that seeks to row 0, 1, 2... from the
+    beginning, and removes each rule it read, passes over every other one, as Outlook 98 does. With the option the table has the rows of its opening until it is closed, for RopQueryRows, RopSeekRow and
+    RopQueryPosition, and a table opened after the removal hasn't the removed rows."""
+    import struct
+
+    from windowsharness import exstore
+
+    def names_read(keep):
+        _emu, server = _exchange(rules_wizard=False)
+        server.rules_tables_keep_rows = keep
+        session = exstore.Session(server, server.mailboxes[0])
+        store = server.store(server.mailboxes[0])
+        session.logons[0] = exstore.Logon(store, 0)
+        inbox = store.special[exstore.SPECIAL.index("Inbox")]
+        store.add_rules(inbox, [{exstore.PR_RULE_NAME: f"r{i}"} for i in range(4)])
+        ids = {rule[exstore.PR_RULE_NAME]: rule[exstore.PR_RULE_ID] for rule in inbox.rules}
+        folder, session.next_handle = session.next_handle, session.next_handle + 1
+        session.objects[folder] = inbox
+
+        def call(buffer, *handles):
+            reply = session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack(f"<{len(handles)}I", *handles))
+            return reply[2:]
+
+        def opened():  # RopGetRulesTable, RopSetColumns PR_RULE_NAME
+            reply = call(b"\x3f\0\0\x01\0", folder, 0xFFFFFFFF)
+            table = struct.unpack("<I", reply[-4:])[0]
+            call(b"\x12\0\0\0" + struct.pack("<HI", 1, exstore.PR_RULE_NAME), table)
+            return table
+
+        def read(table, index):  # RopSeekRow from the beginning, and RopQueryRows, one row
+            call(b"\x18\0\0\0" + struct.pack("<i", index) + b"\0", table)
+            reply = call(b"\x15\0\0\0\x01\x01\0", table)
+            return reply[10:-4].split(b"\0")[0].decode() if struct.unpack_from("<H", reply, 7)[0] else None
+
+        def position(table):  # RopQueryPosition: the cursor's row, and the number of rows
+            return struct.unpack_from("<II", call(b"\x17\0\0", table), 6)
+        table, seen = opened(), []
+        while (name := read(table, len(seen))) is not None:
+            seen.append(name)
+            removal = struct.pack("<BHI", 4, 1, exstore.PR_RULE_ID) + struct.pack("<Q", ids[name])
+            assert struct.unpack_from("<I", call(b"\x41\0\0\0\x01\0" + removal, folder), 2)[0] == 0
+        at_end = position(table)
+        after = opened()
+        return seen, at_end, read(table, 1), position(after)[1], [rule[exstore.PR_RULE_NAME] for rule in inbox.rules]
+
+    assert names_read(False) == (["r0", "r2"], (2, 2), "r3", 2, ["r1", "r3"])
+    assert names_read(True) == (["r0", "r1", "r2", "r3"], (4, 4), "r1", 0, [])
+
+
 def test_table_bookmarks_follow_ms_oxctabl():
     """RopCreateBookmark marks the row at the cursor (MS-OXCTABL 3.2.5.12); RopSeekRowBookmark moves from it as
     RopSeekRow moves from an origin (3.2.5.10), saying when it sought less than asked; RopFreeBookmark frees it, and
@@ -3833,27 +3926,3 @@ def test_a_static_search_is_filled_once_and_a_dynamic_one_follows_its_folders():
         run(bytes([0x31, 0, 0, 0, 0, 0]), session.add(folder))
         states.append(struct.unpack_from("<I", session.log[-1][1], len(session.log[-1][1]) - 4)[0])
     assert states == [0x1000, 0x11000]
-
-
-def test_an_id_becomes_its_long_term_id_and_back():
-    """RopLongTermIdFromId gives an ID's LongTermID, the store's REPLGUID, the ID's 48-bit counter and 2 bytes of padding,
-    whether or not there is such an object, and 0x8004010F for a replica ID the store doesn't know (MS-OXCSTOR 3.2.5.8);
-    RopIdFromLongTermId gives the ID back."""
-    import struct
-
-    from windowsharness import exstore
-
-    _emu, server = _exchange(rules_wizard=False)
-    session = exstore.Session(server, server.mailboxes[0])
-    store = server.store(server.mailboxes[0])
-    logon = session.objects[1] = exstore.Logon(store, 0)
-    session.logons[0] = logon
-
-    def call(rop, body):
-        buffer = bytes([rop, 0, 0]) + body
-        return session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", 1))[2:-4]
-    for ident in (store.folders[store.receive["ipm"]].fid, 0x0000123456780001):
-        reply = call(0x43, struct.pack("<Q", ident))
-        assert reply == b"\x43\0" + bytes(4) + store.repl_guid + struct.pack("<Q", ident)[2:] + b"\0\0"
-        assert call(0x44, reply[6:]) == b"\x44\0" + bytes(4) + struct.pack("<Q", ident)
-    assert call(0x43, struct.pack("<Q", 0x4001)) == b"\x43\0" + struct.pack("<I", 0x8004010F)

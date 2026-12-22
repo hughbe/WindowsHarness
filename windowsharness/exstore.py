@@ -1697,6 +1697,9 @@ class Table:
     # The rows as the client last had them, for table notifications: each row's key (Session.row_key) and its
     # values in the columns set then. None until the server first looks (Session.look).
     shown: Optional[List[tuple]] = None
+    # A rules table's rows as they were when it was opened, on a server whose rules tables keep them
+    # (ExchangeServer.rules_tables_keep_rows); None: the folder's rules as they are now.
+    kept: Optional[List[Dict[int, object]]] = None
 
 
 @dataclass
@@ -2022,7 +2025,8 @@ class Session:
         else:
             # A rule saved without PR_RULE_NAME has the server's default (ExchangeServer.missing_rule_name).
             default = self.server.missing_rule_name
-            rows = [dict(rule) if default is None else {PR_RULE_NAME: default, **rule} for rule in table.folder.rules]
+            rows = [dict(rule) if default is None else {PR_RULE_NAME: default, **rule}
+                    for rule in (table.folder.rules if table.kept is None else table.kept)]
         if table.kind == "contents":  # no categories here: every row is data, at depth 0 (MS-OXCTABL 2.2.1.3-4)
             for row in rows:
                 row.setdefault(PR_ROW_TYPE, TBL_LEAF_ROW)
@@ -2070,6 +2074,8 @@ class Session:
             w.u32(ecNullObject)
             return
         table = Table(kind, folder, flags, logon_id=logon_id)
+        if kind == "rules" and self.server.rules_tables_keep_rows:
+            table.kept = [dict(rule) for rule in folder.rules]
         handles[out_index] = self.add(table)
         self.look(table)
         w.u32(ecNone)

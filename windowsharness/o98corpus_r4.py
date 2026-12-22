@@ -41,9 +41,9 @@ def flags_are(**wanted):
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d
+    from . import o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d, o98corpus_r4e
 
-    modules = (o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d)
+    modules = (o98corpus_r4a, o98corpus_r4b, o98corpus_r4c, o98corpus_r4d, o98corpus_r4e)
     return [r3._with_note(case) for module in modules for case in module.cases()]
 
 
@@ -56,6 +56,8 @@ SECTIONS = {
     "Assistants": "The Exchange client's Inbox Assistant and Out of Office Assistant opened from Outlook 98's Tools menu, the rows they "
                   "write, and the switch between the Inbox Assistant and the Rules Wizard in the Add-In Manager.",
     "SizeBounds": "Mail exactly at the bounds of \"with a size in a specific range\" and of its exception.",
+    "KeptRows": "A server whose rules table keeps the rows it had when it was opened (KeepsRows_), beside one whose table drops a deleted "
+                "row at once (DropsRows_): the Inbox Assistant conversion, and what an upload leaves of Outlook's old rules.",
 }
 
 INTRO = list(o98corpus.INTRO) + [
