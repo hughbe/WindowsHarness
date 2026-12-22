@@ -104,3 +104,46 @@ def test_a_reply_case_waits_for_the_spooler_to_send_the_reply(monkeypatch):
     o97corpus.use(o98corpus_r2.ROUND2)
     case = next(c for c in o98corpus_r2.cases() if c.name == "0x012F_FromPostmaster")
     assert any(getattr(s, "what", "") == "'RE: Budget review' sent" for s in case.window)
+
+
+def test_a_page_that_lists_the_rules_own_elements_first_is_read():
+    """Modify lists the rule's own elements first and Create Rule the message's conditions, so rows out of the
+    definition table's order are matched to their definitions; of two definitions with one text, the value tells
+    importance from sensitivity."""
+    defs = [(0xC8, "sent directly to me"), (0xCB, "from %s"), (0xCD, "with %s in the subject"), (0xD2, "marked as %s"),
+            (0xD3, "marked as %s")]
+    rows = [("marked as", "private"), ("from", "Bob Jones"), ("sent directly to me", ""),
+            ("with  in the subject", "budget"), ("marked as", "importance")]
+    assert o98corpus._in_any_order(defs, rows) == [0xD3, 0xCB, 0xC8, 0xCD, 0xD2]
+    assert o98corpus._in_any_order(defs, [("marked as", "high importance")]) == [0xD2]
+    assert o98corpus._in_any_order(defs, [("in a language of its own", "")]) is None
+
+
+def test_a_path_is_typed_only_when_the_file_dialog_opened(monkeypatch):
+    """Export Rules with no rules shows "There are no rules defined for export." and no file dialog: the path's steps
+    are left out, so the case goes on to the Options dialog's Cancel."""
+    class Machine:
+        def on_idle(self):
+            pass
+
+    for opened in (True, False):
+        machine = Machine()
+        machine.on_idle = lambda emu: None
+        machine.on_idle.steps = ["Cancel"]
+        monkeypatch.setattr(o97corpus, "has_control", lambda emu, ident: opened)
+        _click, give_path = o98corpus.office_file_dialog("C:\\OUT.RWZ", 3205)
+        give_path(machine)
+        assert (len(machine.on_idle.steps) > 1) == opened and machine.on_idle.steps[-1] == "Cancel"
+
+
+def test_round_3_case_names_are_new(monkeypatch):
+    """Round 3's stems are unique, and none is one of round 1's or round 2's: round 2's Conditions, Actions and
+    Exceptions cases are kept in OutlookRulesReader's corpus with Run_ before their names."""
+    from windowsharness import o98corpus_r2, o98corpus_r3
+
+    monkeypatch.setattr(o97corpus, "_CURRENT", [o98corpus_r3.ROUND3])
+    names = [case.name for case in o98corpus_r3.cases()]
+    assert len(names) == len(set(names))
+    earlier = {(case.section, case.name) for case in o98corpus_r1.cases()} | {
+        (case.section, name) for case in o98corpus_r2.cases() for name in (case.name, "Run_" + case.name)}
+    assert not {(case.section, case.name) for case in o98corpus_r3.cases()} & earlier

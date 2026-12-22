@@ -8,7 +8,7 @@ cases run in and how they are written out.
 from __future__ import annotations
 
 import re
-from typing import Callable, List
+from typing import Callable, List, Sequence
 
 from .o97corpus import (ALICE, ALT, CTRL, Case, DELETE_IT, DESCRIPTION, DOWN, HOME, IDCANCEL, MAILBOX_PATH, MODIFY,
                         NAME, NEW, RULES_WIZARD, RuleSpec, SENT_DIRECTLY, SENT_EVENT, TAB, TEMPLATES, Value, _page_steps,
@@ -106,9 +106,9 @@ TEMPLATE_CASES = [
 ]
 
 
-def template_rule(index: int, event: str, conditions, actions, name: str) -> RuleSpec:
-    """A rule made from a template: the template picked, the values it starts with filled in on their pages (the
-    conditions', then the actions'), the name typed, Finish."""
+def template_rule(index: int, event: str, conditions, actions, name: str, new: Callable = new) -> RuleSpec:
+    """A rule made from a template: the template picked (`new(index)`), the values it starts with filled in on their
+    pages (the conditions', then the actions'), the name typed, Finish."""
     steps = new(index) + [NEXT]
     for _, text, value in conditions:
         if text is not None:
@@ -138,7 +138,12 @@ def _template_cases() -> List[Case]:
     return cases
 
 
-def _page_cases() -> List[Case]:
+def page_cases(new: Callable = new, move_from: int = 0, not_set: str = NOT_SET,
+               no_category: str = "(category)", mailbox: Sequence[str] = MAILBOX_PATH) -> List[Case]:
+    """The cases of the wizard's pages that Outlook 97 and Outlook 98 share: Back, the questions, unset values, Finish
+    on each page, the name, Cancel and the keyboard. `new(template)` starts a rule, `move_from` is the template
+    "Move new messages from someone", `not_set` is the start of the message for a value not set, `no_category` is what
+    the description shows for a category not set, and `mailbox` the path of Kim's mailbox in the folder chooser."""
     W = lambda: words("budget")  # noqa: E731
     cases: List[Case] = []
 
@@ -158,22 +163,6 @@ def _page_cases() -> List[Case]:
     add("Untick", "two conditions ticked, and the first unticked",
         new() + [NEXT] + ticks(0xC8, 0xC9) + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT, NEXT] + named("Plain")
         + [FINISH], [rule([(0xC9, None)], [DELETE_IT], name="Plain")])
-    # The event changed after the rule was: No keeps the rule, Yes empties it
-    add("Event_No", "a condition ticked, < Back, \"When I send a message\", and No to \"Changing the event type will "
-        "remove all conditions...\": the rule is kept",
-        new() + [NEXT] + ticks(0xC8) + [BACK, click(SENT_EVENT), NEXT, NEXT] + ticks(0x12D) + [NEXT, NEXT]
-        + named("Plain") + [FINISH], plain, {EVENT_CHANGE: IDNO}, messages_shown(EVENT_CHANGE))
-    add("Event_ClearAll", "a condition, an action and an exception ticked, then \"When I send a message\" and Yes: "
-        "the rule is emptied, and made again for sent messages",
-        new() + [NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT] + ticks(0x1F4) + [BACK, BACK, BACK,
-                                                                                         click(SENT_EVENT), NEXT]
-        + ticks(0xDE) + [NEXT] + ticks(0x13A) + [NEXT, NEXT] + named("Sent") + [FINISH],
-        [rule([(0xDE, None)], [(0x13A, None)], event="sent", name="Sent")], check=messages_shown(EVENT_CHANGE))
-    add("Event_FromTemplate", "the template \"Move messages sent to a distribution list\" picked, then \"When I send "
-        "a message\" and Yes: the template's condition and action are removed",
-        new(2) + [click(SENT_EVENT), NEXT] + ticks(0xDE) + [NEXT] + ticks(0x13A) + [NEXT, NEXT] + named("Sent")
-        + [FINISH],
-        [rule([(0xDE, None)], [(0x13A, None)], event="sent", name="Sent")], check=messages_shown(EVENT_CHANGE))
     # The questions Next asks
     add("NoCondition_No", "Next with no condition, and No to \"This rule will be applied to every message you "
         "receive. Is this correct?\": a condition is ticked then",
@@ -195,21 +184,21 @@ def _page_cases() -> List[Case]:
         "then set",
         new() + [NEXT] + ticks(0xCD) + [NEXT] + set_value("specific words", W()) + [NEXT] + ticks(0x12D)
         + [NEXT, NEXT] + named("Words") + [FINISH],
-        [rule([(0xCD, W())], [DELETE_IT], name="Words")], check=messages_shown(NOT_SET))
+        [rule([(0xCD, W())], [DELETE_IT], name="Words")], check=messages_shown(not_set))
     add("Finish_Unset", "Finish with \"from\" not set (the first template's) on the first page and on the "
         "conditions page, and with its folder not set on the actions page: each refused, then the value set",
-        new(0) + [FINISH, NEXT, FINISH] + set_value("people or distribution list", PERSON()) + [NEXT, FINISH]
-        + set_value("specified", folder(MAILBOX_PATH + ["Projects"])) + [NEXT, NEXT] + named("From") + [FINISH],
-        [rule([(0xCB, PERSON())], [(0x12C, folder(MAILBOX_PATH + ["Projects"]))], name="From")],
-        check=messages_shown(NOT_SET, NOT_SET, NOT_SET))
+        new(move_from) + [FINISH, NEXT, FINISH] + set_value("people or distribution list", PERSON()) + [NEXT, FINISH]
+        + set_value("specified", folder(list(mailbox) + ["Projects"])) + [NEXT, NEXT] + named("From") + [FINISH],
+        [rule([(0xCB, PERSON())], [(0x12C, folder(list(mailbox) + ["Projects"]))], name="From")],
+        check=messages_shown(not_set, not_set, not_set))
     business = categories("Business", "Business")
     personal = categories("Personal", "Personal")
     add("Finish_ValueEmptied", "the category changed to \";;\" on the last page, which leaves it not set: Finish "
         "refused, then the category set again",
         new() + [NEXT] + ticks(0xC8) + [NEXT] + ticks((0x133, business)) + [NEXT, NEXT]
-        + set_value("Business", categories(";;", "")) + [FINISH] + set_value("(category)", personal) + [FINISH],
+        + set_value("Business", categories(";;", "")) + [FINISH] + set_value(no_category, personal) + [FINISH],
         [rule([SENT_DIRECTLY], [(0x133, personal)], name="sent directly to me")],
-        check=messages_shown(NOT_SET, "is a client-only rule"))
+        check=messages_shown(not_set, "is a client-only rule"))
     # Finish on each page
     add("Finish_Conditions", "Finish on the conditions page, back from the actions",
         new() + [NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [BACK, FINISH],
@@ -244,8 +233,6 @@ def _page_cases() -> List[Case]:
     first = RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="Plain")
     add("Wizard_Cancel", "a rule made, then New, a condition ticked and Cancel: no rule added",
         new() + [NEXT] + ticks(0xC8) + [click(IDCANCEL)], plain, rules=[first])
-    cases.append(Case("Window_F1", "Window", "F1 in the Rules Wizard window, after a rule was made: its accelerator "
-                      "asks for Help", [first], [keys(F1)], plain))
     add("Tick_Click", "an element ticked with the mouse on its check box",
         new() + [NEXT, tick_by_click(0xC8), NEXT] + ticks(0x12D) + [NEXT, NEXT] + named("Plain") + [FINISH], plain)
     add("Wizard_CtrlTab", "Ctrl+Tab on the conditions page (Ctrl held down while the wizard takes Tab), then the "
@@ -253,6 +240,39 @@ def _page_cases() -> List[Case]:
         new() + [NEXT] + held(CTRL, keys(TAB)) + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT, NEXT] + named("Plain")
         + [FINISH], plain)
     return cases
+
+
+def _event_cases() -> List[Case]:
+    cases: List[Case] = []
+    plain = [rule([SENT_DIRECTLY], [DELETE_IT], name="Plain")]
+
+    def add(name, covers, steps, expect, answers=None, check=None):
+        cases.append(Case(name, "Rules", covers, [RuleSpec(steps=steps)], expect=expect, answers=answers or {},
+                          check=check))
+
+    # The event changed after the rule was: No keeps the rule, Yes empties it
+    add("Event_No", "a condition ticked, < Back, \"When I send a message\", and No to \"Changing the event type will "
+        "remove all conditions...\": the rule is kept",
+        new() + [NEXT] + ticks(0xC8) + [BACK, click(SENT_EVENT), NEXT, NEXT] + ticks(0x12D) + [NEXT, NEXT]
+        + named("Plain") + [FINISH], plain, {EVENT_CHANGE: IDNO}, messages_shown(EVENT_CHANGE))
+    add("Event_ClearAll", "a condition, an action and an exception ticked, then \"When I send a message\" and Yes: "
+        "the rule is emptied, and made again for sent messages",
+        new() + [NEXT] + ticks(0xC8) + [NEXT] + ticks(0x12D) + [NEXT] + ticks(0x1F4) + [BACK, BACK, BACK,
+                                                                                         click(SENT_EVENT), NEXT]
+        + ticks(0xDE) + [NEXT] + ticks(0x13A) + [NEXT, NEXT] + named("Sent") + [FINISH],
+        [rule([(0xDE, None)], [(0x13A, None)], event="sent", name="Sent")], check=messages_shown(EVENT_CHANGE))
+    add("Event_FromTemplate", "the template \"Move messages sent to a distribution list\" picked, then \"When I send "
+        "a message\" and Yes: the template's condition and action are removed",
+        new(2) + [click(SENT_EVENT), NEXT] + ticks(0xDE) + [NEXT] + ticks(0x13A) + [NEXT, NEXT] + named("Sent")
+        + [FINISH],
+        [rule([(0xDE, None)], [(0x13A, None)], event="sent", name="Sent")], check=messages_shown(EVENT_CHANGE))
+    return cases
+
+
+def _window_cases() -> List[Case]:
+    return [Case("Window_F1", "Window", "F1 in the Rules Wizard window, after a rule was made: its accelerator "
+                 "asks for Help", [RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="Plain")], [keys(F1)],
+                 [rule([SENT_DIRECTLY], [DELETE_IT], name="Plain")])]
 
 
 def held(key: int, *steps: Callable) -> List[Callable]:
@@ -352,4 +372,4 @@ def _create_rule_cases() -> List[Case]:
 
 
 def cases() -> List[Case]:
-    return _template_cases() + _page_cases() + _modify_cases() + _create_rule_cases()
+    return _template_cases() + page_cases() + _event_cases() + _window_cases() + _modify_cases() + _create_rule_cases()

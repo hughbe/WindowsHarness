@@ -133,7 +133,8 @@ class Corpus:
     wizard_module: str  # the DLL whose code is the Rules Wizard, for coverage
     wizard_range: Callable  # wizard_range(module) -> (first address, end): the part of its code that is counted
     offered: Callable  # offered(emu) -> the element IDs the wizard page's check list offers, in its order
-    # value_point(emu, description list, line) -> (x, y): where to click the line's underlined value
+    # value_point(emu, description list, line, text=None) -> (x, y): where to click the line's underlined value, or,
+    # with `text`, the one on the line that is `text`
     value_point: Callable
     # file_dialog(path, button) -> steps: click the button (Export Rules, Import Rules) and give its file dialog `path`
     file_dialog: Callable
@@ -308,6 +309,14 @@ def _control(emu, ident: int, text: Optional[bytes] = None) -> int:
     return found[0]
 
 
+def has_control(emu, ident: int) -> bool:
+    """Whether the active window has a visible control `ident`."""
+    try:
+        return bool(_control(emu, ident))
+    except LookupError:
+        return False
+
+
 def _click_at(emu, hwnd: int, x: Optional[int] = None, y: Optional[int] = None) -> None:
     w, h = user32.windows(emu)[hwnd].client_size
     user32.click(emu, hwnd, w // 2 if x is None else x, h // 2 if y is None else y)
@@ -405,9 +414,9 @@ def click_new_value(state: dict):
     return step
 
 
-def _ruleswiz_value_point(emu, hwnd: int, line: int) -> Tuple[int, int]:
-    """The middle of a description line's underlined value, in the list's client area: RULESWIZ.DLL keeps the
-    value's rectangle at +0x2C of the line's item data once the line is drawn."""
+def _ruleswiz_value_point(emu, hwnd: int, line: int, _text: Optional[bytes] = None) -> Tuple[int, int]:
+    """The middle of a description line's underlined value (a line has one), in the list's client area: RULESWIZ.DLL
+    keeps the value's rectangle at +0x2C of the line's item data once the line is drawn."""
     data = user32.send(emu, hwnd, 0x0199, line)
     left, top, right, bottom = struct.unpack("<4i", emu.read(data + 0x2C, 16))
     # The value's rectangle is kept from the top of the whole list: less the lines scrolled off the top
@@ -686,10 +695,7 @@ def click_text(ident: int, text: str):
                 raise LookupError(f"{text!r} isn't a value in {ident}: {seen}")
             user32.send(emu, hwnd, 0x0197, user32.send(emu, hwnd, 0x018E) + 1)
         user32.send(emu, hwnd, 0x000F)  # WM_PAINT: drawn again where it now is
-        data = user32.send(emu, hwnd, 0x0199, found)
-        left, top, right, bottom = struct.unpack("<4i", emu.read(data + 0x2C, 16))
-        scrolled = user32.send(emu, hwnd, 0x018E) * user32.send(emu, hwnd, 0x01A1, 0)
-        user32.click(emu, hwnd, (left + right) // 2, (top + bottom) // 2 - scrolled)
+        user32.click(emu, hwnd, *current().value_point(emu, hwnd, found, wanted))
     return step
 
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import struct
 import sys
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
 from . import exchange, o97corpus as c, user32
 from .binary import CACHE_DIR
@@ -44,22 +44,44 @@ def new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = 
 
 # ----- the Rules Wizard --------------------------------------------------------------------------------------------
 
+def _click_drawn(emu, hwnd: int, text: bytes) -> bool:
+    """Click the item of an Office command bar (a menu or a bar) whose drawn text is `text`; False if it has none.
+    The bar is drawn again and its text's place read from the drawing."""
+    user32.invalidate(emu, hwnd)
+    start = len(emu.gdi_log)
+    user32.send(emu, hwnd, 0x000F)  # WM_PAINT
+    drawn = [args for name, _hdc, args, _t in emu.gdi_log[start:] if name == "Text" and args[1] == text]
+    if drawn:
+        x, y = drawn[0][0]
+        user32.click(emu, hwnd, x + 4, y + 4)
+    return bool(drawn)
+
+
 def menu_item(text: bytes):
-    """A step: click the item of the open command bar menu whose drawn text is `text`. The menu (an Office command
-    bar popup) is drawn again and its text's place read from the drawing."""
+    """A step: click the item of the open command bar menu whose drawn text is `text`."""
     def step(emu):
         popups = [h for h, w in user32.windows(emu).items() if w.cls.name == "MSOCOMMANDBARPOPUP" and w.visible]
         if not popups:
             raise LookupError("no menu is open")
-        hwnd = popups[-1]
-        user32.invalidate(emu, hwnd)
-        start = len(emu.gdi_log)
-        user32.send(emu, hwnd, 0x000F)  # WM_PAINT
-        drawn = [args for name, _hdc, args, _t in emu.gdi_log[start:] if name == "Text" and args[1] == text]
-        if not drawn:
+        if not _click_drawn(emu, popups[-1], text):
             raise LookupError(f"no {text!r} in the menu")
-        x, y = drawn[0][0]
-        user32.click(emu, hwnd, x + 4, y + 4)
+    return step
+
+
+def open_menu(text: bytes):
+    """A step: click the menu `text` in the active window's menu bar."""
+    def step(emu):
+        windows = user32.windows(emu)
+        active = user32.GetActiveWindow(emu)
+        for hwnd, w in list(windows.items()):
+            if w.cls.name != "MSOCOMMANDBAR" or w.text != b"Menu Bar" or not w.visible:
+                continue
+            top = hwnd
+            while windows[top].parent:
+                top = windows[top].parent
+            if top == active and _click_drawn(emu, hwnd, text):
+                return
+        raise LookupError(f"the active window's menu bar has no {text!r}")
     return step
 
 
@@ -121,10 +143,10 @@ def row_runs(emu, hwnd: int) -> List[tuple]:
     return rows
 
 
-def _outllib_value_point(emu, hwnd: int, line: int):
-    """The middle of a description line's underlined value, in the list's client area. OUTLLIB fills a value's
-    rectangle (FillRect) just before it draws the value's underlined text, so the list is drawn and the rectangle
-    taken whose middle is in the line's own rectangle (LB_GETITEMRECT)."""
+def _outllib_value_point(emu, hwnd: int, line: int, text: Optional[bytes] = None):
+    """The middle of a description line's underlined value (the one that is `text`, if given), in the list's client
+    area. OUTLLIB fills a value's rectangle (FillRect) just before it draws the value's underlined text, so the list
+    is drawn and the rectangle taken whose middle is in the line's own rectangle (LB_GETITEMRECT)."""
     item = emu.alloc(16)
     user32.send(emu, hwnd, 0x0198, line, item)  # LB_GETITEMRECT
     _left, top, _right, bottom = struct.unpack("<4i", emu.read(item, 16))
@@ -134,11 +156,12 @@ def _outllib_value_point(emu, hwnd: int, line: int):
     log = emu.gdi_log[start:]
     for i, (name, _hdc, args, _t) in enumerate(log[:-1]):
         after = log[i + 1]
-        if name == "FillRect" and after[0] == "Text" and after[2][2].get("underline"):
+        if (name == "FillRect" and after[0] == "Text" and after[2][2].get("underline")
+                and (text is None or after[2][1] == text)):
             left, rect_top, right, rect_bottom = args[0]
             if top <= (rect_top + rect_bottom) // 2 < bottom:
                 return (left + right) // 2, (rect_top + rect_bottom) // 2
-    raise LookupError(f"line {line} of the description has no underlined value")
+    raise LookupError(f"line {line} of the description has no underlined value{'' if text is None else f' {text!r}'}")
 
 
 def _matches(template: str, row: tuple) -> bool:
@@ -151,7 +174,8 @@ def _matches(template: str, row: tuple) -> bool:
 def _outllib_offered(emu) -> list:
     """The element IDs the wizard page's check list offers. OUTLLIB keeps no element in the list's items (their data
     is 0), so each row's drawn runs are matched with the next definition, in the table's order, whose text they
-    are (_matches)."""
+    are (_matches). Modify lists the rule's own elements first, and Create Rule the conditions it has a value of the
+    message's for, so a page in neither table's order is matched by _in_any_order."""
     rows = row_runs(emu, c._control(emu, c.CHOICES))
     for table in range(len(TABLES)):
         defs, found, at = definitions(emu, table), [], 0
@@ -164,7 +188,24 @@ def _outllib_offered(emu) -> list:
             at += 1
         if len(found) == len(rows):
             return found
+    for table in range(len(TABLES)):
+        found = _in_any_order(definitions(emu, table), rows)
+        if found is not None:
+            return found
     raise LookupError(f"the check list's rows match no definition table: {rows}")
+
+
+def _in_any_order(defs: Sequence[tuple], rows: Sequence[tuple]) -> Optional[list]:
+    """The element IDs of a page's rows, each row's definition wherever it is in the table, or None if a row has
+    none. Two definitions of a table can have one text ("marked as %s": importance, then sensitivity); of those, the
+    first is the row whose value ends with "importance"."""
+    found = []
+    for row in rows:
+        ids = [ident for ident, text in defs if ident not in found and _matches(text, row)]
+        if not ids:
+            return None
+        found.append(ids[-1] if len(ids) > 1 and not row[1].endswith("importance") else ids[0])
+    return found
 
 
 # The first page's list of rule types: its first two are the blank rules for received and for sent messages.
@@ -183,8 +224,12 @@ FILE_NAME = 39  # the Office file dialog's File name box (a RICHEDIT20W)
 
 def office_file_dialog(path: str, button: int) -> List[Callable]:
     """Steps: the button that opens Office's own file dialog (MSO97's "Save Exported Rules as" or "Import Rules
-    from"), then `path` typed over what its File name box holds, and Enter."""
-    return [c.click(button)] + c.replace_text(FILE_NAME, path) + [c.keys(c.ENTER)]
+    from"), then `path` typed over what its File name box holds, and Enter. When Outlook shows a message instead of
+    the dialog ("There are no rules defined for export."), nothing is typed."""
+    def give_path(emu):
+        if c.has_control(emu, FILE_NAME):
+            emu.on_idle.steps[0:0] = c.replace_text(FILE_NAME, path) + [c.keys(c.ENTER)]
+    return [c.click(button), give_path]
 
 
 def office_file(path: str) -> c.Value:
