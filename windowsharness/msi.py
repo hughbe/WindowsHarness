@@ -71,9 +71,20 @@ def _installed(emu) -> Dict[str, Dict[str, str]]:
     return emu.state.setdefault("installed_products", {})
 
 
-def install_product(emu, product: str, components: Dict[str, str], features: Tuple[str, ...] = ()) -> None:
+def install_product(emu, product: str, components: Dict[str, str], features: Tuple[str, ...] = (),
+                    others: Optional[Dict[str, int]] = None, properties: Optional[Dict[str, str]] = None,
+                    user: Optional[Tuple[str, str, str]] = None,
+                    files: Optional[Dict[str, Tuple[str, ...]]] = None) -> None:
     """Record that `product` (its product code) installed `components`, {component id: the component's key path},
-    and `features` on the local disk, as installing its package does."""
+    and `features` on the local disk, as installing its package does. `others` gives the package's other features
+    and the state each is in (INSTALLSTATE_ADVERTISED or INSTALLSTATE_ABSENT), `properties` what
+    MsiGetProductInfo reports, and `user` the user's name, the organization and the product ID that the product was
+    registered to. `files` gives, by feature, the files on the disk that only that feature needs."""
+    emu.state.setdefault("feature_files", {}).setdefault(product.upper(), {}).update(files or {})
+    emu.state.setdefault("other_features", {}).setdefault(product.upper(), {}).update(others or {})
+    emu.state.setdefault("product_properties", {}).setdefault(product.upper(), {}).update(properties or {})
+    if user:
+        emu.state.setdefault("product_users", {})[product.upper()] = user
     _installed(emu).setdefault(product.upper(), {}).update({c.upper(): path for c, path in components.items()})
     installed = emu.state.setdefault("installed_features", {}).setdefault(product.upper(), [])
     installed.extend(name for name in features if name not in installed)
@@ -166,21 +177,63 @@ def _query_product_state_w(emu, product):
 INSTALLSTATE_LOCAL = 3
 
 
+INSTALLSTATE_ADVERTISED = 1
+
+
+def _feature_state(emu, product: Optional[str], feature: Optional[str]) -> int:
+    """A feature of an installed product: INSTALLSTATE_LOCAL when the product installed it, the state it was left in
+    for one of its package's others, else INSTALLSTATE_UNKNOWN. Nothing is installed on demand."""
+    product = (product or "").upper()
+    if feature in emu.state.get("installed_features", {}).get(product, ()):
+        return INSTALLSTATE_LOCAL
+    return emu.state.get("other_features", {}).get(product, {}).get(feature, INSTALLSTATE_UNKNOWN)
+
+
 def _use_feature_ex_w(emu, product, feature, mode, reserved):
-    """A feature of an installed product: INSTALLSTATE_LOCAL when the product installed it, else
-    INSTALLSTATE_UNKNOWN. Nothing is installed on demand."""
     name, wanted = _w(emu, product), _w(emu, feature)
     emu.events.append(("MsiUseFeatureEx", name, wanted, mode))
-    features = emu.state.get("installed_features", {}).get((name or "").upper(), ())
-    return INSTALLSTATE_LOCAL if wanted in features else INSTALLSTATE_UNKNOWN
+    return _feature_state(emu, name, wanted)
+
+
+def _use_feature_w(emu, product, feature):
+    return _use_feature_ex_w(emu, product, feature, 0, 0)
 
 
 def _query_feature_state_w(emu, product, feature):
     """As MsiUseFeatureEx, without counting a use."""
     name, wanted = _w(emu, product), _w(emu, feature)
     emu.events.append(("MsiQueryFeatureState", name, wanted))
-    features = emu.state.get("installed_features", {}).get((name or "").upper(), ())
-    return INSTALLSTATE_LOCAL if wanted in features else INSTALLSTATE_UNKNOWN
+    return _feature_state(emu, name, wanted)
+
+
+USERINFOSTATE_MOREDATA, USERINFOSTATE_UNKNOWN, USERINFOSTATE_ABSENT, USERINFOSTATE_PRESENT = \
+    0xFFFFFFFD, 0xFFFFFFFF, 0, 1
+
+
+def _get_user_info_w(emu, product, user, p_user, organization, p_organization, serial, p_serial):
+    """The user, organization and product ID a product was registered to (Microsoft's MsiGetUserInfo)."""
+    name = (_w(emu, product) or "").upper()
+    if name not in _installed(emu):
+        return USERINFOSTATE_UNKNOWN
+    info = emu.state.get("product_users", {}).get(name)
+    if info is None:
+        return USERINFOSTATE_ABSENT
+    results = [_put_text(emu, buffer, p_size, text) for buffer, p_size, text in
+               zip((user, organization, serial), (p_user, p_organization, p_serial), info)]
+    return USERINFOSTATE_MOREDATA if ERROR_MORE_DATA in results else USERINFOSTATE_PRESENT
+
+
+ERROR_UNKNOWN_PRODUCT, ERROR_UNKNOWN_PROPERTY = 1605, 1608
+
+
+def _get_product_info_w(emu, product, property_, buffer, p_size):
+    """One of an installed product's properties (MsiGetProductInfo's INSTALLPROPERTY names)."""
+    name, wanted = (_w(emu, product) or "").upper(), _w(emu, property_)
+    emu.events.append(("MsiGetProductInfo", name, wanted))
+    if name not in _installed(emu):
+        return ERROR_UNKNOWN_PRODUCT
+    value = emu.state.get("product_properties", {}).get(name, {}).get(wanted)
+    return ERROR_UNKNOWN_PROPERTY if value is None else _put_text(emu, buffer, p_size, value)
 
 
 def _enum_products_w(emu, index, buffer):
@@ -256,13 +309,42 @@ def _enum_component_qualifiers_w(emu, category, index, qualifier, p_qualifier_si
     return _put_text(emu, data, p_data_size, emu.state.get("published_app_data", {}).get((name, qualifiers[index]), ""))
 
 
+ERROR_UNKNOWN_FEATURE, ERROR_INSTALL_SOURCE_ABSENT = 1606, 1612
+
+
+def _configure_feature_w(emu, product, feature, state):
+    """An installed feature made advertised or absent, which takes its files off the disk (Microsoft's
+    MsiConfigureFeature). A feature that isn't on the disk can't be put there: the installation source isn't in the
+    machine."""
+    name, wanted = (_w(emu, product) or "").upper(), _w(emu, feature)
+    emu.events.append(("MsiConfigureFeature", name, wanted, state))
+    if name not in _installed(emu):
+        return ERROR_UNKNOWN_PRODUCT
+    now = _feature_state(emu, name, wanted)
+    if now == INSTALLSTATE_UNKNOWN:
+        return ERROR_UNKNOWN_FEATURE
+    if state in (INSTALLSTATE_LOCAL, INSTALLSTATE_DEFAULT) and now != INSTALLSTATE_LOCAL:
+        return ERROR_INSTALL_SOURCE_ABSENT
+    if state in (INSTALLSTATE_ADVERTISED, INSTALLSTATE_ABSENT):
+        if now == INSTALLSTATE_LOCAL:
+            emu.state["installed_features"][name].remove(wanted)
+            for path in emu.state.get("feature_files", {}).get(name, {}).get(wanted, ()):
+                emu.files.pop(path.upper(), None)
+        emu.state.setdefault("other_features", {}).setdefault(name, {})[wanted] = state
+    return ERROR_SUCCESS
+
+
 FAKE_MODULES["MSI.DLL"].update({
+    "MsiConfigureFeatureW": (_configure_feature_w, 3),
     "MsiLocateComponentW": (_locate_component_w, 3),
     "MsiEnumComponentQualifiersW": (_enum_component_qualifiers_w, 6),
     "MsiGetComponentPathW": (_get_component_path_w, 4),
     "MsiEnumProductsW": (_enum_products_w, 2),
     "MsiQueryFeatureStateW": (_query_feature_state_w, 2),
     "MsiUseFeatureExW": (_use_feature_ex_w, 4),
+    "MsiUseFeatureW": (_use_feature_w, 2),
+    "MsiGetUserInfoW": (_get_user_info_w, 7),
+    "MsiGetProductInfoW": (_get_product_info_w, 4),
     "MsiQueryProductStateW": (_query_product_state_w, 1),
     "MsiEnumClientsW": (_enum_clients_w, 3),
     "MsiSetExternalUIW": (_set_external_ui_w, 3),

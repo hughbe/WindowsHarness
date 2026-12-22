@@ -22,7 +22,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, Tuple
 
-from .winapi import api
+from .winapi import HANDLERS, api
 
 AF_INET, SOCK_STREAM, SOCK_DGRAM, IPPROTO_TCP, IPPROTO_UDP = 2, 1, 2, 6, 17
 SOL_SOCKET, SO_TYPE, SO_MAX_MSG_SIZE = 0xFFFF, 0x1008, 0x2003
@@ -256,18 +256,22 @@ def gethostbyaddr(emu, p_address, length, kind):
     return 0
 
 
-@api("GetComputerNameA", 2)
-def GetComputerNameA(emu, buf, p_size):
-    """The machine's NetBIOS name, LOCAL_HOST. ERROR_BUFFER_OVERFLOW (111), with the size it needs, if it doesn't
-    fit with its NUL."""
-    name = LOCAL_HOST.encode()
-    if emu.u32(p_size) <= len(name):
-        emu.put_u32(p_size, len(name) + 1)
-        emu.last_error = 111
-        return 0
-    emu.write(buf, name + b"\0")
-    emu.put_u32(p_size, len(name))
-    return 1
+def _get_computer_name(wide: bool):
+    def handler(emu, buf, p_size):
+        """The machine's NetBIOS name, LOCAL_HOST. ERROR_BUFFER_OVERFLOW (111), with the size it needs, if it
+        doesn't fit with its NUL. Sizes are in characters."""
+        if emu.u32(p_size) <= len(LOCAL_HOST):
+            emu.put_u32(p_size, len(LOCAL_HOST) + 1)
+            emu.last_error = 111
+            return 0
+        emu.write(buf, (LOCAL_HOST + "\0").encode("utf-16-le" if wide else "ascii"))
+        emu.put_u32(p_size, len(LOCAL_HOST))
+        return 1
+    return handler
+
+
+HANDLERS["GetComputerNameA"] = (_get_computer_name(False), 2)
+HANDLERS["GetComputerNameW"] = (_get_computer_name(True), 2)
 
 
 @api("gethostname", 2)

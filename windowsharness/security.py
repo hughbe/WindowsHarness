@@ -477,16 +477,22 @@ def LookupAccountSidA(emu, system, p_sid, name, p_name_size, domain, p_domain_si
     return 1
 
 
-@api("GetUserNameA", 2)
-def GetUserNameA(emu, buf, p_size):
-    need = len(USER_NAME) + 1
-    if emu.u32(p_size) < need:
+def _get_user_name(wide: bool):
+    def handler(emu, buf, p_size):
+        need = len(USER_NAME) + 1  # in characters, and GetUserName counts the NUL
+        if emu.u32(p_size) < need:
+            emu.put_u32(p_size, need)
+            emu.last_error = ERROR_INSUFFICIENT_BUFFER
+            return 0
+        emu.write(buf, (USER_NAME + "\0").encode("utf-16-le" if wide else "cp1252"))
         emu.put_u32(p_size, need)
-        emu.last_error = ERROR_INSUFFICIENT_BUFFER
-        return 0
-    emu.write(buf, USER_NAME.encode() + b"\0")
-    emu.put_u32(p_size, need)  # GetUserName counts the NUL
-    return 1
+        return 1
+    return handler
+
+
+GetUserNameA = _get_user_name(False)
+HANDLERS["GetUserNameA"] = (GetUserNameA, 2)
+HANDLERS["GetUserNameW"] = (_get_user_name(True), 2)
 
 
 # ----- security descriptors and ACLs ---------------------------------------------------------------------------

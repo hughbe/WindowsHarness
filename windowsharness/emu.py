@@ -1031,12 +1031,14 @@ class Emulator:
         pe = pe or self.pe
         if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
             return strings
+        from .winapi import language_copy
+
         image = image if image is not None else self.image
         for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
             if kind.id != RT_STRING:
                 continue
             for block in kind.directory.entries:
-                for lang in block.directory.entries:
+                for lang in (language_copy(block),):
                     rva, size = lang.data.struct.OffsetToData, lang.data.struct.Size
                     data = image[rva : rva + size]
                     pos = 0
@@ -1765,8 +1767,9 @@ class Module:
     image: bytes
     strings: Dict[int, str]
     exports: Dict[object, int]
-    file_name: str = ""  # the DLL's own file name, upper case: GetModuleFileName gives it in the program's folder
+    file_name: str = ""  # the DLL's own file name, upper case
     preferred_base: int = 0  # the ImageBase its file asks for, where it is mapped unless that is taken
+    loaded_from: str = ""  # the full path LoadLibrary was given, if it was one (winapi.module_file_name)
 
 
 @dataclass

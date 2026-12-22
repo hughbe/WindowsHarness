@@ -58,6 +58,7 @@ class Package:
         self.files_of = defaultdict(list)  # {component: its files}
         for row in self.files.values():
             self.files_of[row["Component_"]].append(row["File"])
+        self._set_properties()
 
     # ----- the database ----------------------------------------------------------------------------------------
     def _stream(self, name: str) -> bytes:
@@ -115,6 +116,19 @@ class Package:
                 rows.append(row)
         self._tables[name] = rows
         return rows
+
+    def _set_properties(self) -> None:
+        """Run the custom actions that set a property (type 51) or a folder (type 35), those that come before
+        InstallValidate in the install sequence and whose condition holds, in order. The package's other custom
+        actions run code of setup's, which is left out."""
+        actions = {row["Action"]: row for row in self.table("CustomAction")}
+        steps = {row["Action"]: row["Sequence"] or 0 for row in self.table("InstallExecuteSequence")}
+        for row in sorted(self.table("InstallExecuteSequence"), key=lambda row: row["Sequence"] or 0):
+            action = actions.get(row["Action"])
+            if action is None or not 0 < (row["Sequence"] or 0) < steps.get("InstallValidate", 0):
+                continue
+            if (action["Type"] or 0) & 0x3F in (35, 51) and self.holds(row["Condition"]):
+                self.properties[action["Source"]] = self.formatted(action["Target"])
 
     # ----- conditions, folders and formatted text -----------------------------------------------------------------
     def holds(self, condition: str) -> bool:
@@ -197,11 +211,13 @@ class Package:
                     found.append(component)
         return found
 
-    def install(self, emu, features: Sequence[str], read: Callable[[str], Optional[bytes]]) -> List[str]:
+    def install(self, emu, features: Sequence[str], read: Callable[[str], Optional[bytes]],
+                advertised: Sequence[str] = (), user: Optional[Tuple[str, str, str]] = None) -> List[str]:
         """Install `features`: copy their components' files (`read(file)` gives a File row's bytes, or None to leave
         it out), then write the registry, the classes, file types and type libraries, and the .ini values, and record
-        the product, its features and the components it publishes with Windows Installer (msi.py). Returns the
-        components installed."""
+        the product, its features (`advertised` those to be installed on first use, the rest absent), the `user` it
+        is registered to (a name, an organization and a product ID) and the components it publishes with Windows
+        Installer (msi.py). Returns the components installed."""
         from . import msi
 
         features = list(features)
@@ -213,11 +229,21 @@ class Package:
                     path = self.path(file)
                     emu.files[path.upper()] = bytearray(data)
                     emu.state.setdefault("file_spelling", {})[path.upper()] = path
+        users: Dict[str, int] = {}  # {component: how many of the features need it}
+        for feature in features:
+            for component in self.components_of[feature]:
+                users[component] = users.get(component, 0) + 1
+        own = {feature: tuple(self.path(f) for c in self.components_of[feature] if users[c] == 1 and c in components
+                              for f in self.files_of[c]) for feature in features}
         self._write_registry(emu, set(components))
         self._write_ini(emu, set(components))
         msi.install_product(emu, str(self.properties["ProductCode"]), {
             self.components[c]["ComponentId"]: self.key_path(c) for c in components
-            if self.components[c]["ComponentId"]}, tuple(features))
+            if self.components[c]["ComponentId"]}, tuple(features),
+            {row["Feature"]: msi.INSTALLSTATE_ADVERTISED if row["Feature"] in advertised else msi.INSTALLSTATE_ABSENT
+             for row in self.table("Feature") if row["Feature"] not in features},
+            {"ProductName": str(self.properties["ProductName"]),
+             "VersionString": str(self.properties["ProductVersion"])}, user, own)
         for row in self.table("PublishComponent"):
             if row["Component_"] in components:
                 msi.publish(emu, row["ComponentId"], row["Qualifier"], self.key_path(row["Component_"]),

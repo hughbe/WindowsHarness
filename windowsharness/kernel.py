@@ -794,6 +794,31 @@ def EnumResourceNamesA(emu, module, kind, callback, param):
     return 0
 
 
+def _enum_resource_languages(wide: bool):
+    def handler(emu, module, kind, name, callback, param):
+        """Calls the callback with the language of each copy of the resource, until it returns FALSE."""
+        from .winapi import _resource_id, _resource_id_w
+
+        read = _resource_id_w if wide else _resource_id
+        entries = [emu.module(module).pe if emu.module(module) else emu.pe if module in (0, emu.base) else None]
+        entries = getattr(entries[0], "DIRECTORY_ENTRY_RESOURCE", None)
+        for value, error in ((read(emu, kind), 1813), (read(emu, name), 1814)):  # ERROR_RESOURCE_TYPE/NAME_NOT_FOUND
+            entries = next((e.directory for e in getattr(entries, "entries", ()) if str(value) ==
+                            (str(e.id) if e.name is None else str(e.name).upper())), None)
+            if entries is None:
+                emu.last_error = error
+                return 0
+        for language in entries.entries:
+            if not emu.call(callback, module, kind, name, language.id, param):
+                break
+        return 1
+    return handler
+
+
+HANDLERS["EnumResourceLanguagesA"] = (_enum_resource_languages(False), 5)
+HANDLERS["EnumResourceLanguagesW"] = (_enum_resource_languages(True), 5)
+
+
 # ----- other programs ---------------------------------------------------------------------------------------------
 # A request to start a program is recorded in emu.events. A program the run lets programs start (emu.programs) runs
 # as another process on the machine (processes.py). When the program's file isn't there, CreateProcess fails with

@@ -1470,10 +1470,20 @@ def GetModuleFileNameA(emu, module, buf, size):
 
 
 def module_file_name(emu, module) -> bytes:
-    """The full path of the program (module 0 or its base) or of a loaded DLL, which sits in the program's folder."""
+    """The full path of the program (module 0 or its base) or of a loaded DLL: the path it was loaded by, else where
+    Windows looks for a DLL by its name (the program's folder, the system folder, Windows' and the PATH), else the one
+    place on the machine that has it, else the program's folder."""
+    from . import filesystem
+
     loaded = emu.module(module) if module else None
     if loaded is None or not getattr(loaded, "file_name", ""):
         return emu.module_path
+    found = loaded.loaded_from or filesystem.search_path(emu, "", loaded.file_name, "")
+    if not found:
+        places = [path for path in emu.files if path.upper().endswith("\\" + loaded.file_name)]
+        found = places[0] if len(places) == 1 else ""
+    if found:
+        return emu.state.get("file_spelling", {}).get(found.upper(), found).encode("cp1252")
     folder = emu.module_path.replace(b"/", b"\\").rsplit(b"\\", 1)[0]
     return folder + b"\\" + loaded.file_name.encode("cp1252")
 
@@ -2126,7 +2136,10 @@ def LoadLibraryA(emu, name):
         return module.base
     path = getattr(emu, "libraries", {}).get(base)
     if path is not None:
-        return load_library_now(emu, base, path)
+        handle = load_library_now(emu, base, path)
+        if handle and "\\" in text:
+            emu.module(handle).loaded_from = text
+        return handle
     handle = _fake_module_handle(base)
     if handle and (windows_version(emu)[:2] < FAKE_MODULE_FIRST_IN.get(base, (0, 0)) or not _installed(emu, base)):
         handle = 0
@@ -2512,7 +2525,6 @@ def SetLastError(emu, code):
 const("GetCurrentThread", 0, 0xFFFFFFFE)
 const("GetCurrentProcess", 0, 0xFFFFFFFF)
 const("GetProcessVersion", 1, 0x00040000)
-const("GetThreadLocale", 0, 0x409)
 const("GetUserDefaultLCID", 0, 0x409)
 const("GetSystemDefaultLCID", 0, 0x409)
 const("IsValidCodePage", 1, 1)
@@ -2523,6 +2535,26 @@ def IsValidLocale(emu, lcid, flags):
     """Only US English is installed (GetUserDefaultLCID): TRUE for it, LOCALE_SYSTEM_DEFAULT (0x800) and
     LOCALE_USER_DEFAULT (0x400), FALSE for any other locale, whether LCID_INSTALLED or LCID_SUPPORTED is asked."""
     return int(lcid in (0x409, 0x400, 0x800))
+
+
+@api("GetThreadLocale", 0)
+def GetThreadLocale(emu):
+    return 0x409  # the only one SetThreadLocale takes
+
+
+@api("SetThreadLocale", 1)
+def SetThreadLocale(emu, lcid):
+    """The locale is turned into a full one first (Wine's ConvertDefaultLocale): the user's or the system's default,
+    and a language alone (0x9) into its default sublanguage. TRUE for one that is supported (IsValidLocale), else
+    FALSE with ERROR_INVALID_PARAMETER."""
+    if lcid in (0, 0x400, 0x800):
+        lcid = 0x409
+    elif lcid and not lcid >> 10:
+        lcid |= 0x400
+    if not IsValidLocale(emu, lcid, 2):
+        emu.last_error = 87
+        return 0
+    return 1
 def _enum_system_locales(wide: bool):
     def handler(emu, proc, flags):
         """Calls proc with each locale IsValidLocale accepts, as eight hexadecimal digits ("00000409"), until it
@@ -2800,6 +2832,14 @@ def _resource_id(emu, value):
     return value if value < 0x10000 else emu.cstr(value).decode("cp1252").upper().lstrip("#")
 
 
+def language_copy(resource):
+    """Of a resource's copies (its pefile directory entry), the one a program gets that doesn't name a language: the
+    copy for no language, else for the user's (US English), else for English, else the first (Wine's
+    ntdll/resource.c, find_entry)."""
+    entries = resource.directory.entries
+    return next((e for wanted in (0, 0x409, 0x9) for e in entries if e.id == wanted), entries[0])
+
+
 def find_resource(emu, kind, name, module=0):
     """(address, size) of a resource of the program's own, or of the loaded DLL whose handle `module` is, or
     None. kind and name are ids or strings."""
@@ -2821,7 +2861,7 @@ def find_resource(emu, kind, name, module=0):
         for n in k.directory.entries:
             if not match(n, name):
                 continue
-            lang = n.directory.entries[0]
+            lang = language_copy(n)
             return base + lang.data.struct.OffsetToData, lang.data.struct.Size
     return None
 

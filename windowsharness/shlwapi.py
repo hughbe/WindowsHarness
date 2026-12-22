@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES
+from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS
 
 MAX_PATH = 260
 INTERNET_EXPLORER_4 = "Internet Explorer 4.0"
@@ -296,6 +296,8 @@ FAKE_MODULES["SHLWAPI.DLL"] = {
     "StrCpyW": (_str_cpy_w, 2),
 }
 FAKE_MODULE_INSTALLED_WITH["SHLWAPI.DLL"] = INTERNET_EXPLORER_4
+for _name, _entry in FAKE_MODULES["SHLWAPI.DLL"].items():
+    HANDLERS.setdefault(_name, _entry)  # for a program that imports from it (Office 2000's MSDETECT.DLL)
 
 
 def install_internet_explorer(emu, version: str) -> None:

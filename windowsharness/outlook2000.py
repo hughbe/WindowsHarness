@@ -17,7 +17,7 @@ stub, which finds MSMAPI32.DLL, Outlook's MAPI 5.5, through Windows Installer (m
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from . import binary, messaging, outlook97, registry
 from .emu import Emulator
@@ -30,11 +30,11 @@ SYSTEM = "C:\\WINDOWS\\SYSTEM32"
 USER = WINDOWS
 
 # The machine and the user as the package's conditions and folders name them: Windows NT 4.0 with an administrator
-# installing. The three System properties are set by the package's own actions SetMSIDir and SetSystemNTDir.
+# installing.
 PROPERTIES = {
     "VersionNT": 400, "ServicePackLevel": 4, "AdminUser": 1, "Privileged": 1, "SystemLanguageID": 1033,
-    "UserLanguageID": 1033, "TARGETDIR": "C:", "WindowsFolder": WINDOWS, "SystemFolder": SYSTEM, "SystemNT": SYSTEM,
-    "MsiFolder": SYSTEM, "INSTALLLOCATION": PROGRAMS + "\\Microsoft Office", "ProgramFilesFolder": PROGRAMS,
+    "UserLanguageID": 1033, "TARGETDIR": "C:", "WindowsFolder": WINDOWS, "SystemFolder": SYSTEM,
+    "INSTALLLOCATION": PROGRAMS + "\\Microsoft Office", "ProgramFilesFolder": PROGRAMS,
     "CommonFilesFolder": PROGRAMS + "\\Common Files", "FontsFolder": WINDOWS + "\\Fonts",
     "AppDataFolder": WINDOWS + "\\Application Data",
     # The name and initials typed into setup, which its action SetUserInfo gives the registry's UserInfo in Unicode
@@ -54,10 +54,16 @@ def package() -> Package:
         return Package(f.read(), PROPERTIES)
 
 
-def features() -> tuple:
-    """The features Install Now puts on the disk: those whose level, by the Condition table for this machine, is at
-    most the package's INSTALLLEVEL, except those to be advertised, and those below one that isn't installed."""
-    found, p = [], package()
+# The user's name typed into setup, no organization, and a product ID in the form the package's PIDTemplate gives.
+# Setup makes the real one from the product key, which the harness doesn't use, so its digits are zeros.
+REGISTERED_TO = ("Kim Ellis", "", "50609-000-0000000-00000")
+
+
+@lru_cache(maxsize=1)
+def features() -> Tuple[tuple, tuple]:
+    """(the features Install Now puts on the disk, those it advertises): the features whose level, by the Condition
+    table for this machine, is at most the package's INSTALLLEVEL, except any below one that isn't installed."""
+    found, advertised, p = [], [], package()
     limit = int(p.properties["INSTALLLEVEL"])
     parents = {row["Feature"]: row["Feature_Parent"] for row in p.table("Feature")}
     conditions = p.table("Condition")
@@ -66,12 +72,12 @@ def features() -> tuple:
         for condition in conditions:
             if condition["Feature_"] == row["Feature"] and p.holds(condition["Condition"]):
                 level = condition["Level"] or 0
-        if 0 < level <= limit and not (row["Attributes"] or 0) & FAVOR_ADVERTISE:
-            found.append(row["Feature"])
+        if 0 < level <= limit:
+            (advertised if (row["Attributes"] or 0) & FAVOR_ADVERTISE else found).append(row["Feature"])
     while True:
         kept = [f for f in found if not parents[f] or parents[f] in found]
         if kept == found:
-            return tuple(found) + USER_FEATURES
+            return tuple(found) + USER_FEATURES, tuple(f for f in advertised if f not in USER_FEATURES)
         found = kept
 
 
@@ -100,7 +106,7 @@ def install(emu: Emulator) -> None:
             return None
         with open(cached, "rb") as f:
             return f.read()
-    components = p.install(emu, features(), read)
+    components = p.install(emu, features()[0], read, features()[1], REGISTERED_TO)
     libraries = emu.__dict__.setdefault("libraries", {})
     programs = emu.__dict__.setdefault("programs", set())
     for component in components:

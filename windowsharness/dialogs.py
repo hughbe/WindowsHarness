@@ -141,6 +141,8 @@ def _parse_ex(data: bytes) -> Template:
 
 def template(emu, name, module=0) -> Optional[Template]:
     key = name if isinstance(name, int) else name.upper()
+    from .winapi import language_copy
+
     loaded = emu.module(module)
     pe, image = (loaded.pe, loaded.image) if loaded else (emu.pe, emu.image)
     for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
@@ -149,7 +151,7 @@ def template(emu, name, module=0) -> Optional[Template]:
         for entry in kind.directory.entries:
             ident = entry.id if entry.id is not None else str(entry.name).upper()
             if ident == key:
-                lang = entry.directory.entries[0]
+                lang = language_copy(entry)
                 rva, size = lang.data.struct.OffsetToData, lang.data.struct.Size
                 return parse(bytes(image[rva:rva + size]))
     return None

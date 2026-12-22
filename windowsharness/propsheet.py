@@ -174,14 +174,31 @@ class Sheet:
         answer = struct.unpack_from("<i", win.extra, 0)[0] if win is not None else 0
         return answer if answer else _signed(returned)
 
-    def show(self, index: int) -> None:
+    def show(self, index: int, direction: int = 1) -> None:
+        """Make page `index` the one shown. The page is told first (PSN_SETACTIVE), hidden, and may answer -1 to have
+        the page after it shown instead (or before it, for `direction` -1), or another page's resource ID, which is
+        then asked in turn (Microsoft's PSN_SETACTIVE; Wine's PROPSHEET_SetCurSel)."""
         from . import user32
 
-        if self.current >= 0 and self.current != index:
-            user32.ShowWindow(self.emu, self.page_window(), 0)
-        if index not in self.page_windows:
-            self._create(index)
-        self.current = index
+        before = self.current
+        for _ in range(4 * len(self.pages)):
+            if index not in self.page_windows:
+                self._create(index)
+            self.current = index
+            answer = self.notify(PSN_SETACTIVE)
+            if answer == -1:
+                target = index + direction
+                if target < 0:
+                    target, direction = 0, 1
+            elif answer:
+                target = next((i for i in range(len(self.pages)) if self.template_id(i) == answer), index)
+            else:
+                break
+            if target == index or target >= len(self.pages):
+                break
+            index = target
+        if before >= 0 and before != index:
+            user32.ShowWindow(self.emu, self.page_window(before), 0)
         self.history.append(index)
         tabs = _button(self.emu, self, IDC_TABCONTROL)
         if tabs:  # the tab control follows the page shown, in a wizard too
@@ -189,7 +206,6 @@ class Sheet:
         user32.ShowWindow(self.emu, self.page_window(), 5)
         if self.has_help:  # PSP_HASHELP: "Enables the property sheet Help button when the page is active"
             _enable(self.emu, self, IDHELP, bool(self.emu.u32(self.pages[index] + 4) & PSP_HASHELP))
-        self.notify(PSN_SETACTIVE)
         if self.live:  # the page's first control gets the focus
             first = user32.GetNextDlgTabItem(self.emu, self.page_window(), 0, 0)
             if first:
@@ -223,7 +239,7 @@ class Sheet:
                 return
             if self.notify(PSN_KILLACTIVE):
                 return
-            self.show(target)
+            self.show(target, -1 if button == "back" else 1)
         elif button == "finish":
             if self.notify(PSN_WIZFINISH):
                 return
