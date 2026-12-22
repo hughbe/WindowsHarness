@@ -160,4 +160,10 @@ for _name, _nargs in (("ImmEscape", 4), ("ImmGetCompositionString", 4), ("ImmSet
     for _letter in "AW":
         IMM32[_name + _letter] = (_no_ime, _nargs)
 IMM32["ImmIsUIMessageA"] = IMM32["ImmIsUIMessageW"] = (ImmIsUIMessage, 4)
+def ImmDisableIME(emu, thread):
+    """Windows XP and later. The machine has no IME to turn off."""
+    return 1
+
+
+IMM32["ImmDisableIME"] = (ImmDisableIME, 1)
 FAKE_MODULES["IMM32.DLL"] = IMM32

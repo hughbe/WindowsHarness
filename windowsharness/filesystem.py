@@ -722,6 +722,23 @@ def GetFileInformationByHandle(emu, handle, p):
     return 1
 
 
+@api("GetFinalPathNameByHandleW", 4)
+def GetFinalPathNameByHandleW(emu, handle, p_path, room, flags):
+    """The open file's full path in the "\\\\?\\C:\\..." form (FILE_NAME_NORMALIZED, VOLUME_NAME_DOS), the only one
+    modelled. The length without its NUL, or with too little room the length needed, which counts the NUL (Windows Vista
+    and later)."""
+    if handle not in emu.handles:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    if flags:
+        raise NotImplementedError(f"GetFinalPathNameByHandleW flags 0x{flags:X}")
+    path = "\\\\?\\" + emu.handles[handle][0]
+    if room <= len(path):
+        return len(path) + 1
+    emu.write(p_path, path.encode("utf-16-le") + b"\0\0")
+    return len(path)
+
+
 @api("SetFileTime", 4)
 def SetFileTime(emu, handle, created, accessed, written):
     if handle not in emu.handles:

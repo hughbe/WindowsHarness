@@ -287,6 +287,13 @@ def _reg_get_us_value(emu, p_key, p_value, p_type, p_data, p_size, ignore_user, 
 # ----- wide versions --------------------------------------------------------------------------------------------------
 
 
+def _path_remove_blanks_w(emu, p_path):
+    """The spaces before and after a path taken off, in place."""
+    if p_path:
+        emu.write(p_path, _wide(emu, p_path).strip(" ").encode("utf-16-le", "surrogatepass") + b"\0\0")
+    return 0
+
+
 def _wide(emu, p: int) -> str:
     """The Unicode string at an address, one character for each UTF-16 unit."""
     out = bytearray()
@@ -406,6 +413,7 @@ FAKE_MODULES["SHLWAPI.DLL"] = {
     "StrCpyW": (_str_cpy_w, 2),
     "PathFindFileNameW": (_path_find_file_name_w, 1),
     "PathStripPathW": (_path_strip_path_w, 1),
+    "PathRemoveBlanksW": (_path_remove_blanks_w, 1),
     "PathRemoveFileSpecW": (_path_remove_file_spec_w, 1),
     "PathRemoveBackslashW": (_path_remove_backslash_w, 1),
     "PathFileExistsW": (_path_file_exists_w, 1),

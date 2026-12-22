@@ -467,6 +467,9 @@ class Emulator:
         from . import mlang  # noqa: F401  (MLang, for 64-bit machines)
         from . import crypt  # noqa: F401  (ADVAPI32.DLL's CryptoAPI hashes)
         from . import officexp  # noqa: F401  (calls that Office XP makes and earlier versions don't)
+        from . import urlmon  # noqa: F401  (URLMON.DLL and WININET.DLL, Internet Explorer's)
+        from . import winhttp  # noqa: F401  (WINHTTP.DLL, with no network)
+        from . import winrt  # noqa: F401  (COMBASE.DLL: the Windows Runtime)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:

@@ -5524,8 +5524,23 @@ def WaitMessage(emu):
     return 1
 
 
+MWMO_WAITALL, MWMO_ALERTABLE, MWMO_INPUTAVAILABLE = 0x1, 0x2, 0x4
+
+
+@api("MsgWaitForMultipleObjectsEx", 5)
+def MsgWaitForMultipleObjectsEx(emu, count, p_handles, ms, mask, flags):
+    """MsgWaitForMultipleObjects, where MWMO_INPUTAVAILABLE also takes input that was in the queue when the thread last
+    looked, and with MWMO_ALERTABLE a queued asynchronous procedure call ends the wait after it runs."""
+    return _msg_wait(emu, count, p_handles, flags & MWMO_WAITALL, ms, mask, not flags & MWMO_INPUTAVAILABLE,
+                     bool(flags & MWMO_ALERTABLE))
+
+
 @api("MsgWaitForMultipleObjects", 5)
 def MsgWaitForMultipleObjects(emu, count, p_handles, wait_all, ms, mask):
+    return _msg_wait(emu, count, p_handles, wait_all, ms, mask)
+
+
+def _msg_wait(emu, count, p_handles, wait_all, ms, mask, changed=True, alertable=False):
     """Signalled objects first (as WaitForMultipleObjects), then input; with neither, the program is idle. Only
     input that came after the thread last looked at its queue (PeekMessage, GetMessage, GetQueueStatus) ends the
     wait, as the function's documentation says: what was already there when it looked doesn't."""
@@ -5540,20 +5555,28 @@ def MsgWaitForMultipleObjects(emu, count, p_handles, wait_all, ms, mask):
             for k, h in enumerate(handles):
                 if system.signalled(emu, h):
                     return k
-        if _queue_bits(emu, changed=True) & mask:
+        if _queue_bits(emu, changed=changed) & mask:
             return count
         return None
 
+    me = threads.current(emu)
+
+    def ended() -> bool:
+        return which() is not None or bool(alertable and me.apcs)
+
     if ms == 0:
-        if which() is None:
+        if not ended():
             return 0x102  # WAIT_TIMEOUT
     elif ms != 0xFFFFFFFF:
-        if not threads.wait(emu, lambda: which() is not None, ms, "objects or input"):
+        if not threads.wait(emu, ended, ms, "objects or input"):
             return 0x102
     else:
-        while not threads.until(emu, lambda: which() is not None):
+        while not threads.until(emu, ended):
             wait_for_user(emu, resumable=True)
     found = which()
+    if found is None:
+        threads.run_apcs(emu)
+        return threads.WAIT_IO_COMPLETION
     if found < count:
         for h in (handles if wait_all else [handles[found]]):
             system._take(emu, h)
@@ -6269,3 +6292,25 @@ wide_versions({
     "FindWindowEx": (2, 3), "GetProp": (1,), "GetWindowTextLength": (), "LoadCursorFromFile": (0,), "LoadIcon": (1,),
     "LoadImage": (1,), "MapVirtualKey": (), "PostThreadMessage": (), "RegisterClipboardFormat": (0,), "RemoveProp": (1,),
     "SendDlgItemMessage": (), "SetProp": (1,)})
+
+
+# ----- pen and touch ----------------------------------------------------------------------------------------------
+# Windows 8's pointer devices. The machine has a mouse and no digitizer, so there are none to list or to give notice of.
+
+
+@api("RegisterPointerDeviceNotifications", 2)
+def RegisterPointerDeviceNotifications(emu, window, notify_range):
+    emu.events.append(("RegisterPointerDeviceNotifications", window, notify_range))
+    return 1
+
+
+@api("GetPointerDevices", 2)
+def GetPointerDevices(emu, p_count, p_devices):
+    emu.put_u32(p_count, 0)
+    return 1
+
+
+@api("SetCoalescableTimer", 5)
+def SetCoalescableTimer(emu, window, timer, ms, proc, tolerance):
+    """SetTimer, with leave to be late by `tolerance`, which this machine never is (Windows 8)."""
+    return HANDLERS["SetTimer"][0](emu, window, timer, ms, proc)

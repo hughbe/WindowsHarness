@@ -304,6 +304,7 @@ FAKE_MODULE_FIRST_IN["DXGI.DLL"] = (6, 1)
 
 # ----- Direct3D ---------------------------------------------------------------------------------------------------
 D3D_DRIVER_TYPE_WARP = 5
+DXGI_ADAPTER_FLAG_SOFTWARE = 2
 FEATURE_LEVEL_10_1 = 0xA100  # the most that Windows 7's software device has
 D3D11_FEATURE_LEVELS = (0xB000, 0xA100, 0xA000, 0x9300, 0x9200, 0x9100)  # tried when a program names none
 
@@ -319,6 +320,15 @@ class SoftwareAdapter(PrivateData, StandIn):
         name = "Microsoft Basic Render Driver".encode("utf-16-le")
         emu.write(p_desc, name + bytes(256 - len(name)))
         emu.put("4I3P2I", p_desc + 256, 0x1414, 0x8C, 0, 0, 0, 0, 0, 0, 0)
+        return S_OK
+
+    def GetDesc1(self, emu, p_desc):
+        """A DXGI_ADAPTER_DESC1: GetDesc's, then the flags. Windows 8 and later mark this adapter as software."""
+        from .winapi import windows_version
+
+        self.GetDesc(emu, p_desc)
+        flags = DXGI_ADAPTER_FLAG_SOFTWARE if windows_version(emu)[:2] >= (6, 2) else 0
+        emu.put_u32(p_desc + 256 + 4 * 4 + 3 * emu.pointer_size + 8, flags)
         return S_OK
 
     def CheckInterfaceSupport(self, emu, p_iid, p_version):

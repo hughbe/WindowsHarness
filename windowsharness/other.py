@@ -1048,3 +1048,35 @@ def SetDllDirectoryW(emu, p_path):
     emu.state["dll_directory"] = path
     emu.events.append(("SetDllDirectory", path))
     return 1
+
+
+# NORMALIZ.DLL's international domain names (Windows Vista and later).
+def _idn_to_ascii(emu, flags, p_name, length, p_out, room):
+    """A host name in the form DNS takes. A name in ASCII is the same in both forms, and the only kind modelled. A
+    length of -1 is up to the NUL, which is then copied and counted. With no room, the length needed."""
+    from .security import ERROR_INSUFFICIENT_BUFFER
+    from .winapi import lstrlenW
+
+    count = lstrlenW(emu, p_name) + 1 if length == 0xFFFFFFFF else length
+    data = emu.read(p_name, 2 * count)
+    if any(high or low >= 0x80 for low, high in zip(data[::2], data[1::2])):
+        raise NotImplementedError(f"IdnToAscii of {data.decode('utf-16-le', 'replace')!r}")
+    if not room:
+        return count
+    if room < count:
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(p_out, data)
+    return count
+
+
+FAKE_MODULES["NORMALIZ.DLL"] = {"IdnToAscii": (_idn_to_ascii, 5)}
+FAKE_MODULE_FIRST_IN["NORMALIZ.DLL"] = (6, 0)
+
+
+# The machine is a desktop (PlatformRoleDesktop), as Windows' power management tells (Windows Vista and later).
+FAKE_MODULES["POWRPROF.DLL"] = {
+    "PowerDeterminePlatformRole": (lambda emu: 1, 0),
+    "PowerDeterminePlatformRoleEx": (lambda emu, version: 1, 1),  # Windows 8's
+}
+FAKE_MODULE_FIRST_IN["POWRPROF.DLL"] = (6, 0)

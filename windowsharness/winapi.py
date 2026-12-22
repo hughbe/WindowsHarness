@@ -1068,6 +1068,7 @@ NT4 = (4, 0, 1381, "Service Pack 6", 6)
 XP_SP2 = (5, 1, 2600, "Service Pack 2", 2)
 XP_SP3 = (5, 1, 2600, "Service Pack 3", 3)
 WIN7_SP1 = (6, 1, 7601, "Service Pack 1", 1)
+WIN10 = (10, 0, 17763, "", 0)  # version 1809, the first that Office 2019 supports
 # Windows 95 (4.00.950), with no service pack ("", as Wine's ntdll version table gives the first release). Its platform
 # is VER_PLATFORM_WIN32_WINDOWS (1), not VER_PLATFORM_WIN32_NT (2).
 WIN95 = (4, 0, 950, "", 0)
@@ -1080,8 +1081,17 @@ FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0), "SHP
             "RegisterApplicationRecoveryCallback": (6, 0), "UnregisterApplicationRecoveryCallback": (6, 0),
             "RegisterApplicationRestart": (6, 0), "UnregisterApplicationRestart": (6, 0),
             **{name: (5, 1) for name in ("CredReadA", "CredReadW", "CredEnumerateA", "CredEnumerateW", "CredFree")},
-            "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
-            "GetUserDefaultUILanguage": (5, 0), "QueueUserWorkItem": (5, 0),
+            "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0), "RtlGetVersion": (5, 0),
+            **{name: (6, 0) for name in ("QueryFullProcessImageNameW", "GetUserPreferredUILanguages",
+                                         "GetSystemPreferredUILanguages", "GetFileVersionInfoExW",
+                                         "GetFileVersionInfoSizeExW")},
+            "RegisterPointerDeviceNotifications": (6, 2), "GetPointerDevices": (6, 2), "InitOnceExecuteOnce": (6, 0),
+            **{name: (6, 0) for name in ("CreateThreadpoolWait", "SetThreadpoolWait", "WaitForThreadpoolWaitCallbacks",
+                                         "CloseThreadpoolWait")},
+            "GetFinalPathNameByHandleW": (6, 0), "GetPhysicallyInstalledSystemMemory": (6, 0),
+            "GetLogicalProcessorInformation": (5, 1), "SetCoalescableTimer": (6, 2),
+            "GetProcessMitigationPolicy": (6, 2), "SetProcessMitigationPolicy": (6, 2),
+            "GetUserDefaultUILanguage": (5, 0), "MsgWaitForMultipleObjectsEx": (5, 0), "QueueUserWorkItem": (5, 0),
             "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1),
             # Windows XP Service Pack 2's
             "EncodePointer": (5, 1), "DecodePointer": (5, 1), "IsWow64Process": (5, 1),
@@ -1949,6 +1959,13 @@ def GetVersionExW(emu, p):
     return _version_info(emu, p, True)
 
 
+@api("RtlGetVersion", 1)
+def RtlGetVersion(emu, p):
+    """NTDLL's own GetVersionExW, which gives an NTSTATUS and never fails."""
+    _version_info(emu, p, True)
+    return 0
+
+
 @api("GetLocalTime", 1)
 def GetLocalTime(emu, p):
     emu.write(p, _systemtime_of(now_filetime(emu) - time_zone_bias(emu) * MINUTE))
@@ -2123,7 +2140,8 @@ def WideCharToMultiByte(emu, cp, flags, src, n, dst, size, default, used):
 # Each is {function name: (handler, stdcall argument count)}; GetProcAddress gives a stub for each.
 FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
 FAKE_MODULE_BASE = 0x00E00000  # the first 16; SYSTEM_MODULE_BASE is after them
-MORE_FAKE_MODULES_BASE = 0x00D80000  # and those after the 16th
+MORE_FAKE_MODULES_BASE = 0x00D80000  # the next 8, up to FAKE_MODULE_BASE
+LAST_FAKE_MODULES_BASE = 0x00C00000  # and the 16 after those, up to the activation contexts (actctx.FIRST)
 FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it does, run once
 # The fake modules that are part of Windows only from a version on: {module name: (major, minor)}. LoadLibrary
 # doesn't find them on earlier versions.
@@ -2149,7 +2167,11 @@ def _fake_module_handle(name: str) -> int:
     if name not in names:
         return 0
     index = names.index(name)
-    return FAKE_MODULE_BASE + 0x10000 * index if index < 16 else MORE_FAKE_MODULES_BASE + 0x10000 * (index - 16)
+    for base, count in ((FAKE_MODULE_BASE, 16), (MORE_FAKE_MODULES_BASE, 8), (LAST_FAKE_MODULES_BASE, 16)):
+        if index < count:
+            return base + 0x10000 * index
+        index -= count
+    raise AssertionError("there are more stand-in DLLs than handles for them")
 
 
 # Windows' own DLLs, which every program has loaded. Each has a handle of its own, and GetProcAddress on it gives a
@@ -2255,6 +2277,7 @@ def LoadLibraryA(emu, name):
         if handle and "\\" in text:
             emu.module(handle).loaded_from = text
         return handle
+    base = api_set_host(base)
     handle = _fake_module_handle(base)
     if handle and (windows_version(emu)[:2] < FAKE_MODULE_FIRST_IN.get(base, (0, 0)) or not _installed(emu, base)):
         handle = 0
@@ -2284,8 +2307,10 @@ ERROR_MOD_NOT_FOUND = 126
 
 
 def api_set_host(name: str) -> str:
-    """The DLL that a name in Windows' API set schema stands for: the C runtime's sets are UCRTBASE.DLL's. Any other name
-    is a DLL's own."""
+    """The DLL that a name in Windows' API set schema stands for: the C runtime's sets are UCRTBASE.DLL's and the Windows
+    Runtime's COMBASE.DLL's. Any other name is a DLL's own."""
+    if name.upper().startswith("API-MS-WIN-CORE-WINRT-"):
+        return "COMBASE.DLL"
     return "UCRTBASE.DLL" if name.upper().startswith("API-MS-WIN-CRT-") else name
 
 
@@ -2357,6 +2382,27 @@ def _atom_name(emu, atom, buf, size):
             emu.write(buf, text + b"\0")
             return len(text)
     return 0
+
+
+def _find_global_atom(emu, text: bytes) -> int:
+    if text[:1] == b"#" and text[1:].isdigit():
+        return int(text[1:])
+    atom = _atoms(emu).get(text.upper(), 0)
+    if not atom:
+        emu.last_error = ERROR_FILE_NOT_FOUND
+    return atom
+
+
+@api("GlobalFindAtomA", 1)
+def GlobalFindAtomA(emu, name):
+    return name if name < 0x10000 else _find_global_atom(emu, emu.cstr(name))
+
+
+@api("GlobalFindAtomW", 1)
+def GlobalFindAtomW(emu, name):
+    if name < 0x10000:
+        return name
+    return _find_global_atom(emu, emu.read(name, 2 * lstrlenW(emu, name)).decode("utf-16-le").encode("cp1252", "replace"))
 
 
 HANDLERS["GlobalAddAtomA"] = (_add_atom, 1)

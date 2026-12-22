@@ -93,6 +93,19 @@ HANDLERS["GetFileVersionInfoA"] = (_get_info(False), 4)
 HANDLERS["GetFileVersionInfoW"] = (_get_info(True), 4)
 
 
+@api("GetFileVersionInfoSizeExW", 3)
+def GetFileVersionInfoSizeExW(emu, flags, p_name, p_handle):
+    """GetFileVersionInfoSizeW, from Windows Vista on. Its flags choose between a file and its language's .mui file,
+    and no file here has one."""
+    return HANDLERS["GetFileVersionInfoSizeW"][0](emu, p_name, p_handle)
+
+
+@api("GetFileVersionInfoExW", 5)
+def GetFileVersionInfoExW(emu, flags, p_name, handle, size, p_data):
+    """GetFileVersionInfoW, with the flags of GetFileVersionInfoSizeExW."""
+    return HANDLERS["GetFileVersionInfoW"][0](emu, p_name, handle, size, p_data)
+
+
 def _align(n: int) -> int:
     return (n + 3) & ~3
 

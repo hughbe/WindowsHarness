@@ -381,6 +381,5 @@ def test_each_module_modelled_in_python_has_a_handle_of_its_own():
     from windowsharness import winapi
 
     names = list(winapi.FAKE_MODULES)
-    source = [winapi.FAKE_MODULE_BASE + 0x10000 * i if i < 16 else winapi.MORE_FAKE_MODULES_BASE + 0x10000 * (i - 16)
-              for i in range(len(names))]
+    source = [winapi._fake_module_handle(name) for name in names]
     assert len(set(source)) == len(names) and max(source) < winapi.SYSTEM_MODULE_BASE

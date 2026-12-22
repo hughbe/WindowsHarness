@@ -640,6 +640,32 @@ def K32GetModuleFileNameExW(emu, process, module, buf, size):
     return HANDLERS["GetModuleFileNameW"][0](emu, module, buf, size)
 
 
+PROCESS_NAME_NATIVE = 1
+
+
+@api("QueryFullProcessImageNameW", 4)
+def QueryFullProcessImageNameW(emu, process, flags, buf, p_size):
+    """The path of a process's program. The size is in characters: the buffer's with room for the NUL, then the
+    path's without it."""
+    from .processes import process_of_handle
+    from .security import ERROR_INSUFFICIENT_BUFFER
+    from .winapi import module_file_name
+
+    if flags & PROCESS_NAME_NATIVE:
+        raise NotImplementedError("QueryFullProcessImageNameW with PROCESS_NAME_NATIVE")
+    target = process_of_handle(emu, process)
+    if target is None:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    text = module_file_name(target, 0).decode("cp1252")
+    if emu.u32(p_size) <= len(text):
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(buf, (text + "\0").encode("utf-16-le"))
+    emu.put_u32(p_size, len(text))
+    return 1
+
+
 @api("K32QueryWorkingSet", 3)
 def K32QueryWorkingSet(emu, process, buffer, size):
     """PSAPI_WORKING_SET_INFORMATION: the number of pages, then a PSAPI_WORKING_SET_BLOCK for each, which holds the
@@ -695,6 +721,65 @@ def GlobalMemoryStatusEx(emu, p):
         emu.last_error = 87  # ERROR_INVALID_PARAMETER
         return 0
     emu.write(p + 4, struct.pack("<I7Q", *_memory(emu), 0))
+    return 1
+
+
+@api("InitOnceExecuteOnce", 4)
+def InitOnceExecuteOnce(emu, p_once, routine, parameter, p_context):
+    """Runs routine(once, parameter, &context) the first time, and gives the context it left every time (Windows Vista
+    and later). The INIT_ONCE holds the context with INIT_ONCE_COMPLETE set in its low bits, INIT_ONCE_CTX_RESERVED_BITS,
+    which a context must leave clear."""
+    COMPLETE, RESERVED = 2, 3
+    if not emu.ptr(p_once) & RESERVED:
+        p_new = emu.alloc(emu.pointer_size)
+        emu.put_ptr(p_new, 0)
+        if not emu.call(routine, p_once, parameter, p_new) & 0xFFFFFFFF:
+            return 0
+        emu.put_ptr(p_once, emu.ptr(p_new) & ~RESERVED | COMPLETE)
+    if p_context:
+        emu.put_ptr(p_context, emu.ptr(p_once) & ~RESERVED)
+    return 1
+
+
+@api("NtQuerySystemInformation", 4)
+def NtQuerySystemInformation(emu, kind, p_buffer, size, p_needed):
+    """SystemSpeculationControlInformation (Windows 10 1709 and later): the processor has no speculation control for
+    Windows to use, so every flag is clear. No other class is modelled."""
+    from .winapi import windows_version
+
+    if kind != 201 or windows_version(emu)[2] < 16299:
+        raise NotImplementedError(f"NtQuerySystemInformation({kind})")
+    if p_needed:
+        emu.put_u32(p_needed, 4)
+    if size != 4:
+        return 0xC0000004  # STATUS_INFO_LENGTH_MISMATCH
+    emu.put_u32(p_buffer, 0)
+    return 0
+
+
+@api("GetLogicalProcessorInformation", 2)
+def GetLogicalProcessorInformation(emu, p_buffer, p_size):
+    """The machine's one processor, as a SYSTEM_LOGICAL_PROCESSOR_INFORMATION for each of its core, its NUMA node and its
+    package. It says nothing of the processor's caches."""
+    p = emu.pointer_size
+    needed, room = 3 * (2 * p + 16), emu.u32(p_size)
+    emu.put_u32(p_size, needed)
+    if room < needed or not p_buffer:
+        emu.last_error = 122  # ERROR_INSUFFICIENT_BUFFER
+        return 0
+    core, node, package = 0, 1, 3  # LOGICAL_PROCESSOR_RELATIONSHIP
+    emu.write(p_buffer, b"".join((1).to_bytes(p, "little") + kind.to_bytes(p, "little") + bytes(16)
+                                 for kind in (core, node, package)))
+    return 1
+
+
+@api("GetPhysicallyInstalledSystemMemory", 1)
+def GetPhysicallyInstalledSystemMemory(emu, p_kilobytes):
+    """The memory fitted, in KB, as a 64-bit number (Windows Vista SP1 and later)."""
+    if not p_kilobytes:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    emu.write(p_kilobytes, struct.pack("<Q", _memory(emu)[1] // 1024))
     return 1
 
 
@@ -921,4 +1006,64 @@ def EnumSystemLocalesEx(emu, proc, flags, lparam, reserved):
     for name, kind in locales:
         if not emu.call(proc, emu.alloc_bytes(name.encode("utf-16-le") + b"\0\0"), kind, lparam):
             break
+    return 1
+
+
+MUI_LANGUAGE_ID, MUI_LANGUAGE_NAME = 0x4, 0x8
+
+
+def _preferred_ui_languages(emu, flags, p_count, buf, p_size):
+    """The user's or the thread's list of user interface languages: US English alone, by name or as four hex digits.
+    Each string ends with a NUL and the list with another. The size is in characters, and with no buffer it is what
+    the list needs."""
+    from .security import ERROR_INSUFFICIENT_BUFFER
+
+    if flags & MUI_LANGUAGE_ID and flags & MUI_LANGUAGE_NAME or not buf and emu.u32(p_size):
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    text = (f"{LANG_ENGLISH_US:04X}" if flags & MUI_LANGUAGE_ID else LOCALE_NAME) + "\0\0"
+    room = emu.u32(p_size)
+    emu.put_u32(p_count, 1)
+    emu.put_u32(p_size, len(text))
+    if not buf:
+        return 1
+    if room < len(text):
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(buf, text.encode("utf-16-le"))
+    return 1
+
+
+HANDLERS["GetUserPreferredUILanguages"] = (_preferred_ui_languages, 4)
+HANDLERS["GetSystemPreferredUILanguages"] = (_preferred_ui_languages, 4)
+
+
+# PROCESS_MITIGATION_POLICY: the policies whose structure is one DWORD of flags. ProcessDEPPolicy (0) has a second field.
+_MITIGATION_POLICIES = range(1, 13)
+
+
+@api("SetProcessMitigationPolicy", 3)
+def SetProcessMitigationPolicy(emu, policy, p_value, size):
+    """Keeps the flags for GetProcessMitigationPolicy, and records them. Nothing here depends on one: they turn on
+    checks that Windows makes, such as ending the process at a bad handle."""
+    if policy not in _MITIGATION_POLICIES or size != 4:
+        raise NotImplementedError(f"SetProcessMitigationPolicy({policy}, {size} bytes)")
+    flags = emu.u32(p_value)
+    emu.__dict__.setdefault("mitigation_policies", {})[policy] = flags
+    emu.events.append(("SetProcessMitigationPolicy", policy, flags))
+    return 1
+
+
+@api("GetProcessMitigationPolicy", 4)
+def GetProcessMitigationPolicy(emu, process, policy, p_value, size):
+    """The flags a program has set, or none."""
+    from .processes import process_of_handle
+
+    if policy not in _MITIGATION_POLICIES or size != 4:
+        raise NotImplementedError(f"GetProcessMitigationPolicy({policy}, {size} bytes)")
+    target = process_of_handle(emu, process)
+    if target is None:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    emu.put_u32(p_value, target.__dict__.get("mitigation_policies", {}).get(policy, 0))
     return 1

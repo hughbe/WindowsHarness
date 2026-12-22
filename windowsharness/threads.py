@@ -730,6 +730,87 @@ def CreateThread(emu, attributes, stack_size, start, param, flags, p_id):
     return t.handle
 
 
+@api("QueueUserWorkItem", 3)
+def QueueUserWorkItem(emu, routine, context, flags):
+    """routine(context) on a thread of the process's pool, which has a thread for each item here (Windows 2000 and
+    later)."""
+    create(emu, routine, context, 0)
+    return 1
+
+
+# ----- the pool's waits (Windows Vista and later) ---------------------------------------------------------------------
+# A wait object calls back once for each time it is set, when the handle it is set to is signalled or its time is up. Here
+# each setting has a thread of its own that waits. Setting it again, or to no handle, or closing it, ends an earlier wait.
+
+
+def _pool_waits(emu) -> dict:
+    return emu.state.setdefault("pool_waits", {})
+
+
+@api("CreateThreadpoolWait", 3)
+def CreateThreadpoolWait(emu, callback, context, environment):
+    if environment:
+        raise NotImplementedError("CreateThreadpoolWait with a callback environment")
+    address = emu.alloc(4 * emu.pointer_size)
+    _pool_waits(emu)[address] = {"callback": callback, "context": context, "set": 0, "running": 0}
+    return address
+
+
+@api("SetThreadpoolWait", 3)
+def SetThreadpoolWait(emu, address, handle, p_timeout):
+    from .winapi import stub
+
+    found = _pool_waits(emu)[address]
+    found["set"] += 1
+    if not handle:
+        return 0
+    timeout = 0xFFFFFFFF
+    if p_timeout:
+        ticks = int.from_bytes(emu.read(p_timeout, 8), "little", signed=True)  # 100 ns each, negative from now
+        if ticks > 0:
+            raise NotImplementedError("SetThreadpoolWait until a date and time")
+        timeout = -ticks // 10000
+    setting = emu.alloc_bytes(emu.arch.pack(address, found["set"], handle, timeout))
+    create(emu, stub(emu, "KERNEL32.DLL", "a thread pool wait", _pool_wait, 1), setting, 0)
+    return 0
+
+
+def _pool_wait(emu, setting):
+    """The thread of one setting. It starts again from here each time it is resumed, until its wait has ended."""
+    from . import system
+
+    address, number, handle, timeout = emu.pointers(setting, 4)
+
+    def cancelled() -> bool:
+        found = _pool_waits(emu).get(address)
+        return found is None or found["set"] != number
+
+    ended = wait(emu, lambda: cancelled() or system.signalled(emu, handle), timeout, "a thread pool wait")
+    if cancelled():
+        return 0
+    if ended:
+        system._take(emu, handle)
+    found = _pool_waits(emu)[address]
+    found["running"] += 1
+    emu.call(found["callback"], setting, found["context"], address, 0 if ended else 0x102)  # WAIT_TIMEOUT
+    found["running"] -= 1
+    return 0
+
+
+@api("WaitForThreadpoolWaitCallbacks", 2)
+def WaitForThreadpoolWaitCallbacks(emu, address, cancel_pending):
+    """Until no callback runs. No callback is ever pending: it starts as soon as its wait ends."""
+    found = _pool_waits(emu)[address]
+    wait(emu, lambda: not found["running"], 0xFFFFFFFF, "a thread pool wait's callbacks")
+    return 0
+
+
+@api("CloseThreadpoolWait", 1)
+def CloseThreadpoolWait(emu, address):
+    _pool_waits(emu).pop(address, None)
+    return 0
+
+
 def _beginthreadex(emu, argp):
     security, stack, start, arg, flags, p_id = (emu.u32(argp + 4 * i) for i in range(6))
     t = create(emu, start, arg, flags, stack)
