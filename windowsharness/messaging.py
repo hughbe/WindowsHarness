@@ -13,7 +13,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 2010 | 14.0.4760.1000 | `ProPlus.WW/ProPsWW.cab` and `ProPsWW2.cab`, and `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2010_ISO, or `OUTLOOK2010.ISO` in the cache |
 | 2013 | 15.0.4420.1017 | `ProPlus.WW/propsww.cab` and `propsww2.cab`, and `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2013_ISO, or `OUTLOOK2013.ISO` in the cache |
 | 2016 | 16.0.4266.1001 (x64) | `proplus.ww/propsww.cab` and `propsww2.cab`, `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `office.en-us/officelr.cab` for MSO's English resources | OUTLOOK2016_ISO |
-| 2019 | 16.0.12026.20320 (x64) | `Office/Data/16.0.12026.20320/stream.x64.x-none.dat` and `stream.x64.en-us.dat`, by the lists in `s640.cab` and `s641033.cab` | OUTLOOK2019_ISO |
+| 2019 | 16.0.12026.20188 (x64) | `Office/Data/16.0.12026.20320/stream.x64.x-none.dat` and `stream.x64.en-us.dat`, by the lists in `s640.cab` and `s641033.cab` | OUTLOOK2019_ISO |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -73,9 +73,13 @@ MSO30WIN32CLIENT.DLL, MSO40UIWIN32CLIENT.DLL and MSO99LWIN32CLIENT.DLL. The mach
 Installer as it does Office 2013. No image has 64-bit files from Internet Explorer, so the harness stands in for its
 MLang (mlang.py) and SHLWAPI.DLL (shlwapi.py).
 
+Outlook 2019's files are 64-bit too, from build 16.0.12026.20320 of Office: OLMAPI32.DLL is 16.0.12026.20316,
+SCANPST.EXE 16.0.12026.20320 and its three DLLs 16.0.12026.20188. They're laid out as Outlook 2016's are. Office's
+shared code has MSO50WIN32CLIENT.DLL and MSO98WIN32CLIENT.DLL in place of MSO99LWIN32CLIENT.DLL.
+
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
-2013 and 2016 need Windows 7 with Service Pack 1.
+2013 and 2016 need Windows 7 with Service Pack 1. Outlook 2019's machine is Outlook 2016's.
 
 Outlook 2002 to 2013 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
@@ -568,6 +572,15 @@ OUTLOOK2019_FILES: Dict[str, Tuple[str, str, str]] = {
         "77df2328893c8463e930e7d83b6703add9e4694d5680749cd85ab4e5bd1f1e4a"),
     "CONCRT140.DLL": (_C2R19, _O2K19_OFFICE + "concrt140.dll",
         "044f691399ebeedd4dd76e3d381c6e444757e7bdff1c6216dfa2d508ef91ef18"),
+    # The Inbox Repair Tool.
+    "SCANPST.EXE": (_C2R19, _O2K19_OFFICE + "SCANPST.EXE",
+        "4b3391158e43892b3875356afd99ca884e24f6aa9f99b8d359c60af8a4ce2c6d"),
+    "SCNPST32.DLL": (_C2R19, _O2K19_OFFICE + "SCNPST32.DLL",
+        "e28be9f6f8bf1c8e00b093371dd76bea331c44125fb99bd3a2c6bde7e13558c4"),
+    "SCNPST64.DLL": (_C2R19, _O2K19_OFFICE + "SCNPST64.DLL",
+        "816698c7d174a9e52862740ae568cbddd907cfed294ca8380d1dd946e152c8ef"),
+    "SCNPST64C.DLL": (_C2R19, _O2K19_OFFICE + "SCNPST64C.DLL",
+        "3c4a881bbade63fc50058badcef7dc629dd2be89fed822a964846ad75ea36cf5"),
     # Outlook's own code and English texts, for outlook2019_rules.py.
     "OUTLOOK.EXE": (_C2R19, _O2K19_OFFICE + "OUTLOOK.EXE",
         "d88e785f4d9909ad42f25bd6909a1af86966bd6802ad2b7408540c49eb9a97f2"),
@@ -743,7 +756,8 @@ MAPI_FILES["2019"] = MAPI_FILES["2016"]
 # The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
 SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL"),
                  "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
-                 "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
+                 "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
+                 "2019": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),

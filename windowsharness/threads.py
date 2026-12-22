@@ -837,6 +837,12 @@ def ExitThread(emu, code):
     _end_thread(emu, code)
 
 
+@api("FreeLibraryAndExitThread", 2)
+def FreeLibraryAndExitThread(emu, module, code):
+    """Libraries stay loaded, as with FreeLibrary, so this only ends the thread."""
+    _end_thread(emu, code)
+
+
 @api("GetExitCodeThread", 2)
 def GetExitCodeThread(emu, handle, p_code):
     t = by_handle(emu, handle)

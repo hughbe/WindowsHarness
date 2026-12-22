@@ -343,6 +343,13 @@ def RegCloseKey(emu, handle):
 const("RegFlushKey", 1, ERROR_SUCCESS)
 
 
+def _delete_below(emu, found: Key) -> None:
+    """Deletes every key under one, with its values."""
+    below = found[1].lower() + "\\" if found[1] else ""
+    for k in [k for k in table(emu) if k[0] == found[0] and k != found and k[1].lower().startswith(below)]:
+        table(emu).pop(k, None)
+
+
 def delete_key(emu, handle, p_sub, wide=False):
     """Deletes a key that has no subkeys, as Windows NT does. Windows 95 deletes the key with all its subkeys and
     their values (RegDeleteKey in the Win32 SDK: "Windows 95: The RegDeleteKey function deletes a subkey and all its
@@ -360,15 +367,41 @@ def delete_key(emu, handle, p_sub, wide=False):
     if _subkeys(emu, found):
         if not is_windows95(emu):
             return ERROR_ACCESS_DENIED
-        below = found[1].lower() + "\\"
-        for k in [k for k in table(emu) if k[0] == found[0] and k[1].lower().startswith(below)]:
-            table(emu).pop(k, None)
+        _delete_below(emu, found)
     table(emu).pop(found, None)
     return ERROR_SUCCESS
 
 
 HANDLERS["RegDeleteKeyA"] = ((lambda emu, h, s: delete_key(emu, h, s, False)), 2)
 HANDLERS["RegDeleteKeyW"] = ((lambda emu, h, s: delete_key(emu, h, s, True)), 2)
+
+
+def delete_tree(emu, handle, p_sub, wide):
+    """RegDeleteTree: deletes a subkey with everything under it or, without a subkey's name, everything under the key
+    and its values, but not the key. That needs the handle to have DELETE, KEY_ENUMERATE_SUB_KEYS and KEY_QUERY_VALUE,
+    and KEY_SET_VALUE without a subkey's name (RegDeleteTree in the Win32 SDK)."""
+    key = _resolve(emu, handle, _text(emu, p_sub, wide) if p_sub else "")
+    if key is None:
+        return ERROR_INVALID_HANDLE
+    found = _find(emu, key)
+    if found is None:
+        return ERROR_FILE_NOT_FOUND
+    if not p_sub:
+        if any(_lacks(emu, handle, right) for right in (KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE)):
+            return ERROR_ACCESS_DENIED
+        _delete_below(emu, found)
+        if found in table(emu):
+            table(emu)[found].clear()
+        return ERROR_SUCCESS
+    if not granted(emu, found) & DELETE:
+        return ERROR_ACCESS_DENIED
+    _delete_below(emu, found)
+    table(emu).pop(found, None)
+    return ERROR_SUCCESS
+
+
+HANDLERS["RegDeleteTreeA"] = ((lambda emu, h, s: delete_tree(emu, h, s, False)), 2)
+HANDLERS["RegDeleteTreeW"] = ((lambda emu, h, s: delete_tree(emu, h, s, True)), 2)
 
 
 # ----- values -------------------------------------------------------------------------------------------------------

@@ -6,14 +6,14 @@ It started in [OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)
 
 - Microsoft Organization Chart 2.0's `ORGCHART.EXE` (1995);
 - Outlook 97: `OUTLOOK.EXE` itself, its Rules Wizard (`RULESWIZ.DLL`), Exchange's Inbox and Out of Office Assistants (`EMSUIX32.DLL`), and Windows Messaging's own MAPI (`MAPI32.DLL`, `MSPST32.DLL`, `CONTAB32.DLL`), talking to an Exchange server modelled in Python (`exchange`, `exstore`);
-- the MAPI and Personal Folders provider of Outlook 98 to 2016 (`messaging`), Outlook 2016's being 64-bit;
+- the MAPI and Personal Folders provider of Outlook 98 to 2019 (`messaging`), Outlook 2016's and 2019's being 64-bit;
 - Org Plus for Windows 3.0's 16-bit `OPW.EXE` and the DLLs on its disc (`win16`).
 
 It is used by these repositories, cloned beside it:
 
 - **[OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)** (`Harness/`, the `orgharness` package): Org Chart's driver (`orgharness.app`), the sample generator, the layout probes and the findings tests;
 - **[OutlookRulesReader](https://github.com/hughbe/OutlookRulesReader)**: Outlook 97 rules files made by Outlook 97 itself (`ruleswiz`, `o97corpus`, `rwzparity`);
-- **[PstReader](https://github.com/hughbe/PstReader)**: PST files made by the Personal Folders providers of Outlook 97 to 2016 (`messaging`, `realmapi`).
+- **[PstReader](https://github.com/hughbe/PstReader)**: PST files made by the Personal Folders providers of Outlook 97 to 2019 (`messaging`, `realmapi`).
 
 ## Setup
 
@@ -79,7 +79,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `mapisvc` | Message services: MAPISVC.INF, and IMsgServiceAdmin over a profile. |
 | `mapisys` | The MAPI subsystem around a client: initialisation, profiles and profile administration. |
 | `mapiutil` | MAPI32's utility calls that are not about profiles, sessions or stores: streams on files, and the property-value helpers. |
-| `messaging` | Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook from 97 to 2016 installs it. |
+| `messaging` | Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook from 97 to 2019 installs it. |
 | `mlang` | A stand-in for MLang (MLANG.DLL), the code page library, for 64-bit machines. |
 | `msvcrt` | Python stand-ins for the Microsoft C runtime (MSVCRT.DLL) calls a program imports. |
 | `ndr` | NDR, the data representation of DCE RPC, as Windows NT 4.0's RPC run-time (RPCRT4.DLL) marshals it for the stubs MIDL generates: the interpreted ones (NdrClientCall, with an Oi procedure format string) and the inline ones, which call the run-time's helpers for each type (NdrPointerMarshall, NdrGetBuffer, NdrSendReceive and the rest). |

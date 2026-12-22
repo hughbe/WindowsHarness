@@ -115,3 +115,37 @@ def test_office_s_selfreg_dll_merges_an_srg_file_and_takes_it_out():
         "List": (registry.REG_SZ, b"A.DLL;<BuildFlavor>B.DLL\0"), "App": (registry.REG_SZ, b"OUTLOOK.EXE\0")}
     assert emu.call(exports["RegistryDelete"], path, 0) == 0
     assert server not in registry.table(emu) and (0x80000002, "Software\\Test") not in registry.table(emu)
+
+
+def _keys(emu, below):
+    return sorted(path for _, path in registry.table(emu) if path.startswith(below))
+
+
+@pytest.fixture
+def tree(emu):
+    for path in ("Tree", "Tree\\One", "Tree\\One\\Two", "Treetop"):
+        registry.table(emu)[(HKCU, path)] = {"Value": (registry.REG_SZ, b"x\0")}
+    return emu
+
+
+def test_reg_delete_tree_deletes_a_subkey_and_all_under_it(tree):
+    assert call(tree, "RegDeleteTreeA", HKCU, text(tree, "Tree")) == 0
+    assert _keys(tree, "Tree") == ["Treetop"]
+    assert call(tree, "RegDeleteTreeA", HKCU, text(tree, "Tree")) == registry.ERROR_FILE_NOT_FOUND
+
+
+def test_reg_delete_tree_without_a_name_empties_the_key_and_keeps_it(tree):
+    err, key = opened(tree, "RegOpenKeyExA", "Tree", registry.KEY_ALL_ACCESS)
+    assert err == 0
+    assert call(tree, "RegDeleteTreeW", key, 0) == 0
+    assert _keys(tree, "Tree") == ["Tree", "Treetop"]
+    assert registry.table(tree)[(HKCU, "Tree")] == {}
+    assert registry.table(tree)[(HKCU, "Treetop")]
+
+
+def test_reg_delete_tree_needs_the_right_to_delete(emu):
+    assert call(emu, "RegDeleteTreeA", HKCU, text(emu, PROFILE)) == registry.ERROR_ACCESS_DENIED
+    err, key = opened(emu, "RegOpenKeyExA", PROFILE, registry.KEY_READ)
+    assert err == 0
+    assert call(emu, "RegDeleteTreeA", key, 0) == registry.ERROR_ACCESS_DENIED
+    assert _keys(emu, PROFILE)

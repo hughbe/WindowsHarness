@@ -329,6 +329,22 @@ def test_threads_that_have_ended_give_back_their_place():
     assert len({tid for _, tid in marks}) == 200
 
 
+def test_free_library_and_exit_thread_ends_the_thread_with_its_code():
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    # FreeLibraryAndExitThread(0, 7); Mark(1), which mustn't run
+    second = (Code(emu).push(7).push(0).call("FreeLibraryAndExitThread").push(1).call("Mark")
+              .raw(b"\xC2\x04\x00").place())
+    code = emu.alloc(4)
+    # h = CreateThread(0, 0, second, 0, 0, 0); WaitForSingleObject(h, INFINITE); GetExitCodeThread(h, &code)
+    emu.call(Code(emu).push(0).push(0).push(0).push(second).push(0).push(0).call("CreateThread").raw(b"\x89\xC6")
+             .push(0xFFFFFFFF).raw(b"\x56").call("WaitForSingleObject")
+             .push(code).raw(b"\x56").call("GetExitCodeThread").raw(b"\xC3").place())
+    assert emu.u32(code) == 7
+    assert marks == []
+
+
 def test_too_many_threads_alive_at_once_ends_the_run():
     emu = machine()
     for _ in range(threads.MAX_THREADS):
