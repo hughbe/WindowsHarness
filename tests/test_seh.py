@@ -193,3 +193,27 @@ def test_debug_break_with_nothing_to_handle_it_ends_the_process(emu):
     # Called to search, and again as the stack unwinds.
     assert [c[:3] for c in CALLS] == [("inner", seh.STATUS_BREAKPOINT, 0),
                                       ("inner", seh.STATUS_BREAKPOINT, seh.EXCEPTION_UNWINDING)]
+
+
+def _vectored(emu, first, handler):
+    return emu.call(emu.import_slot("KERNEL32.DLL", "AddVectoredExceptionHandler"), first, emu._seh_handlers[handler])
+
+
+def test_a_vectored_handler_is_called_before_the_frames_and_can_continue(emu):
+    """KERNEL32's AddVectoredExceptionHandler: it gets EXCEPTION_POINTERS, and its -1 (EXCEPTION_CONTINUE_EXECUTION)
+    ends the search, so the frame's handler isn't called."""
+    BEHAVIOUR["filter"] = -1
+    handle = _vectored(emu, 1, "filter")
+    assert _debug_break(emu, "inner") == 42
+    assert CALLS == [("filter", seh.STATUS_BREAKPOINT)]
+
+    CALLS.clear()
+    BEHAVIOUR.update(filter=0, inner="continue")  # EXCEPTION_CONTINUE_SEARCH: the frames are searched as usual
+    assert _debug_break(emu, "inner") == 42
+    assert [c[0] for c in CALLS] == ["filter", "inner"]
+
+    CALLS.clear()
+    remove = emu.import_slot("KERNEL32.DLL", "RemoveVectoredExceptionHandler")
+    assert (emu.call(remove, handle), emu.call(remove, handle)) == (1, 0)
+    assert _debug_break(emu, "inner") == 42
+    assert [c[0] for c in CALLS] == ["inner"]

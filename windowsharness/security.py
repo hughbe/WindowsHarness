@@ -4,6 +4,7 @@ checks access, as one user owns everything in the emulated machine."""
 
 from __future__ import annotations
 
+import re
 import struct
 
 from . import winapi
@@ -631,6 +632,109 @@ def AddAccessAllowedAceEx(emu, p, revision, flags, mask, sid):
 @api("AddAccessDeniedAceEx", 5)
 def AddAccessDeniedAceEx(emu, p, revision, flags, mask, sid):
     return _add_ace(emu, p, 1, flags, mask, sid)
+
+
+# ----- security descriptors as text (SDDL) ------------------------------------------------------------------------
+# The two letters that stand for a well-known SID ([MS-DTYP] 2.5.1.1), and those for access rights and ACE flags.
+_SDDL_SIDS = {
+    "AN": "S-1-5-7", "AO": "S-1-5-32-548", "AU": "S-1-5-11", "BA": "S-1-5-32-544", "BG": "S-1-5-32-546",
+    "BO": "S-1-5-32-551", "BU": "S-1-5-32-545", "CG": "S-1-3-1", "CO": "S-1-3-0", "IU": "S-1-5-4", "LS": "S-1-5-19",
+    "NS": "S-1-5-20", "NU": "S-1-5-2", "OW": "S-1-3-4", "PO": "S-1-5-32-550", "PS": "S-1-5-10", "PU": "S-1-5-32-547",
+    "RC": "S-1-5-12", "SO": "S-1-5-32-549", "SU": "S-1-5-6", "SY": "S-1-5-18", "WD": "S-1-1-0",
+}
+_SDDL_RIGHTS = {
+    "GA": 0x10000000, "GX": 0x20000000, "GW": 0x40000000, "GR": 0x80000000, "RC": 0x20000, "SD": 0x10000,
+    "WD": 0x40000, "WO": 0x80000, "CC": 0x1, "DC": 0x2, "LC": 0x4, "SW": 0x8, "RP": 0x10, "WP": 0x20, "DT": 0x40,
+    "LO": 0x80, "CR": 0x100, "FA": 0x1F01FF, "FR": 0x120089, "FW": 0x120116, "FX": 0x1200A0, "KA": 0xF003F,
+    "KR": 0x20019, "KW": 0x20006, "KX": 0x20019,
+}
+_SDDL_ACE_FLAGS = {"OI": 0x1, "CI": 0x2, "NP": 0x4, "IO": 0x8, "ID": 0x10, "SA": 0x40, "FA": 0x80}
+_SDDL_ACE_TYPES = {"A": 0, "D": 1, "AU": 2}
+# A list's own flags, for the DACL: protected, auto-inherit requested and auto-inherited. The SACL's are twice each.
+_SDDL_LIST_FLAGS = {"P": 0x1000, "AR": 0x100, "AI": 0x400}
+ERROR_INVALID_SECURITY_DESCR = 1338
+
+
+def _sddl_sid(text: str) -> bytes:
+    parts = _SDDL_SIDS.get(text, text).split("-")
+    if len(parts) < 4 or parts[0] != "S":
+        raise ValueError(text)
+    subs = [int(x) for x in parts[3:]]
+    return struct.pack("<BB", int(parts[1]), len(subs)) + int(parts[2]).to_bytes(6, "big") + struct.pack(
+        f"<{len(subs)}I", *subs)
+
+
+def _sddl_letters(text: str, table: dict) -> int:
+    value, at = 0, 0
+    while at < len(text):
+        name = next(n for n in (text[at:at + 2], text[at:at + 1]) if n in table)
+        value |= table[name]
+        at += len(name)
+    return value
+
+
+def _sddl_list(text: str) -> tuple:
+    """An ACL written as its flags and its ACEs, "(type;flags;rights;object;inherited object;SID)" each: its bytes, and
+    the flags for the descriptor's control field."""
+    flags = text.split("(")[0]
+    aces = b""
+    entries = re.findall(r"\(([^()]*)\)", text)
+    for entry in entries:
+        kind, ace_flags, rights, guid, inherited, sid = entry.split(";")
+        if guid or inherited:
+            raise ValueError(entry)
+        mask = int(rights, 0) if rights[:1].isdigit() else _sddl_letters(rights, _SDDL_RIGHTS)
+        data = struct.pack("<I", mask) + _sddl_sid(sid)
+        aces += struct.pack("<BBH", _SDDL_ACE_TYPES[kind], _sddl_letters(ace_flags, _SDDL_ACE_FLAGS), 4 + len(data)) + data
+    return (struct.pack("<BBHHH", ACL_REVISION, 0, 8 + len(aces), len(entries), 0) + aces,
+            _sddl_letters(flags, _SDDL_LIST_FLAGS))
+
+
+def security_descriptor(text: str) -> bytes:
+    """The self-relative descriptor that an SDDL string describes: "O:owner G:group D:flags(ace)... S:flags(ace)...",
+    each part optional. Raises ValueError for text that isn't one, and for object ACEs, which aren't modelled."""
+    if text and not re.match(r"\s*[OGDS]:", text):
+        raise ValueError(text)
+    parts = dict(re.findall(r"([OGDS]):((?:(?![OGDS]:).)*)", text, re.S))
+    control, offsets, data = SE_SELF_RELATIVE, [0, 0, 0, 0], b""
+    try:
+        for field, letter in ((3, "D"), (2, "S"), (0, "O"), (1, "G")):
+            if letter not in parts:
+                continue
+            value = "".join(parts[letter].split())
+            if letter in "DS":
+                item, flags = _sddl_list(value)
+                control |= (SE_DACL_PRESENT | flags) if letter == "D" else (0x10 | flags << 1)
+            else:
+                item = _sddl_sid(value)
+            offsets[field] = 20 + len(data)
+            data += item
+    except (StopIteration, KeyError) as error:
+        raise ValueError(text) from error
+    return struct.pack("<BBH4I", SECURITY_DESCRIPTOR_REVISION, 0, control, *offsets) + data
+
+
+@api("ConvertStringSecurityDescriptorToSecurityDescriptorW", 4)
+def ConvertStringSecurityDescriptorToSecurityDescriptorW(emu, p_text, revision, p_descriptor, p_size):
+    """The descriptor in memory that the caller frees with LocalFree. Windows 2000 and later."""
+    from .winapi import lstrlenW
+
+    text = emu.read(p_text, 2 * lstrlenW(emu, p_text)).decode("utf-16-le")
+    emu.events.append(("ConvertStringSecurityDescriptor", text))
+    if revision != 1:
+        emu.last_error = 1305  # ERROR_UNKNOWN_REVISION
+        return 0
+    try:
+        data = security_descriptor(text)
+    except ValueError:
+        emu.last_error = ERROR_INVALID_SECURITY_DESCR
+        return 0
+    memory = HANDLERS["LocalAlloc"][0](emu, 0, len(data))
+    emu.write(memory, data)
+    emu.put_ptr(p_descriptor, memory)
+    if p_size:
+        emu.put_u32(p_size, len(data))
+    return 1
 
 
 MAXDWORD = 0xFFFFFFFF

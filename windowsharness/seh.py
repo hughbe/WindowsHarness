@@ -176,6 +176,52 @@ def _write_context(emu, context: int, eip: int, esp: int, regs: Optional[dict] =
     emu.write(context, bytes(ctx))
 
 
+# ----- vectored handlers -----------------------------------------------------------------------------------------
+# Windows XP and later. RtlDispatchException calls each vectored exception handler before it searches the fs:[0]
+# chain, first to last, until one answers EXCEPTION_CONTINUE_EXECUTION.
+VECTORED_CONTINUE_EXECUTION = 0xFFFFFFFF
+
+
+def _vectored(emu) -> list:
+    return emu.state.setdefault("vectored_handlers", [])
+
+
+@api("AddVectoredExceptionHandler", 2)
+def AddVectoredExceptionHandler(emu, first, handler):
+    """Registers `handler`, to be called before the others if `first` isn't zero and after them if it is. The handle
+    returned is the address of the entry, which RemoveVectoredExceptionHandler takes."""
+    entry = emu.alloc(16)
+    emu.put_u32(entry + 8, handler)
+    _vectored(emu).insert(0 if first else len(_vectored(emu)), (entry, handler))
+    return entry
+
+
+@api("RemoveVectoredExceptionHandler", 1)
+def RemoveVectoredExceptionHandler(emu, handle):
+    handlers = _vectored(emu)
+    kept = [h for h in handlers if h[0] != handle]
+    removed, handlers[:] = len(kept) != len(handlers), kept
+    return int(removed)
+
+
+def _call_vectored(emu, state) -> bool:
+    """Whether a vectored handler answered that execution goes on from the context, which it may have changed."""
+    from unicorn.x86_const import UC_X86_REG_ESP
+
+    handlers = list(_vectored(emu))
+    if not handlers:
+        return False
+    esp, pointers = emu.reg("esp"), state["dispatcher"] + 8
+    emu.write(pointers, struct.pack("<2I", state["record"], state["context"]))
+    for _entry, handler in handlers:
+        emu.uc.reg_write(UC_X86_REG_ESP, state["area"] - 0x80)
+        answer = emu.call(handler, pointers) & 0xFFFFFFFF
+        emu.uc.reg_write(UC_X86_REG_ESP, esp)
+        if answer == VECTORED_CONTINUE_EXECUTION:
+            return True
+    return False
+
+
 def _dispatch(emu, code: int, flags: int, params: Iterable[int], eip: int, esp: int, context_esp: int,
               regs: Optional[dict] = None, nested_record: int = 0):
     """Raise an exception at `eip`: its record and context below `esp`, then the search of the fs:[0] chain."""
@@ -190,6 +236,8 @@ def _dispatch(emu, code: int, flags: int, params: Iterable[int], eip: int, esp: 
     state = dict(code=code, record=record, context=context, dispatcher=dispatcher, area=area - 0x100,
                  frame=_head(emu), caller=eip, nested=0)
     _dispatches(emu).append(state)
+    if _call_vectored(emu, state):
+        return _handled(emu, state, ExceptionContinueExecution)
     return _next_handler(emu, state)
 
 

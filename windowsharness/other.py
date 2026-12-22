@@ -1007,3 +1007,16 @@ FAKE_MODULES["WTSAPI32.DLL"] = {
     "WTSUnRegisterSessionNotificationEx": (lambda emu, server, hwnd: 1, 2),
 }
 FAKE_MODULE_FIRST_IN["WTSAPI32.DLL"] = (5, 1)
+
+
+@api("SetDllDirectoryW", 1)
+def SetDllDirectoryW(emu, p_path):
+    """The folder LoadLibrary searches after the program's own, in place of the current one. "" takes the current folder
+    out of the search, and a null pointer puts the usual search back. The harness finds a DLL by its name, wherever setup
+    put it, so the folder is only kept. Windows XP with Service Pack 1 and later."""
+    from .winapi import lstrlenW
+
+    path = emu.read(p_path, 2 * lstrlenW(emu, p_path)).decode("utf-16-le") if p_path else None
+    emu.state["dll_directory"] = path
+    emu.events.append(("SetDllDirectory", path))
+    return 1
