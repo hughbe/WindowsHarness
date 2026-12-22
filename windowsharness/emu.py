@@ -543,6 +543,7 @@ class Emulator:
         self.deadline: Optional[Tuple[float, str]] = None  # set_deadline's (time.monotonic() limit, what it limits)
         self.in_handler = 0  # a stub's Python is running (not the program's code), for the watchdog
         self.watchdog_fired = False
+        self.interrupted = False  # every run is to end: the host script was interrupted (threads._stop_running)
         self.extra_hooks = False  # someone else hooked Unicorn (a probe): Python runs between stubs
         self._watching = 0
         # Each hook's callback and data, by handle: Unicorn holds them only in C, where a checkpoint (checkpoint.py)
@@ -1491,10 +1492,15 @@ class Emulator:
         while True:
             self._fault = None
             try:
-                self.uc.emu_start(start, stop, count=count)
+                if not self.interrupted:
+                    self.uc.emu_start(start, stop, count=count)
             except UcError as exc:
                 if self._error is None and self._fault is None:
                     self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
+            if self.interrupted:
+                self._error = EmuError("interrupted", "the script running the machine was interrupted",
+                                       self.uc.reg_read(UC_X86_REG_EIP))
+                break
             if self.watchdog_fired:
                 self.watchdog_fired = False
                 if self._error is None and self._fault is None:

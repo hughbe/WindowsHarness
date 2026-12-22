@@ -234,10 +234,37 @@ def _after_fork_in_child() -> None:
 os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def _hand_over(box: _Mailbox) -> None:
-    """Give control to a worker's host thread, and wait until it gives it back."""
+def _hand_over(emu, box: _Mailbox) -> None:
+    """Give control to a worker's host thread, and wait until it gives it back. A signal's handler can raise an
+    exception that ends the wait (KeyboardInterrupt, say). The worker is stopped before the exception goes on: a
+    script it ends closes the engines as Python exits, and closing one that is running crashes the host process."""
     box.go.release()
-    box.back.acquire()
+    try:
+        box.back.acquire()
+    except BaseException:
+        _stop_running(emu, box)
+        raise
+
+
+def _stop_running(emu, box: _Mailbox) -> None:
+    """Stop whatever the machine's threads are running, and wait until the worker gives control back. Its run ends with
+    EmuError("interrupted"), as do the runs nested in it, on other workers or in other processes."""
+    from . import processes
+
+    emulators = list(processes.processes(emu).values())
+    for each in emulators:
+        each.interrupted = True
+    back = False
+    while not back:
+        try:
+            for each in emulators:
+                for uc in each.engine_set.engines:
+                    uc.emu_stop()
+            back = box.back.acquire(timeout=0.01)  # again if it was between two runs, where a stop does nothing
+        except BaseException:  # another signal: the worker still has to stop first
+            pass
+    for each in emulators:
+        each.interrupted = False
 
 
 _PARKED: Dict[int, Thread] = {}  # threads parked inside a callback, in every emulator, by id() (end_parked)
@@ -340,12 +367,14 @@ def run_thread(emu, t: Thread) -> None:
     if worker is None:
         worker = t.worker = _take_worker(emu)
         worker.box.job = lambda: _run(emu, t, worker, state, context)
-    _hand_over(worker.box)
-    emu.set_run_state(state)
+    try:
+        _hand_over(emu, worker.box)
+    finally:
+        emu.set_run_state(state)
+        if not t.parked:
+            t.worker = None
+            emu.engine_set.workers.append(worker)
     failure, t.failure = t.failure, None
-    if not t.parked:
-        t.worker = None
-        emu.engine_set.workers.append(worker)
     if t.state == "done":
         _finished(emu, t)
     _save(emu, t)

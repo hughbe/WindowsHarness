@@ -441,3 +441,45 @@ def test_send_notify_message_to_another_thread_s_window_does_not_wait():
         threads._state(emu)["current"] = MAIN_THREAD_ID
     assert marks == [(0x8003, other.id)]  # it ran as that thread
     assert not user32.sent_pending(emu, other.id) and not emu.state.get("sent_from_other_thread", {}).get(other.id)
+
+
+CLOSING = """
+import os, signal, struct, sys, threading
+sys.path[:0] = {paths!r}
+from test_threads import Code, machine
+emu, kind = machine(), {kind!r}
+
+
+def start_and_wait(body, end):
+    return (Code(emu).push(0).push(0).push(0).push(body).push(0).push(0).call("CreateThread")
+            .push(0xFFFFFFFF).raw(b"\\x50").call("WaitForSingleObject").raw(end).place())
+
+
+loop = Code(emu).raw(b"\\xEB\\xFE").place()  # jmp to itself
+if kind == "loop":
+    body = loop
+elif kind == "nested":  # the second thread waits for a third, which loops
+    body = start_and_wait(loop, b"\\xC2\\x04\\x00")
+run = start_and_wait(body, b"\\xC3")
+signal.signal(signal.SIGINT, signal.default_int_handler)
+threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+try:
+    emu.call(run, budget=1 << 40)
+except BaseException as exc:
+    print(type(exc).__name__)
+print(emu.call(Code(emu).raw(b"\\xB8\\x07\\x00\\x00\\x00\\xC3").place()))  # the machine still runs code
+"""
+
+
+@pytest.mark.parametrize("kind", ["loop", "nested"])
+def test_a_script_interrupted_while_another_thread_runs_ends_cleanly(kind):
+    """A signal's exception reaches the script only once the thread it waited for has stopped, so Python can close the
+    engines as it exits: closing one that is running crashes the host process (threads._hand_over)."""
+    import os
+    import subprocess
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = CLOSING.format(paths=[os.path.dirname(here), here], kind=kind)
+    done = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout.split("\n")[:-1]) == (0, ["KeyboardInterrupt", "7"]), done.stderr[-2000:]
