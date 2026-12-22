@@ -334,7 +334,28 @@ def _configure_feature_w(emu, product, feature, state):
     return ERROR_SUCCESS
 
 
+ERROR_INSTALL_USEREXIT, ERROR_FUNCTION_NOT_CALLED = 1602, 1626
+
+
+def first_run_dialog(emu, product: str, title: str, texts: Tuple[str, ...]) -> None:
+    """Record the dialog that a product's package shows for its FirstRun action: its title and its controls' texts."""
+    emu.state.setdefault("first_run_dialogs", {})[product.upper()] = (title, tuple(texts))
+
+
+def _collect_user_info_w(emu, product):
+    """Microsoft's MsiCollectUserInfo: the package's FirstRun action, which asks the user for a name, an organization
+    and the product key. The user has no product key. The dialog's OK button accepts nothing else, so the user presses
+    Cancel, and the call fails as an action that the user ends does. No user information is registered."""
+    name = (_w(emu, product) or "").upper()
+    if name not in _installed(emu):
+        return ERROR_UNKNOWN_PRODUCT
+    dialog = emu.state.get("first_run_dialogs", {}).get(name)
+    emu.events.append(("MsiCollectUserInfo", name) + ((*dialog, "Cancel") if dialog else ()))
+    return ERROR_INSTALL_USEREXIT if dialog else ERROR_FUNCTION_NOT_CALLED  # a package with no FirstRun action
+
+
 FAKE_MODULES["MSI.DLL"].update({
+    "MsiCollectUserInfoW": (_collect_user_info_w, 1),
     "MsiConfigureFeatureW": (_configure_feature_w, 3),
     "MsiLocateComponentW": (_locate_component_w, 3),
     "MsiEnumComponentQualifiersW": (_enum_component_qualifiers_w, 6),
