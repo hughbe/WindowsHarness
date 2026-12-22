@@ -619,7 +619,7 @@ def _call_program(emu, listener, found: Binding, p_client_interface: int, opnum:
     log = emu.state.setdefault("rpc_log", [])
     log.append((ident, opnum, bytes(request)))
     thread = server.get("endpoint_threads", {}).get((found.protseq, found.endpoint.lower()), 0)
-    reply = com._call_as(process, thread, run)
+    reply = com.run_as(process, thread, run)
     log.append((ident, opnum, bytes(reply)))
     return reply
 

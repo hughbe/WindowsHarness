@@ -767,6 +767,12 @@ def FormatMessageW(emu, flags, source, message, language, buf, size, args):
     return len(text)
 
 
+@api("SetProcessWorkingSetSize", 3)
+def SetProcessWorkingSetSize(emu, process, least, most):
+    """How much of the process Windows keeps in memory, which changes nothing the process sees."""
+    return 1
+
+
 @api("FindResourceExA", 4)
 def FindResourceExA(emu, module, kind, name, language):
     return HANDLERS["FindResourceA"][0](emu, module, name, kind)

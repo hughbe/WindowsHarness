@@ -972,7 +972,7 @@ class Emulator:
             self._share_sections(pe, base, image, data)
         if data_only:
             self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
-                                        dict(strings), {}, os.path.basename(path).upper(), preferred)
+                                        dict(strings), {}, os.path.basename(path).upper(), preferred, host_path=path)
             return base
         self._bind_imports(pe)
         exports: Dict[object, int] = {}
@@ -983,7 +983,7 @@ class Emulator:
             if name:
                 exports[name] = base + rva
         self.modules[base] = Module(tuple(n.upper() for n in names), base, pe, image,
-                                    dict(strings), exports, os.path.basename(path).upper(), preferred)
+                                    dict(strings), exports, os.path.basename(path).upper(), preferred, host_path=path)
         self._link_to(self.modules[base])
         from . import tls
 
@@ -1770,6 +1770,7 @@ class Module:
     file_name: str = ""  # the DLL's own file name, upper case
     preferred_base: int = 0  # the ImageBase its file asks for, where it is mapped unless that is taken
     loaded_from: str = ""  # the full path LoadLibrary was given, if it was one (winapi.module_file_name)
+    host_path: str = ""  # the file on this computer it was read from
 
 
 @dataclass

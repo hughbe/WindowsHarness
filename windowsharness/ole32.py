@@ -845,6 +845,60 @@ for _fn, _n in ((CreateStreamOnHGlobal, 3), (GetHGlobalFromStream, 2), (CreateIL
     HANDLERS[_fn.__name__] = (_fn, _n)
 
 
+# ----- marshalling (com.py) ---------------------------------------------------------------------------------------
+
+
+def _result(emu, p_out: int, found) -> int:
+    hr, obj = found
+    if p_out:
+        emu.put_u32(p_out, obj)
+    return hr
+
+
+def CoMarshalInterface(emu, stream, p_iid, unknown, context, p_context, flags):
+    from . import com
+
+    return com.marshal_interface(emu, stream, emu.read(p_iid, 16), unknown, context, p_context, flags)
+
+
+def CoUnmarshalInterface(emu, stream, p_iid, p_out):
+    from . import com
+
+    return _result(emu, p_out, com.unmarshal_interface(emu, stream, emu.read(p_iid, 16)))
+
+
+def CoReleaseMarshalData(emu, stream):
+    from . import com
+
+    return com.release_marshal_data(emu, stream)
+
+
+def CoMarshalInterThreadInterfaceInStream(emu, p_iid, unknown, p_stream):
+    """A new stream with the interface marshalled into it for another thread of the process, at its start."""
+    from . import com
+
+    stream = HGlobalStream(emu, _new_hglobal(emu, 0), True)
+    hr = com.marshal_interface(emu, stream.address, emu.read(p_iid, 16), unknown, com.MSHCTX_INPROC, 0, 0)
+    stream.pos = 0
+    if hr:
+        stream.Release(emu)
+    emu.put_u32(p_stream, 0 if hr else stream.address)
+    return hr
+
+
+def CoGetInterfaceAndReleaseStream(emu, stream, p_iid, p_out):
+    from . import com
+
+    hr = _result(emu, p_out, com.unmarshal_interface(emu, stream, emu.read(p_iid, 16)))
+    com._vcall(emu, stream, 2)
+    return hr
+
+
+for _fn, _n in ((CoMarshalInterface, 6), (CoUnmarshalInterface, 3), (CoReleaseMarshalData, 1),
+                (CoMarshalInterThreadInterfaceInStream, 3), (CoGetInterfaceAndReleaseStream, 3)):
+    HANDLERS[_fn.__name__] = (_fn, _n)
+
+
 # ----- bind contexts and the running object table ---------------------------------------------------------------
 # One running object table per process, as COM keeps one per machine and only this program is running. Monikers
 # are compared with IMoniker::IsEqual when they are the program's own, and by address otherwise.

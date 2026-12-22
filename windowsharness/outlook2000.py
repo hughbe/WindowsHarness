@@ -119,6 +119,7 @@ def install(emu: Emulator, chosen: bool = True) -> None:
                 continue
             if name.endswith((".DLL", ".CPL")):
                 libraries.setdefault(name, cached)
+                libraries[p.path(file).upper()] = cached  # the same name can be in two folders (EXSEC32.DLL)
             elif name.endswith(".EXE"):
                 programs.add(name)
     _custom_actions(emu)

@@ -807,7 +807,10 @@ def deliver_sent(emu) -> None:
             replying.append(record)
         result = 0  # what the sender gets when the procedure ends the thread
         try:
-            result = _deliver(emu, record["hwnd"], record["msg"], record["wparam"], record["lparam"])
+            if record.get("call") is not None:
+                result = record["call"]()
+            else:
+                result = _deliver(emu, record["hwnd"], record["msg"], record["wparam"], record["lparam"])
         finally:
             if not record.get("notify"):
                 counts[tid] -= 1
@@ -825,11 +828,33 @@ def send_to_thread(emu, receiver, win, msg: int, wparam: int, lparam: int) -> in
     to this one meanwhile. 0 when the receiving thread or its process has ended. The wait parks the thread where it
     is, even at its own top level (threads.wait's `park`), since the call can't simply run again from its start: a
     call such as DestroyWindow sends more than one message."""
+    from . import threads
+
+    record = dict(hwnd=win.hwnd, msg=msg, wparam=wparam, lparam=lparam, sender=threads.current_id(emu), result=0,
+                  done=False)
+    _await_thread(emu, receiver, _window_thread(receiver, win.hwnd), record,
+                  f"a reply to message 0x{msg:X} sent to window 0x{win.hwnd:X}")
+    return record["result"]
+
+
+def call_in_thread(emu, receiver, tid: int, call, what: str):
+    """Runs call() as the thread `tid` of process `receiver` when it next retrieves messages, and returns
+    (True, its result), or (False, None) when that thread or its process has ended. COM calls into a single-threaded
+    apartment reach it so: "COM ... dispatches calls to objects in an STA through a hidden window" (Microsoft,
+    "Single-Threaded Apartments")."""
+    from . import threads
+
+    record = dict(call=call, sender=threads.current_id(emu), result=None, done=False, hwnd=0, msg=0, wparam=0, lparam=0)
+    answered = _await_thread(emu, receiver, tid, record, what)
+    return answered, record["result"]
+
+
+def _await_thread(emu, receiver, tid: int, record: dict, what: str) -> bool:
+    """Puts `record` on another thread's list of sent messages and waits for its answer (send_to_thread). False when
+    the thread or its process has ended without one."""
     from . import processes, threads
 
     me = threads.current(emu)
-    tid = _window_thread(receiver, win.hwnd)
-    record = dict(hwnd=win.hwnd, msg=msg, wparam=wparam, lparam=lparam, sender=me.id, result=0, done=False)
     _sent(emu).setdefault(_sent_key(receiver, tid), []).append(record)
 
     def gone() -> bool:
@@ -848,7 +873,6 @@ def send_to_thread(emu, receiver, win, msg: int, wparam: int, lparam: int) -> in
                 and bool(waits) and threads.current_id(receiver) == threads.MAIN_THREAD_ID
                 and receiver.depth == waits[-1])
 
-    what = f"a reply to message 0x{msg:X} sent to window 0x{win.hwnd:X}"
     while not answered() and not gone():
         deliver_sent(emu)
         if driver_waits():
@@ -860,13 +884,26 @@ def send_to_thread(emu, receiver, win, msg: int, wparam: int, lparam: int) -> in
         waiting = _sent(emu).get(_sent_key(receiver, tid), [])
         if record in waiting:
             waiting.remove(record)
-        return 0
-    return record["result"]
+        return False
+    return True
 
 
 @api("SendMessageA", 4)
 def SendMessageA(emu, hwnd, msg, wparam, lparam):
     return send(emu, hwnd, msg, wparam, lparam)
+
+
+@api("SendMessageTimeoutA", 7)
+def SendMessageTimeoutA(emu, hwnd, msg, wparam, lparam, flags, timeout, p_result):
+    """SendMessage, with the result written to *p_result. TRUE, as a window here always answers in time; FALSE for a
+    window that isn't there."""
+    if hwnd != 0xFFFF and hwnd not in windows(emu):
+        emu.last_error = 1400  # ERROR_INVALID_WINDOW_HANDLE
+        return 0
+    result = send(emu, hwnd, msg, wparam, lparam)
+    if p_result:
+        emu.put_u32(p_result, result or 0)
+    return 1
 
 
 @api("SendNotifyMessageA", 4)
@@ -4482,16 +4519,18 @@ def EnumThreadWindows(emu, thread, proc, lparam):
     return EnumWindows(emu, proc, lparam)  # one thread: its top-level windows are all of them
 
 
-PROCESS_ID, THREAD_ID = 0x100, 0x104
 
 
 @api("GetWindowThreadProcessId", 2)
 def GetWindowThreadProcessId(emu, hwnd, p_pid):
-    if hwnd not in windows(emu):
+    """The thread that made the window, and its process."""
+    win = windows(emu).get(hwnd)
+    if win is None:
+        emu.last_error = 1400  # ERROR_INVALID_WINDOW_HANDLE
         return 0
     if p_pid:
-        emu.put_u32(p_pid, PROCESS_ID)
-    return THREAD_ID
+        emu.put_u32(p_pid, win.process)
+    return _window_thread(emu, hwnd)
 
 
 @api("ChildWindowFromPoint", 3)
@@ -4722,7 +4761,7 @@ for _w, _a in (("DefWindowProcW", "DefWindowProcA"), ("SendMessageW", "SendMessa
                ("PostMessageW", "PostMessageA"), ("PeekMessageW", "PeekMessageA"), ("GetMessageW", "GetMessageA"),
                ("DispatchMessageW", "DispatchMessageA"), ("GetWindowLongW", "GetWindowLongA"),
                ("SetWindowLongW", "SetWindowLongA"), ("CallWindowProcW", "CallWindowProcA"),
-               ("SendNotifyMessageW", "SendNotifyMessageA")):
+               ("SendNotifyMessageW", "SendNotifyMessageA"), ("SendMessageTimeoutW", "SendMessageTimeoutA")):
     HANDLERS[_w] = HANDLERS[_a]
 
 

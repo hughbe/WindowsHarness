@@ -13,9 +13,14 @@ sees it (the SCM's table of running servers). CoGetClassObject and CoCreateInsta
   registered the class (or has ended, or has stopped without doing so). Only a program the run may start runs
   (emu.programs, processes.py).
 
+An interface pointer goes to another process or thread as an OBJREF ([MS-DCOM] 2.2.18), which marshal_interface writes
+and unmarshal_interface reads (CoMarshalInterface and CoUnmarshalInterface). An object with IMarshal marshals itself: its
+OBJREF_CUSTOM names the class that unmarshals it, which is created in the receiving process (custom marshalling, as
+Microsoft Agent's server does it). Any other object gets an OBJREF_STANDARD, and a proxy on the other side.
+
 A proxy stands in, in the calling process, for an object in another: each call runs in the server's process, as the
 thread that registered the class (COM's apartment for it), and returns its result. Only IUnknown, IClassFactory and
-IDispatch are marshalled, as OLE Automation's own marshaller does it for a dispinterface: GetIDsOfNames' names, and Invoke's
+IDispatch have standard proxies, as OLE Automation's own marshaller does it for a dispinterface: GetIDsOfNames' names, and Invoke's
 arguments, result and exception information, with BSTRs copied and IDispatch and IUnknown pointers passed as proxies
 (a proxy passed back to its own process becomes the object again). A VARIANT of any other kind that holds memory (by
 reference, arrays, records) fails the call with DISP_E_TYPEMISMATCH and is logged as ("COM", "unmarshalled", vt)."""
@@ -70,7 +75,7 @@ def revoke(emu, cookie: int) -> int:
         return 0x80040011  # CO_E_OBJNOTREG
     server = _process(emu, entry["process"])
     if server is not None:
-        _call_as(server, entry["thread"], lambda: _vcall(server, entry["object"], 2))
+        _call_as(emu, server, entry["thread"], lambda: _vcall(server, entry["object"], 2))
     return S_OK
 
 
@@ -174,7 +179,7 @@ def get_class_object(emu, clsid: bytes, context: int) -> Tuple[int, int]:
     if not context & CLSCTX_LOCAL_SERVER:
         return REGDB_E_CLASSNOTREG, 0
     server = _process(emu, entry["process"])
-    _call_as(server, entry["thread"], lambda: _vcall(server, entry["object"], 1))
+    _call_as(emu, server, entry["thread"], lambda: _vcall(server, entry["object"], 1))
     return S_OK, Proxy(emu, server, entry["thread"], entry["object"], "IUnknown").address
 
 
@@ -195,17 +200,11 @@ def create_instance(emu, clsid: bytes, outer: int, context: int, iid: bytes) -> 
         return 0x80040110, 0  # CLASS_E_NOAGGREGATION: an object in another process can't be aggregated
     server, thread, remote = proxy.server, proxy.thread, proxy.remote
     out = server.alloc(4)
-    hr = _call_as(server, thread, lambda: _query_and_create(server, remote, 0, iid, out))
+    hr = _call_as(emu, server, thread, lambda: _query_and_create(server, remote, 0, iid, out))
     proxy.Release(emu)
     if hr != S_OK:
         return hr, 0
-    obj = server.u32(out)
-    kind = _kind(iid)
-    if kind is None:
-        _call_as(server, thread, lambda: _vcall(server, obj, 2))
-        emu.events.append(("COM", "unmarshalled interface", guid_text(iid)))
-        return E_NOINTERFACE, 0
-    return S_OK, Proxy(emu, server, thread, obj, kind).address
+    return transfer(server, emu, thread, iid, server.u32(out))
 
 
 def _query_and_create(emu, factory: int, outer: int, iid: bytes, out: int) -> int:
@@ -253,8 +252,25 @@ def _vcall(emu, obj: int, slot: int, *args: int) -> int:
     return emu.call(emu.u32(emu.u32(obj) + 4 * slot), obj, *args)
 
 
-def _call_as(server, thread_id: int, fn):
-    """Run fn() in the server's process as the given thread, as COM runs a call in the object's apartment."""
+RPC_E_SERVER_DIED = 0x80010007  # the callee died during the call
+
+
+def _call_as(emu, server, thread_id: int, fn):
+    """Runs fn() in the server's process as the given thread, for a call the running thread of `emu` makes. In a
+    single-threaded apartment the call reaches the thread through its messages (user32.call_in_thread), so the thread
+    may wait in it. In the multithreaded apartment RPC's own thread runs it, for which the class's thread stands in."""
+    from . import processes, threads, user32
+
+    st = threads._state(server)
+    if (thread_id in server.state.get("apartment_threads", ()) and thread_id in st["threads"]
+            and (processes.process_id(server) != processes.process_id(emu) or thread_id != threads.current_id(emu))):
+        answered, result = user32.call_in_thread(emu, server, thread_id, fn, "a call to an object in another apartment")
+        return result if answered else RPC_E_SERVER_DIED
+    return run_as(server, thread_id, fn)
+
+
+def run_as(server, thread_id: int, fn):
+    """Runs fn() at once with the thread's TEB, on the caller's own call stack."""
     from . import threads
 
     st = threads._state(server)
@@ -268,6 +284,172 @@ def _call_as(server, thread_id: int, fn):
     finally:
         threads._save(server, owner)
         threads._load(server, running)
+
+
+# ----- marshalling -----------------------------------------------------------------------------------------------
+
+IID_IMARSHAL = struct.pack("<IHH", 0x00000003, 0, 0) + bytes.fromhex("c000000000000046")
+OBJREF_SIGNATURE, OBJREF_STANDARD, OBJREF_CUSTOM = 0x574F454D, 1, 4
+MSHCTX_LOCAL, MSHCTX_INPROC = 0, 3
+MSHLFLAGS_NORMAL, MSHLFLAGS_TABLESTRONG, MSHLFLAGS_TABLEWEAK = 0, 1, 2
+REGDB_E_IIDNOTREG, E_INVALIDARG = 0x80040155, 0x80070057
+STREAM_READ, STREAM_WRITE, STREAM_SEEK = 3, 4, 5  # IStream's methods
+MARSHAL_CLASS, MARSHAL_SIZE, MARSHAL_INTERFACE, MARSHAL_UNMARSHAL, MARSHAL_RELEASE = 3, 4, 5, 6, 7  # and IMarshal's
+
+
+def _query(emu, obj: int, iid: bytes) -> Tuple[int, int]:
+    out = emu.alloc(4)
+    emu.put_u32(out, 0)
+    hr = _vcall(emu, obj, 0, emu.alloc_bytes(iid), out) & 0xFFFFFFFF
+    return hr, (emu.u32(out) if hr == S_OK else 0)
+
+
+def _write_stream(emu, stream: int, data: bytes) -> int:
+    return _vcall(emu, stream, STREAM_WRITE, emu.alloc_bytes(data), len(data), 0) & 0xFFFFFFFF
+
+
+def _read_stream(emu, stream: int, size: int) -> bytes:
+    buffer, got = emu.alloc(max(size, 1)), emu.alloc(4)
+    emu.put_u32(got, 0)
+    _vcall(emu, stream, STREAM_READ, buffer, size, got)
+    return emu.read(buffer, emu.u32(got))
+
+
+def marshal_interface(emu, stream: int, iid: bytes, unknown: int, context: int, p_context: int, flags: int) -> int:
+    """CoMarshalInterface."""
+    from . import threads
+
+    proxy = _proxy(emu, unknown)
+    if proxy is not None:  # an object of another process: a reference to the object itself
+        server, thread, obj = proxy.server, proxy.thread, proxy.remote
+        hr, obj = _call_as(emu, server, thread, lambda: _query(server, obj, iid))
+        if hr:
+            return hr
+    else:
+        server, thread = emu, threads.current(emu).id
+        hr, custom = _query(emu, unknown, IID_IMARSHAL)
+        if hr == S_OK:
+            clsid, p_iid = emu.alloc(16), emu.alloc_bytes(iid)
+            hr = _vcall(emu, custom, MARSHAL_CLASS, p_iid, unknown, context, p_context, flags, clsid) & 0xFFFFFFFF
+            if not hr:
+                size = emu.alloc(4)
+                hr = _vcall(emu, custom, MARSHAL_SIZE, p_iid, unknown, context, p_context, flags, size) & 0xFFFFFFFF
+            if not hr:
+                hr = _write_stream(emu, stream, struct.pack("<II", OBJREF_SIGNATURE, OBJREF_CUSTOM) + iid
+                                   + emu.read(clsid, 16) + struct.pack("<II", 0, emu.u32(size)))
+            if not hr:
+                hr = _vcall(emu, custom, MARSHAL_INTERFACE, stream, p_iid, unknown, context, p_context,
+                            flags) & 0xFFFFFFFF
+            _vcall(emu, custom, 2)
+            emu.events.append(("CoMarshalInterface", "custom", guid_text(iid), guid_text(emu.read(clsid, 16)), hex(hr)))
+            return hr
+        hr, obj = _query(emu, unknown, iid)
+        if hr:
+            return hr
+    if flags == MSHLFLAGS_TABLEWEAK:
+        _call_as(emu, server, thread, lambda: _vcall(server, obj, 2))
+    emu.events.append(("CoMarshalInterface", "standard", guid_text(iid)))
+    # STDOBJREF: flags, cPublicRefs, oxid (here the process and thread), oid (the object), ipid, then an empty
+    # DUALSTRINGARRAY. The ipid holds the flags the object was marshalled with.
+    return _write_stream(emu, stream, struct.pack("<II", OBJREF_SIGNATURE, OBJREF_STANDARD) + iid + struct.pack(
+        "<II2I2I4I2H", 0, 1, thread, _pid(server), obj, 0, flags, 0, 0, 0, 0, 0))
+
+
+def _read_objref(emu, stream: int):
+    """(flags, the interface, and an OBJREF_STANDARD's (process, thread, object, marshal flags) or an OBJREF_CUSTOM's
+    unmarshal class), or None for anything else."""
+    head = _read_stream(emu, stream, 24)
+    if len(head) < 24 or struct.unpack_from("<I", head)[0] != OBJREF_SIGNATURE:
+        return None
+    kind, iid = struct.unpack_from("<I", head, 4)[0], head[8:24]
+    if kind == OBJREF_CUSTOM:
+        return kind, iid, _read_stream(emu, stream, 24)[:16]
+    if kind == OBJREF_STANDARD:
+        body = struct.unpack("<II2I2I4I2H", _read_stream(emu, stream, 44))
+        return kind, iid, (body[3], body[2], body[4], body[6])
+    return None
+
+
+def unmarshal_interface(emu, stream: int, iid: bytes) -> Tuple[int, int]:
+    """CoUnmarshalInterface: (HRESULT, the interface). IID_NULL asks for the interface that was marshalled."""
+    ref = _read_objref(emu, stream)
+    if ref is None:
+        return E_INVALIDARG, 0
+    kind, marshalled, rest = ref
+    if iid == bytes(16):
+        iid = marshalled
+    if kind == OBJREF_CUSTOM:
+        hr, custom = create_instance(emu, rest, 0, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, IID_IMARSHAL)
+        if hr:
+            return hr, 0
+        out = emu.alloc(4)
+        emu.put_u32(out, 0)
+        hr = _vcall(emu, custom, MARSHAL_UNMARSHAL, stream, emu.alloc_bytes(iid), out) & 0xFFFFFFFF
+        _vcall(emu, custom, 2)
+        emu.events.append(("CoUnmarshalInterface", "custom", guid_text(iid), guid_text(rest), hex(hr)))
+        return hr, (emu.u32(out) if hr == S_OK else 0)
+    pid, thread, obj, flags = rest
+    server = _process(emu, pid)
+    if server is None:
+        return 0x80010108, 0  # RPC_E_DISCONNECTED
+    if flags != MSHLFLAGS_NORMAL:
+        _call_as(emu, server, thread, lambda: _vcall(server, obj, 1))
+    if server is emu:
+        if iid == marshalled:
+            return S_OK, obj
+        hr, wanted = _query(emu, obj, iid)
+        _vcall(emu, obj, 2)
+        return hr, wanted
+    name = _kind(marshalled)
+    if name is None:
+        _call_as(emu, server, thread, lambda: _vcall(server, obj, 2))
+        emu.events.append(("COM", "unmarshalled interface", guid_text(marshalled)))
+        return E_NOINTERFACE, 0
+    proxy = Proxy(emu, server, thread, obj, name)
+    if iid == marshalled:
+        return S_OK, proxy.address
+    hr, wanted = _query(emu, proxy.address, iid)
+    proxy.Release(emu)
+    return hr, wanted
+
+
+def release_marshal_data(emu, stream: int) -> int:
+    """CoReleaseMarshalData: gives up the reference a marshalled interface holds."""
+    ref = _read_objref(emu, stream)
+    if ref is None:
+        return E_INVALIDARG
+    kind, _, rest = ref
+    if kind == OBJREF_CUSTOM:
+        hr, custom = create_instance(emu, rest, 0, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, IID_IMARSHAL)
+        if hr == S_OK:
+            hr = _vcall(emu, custom, MARSHAL_RELEASE, stream) & 0xFFFFFFFF
+            _vcall(emu, custom, 2)
+        return hr
+    pid, thread, obj, flags = rest
+    server = _process(emu, pid)
+    if server is not None and flags != MSHLFLAGS_TABLEWEAK:
+        _call_as(emu, server, thread, lambda: _vcall(server, obj, 2))
+    return S_OK
+
+
+def transfer(src, dst, thread: int, iid: bytes, pointer: int) -> Tuple[int, int]:
+    """An interface pointer of `src` handed to `dst` as a call's result is: marshalled there and unmarshalled here.
+    Takes over the pointer's reference. Returns (HRESULT, the pointer in `dst`)."""
+    from .ole32 import HGlobalStream, _new_hglobal
+
+    stream = HGlobalStream(src, _new_hglobal(src, 0), True)
+    hr = _call_as(dst, src, thread, lambda: marshal_interface(src, stream.address, iid, pointer, MSHCTX_LOCAL, 0,
+                                                         MSHLFLAGS_NORMAL))
+    _call_as(dst, src, thread, lambda: _vcall(src, pointer, 2))
+    data = bytes(stream._get())
+    stream.Release(src)
+    if hr:
+        return hr, 0
+    received = HGlobalStream(dst, _new_hglobal(dst, 0), True)
+    received._set(bytearray(data))
+    hr, obj = unmarshal_interface(dst, received.address, iid)
+    received.Release(dst)
+    return hr, obj
 
 
 # ----- proxies ---------------------------------------------------------------------------------------------------
@@ -298,25 +480,21 @@ class Proxy(_mapi_object_base()):
 
     def _call(self, slot: int, *args: int) -> int:
         server, remote = self.server, self.remote
-        return _call_as(server, self.thread, lambda: _vcall(server, remote, slot, *args))
+        return _call_as(self.emu, server, self.thread, lambda: _vcall(server, remote, slot, *args))
 
     # IUnknown
     def QueryInterface(self, emu, p_iid, p_out):
         iid = emu.read(p_iid, 16)
-        kind = _kind(iid)
-        if kind is None:
-            emu.events.append(("COM", "unmarshalled interface", guid_text(iid)))
-            if p_out:
-                emu.put_u32(p_out, 0)
+        if iid == IID_IMARSHAL:
+            emu.put_u32(p_out, 0)
             return E_NOINTERFACE
         out = self.server.alloc(4)
-        hr = self._call(0, self.server.alloc_bytes(iid), out)
-        if hr != S_OK:
-            if p_out:
-                emu.put_u32(p_out, 0)
-            return hr
-        emu.put_u32(p_out, Proxy(emu, self.server, self.thread, self.server.u32(out), kind).address)
-        return S_OK
+        hr, obj = self._call(0, self.server.alloc_bytes(iid), out) & 0xFFFFFFFF, 0
+        if hr == S_OK:
+            hr, obj = transfer(self.server, emu, self.thread, iid, self.server.u32(out))
+        if p_out:
+            emu.put_u32(p_out, obj)
+        return hr
 
     def AddRef(self, emu):
         self.refs += 1
@@ -334,14 +512,11 @@ class Proxy(_mapi_object_base()):
             emu.put_u32(p_out, 0)
             return 0x80040110  # CLASS_E_NOAGGREGATION
         iid = emu.read(p_iid, 16)
-        kind = _kind(iid)
-        if kind is None:
-            emu.events.append(("COM", "unmarshalled interface", guid_text(iid)))
-            emu.put_u32(p_out, 0)
-            return E_NOINTERFACE
         out = self.server.alloc(4)
-        hr = self._call(3, 0, self.server.alloc_bytes(iid), out)
-        emu.put_u32(p_out, Proxy(emu, self.server, self.thread, self.server.u32(out), kind).address if hr == S_OK else 0)
+        hr, obj = self._call(3, 0, self.server.alloc_bytes(iid), out) & 0xFFFFFFFF, 0
+        if hr == S_OK:
+            hr, obj = transfer(self.server, emu, self.thread, iid, self.server.u32(out))
+        emu.put_u32(p_out, obj)
         return hr
 
     def LockServer(self, emu, lock):

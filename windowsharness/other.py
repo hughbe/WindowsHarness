@@ -92,7 +92,6 @@ def ChooseFontA(emu, p):
 
 # OLE: initialises, but every object it would create fails
 const("OleBuildVersion", 0, 0x00170000)
-const("OleInitialize", 1, 0)
 const("OleUninitialize", 0, 0)
 const("OleFlushClipboard", 0, 0)
 const("CoDisconnectObject", 2, 0)
@@ -753,10 +752,30 @@ def CoTaskMemFree(emu, block):
     return 0
 
 
+def _enter_apartment(emu) -> None:
+    """The running thread is a single-threaded apartment from now on: COM's calls to its objects run on it."""
+    from . import threads
+
+    emu.state.setdefault("apartment_threads", set()).add(threads.current_id(emu))
+
+
+@api("OleInitialize", 1)
+def OleInitialize(emu, reserved):
+    """CoInitialize, which "calls CoInitializeEx internally to initialize the COM library on the current apartment",
+    a single-threaded one (Microsoft's OleInitialize). Its count isn't kept, so it always gives S_OK."""
+    _enter_apartment(emu)
+    return S_OK
+
+
 @api("CoInitialize", 1)
 def CoInitialize(emu, reserved):
     """S_OK the first time, S_FALSE when COM is already initialised on the thread; each call needs its own
-    CoUninitialize."""
+    CoUninitialize. The thread is a single-threaded apartment."""
+    _enter_apartment(emu)
+    return _count_initialize(emu)
+
+
+def _count_initialize(emu) -> int:
     count = emu.state.get("com_inits", 0)
     emu.state["com_inits"] = count + 1
     return S_OK if count == 0 else S_FALSE
@@ -768,7 +787,9 @@ def CoInitializeEx(emu, reserved, flags):
     multithreaded one. The first call decides the apartment, which the harness keeps for the process."""
     if not emu.state.get("com_inits"):
         emu.state["com_apartment"] = APTTYPE_STA if flags & COINIT_APARTMENTTHREADED else APTTYPE_MTA
-    return CoInitialize(emu, reserved)
+    if flags & COINIT_APARTMENTTHREADED:
+        _enter_apartment(emu)
+    return _count_initialize(emu)
 
 
 @api("CoGetObjectContext", 2)

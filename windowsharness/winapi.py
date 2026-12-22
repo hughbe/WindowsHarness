@@ -2131,10 +2131,13 @@ def LoadLibraryA(emu, name):
     if "." not in base:
         base += ".DLL"
     emu.events.append(("LoadLibraryA", text))
-    module = emu.module_named(base)
+    libraries = getattr(emu, "libraries", {})
+    path = libraries.get(_library_key(emu, text)) if "\\" in text else None
+    module = emu.module_named(base) if path is None else next(
+        (m for m in emu.modules.values() if base in m.names and m.host_path == path), None)
     if module:
         return module.base
-    path = getattr(emu, "libraries", {}).get(base)
+    path = path or libraries.get(base)
     if path is not None:
         handle = load_library_now(emu, base, path)
         if handle and "\\" in text:
@@ -2153,6 +2156,15 @@ def LoadLibraryA(emu, name):
     if not handle:
         emu.last_error = 126  # ERROR_MOD_NOT_FOUND
     return handle
+
+
+def _library_key(emu, path: str) -> str:
+    """The key in emu.libraries of a DLL named by its full path. A machine with two DLLs of the same name in two folders
+    lists them so, and LoadLibrary takes the one in the folder it is given, beside a loaded one from the other
+    (Wine's find_dll_file and find_fullname_module, loader.c)."""
+    from . import filesystem
+
+    return filesystem.full_path(emu, path).upper()
 
 
 LOAD_LIBRARY_AS_DATAFILE = 0x2
@@ -2175,6 +2187,7 @@ def load_library_now(emu, name: str, path: str) -> int:
             if not load_library_now(emu, dependency, libraries[dependency]):
                 return 0
     base = emu.load_module(path, (name, name.rsplit(".", 1)[0]))
+    emu.module(base).file_name = name
     emu.events.append(("LoadLibrary", name, f"0x{base:X}"))
     if not emu.dll_main(1, base):
         emu.last_error = 1114  # ERROR_DLL_INIT_FAILED

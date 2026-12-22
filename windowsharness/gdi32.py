@@ -1121,6 +1121,25 @@ def _set_region(emu, rgn, rects) -> int:
     return regions.complexity(rects)
 
 
+@api("ExtCreateRegion", 3)
+def ExtCreateRegion(emu, p_transform, size, p_data):
+    """A region of the RGNDATA's rectangles (RGNDATAHEADER: dwSize, iType, nCount, nRgnSize, rcBound), each put
+    through the XFORM if one is given (Microsoft's ExtCreateRegion)."""
+    header, kind, count = struct.unpack("<3I", emu.read(p_data, 12))
+    if header < 32 or kind != 1 or size < header + 16 * count:  # RDH_RECTANGLES
+        emu.last_error = 87
+        return 0
+    numbers = struct.unpack(f"<{4 * count}i", emu.read(p_data + header, 16 * count))
+    rects = [numbers[i:i + 4] for i in range(0, len(numbers), 4)]
+    if p_transform:
+        m11, m12, m21, m22, dx, dy = struct.unpack("<6f", emu.read(p_transform, 24))
+        if m12 or m21:
+            raise NotImplementedError("ExtCreateRegion with a rotation")
+        rects = [(round(l * m11 + dx), round(t * m22 + dy), round(r * m11 + dx), round(b * m22 + dy))
+                 for l, t, r, b in rects]
+    return _region(emu, rects)
+
+
 @api("CreateRectRgn", 4)
 def CreateRectRgn(emu, l, t, r, b):
     l, t, r, b = (_signed(v) for v in (l, t, r, b))
