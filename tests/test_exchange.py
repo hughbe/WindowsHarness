@@ -2586,12 +2586,13 @@ def test_a_distribution_list_moderates_a_folder_by_its_membership():
     assert "From Sam" in _subjects(server, "sam")
 
 
-def _outlook_as(server, alias):
+def _outlook_as(server, alias, minutes=0):
     """Another Outlook 97 process on the same server: a new emulator whose profile's Exchange service is for
-    mailbox `alias`."""
-    from windowsharness import exchange, outlook97, realmapi
+    mailbox `alias`, on a machine whose clock is `minutes` past the time every machine starts at."""
+    from windowsharness import clock, exchange, outlook97, realmapi
 
     emu = outlook97.emulator(profile=None, real_mapi=True)
+    clock.advance_to(emu, clock.now(emu) + minutes * 60 * 1_000_000)
     outlook97.install_exchange_client(emu)
     exchange.install(emu, server)
     realmapi.initialize(emu)
@@ -2951,7 +2952,7 @@ def _meeting_status(server, alias, folder):
 
 @pytest.mark.timeout(1200)
 def test_a_delegate_answers_the_delegate_rule_s_copy_as_themself(delegated_meeting):
-    """Lee opens the delegate rule's copy in Lee's own Inbox and accepts it (Alt+C, then Enter for "Send the
+    """Lee opens the delegate rule's copy in Lee's own Inbox and accepts it (Alt+C, then "Send the
     response now"). Outlook 97 doesn't read the copy's received representing properties: the acceptance goes to
     Sam from Lee alone (PR_SENT_REPRESENTING_NAME "Lee Park"), the appointment goes in Lee's own Calendar, and Kim's
     Calendar gets nothing."""
@@ -2959,12 +2960,35 @@ def test_a_delegate_answers_the_delegate_rule_s_copy_as_themself(delegated_meeti
 
     server = exchange.restore(delegated_meeting)
     lee = _outlook_as(server, "lee")
-    steps = outlook97.drive(lee, [HOME, ENTER, (ALT, ord("C")), ENTER])
+    seen = {}
+    steps = outlook97.drive(lee, [HOME, ENTER, (ALT, ord("C")), _send_response(seen)])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
+    assert seen["ask"] == SEND_RESPONSE
     (answer,) = [m for m in _subjects_all(server, "sam") if m.props[0x001A001E] == "IPM.Schedule.Meeting.Resp.Pos"]
     assert (answer.props[0x0042001E], answer.props[0x0C1A001E]) == ("Lee Park", "Lee Park")
     assert _meeting_status(server, "lee", "Calendar") == [("IPM.Appointment", 2, 3)]  # busy, accepted
     assert _meeting_status(server, "kim", "Calendar") == []
+
+
+def _choose(seen, key, text, index):
+    """A step: click a choice of the question that has `text`, keeping the question as seen[key]. Outlook 97 asks in the
+    Office Assistant's balloon when the Assistant is shown and the active window is its own process's, where Enter is
+    Cancel."""
+    from windowsharness import o97corpus_r5a
+
+    def step(emu):
+        (seen[key],) = [body for _, _, body in o97corpus_r5a.balloons(emu) if text in body]
+        o97corpus_r5a.label(text, index)(emu)
+    return step
+
+
+SEND_RESPONSE = ("This meeting has been accepted and will be moved to your Calendar. Do you want to include comments "
+                 "with your response? Edit the response before sending. Send the response now. Don't send a response.")
+
+
+def _send_response(seen):
+    """A step: "Send the response now.", the second choice of the question a meeting request's Accept asks."""
+    return _choose(seen, "ask", "Send the response now.", 1)
 
 
 def _recipient_objects(emu, control_id):
@@ -3047,10 +3071,9 @@ def test_a_delegate_answers_in_kim_s_inbox_on_kim_s_behalf(delegated_meeting):
     lee = _outlook_as(server, "lee")
     seen = {}
     filed = outlook97.until(lambda e: _meeting_status(server, "lee", "Calendar"), "the copy in Lee's own Calendar")
-    steps = outlook97.drive(lee, OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _active_form(seen, "ask"), ENTER,
-                                                    filed])
+    steps = outlook97.drive(lee, OPEN_KIMS_INBOX + [HOME, ENTER, (ALT, ord("C")), _send_response(seen), filed])
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
-    assert seen["ask"][1][0].startswith(b"This meeting has been accepted and will be moved to your Cal")
+    assert seen["ask"] == SEND_RESPONSE
     (answer,) = [m for m in _subjects_all(server, "sam") if m.props[0x001A001E] == "IPM.Schedule.Meeting.Resp.Pos"]
     assert (answer.props[0x0042001E], answer.props[0x0C1A001E]) == ("Kim Ellis", "Lee Park")
     assert [m.props[0x001A001E] for m in _subjects_all(server, "lee", "Sent Items")] == [
@@ -3062,7 +3085,7 @@ def test_a_delegate_answers_in_kim_s_inbox_on_kim_s_behalf(delegated_meeting):
 
 @pytest.mark.timeout(1800)
 def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_meeting):
-    """Kim sends Sam a meeting request, "Review"; Sam accepts it (Alt+C, Enter). The acceptance
+    """Kim sends Sam a meeting request, "Review"; Sam accepts it (Alt+C, "Send the response now"). The acceptance
     (IPM.Schedule.Meeting.Resp.Pos) reaches Kim, and the delegate rule copies it to Lee with Kim as received
     representing. Kim keeps hers. Each opens theirs: "Accepted: Review - Meeting Response", from Sam Hill to Kim
     Ellis. Kim's shows who has answered ("No attendees have declined."); Lee's, with no such meeting in Lee's
@@ -3074,8 +3097,8 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
     steps = outlook97.drive(kim, [(CTRL, 0x10, ord("Q")), _typed("sam"), TAB, _typed("Review"),
                                   (ALT, ord("S"))])
     assert outlook97.start(kim).kind == "idle" and not steps and not kim.messages
-    sam = _outlook_as(server, "sam")
-    steps = outlook97.drive(sam, [HOME, ENTER, (ALT, ord("C")), ENTER])
+    sam = _outlook_as(server, "sam", minutes=1)
+    steps = outlook97.drive(sam, [HOME, ENTER, (ALT, ord("C")), _send_response({})])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
 
     answers = {alias: [m for m in _subjects_all(server, alias, "Inbox")
@@ -3084,8 +3107,8 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
     assert [m.props.get(exchange.PR_RCVD_REPRESENTING_NAME) for m in answers["lee"]] == ["Kim Ellis"]
     seen = {}
     for alias in ("kim", "lee"):
-        reader = _outlook_as(server, alias)
-        steps = outlook97.drive(reader, [END, ENTER, _active_form(seen, alias)])
+        reader = _outlook_as(server, alias, minutes=2)
+        steps = outlook97.drive(reader, [HOME, ENTER, _active_form(seen, alias)])  # the newest message is at the top
         assert outlook97.start(reader).kind == "idle" and not steps and not reader.messages
         title, texts = seen[alias]
         assert title.startswith(b"Accepted: Review - Meeting Response")
@@ -3098,26 +3121,26 @@ def test_the_delegate_rule_copies_a_response_that_the_delegate_opens(delegated_m
 def test_the_delegate_rule_copies_a_cancellation_that_the_delegate_opens(delegated_meeting):
     """Sam cancels "Planning": Go to Folder (Ctrl+Y), Calendar, the meeting (Tab, Esc) and Delete, which asks "The
     attendees have not been notified that this meeting "Planning" has been canceled"; "Send cancellation and delete
-    meeting" (Enter) opens the cancellation, sent with Alt+S. The appointment goes to Sam's Deleted Items. The
+    meeting" opens the cancellation, sent with Alt+S. The appointment goes to Sam's Deleted Items. The
     cancellation (IPM.Schedule.Meeting.Canceled) reaches Kim, and the delegate rule copies it to Lee with Kim as
     received representing. Lee opens it: "Canceled: Planning - Meeting", Show time as Free."""
     from windowsharness import exchange, outlook97
 
     server = exchange.restore(delegated_meeting)
-    sam = _outlook_as(server, "sam")
+    sam = _outlook_as(server, "sam", minutes=1)
     seen = {}
     steps = outlook97.drive(sam, [(CTRL, ord("Y")), TAB, TAB, _typed("Cal"), ENTER, TAB, ESC, DELETE,
-                                  _active_form(seen, "ask"), ENTER, (ALT, ord("S"))])
+                                  _choose(seen, "ask", "Send cancellation and delete meeting", 0), (ALT, ord("S"))])
     assert outlook97.start(sam).kind == "idle" and not steps and not sam.messages
-    assert seen["ask"][1][0].startswith(b'The attendees have not been notified that this meeting "Planning" has')
+    assert seen["ask"].startswith('The attendees have not been notified that this meeting "Planning" has')
     assert [m.props[0x001A001E] for m in _subjects_all(server, "sam", "Deleted Items")] == ["IPM.Appointment"]
     cancellations = {alias: [m for m in _subjects_all(server, alias, "Inbox")
                              if m.props[0x001A001E] == "IPM.Schedule.Meeting.Canceled"] for alias in ("kim", "lee")}
     assert [m.props.get(exchange.PR_RCVD_REPRESENTING_NAME) for m in cancellations["kim"]] == [None]
     assert [m.props.get(exchange.PR_RCVD_REPRESENTING_NAME) for m in cancellations["lee"]] == ["Kim Ellis"]
 
-    lee = _outlook_as(server, "lee")
-    steps = outlook97.drive(lee, [END, ENTER, _active_form(seen, "lee")])
+    lee = _outlook_as(server, "lee", minutes=2)
+    steps = outlook97.drive(lee, [HOME, ENTER, _active_form(seen, "lee")])  # the newest message is at the top
     assert outlook97.start(lee).kind == "idle" and not steps and not lee.messages
     title, texts = seen["lee"]
     assert title.startswith(b"Canceled: Planning - Meeting")
