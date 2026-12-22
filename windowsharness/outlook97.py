@@ -694,7 +694,10 @@ def office_message(emu):
         return None
     balloon = ws[hwnd].cls.name.upper() == "MSOBALLOON"
     icon, own, texts, buttons, default = False, False, [], {}, 0
-    for c in balloon_controls(emu, hwnd) if balloon else ws[hwnd].children:
+    controls = balloon_controls(emu, hwnd) if balloon else ws[hwnd].children
+    # Office 2000's balloon has owner-drawn buttons with no text of their own: their labels are what they draw
+    draws_labels = balloon and controls is not ws[hwnd].children
+    for c in controls:
         child = ws[c]
         if not child.visible:
             continue
@@ -702,7 +705,10 @@ def office_message(emu):
         if name == "STATIC" and child.style & SS_TYPEMASK == SS_ICON:
             icon = True
         elif name == "BUTTON" and child.style & 0xF in (0, 1, 0xB):  # BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW
-            answer = BUTTON_ANSWERS.get(child.text.decode("cp1252", "replace").replace("&", ""))
+            label = child.text.decode("cp1252", "replace")
+            if draws_labels:
+                label = _drawn_label(emu, c)
+            answer = BUTTON_ANSWERS.get(label.replace("&", ""))
             if answer is None:
                 return None
             buttons[answer] = c
@@ -715,6 +721,8 @@ def office_message(emu):
             return None
     if balloon:
         texts = balloon_text(emu, hwnd)[1]
+        if draws_labels:
+            texts = texts[:-len(buttons)]  # the buttons are drawn last, with the balloon
         if focus_within(emu, hwnd) in buttons.values():
             default = focus_within(emu, hwnd)  # the button Enter presses
     elif not (icon or own):
@@ -722,6 +730,17 @@ def office_message(emu):
     if not buttons or not texts:
         return None
     return " ".join(t for t in texts if t), buttons, default
+
+
+def _drawn_label(emu, button: int) -> str:
+    """The text an owner-drawn button draws."""
+    from . import user32
+
+    user32.invalidate(emu, button)
+    start = len(emu.gdi_log)
+    user32.send(emu, button, 0x000F)  # WM_PAINT
+    return " ".join(args[1].decode("cp1252", "replace") for name, _hdc, args, _transform in emu.gdi_log[start:]
+                    if name == "Text" and args[1].strip())
 
 
 def focus_within(emu, hwnd: int) -> int:
