@@ -423,6 +423,7 @@ class Emulator:
         from . import version  # noqa: F401  (VERSION.DLL: files' version resources)
         from . import setupapi  # noqa: F401  (SETUPAPI.DLL's INF files)
         from . import shlwapi  # noqa: F401  (SHLWAPI.DLL, which Internet Explorer 4.0 installs: path functions)
+        from . import winmm  # noqa: F401  (WINMM.DLL: RIFF files in memory and wave devices)
         from . import crypt  # noqa: F401  (ADVAPI32.DLL's CryptoAPI hashes)
 
         if data is None:

@@ -3334,6 +3334,18 @@ FAKE_MODULES["WINMM.DLL"] = {"sndPlaySoundA": (_snd_play_sound, 2), "PlaySoundA"
                              "mmsystemGetVersion": (lambda emu: emu.state.get("winmm_version", 0x030A), 0), "waveOutGetNumDevs": (lambda emu: 1, 0)}
 
 
+ACMERR_NOTPOSSIBLE = 512
+
+# The Audio Compression Manager with no codec installed: a stream that would convert a compressed sound can't be opened
+# ("ACMERR_NOTPOSSIBLE: The requested operation cannot be performed", Microsoft's acmStreamOpen; Wine gives it when no
+# driver takes the formats), so the sound isn't played.
+FAKE_MODULES["MSACM32.DLL"] = {
+    "acmStreamOpen": (lambda emu, *args: ACMERR_NOTPOSSIBLE, 8), "acmStreamClose": (lambda emu, *args: 5, 2),
+    "acmStreamSize": (lambda emu, *args: 5, 4), "acmStreamPrepareHeader": (lambda emu, *args: 5, 3),
+    "acmStreamUnprepareHeader": (lambda emu, *args: 5, 3), "acmStreamConvert": (lambda emu, *args: 5, 3),
+    "acmFormatSuggest": (lambda emu, *args: ACMERR_NOTPOSSIBLE, 5)}  # 5: MMSYSERR_INVALHANDLE
+
+
 # ----- WMSUI32, the Exchange client's mail UI, loaded at run time to open a message -----------------------------
 
 
