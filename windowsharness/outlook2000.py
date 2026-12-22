@@ -56,11 +56,13 @@ def package() -> Package:
 
 # The user's name typed into setup, no organization, and a product ID in the form the package's PIDTemplate gives.
 # Setup makes the real one, and the registry information Office's licence verification reads, from the product key. The
-# harness has no key and doesn't make that information up, so the ID's digits are zeros and the check runs as it does on
-# a machine without it: LVREG.DLL says "Required registry information is missing and this application cannot run.
-# Please rerun setup to correct this problem." as Outlook starts, and MSO9.DLL ends Outlook (TerminateProcess) in one
-# of its idle tasks (0x30946E2D). What Outlook does before that is what it does with a licence. A case that takes
-# longer than that is ended by the check, and is reported as failed.
+# harness has no key, so this registration is made up: the ID's digits are zeros. It has an effect. With no registered
+# user, MSO9.DLL has Windows Installer ask for the product key as Outlook starts, and ends Outlook when that fails
+# (TerminateProcess, returning to 0x30CD0EDA). With this one it doesn't ask. The registry information isn't made up, so
+# the later licence verification runs as it does on a machine without it: LVREG.DLL says "Required registry information
+# is missing and this application cannot run. Please rerun setup to correct this problem." as Outlook starts, and
+# MSO9.DLL ends Outlook (TerminateProcess) in one of its idle tasks (0x30946E2D). A case that takes longer than that is
+# ended by the check, and is reported as failed.
 REGISTERED_TO = ("Kim Ellis", "", "50609-000-0000000-00000")
 
 
