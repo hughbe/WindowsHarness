@@ -121,6 +121,17 @@ def _contact(emu):
     rm.create_contact(emu, rm.folders_by_name(emu, store)["Contacts"], "Alice Example", "alice@example.com")
 
 
+def delete_alice(emu):
+    from . import realmapi as rm
+
+    store = rm.default_store(emu, rm.shared_session(emu))
+    contacts = rm.folders_by_name(emu, store)["Contacts"]
+    rows = [r for r in rm.contents(emu, contacts) if "Alice Example" in (r.get(rm.PR_DISPLAY_NAME), r.get(PR_SUBJECT))]
+    if not rows:
+        raise LookupError("Alice isn't in Contacts")
+    rm.delete_messages(emu, contacts, [r[rm.PR_ENTRYID] for r in rows])
+
+
 @dataclass
 class Corpus:
     """What the runner does differently for one Outlook release's corpus."""
@@ -1583,16 +1594,6 @@ def _server_cases() -> List[Case]:
     rule_a = expected(a)
     manually = [click(OPTIONS), click(UPDATE_MANUALLY), click(IDOK)]
     automatically = [click(OPTIONS), click(UPDATE_AUTOMATICALLY), click(IDOK)]
-
-    def delete_alice(emu):
-        from . import realmapi as rm
-
-        store = rm.default_store(emu, rm.shared_session(emu))
-        contacts = rm.folders_by_name(emu, store)["Contacts"]
-        rows = [r for r in rm.contents(emu, contacts) if "Alice Example" in (r.get(rm.PR_DISPLAY_NAME), r.get(PR_SUBJECT))]
-        if not rows:
-            raise LookupError("Alice isn't in Contacts")
-        rm.delete_messages(emu, contacts, [r[rm.PR_ENTRYID] for r in rows])
 
     three = [expected(r) for r in reversed(next(c for c in _window_cases() if c.name == "Three").rules)]
     conflict = dict(starts_with="Three", server_from="")  # the server as world() starts it: no rules

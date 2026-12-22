@@ -146,9 +146,9 @@ def _with_note(case: c.Case) -> c.Case:
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r3a, o98corpus_r3b, o98corpus_r3c
+    from . import o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d
 
-    return [_with_note(case) for module in (o98corpus_r3a, o98corpus_r3b, o98corpus_r3c)
+    return [_with_note(case) for module in (o98corpus_r3a, o98corpus_r3b, o98corpus_r3c, o98corpus_r3d)
             for case in module.cases()]
 
 
@@ -166,6 +166,9 @@ SECTIONS = {
                     "under others.",
     "Conversion": "The Inbox Assistant's rules on the server when the Rules Wizard opens: its question, and what each "
                   "rule becomes.",
+    "Running": "Rules as mail arrives: the date span with messages at its edges, and actions that fail.",
+    "Loaded": "Rules files with elements the Rules Wizard can't make: those Outlook 98 defines but doesn't offer, and "
+              "those it doesn't define.",
 }
 
 INTRO = list(o98corpus.INTRO) + [
