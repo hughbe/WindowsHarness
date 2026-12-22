@@ -43,10 +43,15 @@ EVENTS = ("StartProgram", "CreateProcess", "ShellExecute", "ShellExecuteEx", "Wi
 # OUTLLIB 9.0.0.2711's function that tests one condition or exception of a rule on a message, and the one that runs
 # one of its actions. Reading each call's element says which rules ran, and on what; nothing is changed.
 TEST_ELEMENT, RUN_ACTION, OUTLLIB_BASE = 0x3A87361A, 0x3A873D3D, 0x3A420000
+# The loop over a rule's actions, where it has set the rule's RunError and Enabled for the action it just ran (the calls at
+# 0x3A873CFD and 0x3A873D0C, to 0x3A874D50 and 0x3A49847B): ebx is whether the action failed, and edi the rule, which
+# holds Enabled at +0x64 and RunError at +0x68
+ACTION_DONE, ENABLED, RUN_ERROR = 0x3A873D0F, 0x64, 0x68
 
 
 def watching(emu) -> None:
-    """A step: each element of a rule that Outlook tests or runs from now on is kept in emu.state["ran"]."""
+    """A step: each element of a rule that Outlook tests or runs from now on is kept in emu.state["ran"], and after each
+    action, whether it failed ("failed" or "worked") and the rule's Enabled and RunError."""
     module = emu.module_named("OUTLLIB.DLL")
     ran = emu.state.setdefault("ran", [])
     emu.state["started_at"] = clock.now(emu)
@@ -59,6 +64,8 @@ def watching(emu) -> None:
         return seen_
     for address, what in ((TEST_ELEMENT, "test"), (RUN_ACTION, "action")):
         emu.watch(address - OUTLLIB_BASE + module.base, noted(what))
+    emu.watch(ACTION_DONE - OUTLLIB_BASE + module.base, lambda emu: ran.append((
+        "failed" if emu.reg("ebx") else "worked", emu.u32(emu.reg("edi") + ENABLED), emu.u32(emu.reg("edi") + RUN_ERROR))))
 
 
 def personal_folders(emu) -> Dict[str, List[dict]]:
@@ -240,13 +247,27 @@ def running(name: str, section: str, covers: str, rules: Sequence[RuleSpec], pst
                 profile_setup=c.personal_folders_default if pst else None, later=list(sessions), **more)
 
 
+def tests(pst: bool) -> List[r2.Test]:
+    """o98corpus_r2.tests, with one difference: when Outlook 2000 runs the rules itself, it looks for `0x00E6`'s words in
+    the search key of any sender, not only an SMTP one (0x3A878300), so Bob's Exchange address, "EX:/O=EXAMPLE/...", has
+    "example" in it too. The server form still tests PR_SENDER_ADDRTYPE, as Outlook 98's does."""
+    return [t if t.element != 0xE6 or not pst else
+            replace(t, other=Mail("From elsewhere", smtp_sender="lee@contoso.org")) for t in r2.tests()]
+
+
+FROM_BOB = Mail("From Bob")  # 0xE6's third message, in Personal Folders
+# The conditions and exceptions with no server form: in the mailbox Outlook tests them, from a deferred action message,
+# and is ended after the first message
+CLIENT_ONLY = {0xD7, 0xDF, 0xE5, 0xEB, 0xEC, 0x203, 0x20B, 0x211}
+
+
 def condition_cases(pst: bool) -> List[Case]:
     """For each received condition, and for each exception, a rule that moves the messages it applies to, and a
     session for a message it matches and one for a message it doesn't (o98corpus_r2.condition_cases). In the mailbox
-    both arrive in one session."""
+    both arrive in one session when the server runs the rule."""
     target, where = (ARCHIVE, "Archive") if pst else (PROJECTS, "Projects")
     out = []
-    for test in r2.tests():
+    for test in tests(pst):
         for kind in ("Conditions", "Exceptions"):
             element = test.element if kind == "Conditions" else r2.EXCEPTION_OF.get(test.element)
             if element is None:
@@ -268,12 +289,21 @@ def condition_cases(pst: bool) -> List[Case]:
                 f"; {test.server_note}" if test.server and not pst else "")
             covers = (f"`0x{element:04X}` in a rule that moves messages to {where}; \"{match.subject}\" (which the "
                       f"{kind[:-1].lower()} matches) and \"{other.subject}\" arrive{note}")
-            if pst:
-                sessions = [session(stem, "Other", [kept], pst, [holds(**{"Inbox": [kept.subject], where: []}), tested(element)]),
-                            session(stem, "Moved", [moved], pst, [holds(**{"Inbox": [], where: [moved.subject]}), tested(element)])]
+            bob = []
+            if pst and test.element == 0xE6:
+                bob = [FROM_BOB if kind == "Conditions" else FROM_BOB.retitled("Budget From Bob")]
+                covers += f"; \"{bob[0].subject}\", from Bob Jones's mailbox, arrives in another session"
+            if pst or element in CLIENT_ONLY:
+                sessions = [
+                    session(stem, "Other", [kept], pst, [holds(**{"Inbox": [kept.subject], where: []}), tested(element)]),
+                    session(stem, "Moved", [moved], pst, [holds(**{"Inbox": [], where: [moved.subject]}), tested(element)])]
             else:
                 check = None if test.server == "unknown" else holds(**{"Inbox": [kept.subject], where: [moved.subject]})
                 sessions = [session(stem, "Mail", [match, other], pst, [check])]
+            for m in bob:  # the condition matches it: it is moved, or for the exception kept
+                there = where if kind == "Conditions" else "Inbox"
+                sessions.append(session(stem, "Exchange", [m], pst, [
+                    holds(**{"Inbox": [], where: [], there: [m.subject]}), tested(element)]))
             out.append(running(name, kind, covers, [rule], pst, sessions))
     return out
 
@@ -371,6 +401,31 @@ def in_error(text: str) -> Check:
     return check
 
 
+def turned_off(*actions: int) -> Check:
+    """These actions failed, and no other: each left the rule with Enabled 0 and RunError 1, and each that worked with 1
+    and 0."""
+    def check(got) -> List[str]:
+        ran = [list(e) for e in got["ran"] if e[0] in ("action", "failed", "worked")]
+        want = [state for e in ran[::2] for state in [
+            e, ["failed", 0, 1] if int(e[1], 16) in actions else ["worked", 1, 0]]]
+        return [] if ran and ran == want else [f"the actions left {ran}, not {want}"]
+    return check
+
+
+def with_attachment(subject: str) -> Check:
+    """The copy in Sent Items has an attachment (PidTagHasAttachments)."""
+    def check(got) -> List[str]:
+        found = [m["props"].get("0E1B000B") for m in got["messages"] if (m["folder"], m["subject"]) == ("Sent Items", subject)]
+        return [] if found == [True] else [f"{subject!r} in Sent Items has PidTagHasAttachments {found}"]
+    return check
+
+
+def two_errors(got) -> List[str]:
+    """Rules in Error has a row for each of two actions that failed."""
+    rows = got["result_windows"].get("Rules in Error", (None, None, []))[2]
+    return [] if len(rows) == 2 else [f"Rules in Error has {rows}"]
+
+
 def no_error(got) -> List[str]:
     """The Rules in Error window didn't open."""
     return ["Rules in Error opened"] if "Rules in Error" in got["result_windows"] else []
@@ -388,7 +443,7 @@ def typed_reply(subject: str) -> c.Value:
     def step(emu) -> None:
         for press in (c.keys(c.ALT, ord("J")), c.typed(subject), c.keys(0x1B)):
             press(emu)
-    return c.Value([step], {"subject": subject})
+    return c.Value([step], {"name": subject})
 
 
 TEMPLATE = "C:\\TEMPLATES\\REPLY.OFT"
@@ -407,6 +462,12 @@ def templates_folder(emu) -> None:
     from .winapi import HANDLERS
 
     HANDLERS["CreateDirectoryA"][0](emu, emu.alloc_bytes(TEMPLATE.rsplit("\\", 1)[0].encode() + b"\0"), 0)
+
+
+def sound_there(emu) -> None:
+    """A step: the sound the rule plays, which the session's new machine doesn't have. Outlook looks for the file before
+    it plays it (0x3A873F8D)."""
+    emu.files["C:\\WINDOWS\\MEDIA\\DING.WAV"] = bytearray(b"RIFF\x04\x00\x00\x00WAVE")
 
 
 def program_there(emu) -> None:
@@ -446,9 +507,11 @@ def action_cases(pst: bool) -> List[Case]:
         # Outlook is ended before MSPST32.DLL has written Alice's contact to the Personal Folders file
         (0x12E, c.people(c.BOB if pst else c.ALICE), [], budget, [forwarded, stays],
          "forward it to " + ("Bob Jones" if pst else "Alice Example (an SMTP contact)")),
-        (0x147, c.people(c.BOB), [], budget, [stays, no_error, in_the_outbox("FW: Budget review") if pst else sent_as_attachment],
+        (0x147, c.people(c.BOB), [], budget, [stays, no_error] + (
+            [in_the_outbox("FW: Budget review"), with_attachment("FW: Budget review")] if pst else [sent_as_attachment]),
          "forward it to Bob Jones as an attachment"),
-        (0x148, None, [], budget, [stays, action_ran(0x148), in_error("There are no printers set up")], "print it, with no printer on the machine"),
+        (0x148, None, [], budget, [stays, action_ran(0x148), in_error("There are no printers set up")],
+         "print it, with no printer on the machine"),
         (0x144, c.people(c.BOB), [], budget, [stays, in_error("The redirect action is not currently supported") if pst
                                              else sent("Budget review")], "redirect it to Bob Jones"),
         (0x12F, None, [templates_folder, template_saved(TEMPLATE)], from_lee,
@@ -461,7 +524,7 @@ def action_cases(pst: bool) -> List[Case]:
          "clear the Message flag, on Budget mail that arrives flagged (PR_FLAG_STATUS 2, PidLidFlagRequest \"Follow up\")"),
         (0x133, None, [], budget, [stays, action_ran(0x133), categorised("Budget review", "Business")],
          "assign it to the Business category"),
-        (0x136, None, [], budget, [stays, played("C:\\WINDOWS\\MEDIA\\DING.WAV")], "play C:\\WINDOWS\\MEDIA\\DING.WAV"),
+        (0x136, None, [sound_there], budget, [stays, played("C:\\WINDOWS\\MEDIA\\DING.WAV")], "play C:\\WINDOWS\\MEDIA\\DING.WAV"),
         (0x149, None, [program_there], budget, [stays, asked_to_start(PROGRAM)],
          f"start {PROGRAM}, a file of one byte, which the harness doesn't let run"),
         (0x137, None, [], budget, [prop_is("Budget review", PR_IMPORTANCE, 2)], "mark it as High importance"),
@@ -644,7 +707,8 @@ def archive_deleted(emu) -> None:
 
 def error_cases() -> List[Case]:
     """Rules whose action fails (o98corpus_r2.error_cases, o98corpus_r3d.failing_cases): the folder or the reply
-    template deleted, then Budget mail. In the mailbox the files are the ones saved after the failure."""
+    template deleted, then Budget mail. The licence verification ends Outlook before it can save the rules again, so the
+    files are from before the mail, and what the failure did to the rule is read as Outlook runs it (watching)."""
     out = []
     for pst in (True, False):
         target, where = (ARCHIVE, "Archive") if pst else (PROJECTS, "Projects")
@@ -655,7 +719,9 @@ def error_cases() -> List[Case]:
                  f"move it to {where} and assign it to the Business category\"; {where} deleted"),
                 ("CopyMissingFolder", [(0x139, c.folder(target))], gone, f"move a copy to {where}\"; {where} deleted"),
                 ("MissingTemplate", [(0x12F, r1.plain(0x12F))], [template_gone],
-                 f"reply using {TEMPLATE}\"; there is no such file")]:
+                 f"reply using {TEMPLATE}\"; there is no such file"),
+                ("Several", [(0x139, c.folder(target)), (0x148, None), (0x130, r1.plain(0x130))], gone,
+                 f"move a copy to {where}, print it and notify me\"; {where} deleted, and there is no printer")]:
             case = f"Error_{name}" + ("" if pst else "_Server")
             stem = f"{PREFIX}_RulesInError_{case}"
             rule = RuleSpec([BUDGET], actions, name="Budget")
@@ -664,14 +730,17 @@ def error_cases() -> List[Case]:
             if pst and before == gone:
                 before, more = [], {"setup": archive_deleted}
             stays = holds(Inbox=["Budget review"])
-            shown = no_error if name == "MissingTemplate" else in_error(
-                f'to the "{where}" folder.' if pst or name.endswith("Category")  # a client-only rule: Outlook runs it
-                else "Folder to move/copy to doesn't exist")
-            off = {} if pst or name == "MissingTemplate" else dict(expect=[c.expected(rule) | {"enabled": False}],
-                                                                   expect_own=[c.expected(rule)])
+            here = pst or name.endswith("Category") or name == "Several"  # Outlook runs a client-only rule itself
+            if name == "MissingTemplate":
+                checks = [stays, no_error, turned_off()]
+            elif name == "Several":  # "notify me" runs last, so the rule is on again after it
+                checks = [stays, turned_off(0x139, 0x148), two_errors]
+            else:
+                checks = [stays, in_error(f'to the "{where}" folder.' if here else "Folder to move/copy to doesn't exist")]
+                checks += [turned_off(actions[0][0])] if here else []
             out.append(running(case, "RulesInError", f"\"with Budget in the subject, {text}, then Budget mail arrives",
-                               [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, [stays, shown], before=before,
-                                                     after=after, **more)], **off))
+                               [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, checks, before=before,
+                                                     after=after, **more)]))
     return out
 
 
@@ -740,6 +809,58 @@ def server_cases() -> List[Case]:
     ]
 
 
+class NobodyToo(Mail):
+    """A message whose second To recipient has a display name and PR_RECIPIENT_TYPE alone, no address type."""
+
+    def step(self, settle: bool = True) -> Callable:
+        from .o97corpus_run import PR_DISPLAY_NAME, PR_RECIPIENT_TYPE
+
+        return r2.arrive(self.subject, self.sender, self.to, self.cc, self.extra, settle=settle, resolved=True,
+                         rows=[{PR_DISPLAY_NAME: "Nobody", PR_RECIPIENT_TYPE: 1}])
+
+
+def old_bug_cases() -> List[Case]:
+    """What makes some of Outlook 97's and 98's bugs appear when rules run (OutlookBugs.md, sections 7 and 10;
+    o98corpus_r3e), and two things a rule can name that aren't there when it runs."""
+    def stem(name: str) -> str:
+        return f"{PREFIX}_OldBugs_{name}"
+
+    forward = RuleSpec([BUDGET], [(0x12E, c.people(c.BOB))], name="Forward")
+    category = RuleSpec([BUDGET], [BUSINESS], name="Category")
+    once, nobody = "Run_Forward_Once", "Run_Recipient_NoAddressType"
+    contact, sound = "Run_Forward_NoContact", "Run_Sound_Missing"
+    budget = Mail("Budget review")
+
+    def one_forward(got) -> List[str]:
+        return [] if [m["subject"] for m in got["sent"]] == ["Budget review"] else [f"sent {got['sent']}"]
+    return [
+        running(once, "OldBugs", "\"with Budget in the subject, forward it to Bob Jones\", which the server runs, and a rule "
+                "for the same mail that Outlook runs, \"assign it to the Business category\"; Budget mail arrives and is "
+                "forwarded once", [forward, category], False,
+                [session(stem(once), "Mail", [budget], False,
+                         [one_forward, action_ran(0x133), categorised("Budget review", "Business")])]),
+        running(nobody, "OldBugs", "\"sent to Bob Jones, assign it to the Business category\"; mail to Bob arrives, with one "
+                "more recipient that has only a display name and PR_RECIPIENT_TYPE",
+                [RuleSpec([(0xCC, c.people(c.BOB))], [BUSINESS], name="To Bob")], True,
+                [session(stem(nobody), "Mail", [NobodyToo("Budget review", to=("bob",))], True,
+                         [tested(0xCC), categorised("Budget review", "Business")])]),
+        running(contact, "OldBugs", "\"with Budget in the subject, forward it to Alice Example\", a contact in Personal "
+                "Folders that isn't there when Budget mail arrives (Outlook was ended before MSPST32.DLL wrote it to the "
+                "file): Outlook ends with an access violation", [RuleSpec([BUDGET], [(0x12E, c.people(c.ALICE))],
+                                                                          name="Forward")], True,
+                [session(stem(contact), "Mail", [budget], True, [action_ran(0x12E)], ends="ExitProcess(3221225477)")]),
+        running(sound, "OldBugs", "\"with Budget in the subject, play C:\\WINDOWS\\MEDIA\\DING.WAV\"; there is no such file "
+                "when Budget mail arrives: nothing is played or shown", [RuleSpec([BUDGET], [(0x136, r1.plain(0x136))],
+                                                                                  name="Sound")], True,
+                [session(stem(sound), "Mail", [budget], True, [action_ran(0x136), no_error, not_played])]),
+    ]
+
+
+def not_played(got) -> List[str]:
+    """No sound file was asked for."""
+    return [f"played {w}" for w, _ in got["sounds"] if str(w).upper().endswith(".WAV")]
+
+
 def restamped(stamp: int) -> Callable:
     """A setup: the version stamp of Outlook's own rules file changed on the disk before it starts."""
     def setup(emu) -> None:
@@ -761,7 +882,7 @@ def stamp_cases() -> List[Case]:
 def cases() -> List[Case]:
     return (condition_cases(True) + condition_cases(False) + word_cases(True) + word_cases(False)
             + exception_list_cases() + action_cases(True) + action_cases(False) + sent_cases() + error_cases()
-            + server_cases() + stamp_cases())
+            + server_cases() + stamp_cases() + old_bug_cases())
 
 
 SECTIONS = {
@@ -775,8 +896,8 @@ SECTIONS = {
                "2000) and, in the `_Server` cases, in the mailbox with the rules uploaded; \"Budget review\" arrives.",
     "SentRules": "Rules for sent messages: messages a program sends through Outlook 2000's object model and the "
                  "Exchange server. Outlook 2000 is ended when its own message window opens.",
-    "RulesInError": "Rules whose action fails as Outlook 2000 or the server runs it: what Outlook shows, and the "
-                    "rule's Enabled and RunError in the rules file, when Outlook lived long enough to save it again.",
+    "RulesInError": "Rules whose action fails as Outlook 2000 or the server runs it: what Outlook shows. The "
+                    "files were saved before the mail came, because Outlook was ended before it could save them again.",
     "Server": "The rules on the Exchange server: what each \"Update server\" setting uploads, Outlook started again "
               "with the server's rules, with none or with others there, and a deferred action message left while it "
               "wasn't running.",
@@ -784,6 +905,8 @@ SECTIONS = {
                   "message the exception matches stays in the Inbox, and the other is moved.",
 }
 
+SECTIONS["OldBugs"] = ("What makes some of Outlook 97's and 98's bugs appear when rules run, and rules that name a contact "
+                       "or a sound that isn't there.")
 SECTIONS["Versions"] = "Outlook 2000's own rules file with another version stamp, read as it starts."
 
 INTRO = list(o2000corpus.INTRO) + [

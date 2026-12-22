@@ -48,7 +48,7 @@ def server_reply(subject: str, body: str) -> c.Value:
     """The message window Outlook opens for "have server reply using a specific message": the subject (Alt+J), Tab to
     the body, and Esc, which asks to save the changes."""
     return c.Value([c.keys(c.ALT, ord("J")), c.typed(subject), c.keys(0x09), c.typed(body), c.keys(0x1B)],
-                   {"subject": subject})
+                   {"name": subject})
 
 
 def plain(element: int) -> Optional[c.Value]:

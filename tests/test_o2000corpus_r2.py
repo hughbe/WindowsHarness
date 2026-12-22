@@ -129,3 +129,9 @@ def test_checks_of_what_was_sent():
     lunch["80010101E"] = ["Business"]
     got["sent"][1]["to"] = ["Bob Jones"]
     assert r2.only_budget_categorised(got) and r2.copied_to_bob(got)
+
+
+def test_each_action_that_fails_turns_the_rule_off_and_the_next_that_works_turns_it_on():
+    ran = [("test", "0x00CD", 7.8), ("action", "0x0148", 7.8), ("failed", 0, 1), ("action", "0x0130", 7.8), ("worked", 1, 0)]
+    assert r2.turned_off(0x148)({"ran": ran}) == []
+    assert r2.turned_off()({"ran": ran}) and r2.turned_off(0x148, 0x130)({"ran": ran}) and r2.turned_off(0x148)({"ran": []})
