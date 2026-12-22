@@ -185,6 +185,10 @@ OUTLOOK2003_FILES: Dict[str, Tuple[str, str, str]] = {
     "MAPIR.DLL": (_O2K3_OUTLOOK, "MAPIR.DLL_1033", "c18b7f8f99d7e0646508a71e159a7bb25ce97130e20f72f15334eb786365bcf8"),
     # Outlook's converter between RTF and HTML, which MAPI loads from Outlook's folder to copy a message.
     "RTFHTML.DLL": (_O2K3_OUTLOOK, "RTFHTML.DLL", "381afb2011307a72aa8cd846f3df6737e6c7c7f1d464160f2e0c10cdbd2be4cc"),
+    # Outlook itself, of which outlook2003_rules.py calls the functions that load and save rules, and its resources.
+    "OUTLLIB.DLL": (_O2K3_OUTLOOK, "OUTLLIB.DLL", "7b8cbf1a432b213045f724d33ca07a90ab5ecdc3a96ce0612732da9e19c76fe7"),
+    "OUTLLIBR.DLL": (_O2K3_OUTLOOK, "OUTLLIBR.DLL_1033",
+                     "c0929dd07f9527b85dc45c26983d01d6bc0575073a8b220b7c19aac71ac0ddf3"),
 }
 OUTLOOK2007_ISO = os.environ.get("OUTLOOK2007_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2007.ISO"))
 # Outlook 2007's files: the name they're installed under, where they are on the DVD, the cabinet member or None for a
