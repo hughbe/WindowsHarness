@@ -229,3 +229,17 @@ def test_a_restore_zeroes_what_a_later_run_wrote_above_the_heap_top(how):
         emu.write(emu.alloc(size, zero=False), b"\xF5" * size)
     saved.restore() if how == "checkpoint" else emu.restore(saved)
     assert emu.heap_top == top and emu.read(top, 0x2010) == bytes(0x2010)
+
+
+def test_a_checkpoint_puts_the_clock_back():
+    from windowsharness import clock
+    from windowsharness.checkpoint import Checkpoint
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    clock.advance(emu, 1_500)
+    saved, before = Checkpoint(emu), clock.now(emu)
+    clock.advance(emu, 5_250)
+    assert not saved.unchanged()
+    saved.restore()
+    assert clock.now(emu) == before and saved.unchanged()

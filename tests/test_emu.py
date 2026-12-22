@@ -288,7 +288,9 @@ LEAF_CALLS = {"GetLastError": 0, "SetLastError": 1, "IsDBCSLeadByte": 1, "TlsGet
               "MulDiv": 3, "SetRect": 5, "OffsetRect": 3, "IntersectRect": 3, "InterlockedIncrement": 1,
               "InterlockedDecrement": 1, "OpenThreadToken": 4, "OpenProcessToken": 3, "GetTokenInformation": 5,
               "CloseHandle": 1, "EnterCriticalSection": 1, "LeaveCriticalSection": 1, "GetLengthSid": 1,
-              "IsBadReadPtr": 2, "IsBadWritePtr": 2, "GetCurrentThread": 0, "IsDBCSLeadByteEx": 2}
+              "IsBadReadPtr": 2, "IsBadWritePtr": 2, "GetCurrentThread": 0, "IsDBCSLeadByteEx": 2,
+              "GetCurrentThreadId": 0, "GetTickCount": 0, "timeGetTime": 0, "GetTickCount64": 0,
+              "QueryUnbiasedInterruptTime": 1, "QueryPerformanceCounter": 1}
 
 
 def _imported(emu, name):
@@ -318,11 +320,11 @@ def test_leaf_routines_answer_as_the_handlers_do(emu):
 
 
 def _compare_leaf_routines(emu):
-    from windowsharness import security
+    from windowsharness import clock, security
     from windowsharness.emu import TEB_BASE
 
     rects = emu.alloc(16 * 6)
-    word = emu.alloc(8)
+    word, times = emu.alloc(8), emu.alloc(16)
     tokens = emu.alloc(0x40)  # handles written, and TokenUser read
     sections = emu.alloc(24 * 3)
     pool = [security._pool(emu) + 4 * k for k in range(security.TOKEN_POOL)]
@@ -331,6 +333,7 @@ def _compare_leaf_routines(emu):
     runs = {}
     for fast in (True, False):
         emu.restore(start)
+        clock.set_now(emu, 0xFFFFFFF0 * 1000 + 250)  # about to pass 2^32 ms; a snapshot doesn't keep the clock
         emu.fast_routines = fast
         rng = random.Random(11)
         emu.write(rects, bytes(rng.randrange(256) if k % 4 == 0 else rng.choice([0, 0xFF]) for k in range(96)))
@@ -353,6 +356,8 @@ def _compare_leaf_routines(emu):
                         small = [rng.randrange(-40, 40) & 0xFFFFFFFF for _ in range(4)]
                         args = {"SetRect": (pick[0], *small), "OffsetRect": (pick[0], *small[:2]),
                                 "IntersectRect": tuple(pick)}[name]
+                    elif name.startswith("Query"):
+                        args = (times + 8 * rng.randrange(2),)
                     elif name.startswith("Interlocked"):
                         args = (word + rng.choice([0, 4]),)
                     elif name == "OpenThreadToken":
@@ -379,15 +384,66 @@ def _compare_leaf_routines(emu):
                 answers.append(_program_calls(emu, calls))
                 runs.setdefault("calls", []).append(calls) if fast else None
             routed = sum(call.name in LEAF_CALLS for call in emu.api_log)
-            memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(TEB_BASE, 0x1000) + emu.read(tokens, 0x40) + \
+            memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(times, 16) + emu.read(TEB_BASE, 0x1000) + emu.read(tokens, 0x40) + \
                 emu.read(security.TOKENS_FREE, 4) + emu.read(sections, 24 * 3)
-            runs[fast] = (answers, memory, routed)
+            runs[fast] = (answers, (memory, clock.now(emu)), routed)
         finally:
             emu.fast_routines = True
     for a, b, c in zip(runs[True][0], runs[False][0], runs.get("calls", [])):
         assert a == b, [(x, y, z) for x, y, z in zip(a, b, c) if x != y]
     assert runs[True][:2] == runs[False][:2]
     assert runs[False][2] > 0 and runs[True][2] < runs[False][2] / 4  # the routines answered most calls
+
+
+def test_the_performance_counter_s_routine_computes_as_the_handler_does(emu):
+    from windowsharness import clock
+
+    out = emu.alloc(8)
+    added = "QueryPerformanceCounter" not in emu.iat
+    if added:
+        _imported(emu, "QueryPerformanceCounter")
+    rng = random.Random(3)
+    before = clock.now(emu)
+    try:
+        for ms in [0, 1, 0xFFFFFFFF, 1 << 32] + [rng.randrange(1 << 32) for _ in range(30)]:
+            now = ms * 1000 + rng.randrange(1000)
+            clock.set_now(emu, now)
+            assert _program_calls(emu, [("QueryPerformanceCounter", (out,))])[0][0] == 1
+            assert struct.unpack("<Q", emu.read(out, 8))[0] == now * clock.PERFORMANCE_FREQUENCY // 1_000_000
+            assert clock.now(emu) == now + clock.READ_COST
+    finally:  # the emulator is shared with other tests
+        clock.set_now(emu, before)
+        if added:
+            del emu.iat["QueryPerformanceCounter"]
+
+
+def test_replacing_a_handler_sends_its_import_to_python_again(emu):
+    """route_fast does nothing while the handlers and imports are the ones it last saw. A handler replaced after that
+    is called at once, and so is the routine again when the handler is put back."""
+    added = "GetTickCount" not in emu.iat
+    if added:
+        _imported(emu, "GetTickCount")
+    handler = emu.handlers["GetTickCount"]
+    try:
+        first = _program_calls(emu, [("GetTickCount", ())])[0][0]
+        emu.handlers["GetTickCount"] = (lambda e: 77, 0)
+        assert _program_calls(emu, [("GetTickCount", ())])[0][0] == 77
+        emu.handlers["GetTickCount"] = handler
+        assert _program_calls(emu, [("GetTickCount", ())])[0][0] == first + 1
+    finally:  # the emulator is shared with other tests
+        emu.handlers["GetTickCount"] = handler
+        if added:
+            del emu.iat["GetTickCount"]
+
+
+def test_a_snapshot_leaves_the_clock_alone(emu):
+    from windowsharness import clock
+
+    start = emu.snapshot()
+    before = clock.now(emu)
+    clock.advance(emu, 1_234_567)
+    emu.restore(start)
+    assert clock.now(emu) == before + 1_234_567
 
 
 @pytest.mark.parametrize("uncounted", [False, True])

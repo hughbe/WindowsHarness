@@ -252,3 +252,17 @@ def test_a_process_started_on_a_japanese_machine_has_its_code_page(emu):
     assert HANDLERS["GetACP"][0](child) == 932
     assert HANDLERS["IsDBCSLeadByte"][0](child, 0x8C) == 1
     assert not any(name in child.fast_routes for name in codepages.DBCS_ROUTINES)
+
+
+def test_a_process_reads_the_machine_s_clock_through_python(emu):
+    """The x86 routine for GetTickCount reads the clock in its own process's memory, and the machine's clock is in
+    the first process's: a child's calls go to the Python handler (clock.py)."""
+    from windowsharness import clock, winapi
+
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    assert "GetTickCount" in emu.fast_routes
+    assert not set(winapi.CLOCK_ROUTINES) & set(child.fast_routes)
+    clock.advance(emu, 7_000)
+    now = clock.ticks(emu)
+    assert winapi.GetTickCount(child) == now and winapi.GetTickCount(emu) == now + 1

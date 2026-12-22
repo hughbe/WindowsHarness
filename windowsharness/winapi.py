@@ -540,8 +540,64 @@ def _interlocked(delta: int):
     return body
 
 
+def _tick_count(a):
+    from .emu import CLOCK_WORDS
+
+    a("a1", CLOCK_WORDS)  # mov eax, [CLOCK_WORDS]: the clock's milliseconds, which GetTickCount gives modulo 2^32
+    _clock_read(a)
+    a.jump("e9", "return")
+
+
+def _clock_read(a):
+    from .emu import CLOCK_WORDS
+
+    a("8305", CLOCK_WORDS)("01")("8315", CLOCK_WORDS + 4)("00")  # add dword, 1; adc dword, 0: clock.READ_COST
+
+
+def _tick_count_64(a):
+    a("c705", L_EDX, 0)  # mov dword [L_EDX], 0: the EDX the caller gets, as GetTickCount64's handler gives it
+    _tick_count(a)
+
+
+def _unbiased_time(a):
+    from .emu import CLOCK_WORDS
+
+    a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
+    a("a1", CLOCK_WORDS)("ba", 10000)("f7e2")  # mov eax, [CLOCK_WORDS]; mov edx, 10000; mul edx
+    a("8901")("895104")  # mov [ecx], eax; mov [ecx+4], edx
+    _clock_read(a)
+    a("b8", 1).jump("e9", "return")
+
+
+def _performance_counter(a):
+    """The clock's microseconds * PERFORMANCE_FREQUENCY / 1,000,000, for a clock under 2^32 ms."""
+    from .clock import PERFORMANCE_FREQUENCY
+    from .emu import CLOCK_WORDS
+
+    a("833d", CLOCK_WORDS + 4)("00").jump(JNE, "python")  # cmp dword [CLOCK_WORDS+4], 0
+    a("8b4c2404")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; test ecx, ecx
+    a("a1", CLOCK_WORDS)("ba", 1000 * PERFORMANCE_FREQUENCY)("f7e2")  # mov eax, [ms]; mov edx, ...; mul edx
+    a("a3", L_T0)("8915", L_T0 + 4)  # mov [L_T0], eax; mov [L_T0+4], edx
+    a("a1", CLOCK_WORDS + 8)("69c0", PERFORMANCE_FREQUENCY)  # mov eax, [µs]; imul eax, eax, ...
+    a("0105", L_T0)("8315", L_T0 + 4)("00")  # add [L_T0], eax; adc dword [L_T0+4], 0
+    a("a1", L_T0 + 4)("31d2")("b9", 1_000_000)("f7f1")  # mov eax, [L_T0+4]; xor edx, edx; mov ecx, ...; div ecx
+    a("a3", L_T0 + 4)("a1", L_T0)("f7f1")  # mov [L_T0+4], eax: the high half; mov eax, [L_T0]; div ecx: the low
+    a("8b4c2404")("8901")  # mov ecx, [esp+4]; mov [ecx], eax
+    a("a1", L_T0 + 4)("894104")  # mov eax, [L_T0+4]; mov [ecx+4], eax
+    _clock_read(a)
+    a("b8", 1).jump("e9", "return")
+
+
+# The routines that read the machine's clock in their own process's memory
+CLOCK_ROUTINES = {"GetTickCount": (0, _tick_count), "timeGetTime": (0, _tick_count),
+                  "GetTickCount64": (0, _tick_count_64), "QueryUnbiasedInterruptTime": (4, _unbiased_time),
+                  "QueryPerformanceCounter": (4, _performance_counter)}
+
+
 def _leaf_routines() -> Dict[str, Callable]:
     return {
+        "GetCurrentThreadId": _plain("64a124000000c3"),  # mov eax, fs:[0x24]; ret
+        **{name: _leaf(pop, body) for name, (pop, body) in CLOCK_ROUTINES.items()},
         "GetLastError": _plain("64a134000000c3"),  # mov eax, fs:[0x34]; ret
         "SetLastError": _plain("8b44240464a334000000b800000000c20400"),  # mov fs:[0x34], [esp+4]; eax = 0; ret 4
         # a single-byte ANSI code page has no lead bytes: 0 (install leaves it out for a double-byte one)
@@ -562,6 +618,9 @@ def install(emu) -> None:
     """Map the handle table and give GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and the Local calls
     that are the same) their x86 routines, and the leaf calls theirs."""
     from . import user32  # noqa: F401  (the rectangle calls' handlers)
+    from . import clock
+
+    clock.set_now(emu, clock.START_US)
     emu.map_memory(HANDLE_TABLE, HANDLE_TABLE_SIZE)
     emu.region_ends[HANDLE_TABLE] = lambda: HANDLE_TABLE + 32 * (_handle_count(emu) + 1)
     for name, (handler, answer) in ROUTINES.items():

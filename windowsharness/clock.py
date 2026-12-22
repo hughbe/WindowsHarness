@@ -14,15 +14,22 @@ The clock starts 65.536 seconds after boot (GetTickCount's first answer is 0x100
   Windows doesn't say how much, and here running code takes none, so the harness counts it at the reads instead.
   READ_COST is one millisecond, GetTickCount's unit: the least that makes each read of the tick count differ from
   the one before.
-Waits and timers are kept by threads.py and user32.py; each registers a function giving its next due time."""
+Waits and timers are kept by threads.py and user32.py; each registers a function giving its next due time.
+
+The clock is kept in the emulated memory of the machine's first process, at CLOCK_WORDS: whole milliseconds as 64 bits,
+then the microseconds left over as 32. The x86 routines of the calls that read it (winapi.CLOCK_ROUTINES) read it and
+move it on there."""
 
 from __future__ import annotations
 
+import struct
 from typing import Callable, List, Optional
 
 START_US = 0x10000 * 1000
 READ_COST = 1000  # µs a read of the tick count or performance counter moves the clock on: 1 ms
 PERFORMANCE_FREQUENCY = 1_193_182  # the PC's timer chip, as Windows 95 reports it
+
+_CLOCK = struct.Struct("<QI")
 
 DUE_SOURCES: List[Callable[[object], Optional[int]]] = []
 
@@ -33,7 +40,17 @@ def _machine(emu):
 
 
 def now(emu) -> int:
-    return _machine(emu).__dict__.setdefault("clock_us", START_US)
+    from .emu import CLOCK_WORDS
+
+    ms, us = _CLOCK.unpack(_machine(emu).uc.read_bytes(CLOCK_WORDS, _CLOCK.size))
+    return ms * 1000 + us
+
+
+def set_now(emu, when: int) -> None:
+    """Put the machine's clock at `when`, in µs since it started."""
+    from .emu import CLOCK_WORDS
+
+    _machine(emu).uc.mem_write(CLOCK_WORDS, _CLOCK.pack(*divmod(when, 1000)))
 
 
 def ticks(emu) -> int:
@@ -47,12 +64,12 @@ def elapsed(emu) -> int:
 
 def advance(emu, us: int) -> None:
     if us > 0:
-        _machine(emu).clock_us = now(emu) + us
+        set_now(emu, now(emu) + us)
 
 
 def advance_to(emu, when: int) -> None:
     if when > now(emu):
-        _machine(emu).clock_us = when
+        set_now(emu, when)
 
 
 def skip_repeats(emu, since: Optional[int]) -> None:
@@ -105,5 +122,5 @@ def jump(emu, limit: Optional[int] = None) -> bool:
         return True
     if due > max(_machine(emu).__dict__.get("idle_horizon", 0), limit or 0):
         return False
-    _machine(emu).clock_us = due
+    set_now(emu, due)
     return True

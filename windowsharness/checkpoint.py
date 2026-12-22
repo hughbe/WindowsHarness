@@ -18,6 +18,8 @@ import ctypes
 import types
 from typing import Any, Dict, List, Tuple
 
+from . import clock
+
 PAGE = 0x1000
 # Objects not walked: they never change once made, or aren't the program's state.
 _OPAQUE_MODULES = ("pefile", "unicorn", "ctypes", "_ctypes", "threading", "socket", "_io", "_thread")
@@ -62,6 +64,7 @@ class _Memory:
         uc = emu.uc
         self.views = _views(emu)
         self.context = uc.context_save()
+        self.clock = clock.now(emu)  # kept outside what saved_end gives of its region
         self.regions: List[Tuple[int, int, int, bytes]] = []
         for begin, end, perms in uc.mem_regions():
             last = emu.saved_end(begin, end)  # the heap up to its top, and so on
@@ -117,11 +120,12 @@ class _Memory:
                 self.emu.zero_after(begin + len(data), kept[begin])
         for handle in set(uc._callbacks) - self.hooks:
             uc.hook_del(handle)
+        clock.set_now(emu, self.clock)
         uc.context_restore(self.context)
 
     def unchanged(self) -> bool:
         uc = self.emu.uc
-        if set(uc._callbacks) != self.hooks:
+        if set(uc._callbacks) != self.hooks or clock.now(self.emu) != self.clock:
             return False
         if [(b, e, p) for b, e, p in uc.mem_regions()] != [(b, e, p) for b, e, p, _ in self.regions]:
             return False

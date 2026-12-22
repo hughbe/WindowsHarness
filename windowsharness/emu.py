@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import itertools
 import mmap
 import os
 import pickle
@@ -94,6 +95,7 @@ ROUTINE_SIZE = 0x10000
 # Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds
 # code makes Unicorn drop that page's translations.
 ROUTINE_SCRATCH = ROUTINE_BASE + ROUTINE_SIZE - 0x1000
+CLOCK_WORDS = ROUTINE_SCRATCH + 0x800  # the machine's clock (clock.py), which GetTickCount's routine reads and moves on
 
 RT_STRING = 6
 # Where the block budget counts (Budget): everything but the stub page and the x86 routines. A call runs a stub's `ret`
@@ -498,6 +500,7 @@ class Emulator:
         self._routines: Dict[int, int] = {}
         self._routine_top = ROUTINE_BASE
         self._routed: Optional[Dict[int, int]] = None
+        self._routed_for: Optional[tuple] = None  # what route_fast last routed for
         # How much of a region a snapshot or checkpoint saves, by the region's start: the end of what it holds
         # (saved_end). The routines up to their top: a restore puts back which routine is at which address and the
         # top, and a run after an earlier restore may have built other routines at the same addresses since.
@@ -868,6 +871,13 @@ class Emulator:
         fast = (self.fast_routines and not (self.call_observers or self.stub_readers or self.stub_writers
                                             or self.copy_observers)
                 and (threads is None or len(threads["threads"]) <= 1 or not counted_slices))
+        # Most calls start with nothing changed since the last one: the same handlers, and the same import lists at the
+        # same lengths.
+        names = list(self.fast_routes)
+        imports = list(map(self.iat.get, names, itertools.repeat(())))
+        routed_for = (fast, names, list(map(self.handlers.get, names)), imports, list(map(len, imports)))
+        if self._routed is not None and self._routed_for == routed_for:
+            return
         routed = self._routed if self._routed is not None else {}
         for name, (handler, build) in self.fast_routes.items():
             on = fast and self.handlers.get(name, (None,))[0] is handler
@@ -878,7 +888,7 @@ class Emulator:
                 if routed.get(pointer) != target:
                     self.uc.mem_write(pointer, struct.pack("<I", target))  # data, so no translation to drop
                     routed[pointer] = target
-        self._routed = routed
+        self._routed, self._routed_for = routed, routed_for
 
     def _build_routine(self, slot: int, build: Callable[[int, int], bytes]) -> int:
         address = self._routine_top
