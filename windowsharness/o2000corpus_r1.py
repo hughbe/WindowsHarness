@@ -70,7 +70,7 @@ def plain(element: int) -> Optional[c.Value]:
 IDNO = 7
 OLD, NEW = 970812, 980413  # the stamp of Outlook 98's files, and the one a rule only Outlook 2000 has needs
 PRINT = (0x148, None)
-INCOMPATIBLE = "incompatible with versions of Outlook earlier than Outlook 2000"  # on Finish, and on Import
+INCOMPATIBLE = "incompatible with versions of Outlook earlier than Outlook 2000"  # as the action is ticked, and on Import
 SEVERAL = "multiple words or phrases"
 LATER = "The rules were created with a later version"
 FOR_98, SAVED = "C:\\FOR98.RWZ", "C:\\SAVED.RWZ"
