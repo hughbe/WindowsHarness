@@ -1829,6 +1829,35 @@ def GetActiveWindow(emu):
     return _state(emu)["active"]
 
 
+@api("AttachThreadInput", 3)
+def AttachThreadInput(emu, thread, other, attach):
+    """Attached, two threads share the active, focus and capture windows (Microsoft's AttachThreadInput): the first
+    takes the second's. A pair that isn't attached can't be detached (Wine's server, attach_thread_input). The harness
+    keeps one input state for a process, so this matters for threads of two processes."""
+    from . import processes, threads
+
+    def process_of(tid):
+        return next((p for p in processes.processes(emu).values() if tid in threads._state(p)["threads"]), None)
+
+    first, second = process_of(thread), process_of(other)
+    if first is None or second is None or thread == other:
+        emu.last_error = 87  # ERROR_INVALID_PARAMETER
+        return 0
+    pairs = processes.machine(emu).setdefault("attached_input", set())
+    if not attach:
+        if (thread, other) not in pairs:
+            emu.last_error = 5  # ERROR_ACCESS_DENIED
+            return 0
+        pairs.remove((thread, other))
+        return 1
+    pairs.add((thread, other))
+    if first is not second:
+        mine, theirs = _state(first), _state(second)
+        for key in ("active", "focus", "capture"):
+            mine[key] = theirs[key]
+    return 1
+
+
 @api("SetCapture", 1)
 def SetCapture(emu, hwnd):
     return _swap(emu, "capture", hwnd)
@@ -4995,6 +5024,32 @@ def VkKeyScanA(emu, ch):
     if c in _OEM_SHIFTED:
         return 0x100 | _OEM[_OEM_SHIFTED[c]]
     return {"\r": 0x0D, "\t": 0x09, "\b": 0x08, "\x1b": 0x1B}.get(c, 0xFFFF)
+
+
+@api("VkKeyScanExA", 2)
+def VkKeyScanExA(emu, ch, layout):
+    """VkKeyScan for a given keyboard layout: the machine has the one."""
+    return VkKeyScanA(emu, ch)
+
+
+@api("RegisterHotKey", 4)
+def RegisterHotKey(emu, hwnd, ident, modifiers, vk):
+    """A hot key the thread is to be told of. "This function fails if the keystrokes specified for the hot key have
+    already been registered by another hot key" (Microsoft's RegisterHotKey)."""
+    keys = _state(emu).setdefault("hot_keys", {})
+    if (modifiers, vk) in keys.values():
+        emu.last_error = 1409  # ERROR_HOTKEY_ALREADY_REGISTERED
+        return 0
+    keys[(hwnd, ident)] = (modifiers, vk)
+    return 1
+
+
+@api("UnregisterHotKey", 2)
+def UnregisterHotKey(emu, hwnd, ident):
+    if _state(emu).setdefault("hot_keys", {}).pop((hwnd, ident), None) is None:
+        emu.last_error = 1419  # ERROR_HOTKEY_NOT_REGISTERED
+        return 0
+    return 1
 
 
 @api("ToAscii", 5)

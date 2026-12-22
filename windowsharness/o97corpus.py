@@ -81,7 +81,8 @@ def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool =
 
     more = {"outlook": release} if release is not None else {}
     emu = outlook97.emulator(profile=None, real_mapi=True, windows95=windows95, ansi_code_page=ansi_code_page, **more)
-    outlook97.install_exchange_client(emu)
+    if release is None or release.install is None:  # a Windows Installer package has put it in place already
+        outlook97.install_exchange_client(emu)
     if server is not None:
         exchange.install(emu, server)
     else:
@@ -93,7 +94,8 @@ def _new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool =
         for name in MAILBOX_FOLDERS:
             store.folder(name, top)
     rm.initialize(emu)
-    install_forms(emu)
+    if release is None or release.install is None:
+        install_forms(emu)  # Outlook 2000's own forms code needs Outlook running (Corpus.first_steps)
     rm.create_empty_profile(emu, "Outlook")
     if mailbox:
         rm.add_exchange(emu, "Outlook", "EXCHANGE1", "kim")
@@ -161,6 +163,7 @@ class Corpus:
     # it was in and the window Outlook showed. Outlook 97's slowest case takes about 16 minutes on a loaded Mac. The
     # environment variable WINDOWSHARNESS_CASE_SECONDS (main's --case-seconds) overrides it.
     case_seconds: Optional[float] = 1800.0
+    first_steps: Optional[List[Callable]] = None  # what the user does in Outlook to make the world; None: [_contact]
 
 
 _CURRENT: List[Corpus] = []  # the corpus this process makes (use), the Outlook 97 one unless another is picked
@@ -210,7 +213,7 @@ def world(windows95: Optional[bool] = None):
     if not _WORLD:
         emu, server = current().new_world(windows95=windows95)
         emu.message_answers = dict(ANSWERS)
-        outlook97.drive(emu, [_contact])
+        outlook97.drive(emu, current().first_steps or [_contact])
         started: dict = {}
         if COUNT_STARTUP[0]:
             _count_from_load(emu, started)

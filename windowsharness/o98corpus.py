@@ -16,7 +16,8 @@ from __future__ import annotations
 import os
 import struct
 import sys
-from typing import Callable, List, Optional, Sequence
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import exchange, o97corpus as c, user32
 from .binary import CACHE_DIR
@@ -113,19 +114,27 @@ RULES_WIZARD = [to_front, c.keys(c.ALT), c.keys(ord("T")), menu_item(b"Rules Wiz
 
 # OUTLLIB's element definition tables (40-byte records: ID, group, kind, order, string ID, masks and flags, then the
 # ID of the text the wizard shows), in the order the wizard lists them: conditions, actions and exceptions.
-OUTLLIB_BASE = 0x6E3F0000
-TABLES = ((0x6E4553C8, 27), (0x6E455800, 21), (0x6E455B48, 23))
+@dataclass(frozen=True)
+class Definitions:
+    """Where one release's OUTLLIB.DLL has its definition tables, (address, count) each, for the base the file asks for,
+    and the module that holds the texts."""
+    base: int
+    tables: Tuple[Tuple[int, int], ...]
+    strings: str = "OUTLLIB.DLL"
 
 
-def definitions(emu, table: int) -> List[tuple]:
+DEFINITIONS = Definitions(0x6E3F0000, ((0x6E4553C8, 27), (0x6E455800, 21), (0x6E455B48, 23)))
+
+
+def definitions(emu, table: int, layout: Definitions = DEFINITIONS) -> List[tuple]:
     """(element ID, wizard text) of each definition in one of OUTLLIB's tables, read from the loaded DLL."""
-    module = emu.module_named("OUTLLIB.DLL")
-    address, count = TABLES[table]
+    module, strings = emu.module_named("OUTLLIB.DLL"), emu.module_named(layout.strings).strings
+    address, count = layout.tables[table]
     out = []
     for i in range(count):
-        record = emu.read(address - OUTLLIB_BASE + module.base + 40 * i, 40)
+        record = emu.read(address - layout.base + module.base + 40 * i, 40)
         ident, text_id = struct.unpack_from("<I", record, 0)[0], struct.unpack_from("<I", record, 36)[0]
-        out.append((ident, module.strings.get(text_id, "")))
+        out.append((ident, strings.get(text_id, "")))
     return out
 
 
@@ -180,14 +189,14 @@ def _matches(template: str, row: tuple) -> bool:
     return plain == template.replace("%s", "").strip() and bool(underlined) == ("%s" in template)
 
 
-def _outllib_offered(emu) -> list:
+def _outllib_offered(emu, layout: Definitions = DEFINITIONS) -> list:
     """The element IDs the wizard page's check list offers. OUTLLIB keeps no element in the list's items (their data
     is 0), so each row's drawn runs are matched with the next definition, in the table's order, whose text they
     are (_matches). Modify lists the rule's own elements first, and Create Rule the conditions it has a value of the
     message's for, so a page in neither table's order is matched by _in_any_order."""
     rows = row_runs(emu, c._control(emu, c.CHOICES))
-    for table in range(len(TABLES)):
-        defs, found, at = definitions(emu, table), [], 0
+    for table in range(len(layout.tables)):
+        defs, found, at = definitions(emu, table, layout), [], 0
         for row in rows:
             while at < len(defs) and not _matches(defs[at][1], row):
                 at += 1
@@ -197,8 +206,8 @@ def _outllib_offered(emu) -> list:
             at += 1
         if len(found) == len(rows):
             return found
-    for table in range(len(TABLES)):
-        found = _in_any_order(definitions(emu, table), rows)
+    for table in range(len(layout.tables)):
+        found = _in_any_order(definitions(emu, table, layout), rows)
         if found is not None:
             return found
     raise LookupError(f"the check list's rows match no definition table: {rows}")
