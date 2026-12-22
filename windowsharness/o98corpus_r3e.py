@@ -186,13 +186,15 @@ def address_cases() -> List[Case]:
     cases = [Case("Address_Made", SECTION, "a rule \"from Bob Jones, delete it\", for the cases that start with it", [to_bob])]
     for label, offset, start in (("Past", 0xE0, KEY[0xE0 - KEY_OFFSET:]), ("Far", 0x1000000, bytes(len(KEY)))):
         def key_is(emu, built, start=start) -> List[str]:
-            key = search_key(built.export)
-            remember(emu, search_key=key.hex(" "))
-            return [] if len(key) == len(KEY) and key != KEY and key.startswith(start) else [f"the key was {key!r}"]
+            keys = [search_key(data) for data in (built.export, built.own)]
+            remember(emu, search_keys=[key.hex(" ") for key in keys])
+            return [f"the key was {key!r}" for key in keys
+                    if len(key) != len(KEY) or key == KEY or not key.startswith(start)]
         cases.append(Case(f"Address_{label}Block", SECTION, "Address_Made's rules file with the offset of the address's "
                           f"PR_SEARCH_KEY (0x300B0102) made 0x{offset:X}, so that its 43 bytes "
                           + ("run past the end of the entry's block of 0xEC bytes" if label == "Past" else "are far from the block")
-                          + ": loaded with no message, and Export writes memory in the key's place", [], [], [expected(to_bob)],
+                          + ": loaded with no message; the rule renamed, and Export and OK, which write memory in the key's "
+                          "place", [], c.rename(0, "Renamed"), [{**expected(to_bob), "name": "Renamed"}],
                           starts_with="Address_Made", start=W, check=key_is,
                           profile_setup=changed(RULES_FILE, lambda data, o=offset: out_of_block(data, o))))
     return cases
