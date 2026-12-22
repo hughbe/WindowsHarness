@@ -3918,6 +3918,25 @@ class Session:
         for long_term_id in ids:
             w.raw(long_term_id)
 
+    def rop_43(self, r: In, w: Out, handles: list) -> None:
+        """RopLongTermIdFromId: LogonId, InputHandleIndex, ObjectId (a folder's or message's ID: its replica ID, then its
+        counter). Reply: its LongTermID, the REPLGUID this logon's store maps the replica ID to, the counter and 2 zero bytes
+        (MS-OXCSTOR 3.2.5.8, MS-OXCDATA 2.2.1.3.1). The server doesn't look whether there is such an object. A replica ID the
+        store doesn't know is 0x8004010F."""
+        r.u8()
+        index = r.u8()
+        replica, counter = r.u16(), r.take(6)
+        w.u8(0x43), w.u8(index)
+        logon = self.logon(handles, index)
+        if logon is None:
+            w.u32(ecNullObject)
+            return
+        guid = next((g for g, known in logon.store.replicas.items() if known == replica), None)
+        if guid is None:
+            w.u32(ecNotFound)
+            return
+        w.u32(ecNone), w.raw(guid + counter + b"\0\0")
+
     def rop_44(self, r: In, w: Out, handles: list) -> None:
         """RopIdFromLongTermId: LogonId, InputHandleIndex, LongTermId (REPLGUID, GlobalCounter, pad). Reply: the
         Id, the replica ID this logon's store maps the REPLGUID to, then the counter (MS-OXCSTOR 3.2.5.9). A

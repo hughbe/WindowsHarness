@@ -41,9 +41,9 @@ def flags_are(**wanted):
 
 
 def cases() -> List[c.Case]:
-    from . import o98corpus_r4a
+    from . import o98corpus_r4a, o98corpus_r4b
 
-    modules = (o98corpus_r4a,)
+    modules = (o98corpus_r4a, o98corpus_r4b)
     return [r3._with_note(case) for module in modules for case in module.cases()]
 
 
@@ -51,6 +51,8 @@ SECTIONS = {
     "JunkFilter": "Outlook 98's junk filter (OUTLAS.DLL): the rules Outlook makes when Junk E-mail or Adult Content is "
                   "turned on in the Organize pane, its lists of senders, which messages it marks, and the conditions "
                   "\"suspected to be junk e-mail\" and \"containing adult content\" with it on and off.",
+    "ServerActions": "Server rules with an out-of-office reply or a bounce, which Outlook 98 has no action for: converted "
+                     "from the Inbox Assistant, and read back with Server in the conflict dialog.",
 }
 
 INTRO = list(o98corpus.INTRO) + [

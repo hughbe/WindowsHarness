@@ -3833,3 +3833,27 @@ def test_a_static_search_is_filled_once_and_a_dynamic_one_follows_its_folders():
         run(bytes([0x31, 0, 0, 0, 0, 0]), session.add(folder))
         states.append(struct.unpack_from("<I", session.log[-1][1], len(session.log[-1][1]) - 4)[0])
     assert states == [0x1000, 0x11000]
+
+
+def test_an_id_becomes_its_long_term_id_and_back():
+    """RopLongTermIdFromId gives an ID's LongTermID, the store's REPLGUID, the ID's 48-bit counter and 2 bytes of padding,
+    whether or not there is such an object, and 0x8004010F for a replica ID the store doesn't know (MS-OXCSTOR 3.2.5.8);
+    RopIdFromLongTermId gives the ID back."""
+    import struct
+
+    from windowsharness import exstore
+
+    _emu, server = _exchange(rules_wizard=False)
+    session = exstore.Session(server, server.mailboxes[0])
+    store = server.store(server.mailboxes[0])
+    logon = session.objects[1] = exstore.Logon(store, 0)
+    session.logons[0] = logon
+
+    def call(rop, body):
+        buffer = bytes([rop, 0, 0]) + body
+        return session.execute(struct.pack("<H", len(buffer) + 2) + buffer + struct.pack("<I", 1))[2:-4]
+    for ident in (store.folders[store.receive["ipm"]].fid, 0x0000123456780001):
+        reply = call(0x43, struct.pack("<Q", ident))
+        assert reply == b"\x43\0" + bytes(4) + store.repl_guid + struct.pack("<Q", ident)[2:] + b"\0\0"
+        assert call(0x44, reply[6:]) == b"\x44\0" + bytes(4) + struct.pack("<Q", ident)
+    assert call(0x43, struct.pack("<Q", 0x4001)) == b"\x43\0" + struct.pack("<I", 0x8004010F)
