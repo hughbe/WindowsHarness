@@ -79,7 +79,7 @@ shared code has MSO50WIN32CLIENT.DLL and MSO98WIN32CLIENT.DLL in place of MSO99L
 
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
-2013 and 2016 need Windows 7 with Service Pack 1. Outlook 2019's machine is Outlook 2016's.
+2013 and 2016 need Windows 7 with Service Pack 1. Office 2019 needs Windows 10.
 
 Outlook 2002 to 2013 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
