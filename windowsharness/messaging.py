@@ -14,6 +14,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 2013 | 15.0.4420.1017 | `ProPlus.WW/propsww.cab` and `propsww2.cab`, and `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2013_ISO, or `OUTLOOK2013.ISO` in the cache |
 | 2016 | 16.0.4266.1001 (x64) | `proplus.ww/propsww.cab` and `propsww2.cab`, `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `office.en-us/officelr.cab` for MSO's English resources | OUTLOOK2016_ISO |
 | 2019 | 16.0.12026.20188 (x64) | `Office/Data/16.0.12026.20320/stream.x64.x-none.dat` and `stream.x64.en-us.dat`, by the lists in `s640.cab` and `s641033.cab` | OUTLOOK2019_ISO |
+| 2021 | 16.0.14334.21048 (x64) | the same two streams of build 16.0.14334.21048, on Microsoft's Click-to-Run server | OUTLOOK2021_DIR, a folder with the files taken out of them, or `OUTLOOK2021-FILES` in the cache |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -79,7 +80,7 @@ shared code has MSO50WIN32CLIENT.DLL and MSO98WIN32CLIENT.DLL in place of MSO99L
 
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
-2013 and 2016 need Windows 7 with Service Pack 1. Office 2019 needs Windows 10.
+2013 and 2016 need Windows 7 with Service Pack 1. Office 2019 and 2021 need Windows 10.
 
 Outlook 2002 to 2013 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
@@ -100,14 +101,14 @@ import shutil
 import subprocess
 import tempfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013", "2016", "2019")
+VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013", "2016", "2019", "2021")
 # The versions whose files are 64-bit, which run on 64-bit Windows.
-X64_VERSIONS = ("2016", "2019")
+X64_VERSIONS = ("2016", "2019", "2021")
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -606,6 +607,71 @@ OUTLOOK2019_ON_DEMAND = tuple(row for row in OUTLOOK2016_ON_DEMAND if "mso99lwin
 OUTLOOK2019_PRODUCT_COMPONENTS = {component: where for component, where in OUTLOOK2016_PRODUCT_COMPONENTS.items()
                                   if "MSO99LWIN32CLIENT" not in where}
 
+# Outlook 2021 (Office LTSC 2021) comes from Microsoft's Click-to-Run server, officecdn.microsoft.com, in the same two
+# streams. OUTLOOK2021_DIR is a folder with the files taken out of them, each at its path in the streams' lists.
+OUTLOOK2021_DIR = os.environ.get("OUTLOOK2021_DIR", os.path.join(binary.CACHE_DIR, "OUTLOOK2021-FILES"))
+_C2R_OFFICE = "root/Office16/"
+_C2R_COMMON = "root/vfs/ProgramFilesCommonX64/Microsoft Shared/OFFICE16/"
+OUTLOOK2021_FILES: Dict[str, Tuple[str, str]] = {
+    "OLMAPI32.DLL": (_C2R_OFFICE + "OLMAPI32.DLL",
+        "1207b30f3ba5f87eef537cd52598ae2693276ed032cd8d2baeff90cc929e0677"),
+    "MSPST32.DLL": (_C2R_OFFICE + "MSPST32.DLL",
+        "e76b4aad6694ad56e477ddfd2f9a62b4ba6c49de5688161b2ff3e4617b1b850b"),
+    "PSTPRX32.DLL": (_C2R_OFFICE + "PSTPRX32.DLL",
+        "381076d96b96b4742691331a39f0f66bb848d3087fe26c13493f4f748cda6406"),
+    "CONTAB32.DLL": (_C2R_OFFICE + "CONTAB32.DLL",
+        "3fe6d2ad69a801e521ee6eabac02bee4a1c4a25899d0164d46b324b721a2bf85"),
+    "OUTLMIME.DLL": (_C2R_OFFICE + "OUTLMIME.DLL",
+        "161c765cad7cfe9732ddc02dc33753cb12a4db38fd06308c159f51b9043076f8"),
+    "EXSEC32.DLL": (_C2R_OFFICE + "EXSEC32.DLL",
+        "ad8b356a8aa11f42552c54a9f8d80377c9d1ec3300697625d40edbf5b8bd0ede"),
+    "MSO.DLL": (_C2R_COMMON + "MSO.DLL",
+        "c89883be91b39033b38dd85262a58373365a8b63fde0a715d471c8ee7fd0b7ab"),
+    "MSO20WIN32CLIENT.DLL": (_C2R_COMMON + "Mso20win32client.dll",
+        "a41cbebd2018743af1e6598c5b62a00a6381cc1e06cc5a68b6ba4a3038263def"),
+    "MSO30WIN32CLIENT.DLL": (_C2R_COMMON + "Mso30win32client.dll",
+        "30ffb05343096574b82b8ba12ae95ed510a4d24c535bcc250dcde4b26ae86970"),
+    "MSO40UIWIN32CLIENT.DLL": (_C2R_COMMON + "Mso40UIwin32client.dll",
+        "ed7044c2d59a86a53aaffdaba911f1a756e31bcb9915eea0bf24bc18ac732a58"),
+    "MSO50WIN32CLIENT.DLL": (_C2R_COMMON + "Mso50win32client.dll",
+        "c032cac4e4e47c99878198ed52aa6c555aa1ca6acca2f05e1b54d36cb0c3da38"),
+    "MSO98WIN32CLIENT.DLL": (_C2R_COMMON + "Mso98win32client.dll",
+        "05197d457b89c2cb3d371a6ef4e0874ecbf72417cdf5625e4d484f5561e4897c"),
+    "MSORES.DLL": (_C2R_COMMON + "MSORES.DLL",
+        "03583862dcc28f5152517d9d4315a8c155a5ef58886a0c577f974148ac53ecc8"),
+    "MSO40UIRES.DLL": (_C2R_COMMON + "MSO40UIRES.DLL",
+        "cc17d69f529cca527cf0c9f1bf147bc1a9292bcd22a9594c51ff9007673566b2"),
+    "MSO99LRES.DLL": (_C2R_COMMON + "MSO99LRES.DLL",
+        "1ce0a601c80ae745f805cb5ad4e8519cbdfce829b2503190373448c926749033"),
+    "MSOINTL.DLL": (_C2R_COMMON + "1033/MSOINTL.DLL",
+        "0df14f248133f113c07b470fe2850b41f964fe38fbf6f61ca022b719d5f47245"),
+    "MSOINTL30.DLL": (_C2R_COMMON + "1033/msointl30.dll",
+        "7072135782e09d5ca9d3ecc2028bba01cad8053b746c3ab4772d89fd3c0bb10c"),
+    "OFFICE.ODF": (_C2R_COMMON + "Cultures/OFFICE.ODF",
+        "97b9f2011256ef5fdfb8fa0edad2a559a1335763ecc151d3e3ad0a8ba915803b"),
+    "MSMAPI32.DLL": ("root/vfs/ProgramFilesCommonX64/SYSTEM/MSMAPI/1033/MSMAPI32.DLL",
+        "4fe35662cce1d26b96cf8d2a52ee739bffa818436377a2823adac5dd3327a21a"),
+    "MAPIR.DLL": (_C2R_OFFICE + "1033/MAPIR.DLL",
+        "65b15daf5b95fcfc250969c972f35cd442dd0c9fdad4fad8dd46ba1be0a36307"),
+    "UCRTBASE.DLL": (_C2R_OFFICE + "UCRTBASE.DLL",
+        "1ca33187b0e81cd0b181a554718cafff2d17c3f6795e6e0824f844abfbaddc07"),
+    "VCRUNTIME140.DLL": (_C2R_OFFICE + "vcruntime140.dll",
+        "642ae52687a7a6bfb03d0b20dc7e07f4b11ceca634f7eb7ba184d6711ab51a51"),
+    "VCRUNTIME140_1.DLL": (_C2R_OFFICE + "vcruntime140_1.dll",
+        "0e560532e721b6938dafe4055eedd0251ba5eb5994cd96937cebbcf16a7ddae5"),
+    "MSVCP140.DLL": (_C2R_OFFICE + "msvcp140.dll",
+        "7b8a6f283884e6448559dcf510b00c1a885bfb8e598ea05cd2c290c874657326"),
+    "CONCRT140.DLL": (_C2R_OFFICE + "concrt140.dll",
+        "3bfe7958b6c5cc0150927e6da0551829b8e3e1a3a8bb446adbf64f7f84751f74"),
+    # Outlook's own code and English texts, for outlook2021_rules.py.
+    "OUTLOOK.EXE": (_C2R_OFFICE + "OUTLOOK.EXE",
+        "0280dbf2799a0cc70fce22fa6637d17660e2cf857bb0d87005f60d8bd95d5769"),
+    "OUTLOOKSERVICING.DLL": (_C2R_OFFICE + "OutlookServicing.DLL",
+        "eb8a4077fad5af5278db5bff4017d98b353db73bc03bb2621ad2b4dbe0de28ef"),
+    "OUTLLIBR.DLL": (_C2R_OFFICE + "1033/OUTLLIBR.DLL",
+        "7fff25d3f97f4b4d458344f4fff658d023103b57671527b37fb35c6dbda366bb"),
+}
+
 
 @dataclass(frozen=True)
 class OfficePackage:
@@ -645,6 +711,9 @@ OFFICE_PACKAGES["2019"] = OfficePackage(
     OFFICE_PACKAGES["2016"].keys.replace("16.0.4266.1001", "16.0.12026.20320"), {
         **{name: _O2K16_SHARED + "\\" + name for name in OUTLOOK2019_SHARED},
         **{name: OFFICE_PACKAGES["2016"].shared[name] for name in ("MSOINTL.DLL", "MSOINTL30.DLL", "OFFICE.ODF")}})
+# Office 2021 has the same shared DLLs as Office 2019.
+OFFICE_PACKAGES["2021"] = replace(
+    OFFICE_PACKAGES["2019"], keys=OFFICE_PACKAGES["2019"].keys.replace("16.0.12026.20320", "16.0.14334.21048"))
 
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
 # which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet
@@ -702,7 +771,7 @@ OFFICE_SHARED_FOLDERS = {"2002": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHA
                          "2007": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE12",
                          "2010": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE14",
                          "2013": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15", "2016": _O2K16_SHARED,
-                         "2019": _O2K16_SHARED}
+                         "2019": _O2K16_SHARED, "2021": _O2K16_SHARED}
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -752,7 +821,7 @@ MAPI_FILES = {
     "2016": ("OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL", "EXSEC32.DLL",
              "OUTLMIME.DLL"),
 }
-MAPI_FILES["2019"] = MAPI_FILES["2016"]
+MAPI_FILES["2019"] = MAPI_FILES["2021"] = MAPI_FILES["2016"]
 # The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
 SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL"),
                  "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
@@ -763,7 +832,8 @@ RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": 
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),
            "2013": ("MSVCR100.DLL", "MSVCP100.DLL"),
            "2016": ("UCRTBASE.DLL", "VCRUNTIME140.DLL", "MSVCP140.DLL"),
-           "2019": ("UCRTBASE.DLL", "VCRUNTIME140.DLL", "MSVCP140.DLL", "CONCRT140.DLL")}
+           "2019": ("UCRTBASE.DLL", "VCRUNTIME140.DLL", "MSVCP140.DLL", "CONCRT140.DLL"),
+           "2021": ("UCRTBASE.DLL", "VCRUNTIME140.DLL", "VCRUNTIME140_1.DLL", "MSVCP140.DLL", "CONCRT140.DLL")}
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Later versions' CDs have the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
@@ -1099,6 +1169,19 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_click_to_run("2019", OUTLOOK2019_ISO, _C2R19_DATA, _C2R19_LISTS, OUTLOOK2019_FILES)
         return target
+    if version == "2021":
+        if name not in OUTLOOK2021_FILES:
+            raise KeyError(f"Outlook 2021's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2021", name)
+        if not os.path.exists(target):
+            member, sha256 = OUTLOOK2021_FILES[name]
+            source = os.path.join(OUTLOOK2021_DIR, member)
+            if not os.path.exists(source):
+                raise RuntimeError(f"Outlook 2021's {name} wasn't found at {source}: set OUTLOOK2021_DIR")
+            _check(source, sha256, source)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(source, target)
+        return target
     if version == "2013":
         if name == "MAPI32.DLL":
             return path("2003", name)
@@ -1129,7 +1212,7 @@ def install_mapi(emu, version: str = "97") -> None:
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
     places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES, "2013": OUTLOOK2013_PLACES,
-              "2016": OUTLOOK2016_PLACES, "2019": OUTLOOK2016_PLACES}.get(version, {})
+              "2016": OUTLOOK2016_PLACES, "2019": OUTLOOK2016_PLACES, "2021": OUTLOOK2016_PLACES}.get(version, {})
     for name in MAPI_FILES[version]:
         data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
@@ -1174,13 +1257,14 @@ def install_mapi(emu, version: str = "97") -> None:
             msi.publish(emu, category, qualifier, where)
         emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2007_FOLDER})
-    if version in ("2010", "2013", "2016", "2019"):
+    if version in ("2010", "2013", "2016", "2019", "2021"):
         from . import msi, registry
 
         folder, components = {"2010": (OUTLOOK2010_FOLDER, OUTLOOK2010_COMPONENTS),
                               "2013": (OUTLOOK2013_FOLDER, OUTLOOK2013_COMPONENTS),
                               "2016": (OUTLOOK2016_FOLDER, OUTLOOK2016_COMPONENTS),
-                              "2019": (OUTLOOK2016_FOLDER, OUTLOOK2019_COMPONENTS)}[version]
+                              "2019": (OUTLOOK2016_FOLDER, OUTLOOK2019_COMPONENTS),
+                              "2021": (OUTLOOK2016_FOLDER, OUTLOOK2019_COMPONENTS)}[version]
         for category, qualifier, where in components:
             msi.publish(emu, category, qualifier, where)
         if version in OFFICE_PACKAGES:
@@ -1237,8 +1321,8 @@ def emulator(version: str = "97", program: str = "SCANPST.EXE"):
         report_windows(emu, XP_SP3)  # Office 2010 needs Windows XP with Service Pack 3
     if version in ("2013", "2016"):
         report_windows(emu, WIN7_SP1)  # Office 2013 and 2016 need Windows 7 with Service Pack 1
-    if version == "2019":
-        report_windows(emu, WIN10)  # Office 2019 needs Windows 10
+    if version in ("2019", "2021"):
+        report_windows(emu, WIN10)  # Office 2019 and 2021 need Windows 10
     if version in X64_VERSIONS:
         install_component(emu, shlwapi.INTERNET_EXPLORER_4)  # Windows 7 has Internet Explorer 8, so SHLWAPI.DLL
 

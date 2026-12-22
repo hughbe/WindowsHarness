@@ -1085,9 +1085,13 @@ FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0), "SHP
             **{name: (6, 0) for name in ("QueryFullProcessImageNameW", "GetUserPreferredUILanguages",
                                          "GetSystemPreferredUILanguages", "GetFileVersionInfoExW",
                                          "GetFileVersionInfoSizeExW")},
-            "RegisterPointerDeviceNotifications": (6, 2), "GetPointerDevices": (6, 2), "InitOnceExecuteOnce": (6, 0),
+            "RegisterPointerDeviceNotifications": (6, 2), "GetPointerDevices": (6, 2),
+            **{name: (6, 0) for name in ("InitOnceExecuteOnce", "InitOnceBeginInitialize", "InitOnceComplete")},
+            "GetSystemTimePreciseAsFileTime": (6, 2), "SHGetKnownFolderPath": (6, 0),
+            "CoIncrementMTAUsage": (6, 2), "CoDecrementMTAUsage": (6, 2),
             **{name: (6, 0) for name in ("CreateThreadpoolWait", "SetThreadpoolWait", "WaitForThreadpoolWaitCallbacks",
-                                         "CloseThreadpoolWait")},
+                                         "CloseThreadpoolWait", "CreateThreadpoolTimer", "SetThreadpoolTimer",
+                                         "WaitForThreadpoolTimerCallbacks", "CloseThreadpoolTimer")},
             "GetFinalPathNameByHandleW": (6, 0), "GetPhysicallyInstalledSystemMemory": (6, 0),
             "GetLogicalProcessorInformation": (5, 1), "SetCoalescableTimer": (6, 2),
             "GetProcessMitigationPolicy": (6, 2), "SetProcessMitigationPolicy": (6, 2),
@@ -3291,6 +3295,10 @@ def GetSystemTime(emu, p):
 @api("GetSystemTimeAsFileTime", 1)
 def GetSystemTimeAsFileTime(emu, p):
     emu.write(p, struct.pack("<Q", now_filetime(emu)))
+
+
+# Windows 8's, which reads the same clock to a tenth of a microsecond.
+HANDLERS["GetSystemTimePreciseAsFileTime"] = HANDLERS["GetSystemTimeAsFileTime"]
 
 
 @api("SystemTimeToFileTime", 2)

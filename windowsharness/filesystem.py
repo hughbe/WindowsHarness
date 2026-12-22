@@ -843,17 +843,47 @@ def find_next(emu, handle, p) -> int:
     if search is None:
         emu.last_error = 6
         return 0
-    found, k, wide = search
+    found, k, wide = search[:3]
     if k >= len(found):
         emu.last_error = ERROR_NO_MORE_FILES
         return 0
     search[1] += 1
     _find_data(emu, p, *found[k], wide)
+    if len(search) > 3:
+        _clear_short_name(emu, p, wide)
     return 1
 
 
 HANDLERS["FindFirstFileA"] = ((lambda emu, n, p: find_first(emu, _text(emu, n, False), p, False)), 2)
 HANDLERS["FindFirstFileW"] = ((lambda emu, n, p: find_first(emu, _text(emu, n, True), p, True)), 2)
+
+
+def _find_first_ex(wide: bool):
+    def handler(emu, name, level, p, operation, search_filter, flags):
+        """FindFirstFile. FindExInfoBasic (1) leaves out the short names, FindExSearchLimitToDirectories (1) is only
+        advice, which a file system may ignore, and FIND_FIRST_EX_LARGE_FETCH (2) only changes how much is read at a time.
+        Names aren't case-sensitive here, so FIND_FIRST_EX_CASE_SENSITIVE (1) isn't modelled."""
+        if level > 1 or operation > 1 or search_filter:
+            emu.last_error = 87  # ERROR_INVALID_PARAMETER
+            return INVALID_HANDLE_VALUE
+        if flags & ~2:
+            raise NotImplementedError(f"FindFirstFileEx with the flags {flags:#x}")
+        handle = find_first(emu, _text(emu, name, wide), p, wide)
+        if level == 1 and handle != INVALID_HANDLE_VALUE:
+            _searches(emu)[handle].append("no short names")
+            _clear_short_name(emu, p, wide)
+        return handle
+    return handler
+
+
+def _clear_short_name(emu, p, wide: bool) -> None:
+    """Empties cAlternateFileName, which follows the 44 bytes of numbers and cFileName's 260 characters."""
+    size = 2 if wide else 1
+    emu.write(p + 44 + 260 * size, bytes(14 * size))
+
+
+HANDLERS["FindFirstFileExA"] = (_find_first_ex(False), 6)
+HANDLERS["FindFirstFileExW"] = (_find_first_ex(True), 6)
 HANDLERS["FindNextFileA"] = (find_next, 2)
 HANDLERS["FindNextFileW"] = (find_next, 2)
 HANDLERS["FindClose"] = ((lambda emu, h: 1 if _searches(emu).pop(h, None) is not None else 0), 1)

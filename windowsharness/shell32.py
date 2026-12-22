@@ -12,6 +12,7 @@ holds its class ID, as in Windows. The desktop is the empty list."""
 from __future__ import annotations
 
 import struct
+import uuid
 from typing import List, Optional, Tuple
 
 from . import filesystem
@@ -182,6 +183,35 @@ def _get_folder_path(wide: bool):
 
 HANDLERS["SHGetFolderPathA"] = (_get_folder_path(False), 5)
 HANDLERS["SHGetFolderPathW"] = (_get_folder_path(True), 5)
+
+# The KNOWNFOLDERIDs (KnownFolders.h) of those folders, by CSIDL.
+KNOWN_FOLDERS = {uuid.UUID(name).bytes_le: csidl for name, csidl in {
+    "f1b32785-6fba-4fcf-9d55-7b8e7f157091": 0x1C,  # FOLDERID_LocalAppData
+    "3eb685db-65f9-4cf6-a03a-e3ef65729f3d": 0x1A,  # FOLDERID_RoamingAppData
+    "62ab5d82-fdc1-4dc3-a9dd-070d1d495d97": 0x23,  # FOLDERID_ProgramData
+    "fdd39ad0-238f-46af-adb4-6c85480369c7": 0x05,  # FOLDERID_Documents
+    "f38bf404-1d43-42f2-9305-67de0b28fc23": 0x24,  # FOLDERID_Windows
+    "1ac14e77-02e7-4e5d-b744-2eb1ae5198b7": 0x25,  # FOLDERID_System
+    "905e63b6-c1bf-494e-b29c-65b732d3d21a": 0x26,  # FOLDERID_ProgramFiles
+    "f7f1ed05-9f6d-47a2-aaae-29d317c6f066": 0x2B,  # FOLDERID_ProgramFilesCommon
+}.items()}
+
+
+@api("SHGetKnownFolderPath", 4)
+def SHGetKnownFolderPath(emu, p_id, flags, token, p_path):
+    """SHGetFolderPath's path in memory of its own, which the caller frees with CoTaskMemFree, or NULL when it fails
+    (Windows Vista and later). KF_FLAG_CREATE and KF_FLAG_DONT_VERIFY have the values of the CSIDL flags."""
+    folder = bytes(emu.read(p_id, 16))
+    emu.put_ptr(p_path, 0)
+    if folder not in KNOWN_FOLDERS or flags & ~(CSIDL_FLAG_CREATE | CSIDL_FLAG_DONT_VERIFY):
+        raise NotImplementedError(f"SHGetKnownFolderPath({uuid.UUID(bytes_le=folder)}, {flags:#x})")
+    path = HANDLERS["CoTaskMemAlloc"][0](emu, 2 * 260)
+    result = HANDLERS["SHGetFolderPathW"][0](emu, 0, KNOWN_FOLDERS[folder] | flags, token, 0, path)
+    if result == S_OK:
+        emu.put_ptr(p_path, path)
+    else:
+        HANDLERS["CoTaskMemFree"][0](emu, path)
+    return result
 
 
 def _get_special_folder_path(wide: bool):

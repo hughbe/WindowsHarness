@@ -831,6 +831,27 @@ def CoInitializeEx(emu, reserved, flags):
     return _count_initialize(emu)
 
 
+@api("CoIncrementMTAUsage", 1)
+def CoIncrementMTAUsage(emu, p_cookie):
+    """Keeps the multithreaded apartment going without a thread that initialized COM: until CoDecrementMTAUsage, a
+    thread that hasn't belongs to it (Windows 8 and later)."""
+    usage = emu.state.setdefault("mta_usage", set())
+    if not emu.state.get("com_inits"):
+        emu.state["com_apartment"] = APTTYPE_MTA
+    cookie = emu.state["mta_cookies"] = emu.state.get("mta_cookies", 0) + 1
+    usage.add(cookie)
+    emu.put_ptr(p_cookie, cookie)
+    return S_OK
+
+
+@api("CoDecrementMTAUsage", 1)
+def CoDecrementMTAUsage(emu, cookie):
+    if cookie not in emu.state.get("mta_usage", ()):
+        return 0x80070057  # E_INVALIDARG
+    emu.state["mta_usage"].remove(cookie)
+    return S_OK
+
+
 @api("CoGetObjectContext", 2)
 def CoGetObjectContext(emu, p_iid, p_out):
     """The object for the current context: IComThreadingInfo (and IUnknown) are the interfaces it gives.
@@ -838,7 +859,7 @@ def CoGetObjectContext(emu, p_iid, p_out):
     import uuid
 
     emu.put_u32(p_out, 0)
-    if not emu.state.get("com_inits"):
+    if not emu.state.get("com_inits") and not emu.state.get("mta_usage"):
         return CO_E_NOTINITIALIZED
     iid = str(uuid.UUID(bytes_le=bytes(emu.read(p_iid, 16)))).upper()
     if iid not in ("000001CE-0000-0000-C000-000000000046", "00000000-0000-0000-C000-000000000046"):

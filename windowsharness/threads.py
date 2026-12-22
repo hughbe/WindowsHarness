@@ -811,6 +811,78 @@ def CloseThreadpoolWait(emu, address):
     return 0
 
 
+# ----- the pool's timers (Windows Vista and later) -------------------------------------------------------------------
+# As with the waits, each setting of a timer has a thread of its own, and so has each period of a timer that repeats.
+
+
+def _pool_timers(emu) -> dict:
+    return emu.state.setdefault("pool_timers", {})
+
+
+@api("CreateThreadpoolTimer", 3)
+def CreateThreadpoolTimer(emu, callback, context, environment):
+    if environment:
+        raise NotImplementedError("CreateThreadpoolTimer with a callback environment")
+    address = emu.alloc(4 * emu.pointer_size)
+    _pool_timers(emu)[address] = {"callback": callback, "context": context, "set": 0, "running": 0}
+    return address
+
+
+@api("SetThreadpoolTimer", 4)
+def SetThreadpoolTimer(emu, address, p_due, period, window):
+    """Calls back once the time is up, and then every `period` milliseconds unless that is 0. Without a time the timer
+    stops. `window` is how late a call may be, which nothing here needs."""
+    from .winapi import now_filetime
+
+    found = _pool_timers(emu)[address]
+    found["set"] += 1
+    if p_due:
+        due = int.from_bytes(emu.read(p_due, 8), "little", signed=True)  # 100 ns each: from now if negative, else a date
+        ticks = -due if due <= 0 else max(due - now_filetime(emu), 0)
+        _start_pool_timer(emu, address, found["set"], -(-ticks // 10000), period & 0xFFFFFFFF)
+    return 0
+
+
+def _start_pool_timer(emu, address: int, number: int, delay: int, period: int) -> None:
+    from .winapi import stub
+
+    setting = emu.alloc_bytes(emu.arch.pack(address, number, delay, period))
+    create(emu, stub(emu, "KERNEL32.DLL", "a thread pool timer", _pool_timer, 1), setting, 0)
+
+
+def _pool_timer(emu, setting):
+    """The thread of one setting or period, which starts again from here as _pool_wait does."""
+    address, number, delay, period = emu.pointers(setting, 4)
+
+    def cancelled() -> bool:
+        found = _pool_timers(emu).get(address)
+        return found is None or found["set"] != number
+
+    if wait(emu, cancelled, delay, "a thread pool timer"):
+        return 0
+    found = _pool_timers(emu)[address]
+    if period:
+        _start_pool_timer(emu, address, number, period, period)
+    found["running"] += 1
+    emu.call(found["callback"], setting, found["context"], address)
+    found["running"] -= 1
+    return 0
+
+
+@api("WaitForThreadpoolTimerCallbacks", 2)
+def WaitForThreadpoolTimerCallbacks(emu, address, cancel_pending):
+    """Until no callback runs. No callback is ever pending: it starts as soon as its time is up."""
+    found = _pool_timers(emu)[address]
+    wait(emu, lambda: not found["running"], 0xFFFFFFFF, "a thread pool timer's callbacks")
+    return 0
+
+
+@api("CloseThreadpoolTimer", 1)
+def CloseThreadpoolTimer(emu, address):
+    _pool_timers(emu).pop(address, None)
+    return 0
+
+
 def _beginthreadex(emu, argp):
     security, stack, start, arg, flags, p_id = (emu.u32(argp + 4 * i) for i in range(6))
     t = create(emu, start, arg, flags, stack)

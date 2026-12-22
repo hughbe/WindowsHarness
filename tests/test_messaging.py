@@ -17,9 +17,9 @@ def machine(version: str):
         pytest.skip(str(e))
 
 
-# Outlook 2019's Inbox Repair Tool isn't among its files here, so test_outlook2019_rules.py makes its profile in
-# OUTLOOK.EXE.
-@pytest.mark.parametrize("version", [version for version in messaging.VERSIONS if version != "2019"])
+# Outlook 2019's and 2021's Inbox Repair Tools aren't among their files here, so test_outlook2019_rules.py and
+# test_outlook2021_rules.py make their profiles in OUTLOOK.EXE.
+@pytest.mark.parametrize("version", [version for version in messaging.VERSIONS if version not in ("2019", "2021")])
 def test_mapi_makes_a_profile_with_a_personal_folders_file(version):
     """MAPI starts, finds the Personal Folders service in MAPISVC.INF, and MSPST32 makes the service's file. That takes
     each file in the folder its setup puts it in: MSMAPI32.DLL reads the MAPISVC.INF beside it, and the Visual C++ 2005

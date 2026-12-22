@@ -666,6 +666,30 @@ def QueryFullProcessImageNameW(emu, process, flags, buf, p_size):
     return 1
 
 
+@api("K32GetProcessImageFileNameW", 3)
+def K32GetProcessImageFileNameW(emu, process, buf, size):
+    """The path of a process's program in the native form, which names the volume's device in place of its drive: C: is
+    the first partition of the only disk here. Returns the length without the NUL, or 0 when the buffer is too small.
+    Windows 7's KERNEL32 has it, which is PSAPI's GetProcessImageFileName."""
+    from .processes import process_of_handle
+    from .security import ERROR_INSUFFICIENT_BUFFER
+    from .winapi import module_file_name
+
+    target = process_of_handle(emu, process)
+    if target is None:
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    path = module_file_name(target, 0).decode("cp1252")
+    if path[:2].upper() != "C:":
+        raise NotImplementedError(f"K32GetProcessImageFileNameW of {path}")
+    text = "\\Device\\HarddiskVolume1" + path[2:]
+    if size <= len(text):
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(buf, (text + "\0").encode("utf-16-le"))
+    return len(text)
+
+
 @api("K32QueryWorkingSet", 3)
 def K32QueryWorkingSet(emu, process, buffer, size):
     """PSAPI_WORKING_SET_INFORMATION: the number of pages, then a PSAPI_WORKING_SET_BLOCK for each, which holds the
@@ -738,6 +762,57 @@ def InitOnceExecuteOnce(emu, p_once, routine, parameter, p_context):
         emu.put_ptr(p_once, emu.ptr(p_new) & ~RESERVED | COMPLETE)
     if p_context:
         emu.put_ptr(p_context, emu.ptr(p_once) & ~RESERVED)
+    return 1
+
+
+@api("InitOnceBeginInitialize", 4)
+def InitOnceBeginInitialize(emu, p_once, flags, p_pending, p_context):
+    """Asks whether a one-time set-up is still to be done (Windows Vista and later). The INIT_ONCE's low two bits are 0
+    before it, 1 while one thread does it, 3 while any thread may (INIT_ONCE_ASYNC), and 2 with the context above them
+    when it is done, as in Wine. The call fails when the flags don't match how the set-up was begun."""
+    from . import threads
+
+    CHECK_ONLY, ASYNC, RESERVED = 1, 2, 3
+
+    def state() -> int:
+        return emu.ptr(p_once) & RESERVED
+
+    if flags & CHECK_ONLY:
+        if flags & ASYNC or state() != 2:
+            emu.last_error = 87 if flags & ASYNC else 31  # ERROR_INVALID_PARAMETER, ERROR_GEN_FAILURE
+            return 0
+    else:
+        if state() == 1 and not flags & ASYNC:
+            threads.wait(emu, lambda: state() != 1, 0xFFFFFFFF, f"the one-time set-up at 0x{p_once:X}")
+        if state() == 0:
+            emu.put_ptr(p_once, 3 if flags & ASYNC else 1)
+            emu.put_u32(p_pending, 1)
+            return 1
+        if state() != 2:
+            if state() == 1 or not flags & ASYNC:
+                emu.last_error = 87
+                return 0
+            emu.put_u32(p_pending, 1)
+            return 1
+    emu.put_u32(p_pending, 0)
+    if p_context:
+        emu.put_ptr(p_context, emu.ptr(p_once) & ~RESERVED)
+    return 1
+
+
+@api("InitOnceComplete", 3)
+def InitOnceComplete(emu, p_once, flags, context):
+    """Ends the set-up InitOnceBeginInitialize began, keeping `context`, or with INIT_ONCE_INIT_FAILED puts the
+    INIT_ONCE back as it was before it."""
+    ASYNC, FAILED, RESERVED = 2, 4, 3
+    state = emu.ptr(p_once) & RESERVED
+    if context & RESERVED or flags & FAILED and (context or flags & ASYNC) or state == 3 and not flags & ASYNC:
+        emu.last_error = 87
+        return 0
+    if state not in (1, 3):
+        emu.last_error = 31
+        return 0
+    emu.put_ptr(p_once, 0 if flags & FAILED else context | 2)
     return 1
 
 
