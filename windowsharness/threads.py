@@ -557,16 +557,21 @@ def _pass_time(emu, ready: Callable[[], bool], until_us: Optional[int]) -> bool:
     callback comes whatever the driver allows, as the end of the first thread's own does: the program asked for it,
     and the driver takes no step while a thread waits there (as when such a wait ran below the first thread's)."""
     for _ in range(100_000):
-        run_others(emu, ready)
+        ran = run_others(emu, ready)
         if ready():
             return True
-        if until_us is not None and clock.now(emu) >= until_us:
+        before = clock.now(emu)
+        if until_us is not None and before >= until_us:
             return False
         limit, parked = until_us, _parked_due(emu)
         if parked is not None:
             limit = parked if limit is None else min(limit, parked)
         if not clock.jump(emu, limit):
             return False
+        if not ran and limit is not None and before == clock.now(emu) < limit:
+            # Something is due that nothing can take: a timer of a thread that waits in a call, not for a message.
+            # The timer's message comes late, and the sleep or timed wait ends at its time all the same.
+            clock.advance(emu, min(1000, limit - before))
         from . import user32
 
         user32.post_due_timers(emu)

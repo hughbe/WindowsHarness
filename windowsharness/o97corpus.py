@@ -163,6 +163,7 @@ class Corpus:
     # it was in and the window Outlook showed. Outlook 97's slowest case takes about 16 minutes on a loaded Mac. The
     # environment variable WINDOWSHARNESS_CASE_SECONDS (main's --case-seconds) overrides it.
     case_seconds: Optional[float] = 1800.0
+    every_case: Optional[Callable] = None  # every_case(emu, built) -> problems, checked after each case, as Case.check
     first_steps: Optional[List[Callable]] = None  # what the user does in Outlook to make the world; None: [_contact]
 
 
@@ -465,8 +466,22 @@ def _rules_dialog(steps: List[Callable], expect: dict) -> Value:
     return Value(steps + [click(IDOK)], expect)
 
 
-def words(text: str) -> Value:
-    return _rules_dialog(replace_text(2701, text), {"value": text})
+# The box for a word in Outlook 97's and 98's dialog, which holds one, and Outlook 2000's box and its Add button
+WORD, NEW_WORD, ADD_WORD = 2701, 6908, 6910
+
+
+def add_word(emu) -> None:
+    """A step: Add, in the dialog that keeps a list of words (Outlook 2000's). The dialog for one word has no list."""
+    if has_control(emu, ADD_WORD):
+        click(ADD_WORD)(emu)
+
+
+def words(text: str, *more: str) -> Value:
+    """A word or phrase typed for an element that searches for words, or several in Outlook 2000's dialog."""
+    steps: List[Callable] = []
+    for word in (text,) + more:
+        steps += replace_text(lambda emu: WORD if has_control(emu, WORD) else NEW_WORD, word) + [add_word]
+    return _rules_dialog(steps, {"value": text})
 
 
 def categories(typed_: str, kept: str) -> Value:
@@ -1112,6 +1127,8 @@ def build(case: Case, coverage: Optional[dict] = None, start_after: Optional[int
         export, own = emu.files.get(EXPORT_FILE.upper()), emu.files.get(current().rules_file.upper())
         built = Built(bytes(export) if export is not None else None, bytes(own) if own is not None else None,
                       list(emu.messages), errors, emu.state.get("descriptions"), clock.now(emu))
+        if current().every_case is not None:
+            built.errors += current().every_case(emu, built)
         if case.check is not None:  # counted too: a check can work Outlook further (File > Exit, say)
             built.errors += case.check(emu, built)
         built.programs = started_programs(emu, marks)

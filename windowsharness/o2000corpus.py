@@ -19,7 +19,7 @@ import sys
 from functools import partial
 from typing import List, Optional
 
-from . import exchange, o97corpus as c, o98corpus
+from . import exchange, o97corpus as c, o98corpus, processes, user32
 from .binary import CACHE_DIR
 
 
@@ -36,17 +36,50 @@ def new_world(server: Optional[exchange.ExchangeServer] = None, mailbox: bool = 
 DEFINITIONS = o98corpus.Definitions(0x3A420000, ((0x3A497648, 29), (0x3A497AD0, 28), (0x3A497F30, 24)), "OUTLLIBR.DLL")
 
 
+def assistant_shown(emu, _built) -> List[str]:
+    """What is wrong when the Office Assistant isn't shown: its server (AGENTSVR.EXE, Microsoft Agent) runs as a
+    process of its own, and the character is its visible AGENTANIM window."""
+    running = [p for p in processes.processes(emu).values() if (p.module_path or b"").upper().endswith(b"AGENTSVR.EXE")
+               and not getattr(p, "ended", False)]
+    shown = [w for w in user32.windows(emu).values() if w.cls.name.upper() == "AGENTANIM" and w.visible]
+    return [] if running and shown else ["the Office Assistant isn't shown"]
+
+
 def cases() -> List[c.Case]:
     from . import o2000corpus_r1
 
     return o2000corpus_r1.cases()
 
 
+INTRO = ["Rules files made by Outlook 2000's own Rules Wizard (in `OUTLLIB.DLL` 9.0.0.2711), run in the emulator "
+         "harness (`windowsharness/o2000corpus.py`). Each case is a user's steps in the wizard and its window. "
+         "`Outlook2000_<section>_<case>.rwz` is what Export Rules wrote, before OK, and `_Own.rwz` is Outlook 2000's "
+         "own copy, which OK writes, in `%APPDATA%\\Microsoft\\Outlook\\<profile name>.RWZ`. Its own copy starts "
+         "with a rule of its own, `#NET FOLDERS#` (`0x00E7` and `0x0141`, turned off), which Export Rules leaves out. "
+         "`Outlook2000Corpus.json` says what was typed in for each case; its `rules` are the export's, and its "
+         "`ownRules` the own copy's when they differ.", "",
+         "Outlook 2000 was installed as its Windows Installer package says for Corporate or Workgroup mail support on "
+         "Windows NT 4.0, with its own MAPI and Exchange client, and `AdContac.dll` as the custom action. The Office "
+         "Assistant was shown in every case. Only the Exchange server is the harness's model, built from the Exchange "
+         "protocol documents. No product key was used, so Office's licence verification shows \"Required registry "
+         "information is missing and this application cannot run.\" as Outlook starts, in every case.", ""]
+
+SECTIONS = {
+    "Conditions": "Every condition the new-rule wizard offers, alone. `_Sent` cases are in a rule for sent messages.",
+    "Actions": "Every action the new-rule wizard offers, alone. `_Sent` cases are in a rule for sent messages.",
+    "Exceptions": "Every exception the new-rule wizard offers, alone. `_Sent` cases are in a rule for sent messages.",
+    "Rules": "The other types of rule on the wizard's first page, a rule with no conditions, and \"stop processing "
+             "more rules\".",
+    "Options": "Export then Import, the rules file Outlook keeps itself, and an Outlook 97 file imported.",
+    "Versions": "The version stamp: several words in one element, a file for Outlook 98, files of Outlook 98 and of "
+                "other stamps imported, and files with elements only Outlook 2000 and later have.",
+}
+
 OUTLOOK2000 = dataclasses.replace(
     o98corpus.OUTLOOK98, prefix="Outlook2000", module="windowsharness.o2000corpus", new_world=new_world,
     offered=partial(o98corpus._outllib_offered, layout=DEFINITIONS), cases=cases,
-    first_steps=[c.install_forms, c._contact],
-    timings=os.path.join(CACHE_DIR, "o2000corpus-timings.json"))
+    first_steps=[c.install_forms, c._contact], every_case=assistant_shown, intro=INTRO,
+    sections=SECTIONS, timings=os.path.join(CACHE_DIR, "o2000corpus-timings.json"))
 CORPUS = OUTLOOK2000
 
 
