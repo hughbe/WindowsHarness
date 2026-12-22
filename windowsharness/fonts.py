@@ -68,13 +68,33 @@ def _path(family: str, bold: bool, italic: bool) -> Optional[str]:
     return None
 
 
+def _family(name: str) -> str:
+    """The family offered (FAMILIES) that Windows would pick for a LOGFONT face name."""
+    key = (name or "").strip().upper()
+    family = next((f for f in FAMILIES if f.upper() == key), None)
+    return family or ("Courier New" if key in FIXED else "Arial")
+
+
+@lru_cache(maxsize=16)
+def data(name: str, bold: bool, italic: bool, tag: bytes = b"") -> Optional[bytes]:
+    """The bytes of the font file face() reads for this face, or of its table `tag`; None if it has no such table."""
+    family = _family(name)
+    with open(_path(family, bold, italic) or _path("Arial", bold, italic), "rb") as f:
+        whole = f.read()
+    if not tag:
+        return whole
+    for i in range(int.from_bytes(whole[4:6], "big")):  # the table directory: tag, checksum, offset, length
+        entry = whole[12 + 16 * i:28 + 16 * i]
+        if entry[:4] == tag:
+            start, size = int.from_bytes(entry[8:12], "big"), int.from_bytes(entry[12:16], "big")
+            return whole[start:start + size]
+    return None
+
+
 @lru_cache(maxsize=None)
 def face(name: str, bold: bool = False, italic: bool = False) -> Face:
     """The face Windows would pick for a LOGFONT face name, weight and italic flag."""
-    key = (name or "").strip().upper()
-    family = next((f for f in FAMILIES if f.upper() == key), None)
-    if family is None:
-        family = "Courier New" if key in FIXED else "Arial"
+    family = _family(name)
     path = _path(family, bold, italic) or _path("Arial", bold, italic)
     from fontTools.ttLib import TTFont
 

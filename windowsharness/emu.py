@@ -427,6 +427,7 @@ class Emulator:
         from . import winmm  # noqa: F401  (WINMM.DLL: RIFF files in memory and wave devices)
         from . import imm32  # noqa: F401  (IMM32.DLL: the Input Method Manager, with no IME)
         from . import crypt  # noqa: F401  (ADVAPI32.DLL's CryptoAPI hashes)
+        from . import officexp  # noqa: F401  (calls that Office XP makes and earlier versions don't)
 
         if data is None:
             with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
