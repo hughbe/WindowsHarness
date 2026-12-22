@@ -5,6 +5,7 @@ Wine's loader does it (loader.c: alloc_tls_slot, alloc_thread_tls, call_tls_call
 import struct
 
 from windowsharness import threads, tls
+from windowsharness.arch import X86
 from windowsharness.emu import TEB_BASE, Emulator
 
 BASE = 0x60000000
@@ -57,7 +58,7 @@ def _load(emu: Emulator, tmp_path, name: str, base: int = BASE, callbacks: bool 
 
 
 def _array(teb: bytes) -> int:
-    return struct.unpack_from("<I", teb, tls.TEB_TLS_POINTER)[0]
+    return struct.unpack_from("<I", teb, X86.tls_pointer)[0]
 
 
 def test_a_module_s_thread_data_gets_an_index_and_a_copy_for_each_thread(tmp_path):
@@ -66,7 +67,7 @@ def test_a_module_s_thread_data_gets_an_index_and_a_copy_for_each_thread(tmp_pat
     and reads its data through fs:[0x2C]. A thread started later gets its own copy of the template, not the first
     thread's block."""
     emu = Emulator()
-    assert emu.u32(TEB_BASE + tls.TEB_TLS_POINTER) == 0
+    assert emu.u32(TEB_BASE + X86.tls_pointer) == 0
     base = _load(emu, tmp_path, "first.dll")
     assert emu.u32(INDEX) == 0
     block = tls.blocks(emu)[0]
@@ -105,5 +106,5 @@ def test_with_no_module_with_thread_data_no_thread_gets_an_array():
     thread and in a new one."""
     emu = Emulator()
     t = threads.create(emu, 0x1000, 0, 0, 0)
-    assert emu.u32(TEB_BASE + tls.TEB_TLS_POINTER) == 0 and _array(t.teb) == 0
+    assert emu.u32(TEB_BASE + X86.tls_pointer) == 0 and _array(t.teb) == 0
     assert tls.blocks(emu) == {}

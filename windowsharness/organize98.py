@@ -107,7 +107,7 @@ def _pane(emu, page: Page) -> int:
     emu.call(_at(emu, CONSTRUCTOR), this=pane)
     explorer = emu.u32(_at(emu, EXPLORER))
     view = emu.u32(explorer + EXPLORER_VIEW)
-    emu.call(emu.u32(emu.u32(view) + 4), view)  # AddRef
+    emu.vcall(view, 1)  # AddRef
     window = next(h for h, w in user32.windows(emu).items()
                   if not w.parent and w.visible and w.cls.name == "RCTRL_RENWND32")
     for offset, value in ((0x04, pane), (0x08, explorer), (0x14, window), (0x48, view)):

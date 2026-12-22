@@ -690,7 +690,7 @@ def _classes():
 
         def QueryInterface(self, emu, iid, p_out):
             if emu.read(iid, 16) in (IID_IUNKNOWN, IID_ITYPELIB):
-                emu.put_u32(p_out, self.address)
+                emu.put_ptr(p_out, self.address)
                 self.refs += 1
                 return S_OK
             emu.put_u32(p_out, 0)
@@ -710,7 +710,7 @@ def _classes():
                 return TYPE_E_ELEMENTNOTFOUND
             ti = self.info(index)
             ti.refs += 1
-            emu.put_u32(p_out, ti.address)
+            emu.put_ptr(p_out, ti.address)
             return S_OK
 
         def GetTypeInfoType(self, emu, index, p_kind):
@@ -738,7 +738,7 @@ def _classes():
             return 0
 
         def GetTypeComp(self, emu, p_out):
-            emu.put_u32(p_out, TypeComp(emu, self, None).address)
+            emu.put_ptr(p_out, TypeComp(emu, self, None).address)
             return S_OK
 
         def GetDocumentation(self, emu, index, p_name, p_doc, p_context, p_file):
@@ -802,7 +802,7 @@ def _classes():
 
         def QueryInterface(self, emu, iid, p_out):
             if emu.read(iid, 16) in (IID_IUNKNOWN, IID_ITYPEINFO):
-                emu.put_u32(p_out, self.address)
+                emu.put_ptr(p_out, self.address)
                 self.refs += 1
                 return S_OK
             emu.put_u32(p_out, 0)
@@ -837,7 +837,7 @@ def _classes():
             return 0
 
         def GetTypeComp(self, emu, p_out):
-            emu.put_u32(p_out, TypeComp(emu, self.lib, self).address)
+            emu.put_ptr(p_out, TypeComp(emu, self.lib, self).address)
             return S_OK
 
         def GetFuncDesc(self, emu, index, p_out):
@@ -996,7 +996,7 @@ def _classes():
                 emu.put_u32(p_out, 0)
                 return TYPE_E_ELEMENTNOTFOUND
             ti.refs += 1
-            emu.put_u32(p_out, ti.address)
+            emu.put_ptr(p_out, ti.address)
             return S_OK
 
         def AddressOfMember(self, emu, memid, invkind, p_out):
@@ -1019,7 +1019,7 @@ def _classes():
         def GetContainingTypeLib(self, emu, p_lib, p_index):
             if p_lib:
                 self.lib.refs += 1
-                emu.put_u32(p_lib, self.lib.address)
+                emu.put_ptr(p_lib, self.lib.address)
             if p_index:
                 emu.put_u32(p_index, self.data.index)
             return S_OK
@@ -1044,7 +1044,7 @@ def _classes():
                     continue
                 owner, m = found
                 owner.refs += 1
-                emu.put_u32(p_info, owner.address)
+                emu.put_ptr(p_info, owner.address)
                 if isinstance(m, Func):
                     emu.put_u32(p_kind, 1)  # DESCKIND_FUNCDESC
                     emu.put_u32(p_bind, _write_funcdesc(emu, m, False))
@@ -1057,9 +1057,9 @@ def _classes():
                     if data.name.lower() == wanted:
                         ti = self.lib.info(i)
                         ti.refs += 1
-                        emu.put_u32(p_info, ti.address)
+                        emu.put_ptr(p_info, ti.address)
                         emu.put_u32(p_kind, 4)  # DESCKIND_TYPECOMP
-                        emu.put_u32(p_bind, TypeComp(emu, self.lib, ti).address)
+                        emu.put_ptr(p_bind, TypeComp(emu, self.lib, ti).address)
                         return S_OK
             emu.put_u32(p_info, 0)
             emu.put_u32(p_kind, 0)  # DESCKIND_NONE
@@ -1072,7 +1072,7 @@ def _classes():
                 if data.name.lower() == wanted:
                     ti = self.lib.info(i)
                     ti.refs += 1
-                    emu.put_u32(p_info, ti.address)
+                    emu.put_ptr(p_info, ti.address)
                     if p_comp:
                         emu.put_u32(p_comp, 0)
                     return S_OK
@@ -1505,7 +1505,7 @@ def LoadTypeLibEx(emu, p_path, regkind, p_out):
         emu.put_u32(p_out, 0)
         return TYPE_E_CANTLOADLIBRARY
     lib.refs += 1
-    emu.put_u32(p_out, lib.address)
+    emu.put_ptr(p_out, lib.address)
     full = len(path) > 1 and (path[1] == ":" or path.startswith("\\\\"))
     if regkind == REGKIND_REGISTER or (regkind == REGKIND_DEFAULT and not full):
         register(emu, lib, lib.path, None)
@@ -1525,7 +1525,7 @@ def LoadRegTypeLib(emu, p_guid, major, minor, lcid, p_out):
         emu.put_u32(p_out, 0)
         return TYPE_E_CANTLOADLIBRARY
     lib.refs += 1
-    emu.put_u32(p_out, lib.address)
+    emu.put_ptr(p_out, lib.address)
     return S_OK
 
 

@@ -534,7 +534,10 @@ def SetTimeZoneInformation(emu, p):
 @api("GetSystemInfo", 1)
 def GetSystemInfo(emu, p):
     """One Pentium, 4 KB pages, 64 KB allocation granularity: SYSTEM_INFO as Windows NT 4.0 fills it."""
-    emu.write(p, struct.pack("<HHIIIIIIIHH", 0, 0, 0x1000, 0x10000, 0x7FFEFFFF, 1, 1, 586, 0x10000, 5, 0x0204))
+    if emu.arch.bits == 64:  # PROCESSOR_ARCHITECTURE_AMD64 and PROCESSOR_AMD_X8664
+        emu.put("HHI3PIIIHH", p, 9, 0, 0x1000, 0x10000, 0x7FFFFFEFFFF, 1, 1, 8664, 0x10000, 6, 0x0F0B)
+    else:
+        emu.put("HHI3PIIIHH", p, 0, 0, 0x1000, 0x10000, 0x7FFEFFFF, 1, 1, 586, 0x10000, 5, 0x0204)
     return 0
 
 
@@ -629,6 +632,14 @@ def _mapped(emu) -> list:
 ERROR_BAD_LENGTH = 24
 
 
+@api("K32GetModuleFileNameExW", 4)
+def K32GetModuleFileNameExW(emu, process, module, buf, size):
+    """GetModuleFileNameW for a module of this process: the only one whose modules a program looks up here."""
+    if process != 0xFFFFFFFF:
+        raise NotImplementedError(f"K32GetModuleFileNameExW of process 0x{process:X}")
+    return HANDLERS["GetModuleFileNameW"][0](emu, module, buf, size)
+
+
 @api("K32QueryWorkingSet", 3)
 def K32QueryWorkingSet(emu, process, buffer, size):
     """PSAPI_WORKING_SET_INFORMATION: the number of pages, then a PSAPI_WORKING_SET_BLOCK for each, which holds the
@@ -644,11 +655,11 @@ def K32QueryWorkingSet(emu, process, buffer, size):
             kind = 6 if prot & UC_PROT_WRITE else 3
         blocks.extend((page << 12) | kind for page in range(begin >> 12, (end >> 12) + 1))
     if size >= 4:
-        emu.put_u32(buffer, len(blocks))
-    if size < 4 + 4 * len(blocks):
+        emu.put_ptr(buffer, len(blocks))
+    if size < emu.pointer_size * (1 + len(blocks)):
         emu.last_error = ERROR_BAD_LENGTH
         return 0
-    emu.write(buffer + 4, struct.pack(f"<{len(blocks)}I", *blocks))
+    emu.write(buffer + emu.pointer_size, emu.arch.pack(*blocks))
     return 1
 
 
@@ -658,13 +669,16 @@ def K32GetProcessMemoryInfo(emu, process, p_counters, size):
     set, its peak, the page file use and the private use are all the memory the emulator has mapped, since nothing
     is paged out; there are no page faults and no pool use. Windows 7's KERNEL32 has it, which is PSAPI's
     GetProcessMemoryInfo."""
-    if size < 40:
+    counters = "II8P"
+    basic = emu.arch.layout(counters).size
+    if size < basic:
         emu.last_error = ERROR_INSUFFICIENT_BUFFER
         return 0
     used = min(sum(end - begin + 1 for begin, end, _ in _mapped(emu)), 0xFFFFFFFF)
-    emu.write(p_counters, struct.pack("<10I", 40 if size < 44 else 44, 0, used, used, 0, 0, 0, 0, used, used))
-    if size >= 44:
-        emu.put_u32(p_counters + 40, used)
+    extended = size >= basic + emu.pointer_size
+    emu.put(counters, p_counters, basic + emu.pointer_size if extended else basic, 0, used, used, 0, 0, 0, 0, used, used)
+    if extended:
+        emu.put_ptr(p_counters + basic, used)
     return 1
 
 
@@ -735,7 +749,7 @@ def _get_module_handle_ex(wide: bool):
         else:
             handle = HANDLERS["GetModuleHandleW" if wide else "GetModuleHandleA"][0](emu, p_name)
         if p_module:
-            emu.put_u32(p_module, handle)
+            emu.put_ptr(p_module, handle)
         if not handle:
             emu.last_error = 126  # ERROR_MOD_NOT_FOUND
             return 0

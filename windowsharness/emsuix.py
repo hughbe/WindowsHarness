@@ -351,7 +351,7 @@ class Assistant:
             emu.state["registry"] = registry
         ext = emu.call(EXCHANGE_REG_EXT)
         self.callback = mapi.ExchExtCallback(emu, self.session)
-        return emu.call(emu.u32(emu.u32(ext) + 12), ext, self.callback.address, EECONTEXT_SESSION, 0)
+        return emu.vcall(ext, 3, self.callback.address, EECONTEXT_SESSION, 0)
 
     def pump(self, rounds: int = 20) -> int:
         """Deliver what was posted, then fire each timer, until nothing is left (Windows would, as time passes).

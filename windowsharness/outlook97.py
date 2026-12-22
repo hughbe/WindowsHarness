@@ -316,7 +316,7 @@ def register_automation(emu: Emulator) -> None:
     library = emu.u32(out)
     if emu.call(exports["RegisterTypeLib"], library, path, 0) != 0:
         raise EmuError("setup", "RegisterTypeLib failed for STDOLE2.TLB", 0)
-    emu.call(emu.u32(emu.u32(library) + 8), library)  # IUnknown::Release
+    emu.vcall(library, 2)  # IUnknown::Release
     # Windows registers OLE Automation 1.0 itself, as STDOLE32.TLB, which MSOUTL8.OLB refers to. That file isn't on
     # the CD, so here version 1.0's key names STDOLE2.TLB: a stand-in for Windows' own file.
     registry.import_registration(emu, "REGEDIT4\n[HKEY_CLASSES_ROOT\\TypeLib\\{00020430-0000-0000-C000-000000000046}"

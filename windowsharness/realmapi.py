@@ -39,15 +39,23 @@ def load(emu) -> None:
     """Install Windows Messaging (if a run hasn't) and load MAPI32.DLL, as a program's first MAPI call would."""
     from . import outlook97, winapi
 
-    if not getattr(emu, "libraries", {}).get("MAPI32.DLL"):
+    name = library(emu)
+    if not getattr(emu, "libraries", {}).get(name):
         outlook97.install_mapi(emu)
-    if not emu.module_named("MAPI32.DLL"):
-        if not winapi.load_library_now(emu, "MAPI32.DLL", emu.libraries["MAPI32.DLL"]):
-            raise EmuError("dllmain", "MAPI32.DLL's DllMain failed", 0)
+    if not emu.module_named(name):
+        if not winapi.load_library_now(emu, name, emu.libraries[name]):
+            raise EmuError("dllmain", f"{name}'s DllMain failed", 0)
+
+
+def library(emu) -> str:
+    """The DLL a program calls MAPI in: MAPI32.DLL, or Outlook's own OLMAPI32.DLL in a 64-bit program, since the 64-bit
+    MAPI32.DLL is part of Windows and not on Outlook's discs. OLMAPI32.DLL exports the same functions, which the stub
+    passes calls on to."""
+    return "MAPI32.DLL" if emu.arch.bits == 32 else "OLMAPI32.DLL"
 
 
 def export(emu, name: str) -> int:
-    module = emu.module_named("MAPI32.DLL")
+    module = emu.module_named(library(emu))
     for key in module.exports:
         if isinstance(key, str) and (key == name or key.startswith(name + "@")):
             return module.exports[key]
@@ -59,7 +67,59 @@ def call(emu, name: str, *args) -> int:
 
 
 def vcall(emu, obj: int, slot: int, *args) -> int:
-    return emu.call(emu.u32(emu.u32(obj) + 4 * slot), obj, *args, budget=BUDGET) & 0xFFFFFFFF
+    return emu.vcall(obj, slot, *args, budget=BUDGET) & 0xFFFFFFFF
+
+
+# ----- MAPI's structures, by the machine's pointer size ---------------------------------------------------------
+# An SPropValue is a tag, 4 bytes of padding and an 8-byte union on x86, where a count and a pointer (SBinary, and the
+# multiple-value types) are 4 bytes each. On x64 the pointer is 8 bytes, at a multiple of 8, so the union is 16.
+
+
+def prop_size(emu) -> int:
+    return emu.arch.layout("II2P").size
+
+
+def counted(emu, count: int, items: int) -> bytes:
+    """A count and a pointer: an SBinary, an ENTRYLIST or a multiple-value property's value."""
+    return emu.arch.layout("IP").pack(count, items)
+
+
+def read_counted(emu, p: int) -> tuple:
+    return emu.unpack("IP", p)
+
+
+def binaries(emu, items) -> int:
+    """An SBinary array."""
+    return emu.alloc_bytes(b"".join(counted(emu, len(v), emu.alloc_bytes(bytes(v) or b"\0")) for v in items)
+                           or bytes(16))
+
+
+def rows_of(emu, row_set: int) -> List[tuple]:
+    """The rows of an SRowSet, each as its SPropValue array's address and count."""
+    layout = emu.arch.layout("IIP")
+    rows = (emu.unpack("IIP", row_set + emu.pointer_size + layout.size * r) for r in range(emu.u32(row_set)))
+    return [(values, count) for _, count, values in rows]
+
+
+def address_list(emu, recipients) -> int:
+    """An ADRLIST, which has an SRowSet's layout, from each recipient's (SPropValue array, count)."""
+    entries = b"".join(emu.arch.layout("IIP").pack(0, count, values) for values, count in recipients)
+    return emu.alloc_bytes(emu.arch.pack(len(recipients)) + entries)
+
+
+def entry_list(emu, entry_ids) -> int:
+    return emu.alloc_bytes(counted(emu, len(entry_ids), binaries(emu, entry_ids)))
+
+
+def names(emu, guid: bytes, ids) -> int:
+    """An array of pointers to MAPINAMEIDs in one property set, each a number (MNID_ID) or a string (MNID_STRING)."""
+    p_guid = emu.alloc_bytes(guid)
+    pointers = []
+    for name in ids:
+        kind = MNID_ID if isinstance(name, int) else MNID_STRING
+        value = name if isinstance(name, int) else emu.alloc_bytes(name.encode("utf-16-le") + b"\0\0")
+        pointers.append(emu.alloc_bytes(emu.arch.layout("PIP").pack(p_guid, kind, value)))
+    return emu.alloc_bytes(emu.arch.pack(*pointers))
 
 
 def check(what: str, hr: int) -> None:
@@ -91,7 +151,8 @@ def read_value(emu, p: int):
     if kind == 0x001E:
         return _unansi(emu, emu.cstr(emu.u32(p + 8)))
     if kind == 0x0102:
-        return emu.read(emu.u32(p + 12), emu.u32(p + 8))
+        size, data = read_counted(emu, p + 8)
+        return emu.read(data, size)
     if kind in (0x0003, 0x000A):
         return emu.u32(p + 8)
     if kind == 0x000B:
@@ -99,21 +160,21 @@ def read_value(emu, p: int):
     if kind in (0x0040, 0x0014):
         return struct.unpack("<Q", emu.read(p + 8, 8))[0]
     if kind == 0x101E:
-        count, items = emu.u32(p + 8), emu.u32(p + 12)
-        return [_unansi(emu, emu.cstr(emu.u32(items + 4 * i))) for i in range(count)]
+        count, items = read_counted(emu, p + 8)
+        return [_unansi(emu, emu.cstr(item)) for item in emu.pointers(items, count)]
     return emu.read(p + 8, 8)
 
 
 def props(emu, p_props: int, count: int) -> Dict[int, object]:
-    return {emu.u32(p_props + 16 * i): read_value(emu, p_props + 16 * i) for i in range(count)}
+    at = [p_props + prop_size(emu) * i for i in range(count)]
+    return {emu.u32(p): read_value(emu, p) for p in at}
 
 
 def all_rows(emu, table: int) -> List[Dict[int, object]]:
     """Every row of a table (HrQueryAllRows), each as {tag: value}."""
     out = emu.alloc(4)
     check("HrQueryAllRows", call(emu, "HrQueryAllRows", table, 0, 0, 0, 0, out))
-    rows = emu.u32(out)
-    return [props(emu, emu.u32(rows + 4 + 12 * r + 8), emu.u32(rows + 4 + 12 * r + 4)) for r in range(emu.u32(rows))]
+    return [props(emu, values, count) for values, count in rows_of(emu, emu.u32(out))]
 
 
 def initialize(emu) -> None:
@@ -136,9 +197,7 @@ def create_profile(emu, name: str, pst_path: str, display: str = "Personal Folde
     check("CreateMsgService", vcall(emu, services, SERVICEADMIN_CREATE, _text(emu, "MSPST MS"), _text(emu, display), 0, 0))
     check("GetMsgServiceTable", vcall(emu, services, SERVICEADMIN_GET_TABLE, 0, out))
     uid = next(r[PR_SERVICE_UID] for r in all_rows(emu, emu.u32(out)) if r.get(PR_SERVICE_NAME) == "MSPST MS")
-    values = emu.alloc(32)
-    emu.write(values, struct.pack("<IIII", PR_PST_PATH, 0, _text(emu, pst_path), 0)
-              + struct.pack("<IIII", PR_DISPLAY_NAME, 0, _text(emu, display), 0))
+    values = prop_values(emu, {PR_PST_PATH: pst_path, PR_DISPLAY_NAME: display})
     check("ConfigureMsgService", vcall(emu, services, SERVICEADMIN_CONFIGURE, emu.alloc_bytes(uid), 0, 0, 2, values))
     vcall(emu, services, UNKNOWN_RELEASE)
     if default:
@@ -284,27 +343,39 @@ KEEP_OPEN_READWRITE = 0x2
 
 def prop_values(emu, props: dict) -> int:
     """An SPropValue array in the emulator's memory, from {tag: value} (by the tag's type)."""
+    pack = struct.pack
+
+    def ansi(value: str) -> int:
+        return emu.alloc_bytes(_ansi(emu, value) + b"\0")
+
+    def wide(value: str) -> int:
+        return emu.alloc_bytes(value.encode("utf-16-le") + b"\0\0")
+
+    def array(fmt: str, items) -> bytes:
+        return counted(emu, len(items), emu.alloc_bytes(b"".join(pack(fmt, i) for i in items) or bytes(8)))
+
+    def pointers(items) -> bytes:
+        return counted(emu, len(items), emu.alloc_bytes(emu.arch.pack(*items) or bytes(8)))
+
+    bodies = {
+        0x0002: lambda v: pack("<h", v), 0x0003: lambda v: pack("<I", v & 0xFFFFFFFF), 0x0004: lambda v: pack("<f", v),
+        0x0005: lambda v: pack("<d", v), 0x0006: lambda v: pack("<q", v), 0x0007: lambda v: pack("<d", v),
+        0x000A: lambda v: pack("<I", v & 0xFFFFFFFF), 0x000B: lambda v: pack("<H", 1 if v else 0),
+        0x0014: lambda v: pack("<Q", v), 0x0040: lambda v: pack("<Q", v),
+        0x001E: lambda v: emu.arch.pack(ansi(v)), 0x001F: lambda v: emu.arch.pack(wide(v)),
+        0x0048: lambda v: emu.arch.pack(emu.alloc_bytes(v)),
+        0x0102: lambda v: counted(emu, len(v), emu.alloc_bytes(bytes(v) or b"\0")),
+        0x1002: lambda v: array("<h", v), 0x1003: lambda v: array("<I", v), 0x1005: lambda v: array("<d", v),
+        0x1014: lambda v: array("<Q", v), 0x1040: lambda v: array("<Q", v),
+        0x101E: lambda v: pointers([ansi(item) for item in v]), 0x101F: lambda v: pointers([wide(item) for item in v]),
+        0x1048: lambda v: counted(emu, len(v), emu.alloc_bytes(b"".join(v) or bytes(16))),
+        0x1102: lambda v: counted(emu, len(v), binaries(emu, v)),
+    }
     out = bytearray()
     for tag, value in props.items():
-        kind = tag & 0xFFFF
-        if kind == 0x001E:
-            body = struct.pack("<I", emu.alloc_bytes(_ansi(emu, value) + b"\0")) + bytes(4)
-        elif kind == 0x0102:
-            body = struct.pack("<II", len(value), emu.alloc_bytes(bytes(value) or b"\0"))
-        elif kind == 0x0003:
-            body = struct.pack("<I", value & 0xFFFFFFFF) + bytes(4)
-        elif kind == 0x000B:
-            body = struct.pack("<H", 1 if value else 0) + bytes(6)
-        elif kind == 0x0040:
-            body = struct.pack("<Q", value)
-        elif kind == 0x1003:
-            body = struct.pack("<II", len(value), emu.alloc_bytes(struct.pack(f"<{len(value)}I", *value) or bytes(4)))
-        elif kind == 0x101E:
-            items = [emu.alloc_bytes(_ansi(emu, v) + b"\0") for v in value]
-            body = struct.pack("<II", len(items), emu.alloc_bytes(struct.pack(f"<{len(items)}I", *items) or bytes(4)))
-        else:
-            raise ValueError(f"type 0x{kind:04X}")
-        out += struct.pack("<II", tag, 0) + body
+        if tag & 0xFFFF not in bodies:
+            raise ValueError(f"type 0x{tag & 0xFFFF:04X}")
+        out += pack("<II", tag, 0) + bodies[tag & 0xFFFF](value).ljust(prop_size(emu) - 8, b"\0")
     return emu.alloc_bytes(bytes(out) or bytes(16))
 
 
@@ -362,11 +433,7 @@ FOLDER_DELETE_MESSAGES = 21
 
 def delete_messages(emu, folder: int, entry_ids) -> None:
     """IMAPIFolder::DeleteMessages: the messages with these entry IDs (an ENTRYLIST of SBinary), no flags."""
-    binaries = emu.alloc(8 * max(1, len(entry_ids)))
-    for i, eid in enumerate(entry_ids):
-        emu.write(binaries + 8 * i, struct.pack("<II", len(eid), emu.alloc_bytes(eid)))
-    entry_list = emu.alloc_bytes(struct.pack("<II", len(entry_ids), binaries))
-    check("DeleteMessages", vcall(emu, folder, FOLDER_DELETE_MESSAGES, entry_list, 0, 0, 0))
+    check("DeleteMessages", vcall(emu, folder, FOLDER_DELETE_MESSAGES, entry_list(emu, entry_ids), 0, 0, 0))
 
 
 def ipm_subtree(emu, store: int) -> int:
@@ -396,8 +463,7 @@ def create_message(emu, folder: int, props: dict, recipients=()) -> int:
     message = emu.u32(out)
     set_props(emu, message, props)
     if recipients:
-        entries = b"".join(struct.pack("<III", 0, len(r), prop_values(emu, r)) for r in recipients)
-        adrlist = emu.alloc_bytes(struct.pack("<I", len(recipients)) + entries)
+        adrlist = address_list(emu, [(prop_values(emu, r), len(r)) for r in recipients])
         check("ModifyRecipients", vcall(emu, message, MESSAGE_MODIFY_RECIPIENTS, 0, adrlist))  # MODRECIP_ADD
     check("SaveChanges", vcall(emu, message, PROP_SAVE_CHANGES, KEEP_OPEN_READWRITE))
     return message
@@ -405,16 +471,14 @@ def create_message(emu, folder: int, props: dict, recipients=()) -> int:
 
 PROP_GET_IDS_FROM_NAMES = 13
 MAPI_CREATE = 0x2
-MNID_ID = 0
+MNID_ID, MNID_STRING = 0, 1
 
 
 def named_tags(emu, obj: int, guid: bytes, ids, create: bool = True) -> List[int]:
     """IMAPIProp::GetIDsFromNames for numbered names (MNID_ID) in one property set: the property tag each maps to in
     obj's store, with its type left as PT_UNSPECIFIED (0); made if `create` (MAPI_CREATE)."""
-    p_guid = emu.alloc_bytes(guid)
-    names = [emu.alloc_bytes(struct.pack("<III", p_guid, MNID_ID, lid)) for lid in ids]
-    array, out = emu.alloc_bytes(struct.pack(f"<{len(names)}I", *names)), emu.alloc(4)
-    check("GetIDsFromNames", vcall(emu, obj, PROP_GET_IDS_FROM_NAMES, len(names), array,
+    ids, out = list(ids), emu.alloc(4)
+    check("GetIDsFromNames", vcall(emu, obj, PROP_GET_IDS_FROM_NAMES, len(ids), names(emu, guid, ids),
                                    MAPI_CREATE if create else 0, out))
     tags = emu.u32(out)
     return [emu.u32(tags + 4 + 4 * i) for i in range(emu.u32(tags))]

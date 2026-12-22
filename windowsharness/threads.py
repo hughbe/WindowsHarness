@@ -120,7 +120,7 @@ def thread_object(t: Thread) -> dict:
 
 def _save(emu, t: Thread) -> None:
     """The thread's TEB, which holds its last error and its TLS values too, as Windows NT keeps them."""
-    t.teb = bytes(emu.read(TEB_BASE, PAGE))
+    t.teb = bytes(emu.read(TEB_BASE, PAGE * emu.arch.teb_pages))
 
 
 def _load(emu, t: Thread) -> None:
@@ -132,17 +132,13 @@ def _load(emu, t: Thread) -> None:
 def clear_tls(emu, index: int) -> None:
     """TLS slot `index` set to 0 in every thread's TEB: the running thread's, and the saved TEBs of the others (as
     TlsAlloc and TlsFree do)."""
-    import struct
-
-    from .emu import TEB_TLS_SLOTS
-
-    offset = TEB_TLS_SLOTS + 4 * index
-    emu.put_u32(TEB_BASE + offset, 0)
+    offset = emu.arch.tls_slots + emu.pointer_size * index
+    emu.put_ptr(TEB_BASE + offset, 0)
     st = emu.__dict__.get("_threads")
     for tid, other in (st["threads"].items() if st else ()):
         if tid != st["current"] and other.teb:
             teb = bytearray(other.teb)
-            struct.pack_into("<I", teb, offset, 0)
+            teb[offset:offset + emu.pointer_size] = bytes(emu.pointer_size)
             other.teb = bytes(teb)
 
 
@@ -388,10 +384,6 @@ def run_thread(emu, t: Thread) -> None:
 
 def _run(emu, t: Thread, worker: Worker, caller: tuple, context) -> None:
     """A worker's job: one run of `t`, from its start or from where its last run stopped, on the worker's engine."""
-    import struct
-
-    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_ESP
-
     uc, counter = worker.uc, worker.counter
     mine = dict(zip(RUN_STATE, caller))
     outer_counter = mine["_counter"]
@@ -409,27 +401,24 @@ def _run(emu, t: Thread, worker: Worker, caller: tuple, context) -> None:
         if t.context is None:
             uc.context_restore(context)
             esp = t.stack + t.stack_size - 0x10
-            frame = struct.pack("<II", t.exit_address, t.param)
-            esp -= len(frame)
-            emu.write(esp, frame)
-            uc.reg_write(UC_X86_REG_ESP, esp)
-            uc.reg_write(UC_X86_REG_EBP, 0)
+            emu.arch.place_call(emu, esp, t.exit_address, (t.param,))
+            uc.reg_write(emu.arch.frame, 0)
             thread_attach(emu)
             start = t.start
         else:
             uc.context_restore(t.context)
-            start = uc.reg_read(UC_X86_REG_EIP)
+            start = uc.reg_read(emu.arch.ip)
             t.retried = True
             emu.resumed_thread = t  # the stub it stopped at runs again; emu clears `retried` once it returns
         emu._error = None
         emu.in_stub = None
         emu.run(start, t.exit_address, SLICE)
         failure = emu._error
-        eip = uc.reg_read(UC_X86_REG_EIP)
+        eip = uc.reg_read(emu.arch.ip)
         if failure is not None and failure.kind == "thread-exit":
             failure = None
         elif failure is None and eip == t.exit_address and t.state == "running":
-            t.exit_code = uc.reg_read(UC_X86_REG_EAX)
+            t.exit_code = uc.reg_read(emu.arch.result) & 0xFFFFFFFF
             t.state = "done"
         if t.state == "running":
             if failure is not None:
@@ -694,19 +683,26 @@ def create(emu, start: int, param: int, flags: int, stack_size: int = 0, cdecl: 
                exit_address=THREAD_EXIT_TOP - 4 * slot, slot=slot, cdecl=cdecl,
                suspend_count=1 if flags & CREATE_SUSPENDED else 0, emu=emu, obj=obj)
     # The new thread's TEB: no exception frame yet, its own stack, no last error and every TLS value 0.
-    import struct
-
-    teb = bytearray(emu.read(TEB_BASE, PAGE))
-    struct.pack_into("<III", teb, 0, 0xFFFFFFFF, stack + size, stack)
-    struct.pack_into("<I", teb, 0x24, tid)  # ClientId.UniqueThread
-    from .emu import TEB_LAST_ERROR, TEB_TLS_SLOTS, TLS_MINIMUM_AVAILABLE
-
-    struct.pack_into("<I", teb, TEB_LAST_ERROR, 0)
-    teb[TEB_TLS_SLOTS:TEB_TLS_SLOTS + 4 * TLS_MINIMUM_AVAILABLE] = bytes(4 * TLS_MINIMUM_AVAILABLE)  # every value 0
     from . import tls
+    from .emu import TLS_MINIMUM_AVAILABLE
+
+    a = emu.arch
+    teb = bytearray(emu.read(TEB_BASE, PAGE * a.teb_pages))
+
+    def pointer(offset: int, value: int) -> None:
+        teb[offset:offset + a.pointer] = a.pack(value)
+
+    if a.bits == 32:
+        pointer(0, 0xFFFFFFFF)
+    pointer(a.stack_base, stack + size)
+    pointer(a.stack_limit, stack)
+    pointer(a.thread_id, tid)  # ClientId.UniqueThread
+    teb[a.last_error:a.last_error + 4] = bytes(4)
+    for index in range(TLS_MINIMUM_AVAILABLE):
+        pointer(a.tls_slots + a.pointer * index, 0)
 
     # its own blocks of the modules' __declspec(thread) data (the creating thread's TEB was copied above)
-    struct.pack_into("<I", teb, tls.TEB_TLS_POINTER, tls.thread_array(emu))
+    pointer(a.tls_pointer, tls.thread_array(emu))
     t.teb = bytes(teb)
     st["threads"][tid] = t
     emu.route_fast()  # x86 routines run outside a counted slice's instruction count: Python handlers from now on
@@ -890,9 +886,7 @@ def SwitchToThread(emu):
 
 @api("InitializeCriticalSection", 1)
 def InitializeCriticalSection(emu, p):
-    import struct
-
-    emu.write(p, struct.pack("<IiIIII", 0, -1, 0, 0, 0, 0))
+    emu.put("PiI3P", p, 0, -1, 0, 0, 0, 0)
     return 0
 
 
@@ -920,20 +914,18 @@ def DeleteCriticalSection(emu, p):
 
 
 def _try_enter(emu, p) -> bool:
-    import struct
-
-    lock, recursion, owner = struct.unpack("<iII", emu.read(p + 4, 12))
+    p += emu.pointer_size  # past DebugInfo
+    lock, recursion, owner = emu.unpack("iIP", p)
     me = current_id(emu)
     if owner in (0, me) or recursion == 0:
-        emu.write(p + 4, struct.pack("<iII", lock + 1, recursion + 1, me))
+        emu.put("iIP", p, lock + 1, recursion + 1, me)
         return True
     return False
 
 
 def _free_for(emu, p, thread_id: int) -> bool:
-    import struct
-
-    lock, recursion, owner = struct.unpack("<iII", emu.read(p + 4, 12))
+    p += emu.pointer_size  # past DebugInfo
+    lock, recursion, owner = emu.unpack("iIP", p)
     return owner in (0, thread_id) or recursion == 0
 
 
@@ -955,13 +947,12 @@ def TryEnterCriticalSection(emu, p):
 
 @api("LeaveCriticalSection", 1)
 def LeaveCriticalSection(emu, p):
-    import struct
-
-    lock, recursion, owner = struct.unpack("<iII", emu.read(p + 4, 12))
+    p += emu.pointer_size  # past DebugInfo
+    lock, recursion, owner = emu.unpack("iIP", p)
     if owner != current_id(emu) or recursion == 0:
         return 0  # not the owner: Windows leaves the section as it is
     recursion -= 1
-    emu.write(p + 4, struct.pack("<iII", lock - 1, recursion, owner if recursion else 0))
+    emu.put("iIP", p, lock - 1, recursion, owner if recursion else 0)
     return 0
 
 
@@ -996,7 +987,7 @@ def _release_srw(emu, p, shared: bool) -> None:
     emu.put_u32(p, max(value - SRW_SHARED, 0) if shared else 0)
 
 
-HANDLERS["InitializeSRWLock"] = (lambda emu, p: emu.put_u32(p, 0), 1)
+HANDLERS["InitializeSRWLock"] = (lambda emu, p: emu.put_ptr(p, 0), 1)
 HANDLERS["AcquireSRWLockExclusive"] = (lambda emu, p: _acquire_srw(emu, p, False), 1)
 HANDLERS["AcquireSRWLockShared"] = (lambda emu, p: _acquire_srw(emu, p, True), 1)
 HANDLERS["ReleaseSRWLockExclusive"] = (lambda emu, p: _release_srw(emu, p, False), 1)

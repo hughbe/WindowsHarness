@@ -101,7 +101,7 @@ class Channel(mapi.MapiObject):
         server = emu.alloc(0x2C)
         emu.write(server, emu.read(message, 0x2C))
         emu.put_u32(server + 0x10, emu.u32(message + 0x10) & 0x7FFF)
-        hr = ndrole.vcall(emu, self.stub, 5, server, self.address)  # IRpcStubBuffer::Invoke
+        hr = emu.vcall(self.stub, 5, server, self.address)  # IRpcStubBuffer::Invoke
         emu.put_u32(p_status, 0)
         if hr:
             return hr
@@ -175,14 +175,14 @@ def fake_ole(monkeypatch, emu):
         return S_OK
 
     def marshal(emu, stream, p_iid, unknown, dest, context, flags):
-        ndrole.vcall(emu, unknown, 1)
+        emu.vcall(unknown, 1)
         data = emu.alloc_bytes(struct.pack("<I", unknown) + bytes(emu.read(p_iid, 4)))
-        return ndrole.vcall(emu, stream, 4, data, 8, 0)  # IStream::Write
+        return emu.vcall(stream, 4, data, 8, 0)  # IStream::Write
 
     def unmarshal(emu, stream, p_iid, ppv):
-        ndrole.vcall(emu, stream, 5, 0, 0, 0, 0)  # Seek to the start
+        emu.vcall(stream, 5, 0, 0, 0, 0)  # Seek to the start
         data = emu.alloc(8)
-        ndrole.vcall(emu, stream, 3, data, 8, 0)  # Read
+        emu.vcall(stream, 3, data, 8, 0)  # Read
         emu.put_u32(ppv, emu.u32(data))
         return S_OK
 
@@ -199,11 +199,11 @@ def _connected_proxy(emu, dll, server):
     factory = _factory(emu, dll)
     p_iid = emu.alloc_bytes(IID_ITEST)
     p_proxy, ppv, p_stub = emu.alloc(4), emu.alloc(4), emu.alloc(4)
-    assert ndrole.vcall(emu, factory, 3, 0, p_iid, p_proxy, ppv) == S_OK  # CreateProxy
-    assert ndrole.vcall(emu, factory, 4, p_iid, server.address, p_stub) == S_OK  # CreateStub
+    assert emu.vcall(factory, 3, 0, p_iid, p_proxy, ppv) == S_OK  # CreateProxy
+    assert emu.vcall(factory, 4, p_iid, server.address, p_stub) == S_OK  # CreateStub
     channel = Channel(emu)
     channel.stub = emu.u32(p_stub)
-    assert ndrole.vcall(emu, emu.u32(p_proxy), 3, channel.address) == S_OK  # IRpcProxyBuffer::Connect
+    assert emu.vcall(emu.u32(p_proxy), 3, channel.address) == S_OK  # IRpcProxyBuffer::Connect
     return emu.u32(ppv), emu.u32(p_proxy), channel
 
 
@@ -251,23 +251,23 @@ def test_a_stub_unmarshals_the_request_calls_the_object_and_marshals_the_reply(e
     server = Server(emu)
     factory = _factory(emu, dll)
     p_stub = emu.alloc(4)
-    assert ndrole.vcall(emu, factory, 4, emu.alloc_bytes(IID_ITEST), server.address, p_stub) == S_OK
+    assert emu.vcall(factory, 4, emu.alloc_bytes(IID_ITEST), server.address, p_stub) == S_OK
     stub = emu.u32(p_stub)
     assert server.refs == 2 and emu.u32(stub + ndrole.STUB_SERVER) == server.address
     assert emu.u32(factory + 4) == 2  # the stub holds the factory
-    assert ndrole.vcall(emu, stub, 6, emu.alloc_bytes(IID_ITEST)) == stub  # IsIIDSupported
-    assert ndrole.vcall(emu, stub, 6, emu.alloc_bytes(bytes(16))) == 0
-    assert ndrole.vcall(emu, stub, 7) == 1  # CountRefs
+    assert emu.vcall(stub, 6, emu.alloc_bytes(IID_ITEST)) == stub  # IsIIDSupported
+    assert emu.vcall(stub, 6, emu.alloc_bytes(bytes(16))) == 0
+    assert emu.vcall(stub, 7) == 1  # CountRefs
     channel = Channel(emu)
     message = emu.alloc(0x2C)
     emu.put_u32(message + 8, emu.alloc_bytes(struct.pack("<II", 7, 8)))
     emu.put_u32(message + 0x0C, 8)
     emu.put_u32(message + 0x10, 3)  # Add
-    assert ndrole.vcall(emu, stub, 5, message, channel.address) == S_OK  # Invoke
+    assert emu.vcall(stub, 5, message, channel.address) == S_OK  # Invoke
     assert server.calls == [("Add", 7, 8)]
     assert emu.read(emu.u32(message + 8), emu.u32(message + 0x0C)) == struct.pack("<II", 15, S_OK)
     # Release through the DLL's own Release (NdrCStdStubBuffer_Release): disconnected, the factory let go
-    assert ndrole.vcall(emu, stub, 2) == 0
+    assert emu.vcall(stub, 2) == 0
     assert server.refs == 1 and emu.u32(factory + 4) == 1
 
 
@@ -276,12 +276,12 @@ def test_a_stub_returns_a_failed_unmarshal_as_an_hresult(emu):
     server = Server(emu)
     factory = _factory(emu, dll)
     p_stub = emu.alloc(4)
-    ndrole.vcall(emu, factory, 4, emu.alloc_bytes(IID_ITEST), server.address, p_stub)
+    emu.vcall(factory, 4, emu.alloc_bytes(IID_ITEST), server.address, p_stub)
     message = emu.alloc(0x2C)
     emu.put_u32(message + 8, emu.alloc_bytes(b"\x01"))  # too short for Add's two longs
     emu.put_u32(message + 0x0C, 1)
     emu.put_u32(message + 0x10, 3)
-    assert ndrole.vcall(emu, emu.u32(p_stub), 5, message, Channel(emu).address) == \
+    assert emu.vcall(emu.u32(p_stub), 5, message, Channel(emu).address) == \
         ndrole.hresult_from_win32(ndrole.RPC_X_BAD_STUB_DATA)
     assert server.calls == []
 
@@ -368,7 +368,7 @@ def test_a_disconnected_proxy_fails_the_call_and_clears_its_out_parameters(emu):
     dll = _dll(emu)
     server = Server(emu)
     iface, proxy, channel = _connected_proxy(emu, dll, server)
-    assert ndrole.vcall(emu, proxy, 4) == 0  # IRpcProxyBuffer::Disconnect
+    assert emu.vcall(proxy, 4) == 0  # IRpcProxyBuffer::Disconnect
     total = emu.alloc_bytes(struct.pack("<I", 77))
     thunk = emu.u32(emu.u32(iface) + 12)
     assert emu.call(_caller(emu, 4), thunk, iface, 1, 2, total) == ndrole.CO_E_OBJNOTCONNECTED
@@ -380,21 +380,21 @@ def test_a_proxy_s_iunknown_goes_to_its_outer_object_and_its_buffer_answers_for_
     factory = _factory(emu, dll)
     outer = Server(emu)
     p_proxy, ppv = emu.alloc(4), emu.alloc(4)
-    assert ndrole.vcall(emu, factory, 3, outer.address, emu.alloc_bytes(IID_ITEST), p_proxy, ppv) == S_OK
+    assert emu.vcall(factory, 3, outer.address, emu.alloc_bytes(IID_ITEST), p_proxy, ppv) == S_OK
     assert outer.refs == 2  # CreateProxy AddRefs the interface, which is the outer object's AddRef
     iface, proxy = emu.u32(ppv), emu.u32(p_proxy)
     assert iface == proxy + 4
     out = emu.alloc(4)
-    assert ndrole.vcall(emu, iface, 0, emu.alloc_bytes(IID_ITEST), out) == S_OK and emu.u32(out) == outer.address
+    assert emu.vcall(iface, 0, emu.alloc_bytes(IID_ITEST), out) == S_OK and emu.u32(out) == outer.address
     assert outer.refs == 3
-    assert ndrole.vcall(emu, proxy, 0, emu.alloc_bytes(ndrole.IID_IRPCPROXYBUFFER), out) == S_OK
+    assert emu.vcall(proxy, 0, emu.alloc_bytes(ndrole.IID_IRPCPROXYBUFFER), out) == S_OK
     assert emu.u32(out) == proxy and emu.u32(proxy + ndrole.PROXY_REFS) == 2
     # the proxy buffer's QueryInterface for the interface counts the reference on the outer object, which the CD
     # OLE32 releases through the interface pointer
-    assert ndrole.vcall(emu, proxy, 0, emu.alloc_bytes(IID_ITEST), out) == S_OK and emu.u32(out) == iface
+    assert emu.vcall(proxy, 0, emu.alloc_bytes(IID_ITEST), out) == S_OK and emu.u32(out) == iface
     assert outer.refs == 4 and emu.u32(proxy + ndrole.PROXY_REFS) == 2
-    assert ndrole.vcall(emu, iface, 2) == 3  # IUnknown_Release_Proxy: the outer object's Release
-    assert ndrole.vcall(emu, factory, 3, 0, emu.alloc_bytes(bytes(16)), p_proxy, ppv) == E_NOINTERFACE
+    assert emu.vcall(iface, 2) == 3  # IUnknown_Release_Proxy: the outer object's Release
+    assert emu.vcall(factory, 3, 0, emu.alloc_bytes(bytes(16)), p_proxy, ppv) == E_NOINTERFACE
 
 
 def test_windows_registers_ole_s_interfaces_with_its_proxy_stub_class():

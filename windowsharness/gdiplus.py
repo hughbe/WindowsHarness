@@ -22,7 +22,7 @@ def _versions(emu) -> tuple:
 def _notification_hook(emu, p_token):
     """NotificationHook: what a program calls from its own message loop when it has asked GDI+ not to start its
     background thread. It gives a token for NotificationUnhook."""
-    emu.put_u32(p_token, 1)
+    emu.put_ptr(p_token, 1)
     return OK
 
 
@@ -37,21 +37,19 @@ def GdiplusStartup(emu, p_token, p_input, p_output):
     NotificationUnhook functions the program calls instead, and must be given."""
     if not p_token or not p_input:
         return INVALID_PARAMETER
-    version = emu.u32(p_input)
+    version, _, suppress_thread, _ = emu.unpack("IPii", p_input)
     if version not in _versions(emu):
         emu.events.append(("GdiplusStartup", version))
         return UNSUPPORTED_GDIPLUS_VERSION
-    suppress_thread = emu.u32(p_input + 8)
     if suppress_thread and not p_output:
         return INVALID_PARAMETER
     if p_output:
-        emu.put_u32(p_output, stub(emu, "GDIPLUS", "GdiplusNotificationHook", _notification_hook, 1)
-                    if suppress_thread else 0)
-        emu.put_u32(p_output + 4, stub(emu, "GDIPLUS", "GdiplusNotificationUnhook", _notification_unhook, 1)
-                    if suppress_thread else 0)
+        hooks = (stub(emu, "GDIPLUS", "GdiplusNotificationHook", _notification_hook, 1),
+                 stub(emu, "GDIPLUS", "GdiplusNotificationUnhook", _notification_unhook, 1))
+        emu.put("2P", p_output, *(hooks if suppress_thread else (0, 0)))
     clients = emu.state.setdefault("gdiplus_clients", [])
     clients.append(len(clients) + 1)
-    emu.put_u32(p_token, clients[-1])
+    emu.put_ptr(p_token, clients[-1])
     return OK
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import struct
 
 from . import winapi
-from .winapi import HANDLERS, api
+from .winapi import FAKE_MODULES, HANDLERS, api
 
 ERROR_NO_TOKEN = 1008
 ERROR_INSUFFICIENT_BUFFER = 122
@@ -134,16 +134,16 @@ def OpenProcessToken(emu, process, access, p_token):
     if bits:
         k = (bits & -bits).bit_length() - 1
         emu.put_u32(TOKENS_FREE, bits & ~(1 << k))
-        emu.put_u32(p_token, _pool(emu) + 4 * k)
+        emu.put_ptr(p_token, _pool(emu) + 4 * k)
     else:
-        emu.put_u32(p_token, _new_handle(emu, Token(access)))
+        emu.put_ptr(p_token, _new_handle(emu, Token(access)))
     return 1
 
 
 @api("OpenThreadToken", 4)
 def OpenThreadToken(emu, thread, access, open_as_self, p_token):
     """No thread impersonates anyone, so a thread has no token of its own."""
-    emu.put_u32(p_token, 0)
+    emu.put_ptr(p_token, 0)
     emu.last_error = ERROR_NO_TOKEN
     return 0
 
@@ -208,20 +208,21 @@ def _token_info(emu, cls: int, at: int):
     """The bytes of a token's information class, laid out to be written at `at` (pointers inside point into it)."""
     user = sid_bytes(*USER_SID)
     if cls in (TOKEN_USER, TOKEN_OWNER):
-        head = struct.pack("<II", at + 8, 0) if cls == TOKEN_USER else struct.pack("<I", at + 4)
-        return head + user
+        layout = emu.arch.layout("PI" if cls == TOKEN_USER else "P")
+        return layout.pack(at + layout.size, *([0] if cls == TOKEN_USER else [])) + user
     if cls == TOKEN_PRIMARY_GROUP:
-        return struct.pack("<I", at + 4) + user
+        return emu.arch.pack(at + emu.pointer_size) + user
     if cls == TOKEN_GROUPS:
         groups = TOKEN_GROUP_LIST
-        head = 4 + 8 * len(groups)
+        entry = emu.arch.layout("PI")
+        head = emu.pointer_size + entry.size * len(groups)
         sids, entries = b"", b""
         for sid, attributes in groups:
-            entries += struct.pack("<II", at + head + len(sids), attributes)
+            entries += entry.pack(at + head + len(sids), attributes)
             sids += sid_bytes(*sid)
-        return struct.pack("<I", len(groups)) + entries + sids
+        return emu.arch.pack(len(groups)) + entries + sids
     if cls == TOKEN_DEFAULT_DACL:
-        return struct.pack("<I", 0)  # no default DACL
+        return emu.arch.pack(0)  # no default DACL
     if cls == TOKEN_STATISTICS:
         # TokenId and AuthenticationId (LUIDs), ExpirationTime, type (primary), impersonation level, sizes, counts
         return struct.pack("<IIIIqIIIIII", 0x1000, 0, 0x3E7 + 0x1000, 0, 0x7FFFFFFFFFFFFFFF, 1, 0, 500, 500, 2, 0) + \
@@ -306,7 +307,7 @@ def _convert_sid_to_string(wide: bool):
         data = text.encode("utf-16-le") + b"\0\0" if wide else text.encode("ascii") + b"\0"
         block = HANDLERS["LocalAlloc"][0](emu, 0, len(data))
         emu.write(block, data)
-        emu.put_u32(p_out, block)
+        emu.put_ptr(p_out, block)
         return 1
     return fn
 
@@ -323,7 +324,7 @@ def GetSidLengthRequired(emu, count):
 @api("AllocateAndInitializeSid", 11)
 def AllocateAndInitializeSid(emu, p_authority, count, s0, s1, s2, s3, s4, s5, s6, s7, p_sid):
     authority = int.from_bytes(emu.read(p_authority, 6), "big")
-    emu.put_u32(p_sid, emu.alloc_bytes(sid_bytes(authority, (s0, s1, s2, s3, s4, s5, s6, s7)[:count & 0xFF])))
+    emu.put_ptr(p_sid, emu.alloc_bytes(sid_bytes(authority, (s0, s1, s2, s3, s4, s5, s6, s7)[:count & 0xFF])))
     return 1
 
 
@@ -502,12 +503,17 @@ HANDLERS["GetUserNameW"] = (_get_user_name(True), 2)
 SECURITY_DESCRIPTOR_REVISION, SE_DACL_PRESENT, SE_DACL_DEFAULTED = 1, 0x4, 0x8
 
 
+def _absolute_field(emu, p, field: int) -> int:
+    """Where an absolute descriptor keeps the pointer to its owner (0), group (1), SACL (2) or DACL (3)."""
+    return p + (8 if emu.pointer_size == 8 else 4) + emu.pointer_size * field
+
+
 @api("InitializeSecurityDescriptor", 2)
 def InitializeSecurityDescriptor(emu, p, revision):
     if revision != SECURITY_DESCRIPTOR_REVISION:
         emu.last_error = 1305  # ERROR_UNKNOWN_REVISION
         return 0
-    emu.write(p, struct.pack("<BBHIIII", 1, 0, 0, 0, 0, 0, 0))
+    emu.put("BBH4P", p, 1, 0, 0, 0, 0, 0, 0)
     return 1
 
 
@@ -516,30 +522,32 @@ def SetSecurityDescriptorDacl(emu, p, present, acl, defaulted):
     control = struct.unpack_from("<H", emu.read(p + 2, 2))[0] & ~(SE_DACL_PRESENT | SE_DACL_DEFAULTED)
     control |= (SE_DACL_PRESENT if present else 0) | (SE_DACL_DEFAULTED if defaulted and present else 0)
     emu.write(p + 2, struct.pack("<H", control))
-    emu.put_u32(p + 16, acl if present else 0)
+    emu.put_ptr(_absolute_field(emu, p, 3), acl if present else 0)
     return 1
 
 
 @api("SetSecurityDescriptorOwner", 3)
 def SetSecurityDescriptorOwner(emu, p, sid, defaulted):
-    emu.put_u32(p + 4, sid)
+    emu.put_ptr(_absolute_field(emu, p, 0), sid)
     return 1
 
 
 @api("SetSecurityDescriptorGroup", 3)
 def SetSecurityDescriptorGroup(emu, p, sid, defaulted):
-    emu.put_u32(p + 8, sid)
+    emu.put_ptr(_absolute_field(emu, p, 1), sid)
     return 1
 
 
 SE_OWNER_DEFAULTED, SE_GROUP_DEFAULTED, SE_SELF_RELATIVE = 0x0001, 0x0002, 0x8000
 
 
-def _descriptor_field(emu, p, offset: int) -> int:
-    """A pointer in a descriptor: in an absolute one the address, in a self-relative one an offset from it."""
-    value = emu.u32(p + offset)
-    control = struct.unpack("<H", emu.read(p + 2, 2))[0]
-    return p + value if control & SE_SELF_RELATIVE and value else value
+def _descriptor_field(emu, p, field: int) -> int:
+    """The owner (0), group (1), SACL (2) or DACL (3) of a descriptor: an absolute one has its address, a self-relative
+    one a 32-bit offset from the descriptor."""
+    if struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_SELF_RELATIVE:
+        offset = emu.u32(p + 4 + 4 * field)
+        return p + offset if offset else 0
+    return emu.ptr(_absolute_field(emu, p, field))
 
 
 @api("GetSecurityDescriptorDacl", 4)
@@ -547,21 +555,21 @@ def GetSecurityDescriptorDacl(emu, p, p_present, p_acl, p_defaulted):
     control = struct.unpack("<H", emu.read(p + 2, 2))[0]
     emu.put_u32(p_present, int(bool(control & SE_DACL_PRESENT)))
     if control & SE_DACL_PRESENT:
-        emu.put_u32(p_acl, _descriptor_field(emu, p, 16))
+        emu.put_ptr(p_acl, _descriptor_field(emu, p, 3))
         emu.put_u32(p_defaulted, int(bool(control & SE_DACL_DEFAULTED)))
     return 1
 
 
 @api("GetSecurityDescriptorOwner", 3)
 def GetSecurityDescriptorOwner(emu, p, p_sid, p_defaulted):
-    emu.put_u32(p_sid, _descriptor_field(emu, p, 4))
+    emu.put_ptr(p_sid, _descriptor_field(emu, p, 0))
     emu.put_u32(p_defaulted, int(bool(struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_OWNER_DEFAULTED)))
     return 1
 
 
 @api("GetSecurityDescriptorGroup", 3)
 def GetSecurityDescriptorGroup(emu, p, p_sid, p_defaulted):
-    emu.put_u32(p_sid, _descriptor_field(emu, p, 8))
+    emu.put_ptr(p_sid, _descriptor_field(emu, p, 1))
     emu.put_u32(p_defaulted, int(bool(struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_GROUP_DEFAULTED)))
     return 1
 
@@ -666,3 +674,42 @@ def IsValidAcl(emu, p):
 
 HANDLERS["ImpersonateSelf"] = (lambda emu, level: 1, 1)
 HANDLERS["RevertToSelf"] = (lambda emu: 1, 0)
+
+
+# ----- Credential Manager (Windows XP and later) ---------------------------------------------------------------
+ERROR_NOT_FOUND = 1168
+
+
+def _no_credentials(count: int, outputs: tuple):
+    """CredRead and CredEnumerate: the user has no saved credentials."""
+
+    def find(emu, *args):
+        for i in outputs:
+            emu.put_ptr(args[i], 0)
+        emu.last_error = ERROR_NOT_FOUND
+        return 0
+
+    return find, count
+
+
+for _letter in "AW":
+    HANDLERS["CredRead" + _letter] = _no_credentials(4, (3,))
+    HANDLERS["CredEnumerate" + _letter] = _no_credentials(4, (3,))
+HANDLERS["CredFree"] = (lambda emu, p: 0, 1)
+
+
+ERROR_NONE_MAPPED = 1332
+_NAME_SAM_COMPATIBLE = 2
+
+
+@api("GetUserNameExW", 3)
+def GetUserNameExW(emu, name_format, p_name, p_size):
+    """The user's name in a format: DOMAIN\\user. The machine isn't in a domain, so the user has none of the others."""
+    emu.events.append(("GetUserNameExW", name_format))
+    emu.last_error = ERROR_NONE_MAPPED
+    if name_format == _NAME_SAM_COMPATIBLE:
+        raise NotImplementedError("GetUserNameExW(NameSamCompatible)")
+    return 0
+
+
+FAKE_MODULES["SECUR32.DLL"] = {"GetUserNameExW": (GetUserNameExW, 3)}

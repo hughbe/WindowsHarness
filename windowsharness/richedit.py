@@ -163,7 +163,7 @@ class RichEditOle(MapiObject):
     def GetClientSite(self, emu, p_out):
         if not p_out:
             return E_INVALIDARG
-        emu.put_u32(p_out, ClientSite(emu, self.win).address)
+        emu.put_ptr(p_out, ClientSite(emu, self.win).address)
         return S_OK
 
     def GetObjectCount(self, emu):
@@ -569,7 +569,7 @@ def richedit_proc(emu, win, msg, wparam, lparam):
         else:
             ole.refs += 1
         if lparam:
-            emu.put_u32(lparam, ole.address)
+            emu.put_ptr(lparam, ole.address)
         return 1
     if msg == EM_SETOLECALLBACK:
         _addref(emu, lparam)

@@ -1,0 +1,170 @@
+"""The MLang stand-in (mlang.py) against the real 32-bit MLANG.DLL: both get the same calls in the same emulator."""
+import struct
+
+import pytest
+
+from windowsharness import com, mlang, ole32, other, seh64
+from test_messaging import machine
+from test_win64 import image
+from windowsharness.emu import EmuError, Emulator
+from windowsharness.mlang_tables import CHARSETS, CODE_PAGES, MIMECONTF_MIME_REGISTRY
+
+GET_CODE_PAGE_INFO, GET_CHARSET_INFO, IS_CONVERTIBLE, TO_UNICODE, FROM_UNICODE, IN_STREAM, SET_MIME_SOURCE = (
+    4, 7, 8, 10, 11, 18, 26)
+IID = mlang.INTERFACES["IMultiLanguage2"][0]
+
+
+@pytest.fixture(scope="module")
+def both():
+    emu = machine("2013")
+    hr, real = com.create_instance(emu, mlang.CLSID_CMULTILANGUAGE, 0, 1, IID)
+    assert hr == 0
+    assert emu.module(seh64.module_of(emu, emu.u32(emu.u32(real) + 12))[0]).file_name.upper() == "MLANG.DLL"
+    return emu, real, mlang.MultiLanguage(emu).address
+
+
+def same(both, call):
+    """What the call gives, the same from the real DLL and from the stand-in."""
+    emu, real, ours = both
+    expected, actual = call(emu, real), call(emu, ours)
+    assert actual == expected
+    return actual
+
+
+def info(slot, size, *args):
+    def call(emu, ml):
+        out = emu.alloc_bytes(b"\xCC" * size)
+        return emu.vcall(ml, slot, *args, out) & 0xFFFFFFFF, bytes(emu.read(out, size))
+    return call
+
+
+def set_source(source):
+    return lambda emu, ml: emu.vcall(ml, SET_MIME_SOURCE, source) & 0xFFFFFFFF
+
+
+@pytest.fixture(params=sorted(CODE_PAGES), ids=["registry", "latest"])
+def source(both, request):
+    assert same(both, set_source(request.param)) == 0
+    yield request.param
+    same(both, set_source(MIMECONTF_MIME_REGISTRY))
+
+
+def code_page_info(cp):
+    """The MIMECPINFO's numbers and texts, and what follows it. From its own tables, MLANG.DLL leaves whatever was on
+    its stack after a text's NUL, so those bytes aren't compared."""
+    def call(emu, ml):
+        hr, data = info(GET_CODE_PAGE_INFO, 600, cp, 0)(emu, ml)
+        texts, at = [], 12
+        for room in mlang.MIMECPINFO:
+            texts.append(data[at:at + 2 * room].decode("utf-16-le", "replace").split("\0")[0])
+            at += 2 * room
+        return hr, data[:12], texts, data[at], data[mlang.MIMECPINFO_SIZE:]
+    return call
+
+
+def test_code_page_info(both, source):
+    for cp in list(CODE_PAGES[MIMECONTF_MIME_REGISTRY]) + [0, 1, 9999, 12000, 54936]:
+        same(both, code_page_info(cp) if source != MIMECONTF_MIME_REGISTRY else info(GET_CODE_PAGE_INFO, 600, cp, 0))
+    german = info(GET_CODE_PAGE_INFO, 600, 1252, 0x407)
+    assert german(*both[:2])[0] == german(both[0], both[2])[0] == 0
+
+
+def test_charset_info(both, source):
+    known = [name for table in CHARSETS.values() for name in table]
+    for name in known + [n.upper() for n in known] + ["", "none-such", "windows-1252 "]:
+        same(both, info(GET_CHARSET_INFO, 120, other.alloc_bstr(both[0], name)))
+
+
+def test_a_source_that_does_not_exist(both):
+    for number in (0, 1, 0x30000000, 0x80000000):
+        assert same(both, set_source(number)) == mlang.E_INVALIDARG
+
+
+def test_every_code_page_converts_to_and_from_unicode(both):
+    for cp in (437, 932, 1200, 1252, 50220, 65001, 9999):
+        for pair in ((1200, cp), (cp, 1200)):
+            assert same(both, lambda emu, ml: emu.vcall(ml, IS_CONVERTIBLE, *pair) & 0xFFFFFFFF) == 0
+
+
+CONVERTED = [cp for cp in CODE_PAGES[MIMECONTF_MIME_REGISTRY] if cp not in mlang.NOT_CONVERTED]
+# The buffer sizes to convert into, None for no buffer. The stand-in stops on UTF-8 for a buffer that is too short.
+ROOMS = {False: (None, 0, 2, 3, 0x1000), True: (None, 0, 0x1000)}
+
+
+def convert(slot, cp, data, unit_in, unit_out, room):
+    def call(emu, ml):
+        mode, count, size = emu.alloc_bytes(bytes(8)), emu.alloc(8), emu.alloc(8)
+        out = emu.alloc_bytes(b"\xEE" * 0x6000) if room is not None else 0
+        emu.put_u32(count, len(data) // unit_in)
+        emu.put_u32(size, room or 0)
+        hr = emu.vcall(ml, slot, mode, cp, emu.alloc_bytes(data + b"\0\0"), count, out, size) & 0xFFFFFFFF
+        return hr, emu.u32(count), emu.u32(size), bytes(emu.read(out, 0x6000)) if out else None, emu.u32(mode)
+    return call
+
+
+@pytest.mark.parametrize("cp", CONVERTED)
+def test_from_unicode(both, cp):
+    for text in ("", "abc", "abc é€Ω", "žāĀ—", "漢字 x", "\0a\0", "x😀y", "é" * 700):
+        for room in ROOMS[cp == 65001]:
+            same(both, convert(FROM_UNICODE, cp, text.encode("utf-16-le"), 2, 1, room))
+
+
+@pytest.mark.parametrize("cp", CONVERTED)
+def test_to_unicode(both, cp):
+    for text in (b"", b"abc", bytes(range(128)) if cp == 65001 else bytes(range(256)), "é€漢".encode(),
+                 b"q" * 1500):
+        for room in ROOMS[cp == 65001]:
+            same(both, convert(TO_UNICODE, cp, text, 1, 2, room))
+
+
+@pytest.mark.parametrize("source, target, data", [
+    (1200, 1252, "Héllo €".encode("utf-16-le")), (1200, 1252, "漢 x".encode("utf-16-le")),
+    (1252, 1200, "Héllo €".encode("cp1252")), (1200, 1252, b""), (1252, 1200, b""),
+    (1200, 1252, ("é漢" * 5000).encode("utf-16-le")), (1252, 1200, b"\xe9z" * 9000),
+    (65001, 1200, "é€漢z".encode() * 1500), (1200, 65001, ("é€漢z" * 1500).encode("utf-16-le")),
+])
+def test_streams(both, source, target, data):
+    def call(emu, ml):
+        out = emu.alloc(8)
+        streams = []
+        for content in (data, b""):
+            assert ole32.CreateStreamOnHGlobal(emu, 0, 1, out) == 0
+            streams.append(emu.ptr(out))
+            if content:
+                assert emu.vcall(streams[-1], 4, emu.alloc_bytes(content), len(content), 0) == 0
+            assert emu.vcall(streams[-1], 5, 0, 0, 0, 0) == 0
+        hr = emu.vcall(ml, IN_STREAM, emu.alloc_bytes(bytes(8)), 0, 0, source, target, *streams) & 0xFFFFFFFF
+        where = emu.alloc(8)
+        assert emu.vcall(streams[1], 5, 0, 0, 1, where) == 0  # the position it leaves the output at
+        end = struct.unpack("<Q", emu.read(where, 8))[0]
+        assert emu.vcall(streams[1], 5, 0, 0, 0, 0) == 0
+        buffer, count = emu.alloc(0x10000), emu.alloc(8)
+        assert emu.vcall(streams[1], 3, buffer, 0x10000, count) in (0, 1)
+        return hr, end, bytes(emu.read(buffer, emu.u32(count)))
+    assert len(same(both, call)[2]) > 0 or not data
+
+
+def test_what_is_not_modelled_stops_the_run(both):
+    emu, _, ours = both
+    out = emu.alloc(16)
+    for slot, args in ((3, (out,)), (0, (emu.alloc_bytes(list(mlang.OTHER_INTERFACES)[0]), out)),
+                       (IS_CONVERTIBLE, (1252, 1253)), (SET_MIME_SOURCE, (mlang.MIMECONTF_MIME_IE4,))):
+        with pytest.raises(EmuError, match="isn't modelled"):
+            emu.vcall(ours, slot, *args)
+    for cp, data in ((65000, b"a"), (932, b"a"), (1200, b"a\0"), (50220, b"a"), (52936, b"a"), (9999, b"a"),
+                (65001, b"a\xff")):
+        with pytest.raises(EmuError, match="isn't modelled"):
+            convert(TO_UNICODE, cp, data, 1, 2, 64)(emu, ours)
+    with pytest.raises(EmuError, match="isn't modelled"):
+        convert(TO_UNICODE, 65001, b"abc", 1, 2, 2)(emu, ours)
+
+
+def test_an_x64_machine_creates_it():
+    """CoCreateInstance finds the class through the registry and its DLL's DllGetClassObject."""
+    emu = Emulator(data=image(0x140000000, dll=False))
+    clsid, iid, out = emu.alloc_bytes(mlang.CLSID_CMULTILANGUAGE), emu.alloc_bytes(IID), emu.alloc(16)
+    assert other.CoCreateInstance(emu, clsid, 0, 1, iid, out) == mlang.E_FAIL
+    mlang.install(emu)
+    assert other.CoCreateInstance(emu, clsid, 0, 1, iid, out) == 0
+    assert info(GET_CODE_PAGE_INFO, 600, 1252, 0)(emu, emu.ptr(out))[0] == 0
+    assert other.CoCreateInstance(emu, clsid, 1, 1, iid, out) == mlang.CLASS_E_NOAGGREGATION

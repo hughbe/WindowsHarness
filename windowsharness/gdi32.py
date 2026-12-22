@@ -15,7 +15,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .winapi import HANDLERS, api, const, _signed
+from .winapi import HANDLERS, api, const, _signed, wide_versions
 
 OBJ_PEN, OBJ_BRUSH, OBJ_DC, OBJ_PAL, OBJ_FONT, OBJ_BITMAP, OBJ_REGION, OBJ_METAFILE = 1, 2, 3, 5, 6, 7, 8, 9
 
@@ -2442,11 +2442,9 @@ def SetWinMetaFileBits(emu, size, p, hdc_ref, p_pict):
 
 
 @api("CreateDCA", 4)
-def CreateDCA(emu, driver, device, port, devmode):
-    name = emu.cstr(driver).decode("cp1252").upper() if driver else ""
-    if name == "DISPLAY":
-        return _new_dc(emu)
-    return _new_dc(emu, info_only=False)
+@api("CreateDCW", 4)
+def CreateDC(emu, driver, device, port, devmode):
+    return _new_dc(emu)
 
 
 @api("StartDocA", 2)
@@ -2467,3 +2465,7 @@ const("SetAbortProc", 2, 1)
 @api("ExtEscape", 6)
 def ExtEscape(emu, hdc, escape, n_in, p_in, n_out, p_out):
     return 0  # no escape is supported by the display driver
+
+
+wide_versions({"CreateFont": (13,), "CreateMetaFile": (0,), "GetCharABCWidths": (), "GetKerningPairs": (),
+               "GetMetaFile": (0,)})

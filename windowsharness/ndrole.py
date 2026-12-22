@@ -116,10 +116,6 @@ def ole32(emu, name: str) -> int:
     return address
 
 
-def vcall(emu, obj: int, slot: int, *args: int) -> int:
-    return emu.call(emu.u32(emu.u32(obj) + 4 * slot), obj, *args) & 0xFFFFFFFF
-
-
 def same_guid(emu, p: int, guid: bytes) -> bool:
     return bool(p) and bytes(emu.read(p, 16)) == guid
 
@@ -170,7 +166,7 @@ class Ole:
         return emu.u32(out)
 
     def release(self, unknown: int) -> None:
-        vcall(self.emu, unknown, 2)
+        self.emu.vcall(unknown, 2)
 
 
 def _guid(raw: bytes) -> str:
@@ -253,9 +249,9 @@ def NdrDllGetClassObject(emu, p_clsid, p_iid, ppv, file_list, p_own_clsid, psf):
     if not emu.u32(psf + PSF_VTBL):
         _init_psfactory(emu, psf, file_list)
     if p_own_clsid and bytes(emu.read(p_clsid, 16)) == bytes(emu.read(p_own_clsid, 16)):
-        return vcall(emu, psf, 0, p_iid, ppv)
+        return emu.vcall(psf, 0, p_iid, ppv)
     if _find_proxy_info(emu, file_list, p_clsid) is not None:  # a DLL that uses an interface's IID as the class
-        return vcall(emu, psf, 0, p_iid, ppv)
+        return emu.vcall(psf, 0, p_iid, ppv)
     return CLASS_E_CLASSNOTAVAILABLE
 
 
@@ -312,8 +308,8 @@ def _psf_create_proxy(emu, this, outer, p_iid, pp_proxy, ppv):
     emu.put_u32(proxy + PROXY_PSF, this)
     emu.put_u32(pp_proxy, proxy)
     emu.put_u32(ppv, proxy + PROXY_PVTBL)
-    vcall(emu, proxy + PROXY_PVTBL, 1)  # IUnknown_AddRef_Proxy: the outer object's AddRef
-    vcall(emu, this, 1)
+    emu.vcall(proxy + PROXY_PVTBL, 1)  # IUnknown_AddRef_Proxy: the outer object's AddRef
+    emu.vcall(this, 1)
     emu.events.append(("CreateProxy", _guid(bytes(emu.read(p_iid, 16)))))
     return S_OK
 
@@ -330,7 +326,7 @@ def _psf_create_stub(emu, this, p_iid, server, pp_stub):
     if bytes(emu.read(emu.u32(vtbl), 16)) != bytes(emu.read(p_iid, 16)):
         return RPC_E_UNEXPECTED
     out = emu.alloc(4)
-    hr = vcall(emu, server, 0, p_iid, out)
+    hr = emu.vcall(server, 0, p_iid, out)
     if failed(hr):
         return hr
     stub = emu.alloc(STUB_SIZE)
@@ -339,7 +335,7 @@ def _psf_create_stub(emu, this, p_iid, server, pp_stub):
     emu.put_u32(stub + STUB_SERVER, emu.u32(out))
     emu.put_u32(stub + STUB_PSF, this)
     emu.put_u32(pp_stub, stub)
-    vcall(emu, this, 1)
+    emu.vcall(this, 1)
     emu.events.append(("CreateStub", _guid(bytes(emu.read(p_iid, 16)))))
     return S_OK
 
@@ -359,7 +355,7 @@ def _proxy_query_interface(emu, this, p_iid, ppv):
     own OLE32 never asks for. IRpcProxyBuffer itself is counted on the proxy buffer."""
     if same_guid(emu, p_iid, IID_IUNKNOWN) or same_guid(emu, p_iid, bytes(emu.read(emu.u32(this + PROXY_IID), 16))):
         emu.put_u32(ppv, this + PROXY_PVTBL)
-        vcall(emu, this + PROXY_PVTBL, 1)
+        emu.vcall(this + PROXY_PVTBL, 1)
         return S_OK
     if same_guid(emu, p_iid, IID_IRPCPROXYBUFFER):
         emu.put_u32(ppv, this)
@@ -379,21 +375,21 @@ def _proxy_release(emu, this):
     emu.put_u32(this + PROXY_REFS, refs)
     if not refs:
         if emu.u32(this + PROXY_CHANNEL):
-            vcall(emu, this, 4)  # Disconnect
-        vcall(emu, emu.u32(this + PROXY_PSF), 2)
+            emu.vcall(this, 4)  # Disconnect
+        emu.vcall(emu.u32(this + PROXY_PSF), 2)
     return refs
 
 
 def _proxy_connect(emu, this, channel):
     emu.put_u32(this + PROXY_CHANNEL, channel)
-    vcall(emu, channel, 1)
+    emu.vcall(channel, 1)
     return S_OK
 
 
 def _proxy_disconnect(emu, this):
     channel = emu.u32(this + PROXY_CHANNEL)
     if channel:
-        vcall(emu, channel, 2)
+        emu.vcall(channel, 2)
     emu.put_u32(this + PROXY_CHANNEL, 0)
     return 0
 
@@ -407,15 +403,15 @@ def _outer(emu, iface: int) -> int:
 
 
 def IUnknown_QueryInterface_Proxy(emu, iface, p_iid, ppv):
-    return vcall(emu, _outer(emu, iface), 0, p_iid, ppv)
+    return emu.vcall(_outer(emu, iface), 0, p_iid, ppv)
 
 
 def IUnknown_AddRef_Proxy(emu, iface):
-    return vcall(emu, _outer(emu, iface), 1)
+    return emu.vcall(_outer(emu, iface), 1)
 
 
 def IUnknown_Release_Proxy(emu, iface):
-    return vcall(emu, _outer(emu, iface), 2)
+    return emu.vcall(_outer(emu, iface), 2)
 
 
 # ----- the stub: CStdStubBuffer (Wine's cstub.c) -------------------------------------------------------------------
@@ -427,7 +423,7 @@ def _stub_header(emu, stub: int) -> int:
 
 def CStdStubBuffer_QueryInterface(emu, this, p_iid, ppv):
     if same_guid(emu, p_iid, IID_IUNKNOWN) or same_guid(emu, p_iid, IID_IRPCSTUBBUFFER):
-        vcall(emu, this, 1)
+        emu.vcall(this, 1)
         emu.put_u32(ppv, this)
         return S_OK
     emu.put_u32(ppv, 0)
@@ -444,18 +440,18 @@ def NdrCStdStubBuffer_Release(emu, this, psf):
     refs = (emu.u32(this + STUB_REFS) - 1) & 0xFFFFFFFF
     emu.put_u32(this + STUB_REFS, refs)
     if not refs:
-        vcall(emu, this, 4)  # Disconnect
-        vcall(emu, psf, 2)
+        emu.vcall(this, 4)  # Disconnect
+        emu.vcall(psf, 2)
     return refs
 
 
 def CStdStubBuffer_Connect(emu, this, server):
     out = emu.alloc(4)
-    hr = vcall(emu, server, 0, emu.u32(_stub_header(emu, this)), out)
+    hr = emu.vcall(server, 0, emu.u32(_stub_header(emu, this)), out)
     old = emu.u32(this + STUB_SERVER)
     emu.put_u32(this + STUB_SERVER, emu.u32(out))
     if old:
-        vcall(emu, old, 2)
+        emu.vcall(old, 2)
     return hr
 
 
@@ -463,7 +459,7 @@ def CStdStubBuffer_Disconnect(emu, this):
     old = emu.u32(this + STUB_SERVER)
     emu.put_u32(this + STUB_SERVER, 0)
     if old:
-        vcall(emu, old, 2)
+        emu.vcall(old, 2)
     return 0
 
 
@@ -665,7 +661,7 @@ def _marshal_params(engine, w, params: List[Param], stack: int, which) -> None:
 
 def _get_destination(emu, message: _Message) -> None:
     dest, context = emu.alloc(4), emu.alloc(4)
-    vcall(emu, message.channel, CH_GETDESTCTX, dest, context)
+    emu.vcall(message.channel, CH_GETDESTCTX, dest, context)
     message.dest, message.dest_context = emu.u32(dest), emu.u32(context)
 
 
@@ -692,7 +688,7 @@ def object_client_call(emu, desc: int, proc: int, stack: int) -> int:
         message.channel = emu.u32(proxy + PROXY_CHANNEL)
         if not message.channel:
             raise Raised(CO_E_OBJNOTCONNECTED)
-        vcall(emu, message.channel, 1)
+        emu.vcall(message.channel, 1)
         _get_destination(emu, message)
         message.set_stack(stack)
         try:
@@ -711,7 +707,7 @@ def object_client_call(emu, desc: int, proc: int, stack: int) -> int:
             length = len(sizer.data) + 8
             # GETBUFFER: NdrProxyGetBuffer
             emu.put_u32(rpc_msg + MSG_LENGTH, length)
-            hr = vcall(emu, message.channel, CH_GETBUFFER, rpc_msg, emu.u32(proxy + PROXY_IID))
+            hr = emu.vcall(message.channel, CH_GETBUFFER, rpc_msg, emu.u32(proxy + PROXY_IID))
             if failed(hr):
                 raise Raised(hr)
             message.buffer_valid = True
@@ -728,7 +724,7 @@ def object_client_call(emu, desc: int, proc: int, stack: int) -> int:
             # SENDRECEIVE: NdrProxySendReceive
             emu.put_u32(rpc_msg + MSG_LENGTH, len(body))
             status = emu.alloc(4)
-            hr = vcall(emu, message.channel, CH_SENDRECEIVE, rpc_msg, status)
+            hr = emu.vcall(message.channel, CH_SENDRECEIVE, rpc_msg, status)
             reply, reply_length = emu.u32(rpc_msg + MSG_BUFFER), emu.u32(rpc_msg + MSG_LENGTH)
             if hr == RPC_S_CALL_FAILED:
                 raise Raised(emu.u32(reply))
@@ -754,9 +750,9 @@ def object_client_call(emu, desc: int, proc: int, stack: int) -> int:
         finally:
             # NdrProxyFreeBuffer
             if message.buffer_valid:
-                vcall(emu, message.channel, CH_FREEBUFFER, rpc_msg)
+                emu.vcall(message.channel, CH_FREEBUFFER, rpc_msg)
                 message.buffer_valid = False
-            vcall(emu, message.channel, 2)
+            emu.vcall(message.channel, 2)
     except (Raised,) + _stub_errors() as error:
         status = _status(error)
         # FREE: the [out] parameters are cleared (NdrClearOutParameters)
@@ -878,7 +874,7 @@ def stub_call(emu, this: int, channel: int, rpc_msg: int) -> None:
         engine.deferred = []
         length = len(sizer.data) + 8
         emu.put_u32(rpc_msg + MSG_LENGTH, length)
-        hr = vcall(emu, channel, CH_GETBUFFER, rpc_msg, emu.u32(header))
+        hr = emu.vcall(channel, CH_GETBUFFER, rpc_msg, emu.u32(header))
         if failed(hr):
             raise Raised(hr)
         buffer = emu.u32(rpc_msg + MSG_BUFFER)

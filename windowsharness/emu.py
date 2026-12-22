@@ -40,27 +40,26 @@ from unicorn import (
     UC_ARCH_X86,
     UC_HOOK_CODE,
     UC_HOOK_MEM_INVALID,
-    UC_MODE_32,
     UC_PROT_ALL,
     Uc,
     UcError,
 )
 from unicorn.x86_const import (
-    UC_X86_REG_EAX,
-    UC_X86_REG_EBP,
-    UC_X86_REG_ECX,
-    UC_X86_REG_EIP,
-    UC_X86_REG_ESP,
     UC_X86_REG_CS,
+    UC_X86_REG_EDX,
     UC_X86_REG_DS,
     UC_X86_REG_ES,
     UC_X86_REG_FS,
     UC_X86_REG_GDTR,
     UC_X86_REG_GS,
+    UC_X86_REG_GS_BASE,
     UC_X86_REG_SS,
 )
 
-from . import binary
+# pefile stops reading a file's imports after 0x2000 of them, counting each twice, which Office 2016's MSO.DLL passes.
+pefile.MAX_IMPORT_SYMBOLS = 0x10000
+
+from . import arch, binary
 from .budget import Budget
 
 PAGE = 0x1000
@@ -70,15 +69,15 @@ STACK_SIZE = 0x100000
 HEAP_BASE = 0x20000000
 HEAP_SIZE = 0x4000000  # mapped at start-up; the heap grows past it on demand (Emulator.alloc)
 HEAP_LIMIT = 0x60000000  # HEAP_BASE + how much heap there may be in all: 1 GB, well inside a Windows process's 2 GB
+MODULES_64 = HEAP_LIMIT  # where a 64-bit machine puts modules, which ask for addresses above 4 GB
+PROGRAM_64 = 0x00400000  # and its program, where 32-bit programs usually are
 USER_SPACE_START = 0x10000  # the lowest address Windows NT gives out (MM_LOWEST_USER_ADDRESS)
 USER_SPACE_END = 0x7FFE0000  # the end of a Windows NT process's own address space
 ALLOCATION_GRANULARITY = 0x10000  # Windows reserves address space on 64 KB boundaries
 TEB_BASE = 0x7FFD0000
-PEB_BASE = TEB_BASE + 0x1000  # the process's environment block, which every thread's TEB points to at +0x30
+PEB_BASE = TEB_BASE + 0x2000  # the process's environment block, past the two pages of a 64-bit TEB
 MAIN_THREAD_ID = 0x104  # the first thread's ID, in its TEB at +0x24 as on Windows NT
-# Where Windows NT keeps a thread's last error and its thread-local storage in its TEB, which the program can read
-# itself through FS (as the C runtime's inlined GetLastError does)
-TEB_LAST_ERROR, TEB_TLS_SLOTS, TLS_MINIMUM_AVAILABLE = 0x34, 0xE10, 64
+TLS_MINIMUM_AVAILABLE = 64  # thread-local storage slots in the TEB (Arch.tls_slots)
 GDT_BASE = 0x7FFC0000
 COM_BASE = 0x7F100000  # vtables and objects of the fake COM objects
 COM_SIZE = 0x1000
@@ -114,21 +113,49 @@ _BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
 
 def _parse_pe(data: bytes) -> pefile.PE:
     """Parse a PE without its base relocation table, which is only needed to move the image and is most of what
-    pefile's full parse spends its time on. `_relocate` reads it when the image is moved."""
+    pefile's full parse spends its time on. `_relocated_image` reads it when the image is moved."""
     pe = pefile.PE(data=data, fast_load=True)
     pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY)) if i != _BASERELOC])
     return pe
 
 
-def _relocate(pe: pefile.PE, base: int) -> None:
-    pe.parse_data_directories(directories=[_BASERELOC])
-    pe.relocate_image(base)
+def _relocated_image(pe: pefile.PE, base: int) -> bytes:
+    """The memory-mapped image moved to `base`, by its base relocation table: blocks of a page's address, the block's
+    size, and an entry for each address to adjust, its type in the high 4 bits and its offset in the page in the low 12.
+    The parsed header and import table move with it."""
+    image = bytearray(pe.get_memory_mapped_image())
+    delta = base - pe.OPTIONAL_HEADER.ImageBase
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    at, end = 0, 0
+    if len(directories) > _BASERELOC:
+        at = directories[_BASERELOC].VirtualAddress
+        end = at + directories[_BASERELOC].Size
+    while at + 8 <= end:
+        page, size = struct.unpack_from("<II", image, at)
+        if size < 8:
+            break
+        for entry in struct.unpack_from(f"<{(size - 8) // 2}H", image, at + 8):
+            kind, where = entry >> 12, page + (entry & 0xFFF)
+            if kind == 3:  # IMAGE_REL_BASED_HIGHLOW
+                _DWORD.pack_into(image, where, (_DWORD.unpack_from(image, where)[0] + delta) & 0xFFFFFFFF)
+            elif kind == 10:  # IMAGE_REL_BASED_DIR64
+                _QWORD.pack_into(image, where, (_QWORD.unpack_from(image, where)[0] + delta) & 0xFFFFFFFFFFFFFFFF)
+            elif kind:
+                raise NotImplementedError(f"base relocation type {kind}")
+        at += size
+    pe.OPTIONAL_HEADER.ImageBase = base
+    for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+        for symbol in dll.imports:
+            symbol.address += delta
+    return bytes(image)
+
+
+_DWORD, _QWORD = struct.Struct("<I"), struct.Struct("<Q")
 
 
 # Parsed images, shared by every emulator in this process: {(SHA-1 of the file, base or None): (pe, image, strings)}.
-# Parsing a DLL, and moving one whose base is taken, costs a large part of starting Outlook (pefile's relocation
-# runs Python's garbage collector each time), and each test starts it again with the same files. The objects are
-# only read once loaded; a relocated image is kept apart from the image at its own base.
+# Parsing a DLL costs a large part of starting Outlook, and each test starts it again with the same files. The objects
+# are only read once loaded; a relocated image is kept apart from the image at its own base.
 _IMAGES: Dict[Tuple[bytes, Optional[int]], Tuple[pefile.PE, bytes, Dict[int, str]]] = {}
 
 
@@ -163,14 +190,12 @@ def _image(data: bytes, base: Optional[int] = None):
         if len(_IMAGES) >= 128:  # programs made on the fly (a test's own bytes) don't pile up
             _IMAGES.clear()
         pe = _parse_pe(data)
-        if base is not None:
-            _relocate(pe, base)  # pefile moves the parsed import table's addresses with it
-        image = pe.get_memory_mapped_image()  # at its own base, or already moved: no relocation is applied here
+        image = pe.get_memory_mapped_image() if base is None else _relocated_image(pe, base)
         found = _IMAGES[key] = (pe, image, Emulator._load_strings(None, pe, image))
     return found
 
 
-def new_engine() -> Uc:
+def new_engine(mode: int = arch.X86.mode) -> Uc:
     """A 32-bit x86 Unicorn engine whose memory regions each get RAM of their own.
 
     Unicorn 2.1.4 numbers each region's RAM after the block it calls last_block, which it keeps sorted from the
@@ -180,7 +205,7 @@ def new_engine() -> Uc:
     page, as Emulator.write does, drops the code of the module page that shares its number. Once a region has been
     unmapped, Unicorn looks for a free range instead (find_ram_offset in qemu/exec.c), so a page is mapped and unmapped
     before anything else."""
-    uc = Uc(UC_ARCH_X86, UC_MODE_32)
+    uc = Uc(UC_ARCH_X86, mode)
     uc.mem_map(0, PAGE, UC_PROT_ALL)
     uc.mem_unmap(0, PAGE)
     return uc
@@ -426,6 +451,9 @@ class Emulator:
         from . import shlwapi  # noqa: F401  (SHLWAPI.DLL, which Internet Explorer 4.0 installs: path functions)
         from . import winmm  # noqa: F401  (WINMM.DLL: RIFF files in memory and wave devices)
         from . import imm32  # noqa: F401  (IMM32.DLL: the Input Method Manager, with no IME)
+        from . import seh64, win64  # exceptions, and what else differs on a 64-bit machine
+        from . import actctx  # noqa: F401  (activation contexts, for side-by-side DLLs)
+        from . import mlang  # noqa: F401  (MLang, for 64-bit machines)
         from . import crypt  # noqa: F401  (ADVAPI32.DLL's CryptoAPI hashes)
         from . import officexp  # noqa: F401  (calls that Office XP makes and earlier versions don't)
 
@@ -434,12 +462,17 @@ class Emulator:
                 data = f.read()
         # At its own base: get_memory_mapped_image(ImageBase=...) would apply every relocation to move it nowhere.
         self.pe, self.image, strings = _image(data)
+        self.arch = arch.of(self.pe.FILE_HEADER.Machine)
+        self.pointer_size = self.arch.pointer
         self.base = self.pe.OPTIONAL_HEADER.ImageBase
+        if self.base > arch.LOW:
+            self.base = PROGRAM_64
+            self.pe, self.image, strings = _image(data, self.base)
         self.is_dll = bool(self.pe.FILE_HEADER.Characteristics & 0x2000)
         image_end = self.base + _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
         overlaps = self.base < STACK_BASE + STACK_SIZE and STACK_BASE < image_end
         self.stack_base = STACK_BASE_LOW if overlaps else STACK_BASE
-        self.uc = new_engine()
+        self.uc = new_engine(self.arch.mode)
         _fast_unicorn(self.uc)
         # The process's Unicorn engines: this one, which the first thread runs on, then those of the workers that run
         # the other threads (threads.py). Every engine maps the same host memory (map_memory) and has the same hooks.
@@ -490,6 +523,9 @@ class Emulator:
         # Told of every call to a stub before it runs: fn(name, args, caller, esp).
         self.call_observers: List[Callable] = []
         self.handlers = dict(winapi.HANDLERS)
+        if self.arch.bits == 64:
+            self.handlers.update(win64.HANDLERS)
+        self.win64_handlers, self.signed_results = win64.HANDLERS, win64.SIGNED_RESULTS
         # {DLL name: the imports (names or ordinals) that may link to the real DLL once it is loaded}: a DLL named here
         # supplies only those, and the program's other imports from it keep their stand-ins (_may_link).
         self.link_only: Dict[str, set] = {}
@@ -500,7 +536,7 @@ class Emulator:
         # routine stands in for and what builds it, by import name; the routine of each slot; and the target each
         # import's pointer was given. `fast_routines` off sends every call to its Python handler.
         self.fast_routes: Dict[str, Tuple[Callable, Callable[[int, int], bytes]]] = {}
-        self.fast_routines = True
+        self.fast_routines = self.arch.bits == 32  # the routines are 32-bit code
         self._routines: Dict[int, int] = {}
         self._routine_top = ROUTINE_BASE
         self._routed: Optional[Dict[int, int]] = None
@@ -517,13 +553,13 @@ class Emulator:
         # For probing a program: an unknown C runtime call returns 0 and is recorded, instead of ending the run.
         self.lenient_cdecl = False
         self._bind_imports()
-        self.map_memory(COM_BASE, COM_SIZE)
+        self.map_memory(COM_BASE, COM_SIZE * self.pointer_size // 4)
         self.com_top = COM_BASE
         self.com_objects: Dict[str, int] = {}
         from . import other
 
         other.make_com_objects(self)
-        seh.install(self)
+        (seh64 if self.arch.bits == 64 else seh).install(self)
         winapi.install(self)
         from . import tls
 
@@ -571,14 +607,20 @@ class Emulator:
         self.uc.mem_write(self.base, self.image[:size])
 
     def _init_teb(self) -> None:
-        self.map_memory(TEB_BASE, PAGE)
-        teb = bytearray(PAGE)
-        struct.pack_into("<I", teb, 0x00, 0xFFFFFFFF)  # no SEH frame yet
-        struct.pack_into("<I", teb, 0x04, self.stack_base + STACK_SIZE)  # stack top
-        struct.pack_into("<I", teb, 0x08, self.stack_base)  # stack limit
-        struct.pack_into("<I", teb, 0x18, TEB_BASE)  # self pointer
-        struct.pack_into("<I", teb, 0x24, MAIN_THREAD_ID)  # ClientId.UniqueThread: the first thread's ID
-        struct.pack_into("<I", teb, 0x30, PEB_BASE)
+        a = self.arch
+        self.map_memory(TEB_BASE, PAGE * a.teb_pages)
+        teb = bytearray(PAGE * a.teb_pages)
+
+        def pointer(block: bytearray, offset: int, value: int) -> None:
+            block[offset:offset + a.pointer] = a.pack(value)
+
+        if a.bits == 32:
+            pointer(teb, 0x00, 0xFFFFFFFF)  # no SEH frame yet; 64-bit code keeps no chain of them
+        pointer(teb, a.stack_base, self.stack_base + STACK_SIZE)  # stack top
+        pointer(teb, a.stack_limit, self.stack_base)
+        pointer(teb, a.teb_self, TEB_BASE)
+        pointer(teb, a.thread_id, MAIN_THREAD_ID)  # ClientId.UniqueThread: the first thread's ID
+        pointer(teb, a.peb, PEB_BASE)
         self.uc.mem_write(TEB_BASE, bytes(teb))
         # The PEB, with the fields that programs read themselves rather than through a call: the image's base, the
         # process heap, one processor, no debugger and no global flags, and Windows NT 4.0's version, as GetVersionEx
@@ -587,15 +629,19 @@ class Emulator:
 
         self.map_memory(PEB_BASE, PAGE)
         peb = bytearray(PAGE)
-        struct.pack_into("<I", peb, 0x08, self.base)  # ImageBaseAddress
-        struct.pack_into("<I", peb, 0x18, PROCESS_HEAP)  # ProcessHeap
-        struct.pack_into("<I", peb, 0x64, 1)  # NumberOfProcessors
-        struct.pack_into("<IIHHI", peb, 0xA4, 4, 0, 1381, 0x0600, 2)  # OS version 4.0.1381, Service Pack 6, NT
+        pointer(peb, a.peb_image, self.base)  # ImageBaseAddress
+        pointer(peb, a.peb_heap, PROCESS_HEAP)  # ProcessHeap
+        struct.pack_into("<I", peb, a.peb_processors, 1)  # NumberOfProcessors
+        # OS version 4.0.1381, Service Pack 6, NT
+        struct.pack_into("<IIHHI", peb, a.peb_version, 4, 0, 1381, 0x0600, 2)
         self.uc.mem_write(PEB_BASE, bytes(peb))
         # The process heap's handle is an address in the process, as Wine's is (ntdll's RtlCreateHeap returns its
         # HEAP structure's address), so a program that reads through it as a pointer reads memory rather than
         # faulting. Wine's structure starts with fields it zeroes; nothing here keeps the heap's own data there.
         self.map_memory(PROCESS_HEAP, PAGE)
+        if a.bits == 64:
+            self.uc.reg_write(UC_X86_REG_GS_BASE, TEB_BASE)  # GS's base is a register of its own
+            return
 
         # In 32-bit mode FS can only get a base through a descriptor, so set
         # up a GDT whose entry 1 is a ring-3 data segment over the TEB.
@@ -749,7 +795,7 @@ class Emulator:
     def worker_engine(self) -> Tuple[Uc, "Budget"]:
         """A new engine for a worker (threads.Worker): the process's memory and hooks, the first engine's registers
         (its segments and FPU settings), and a block budget of its own."""
-        uc = new_engine()
+        uc = new_engine(self.arch.mode)
         _fast_unicorn(uc)
         _engine_memory(uc)
         for start, (size, perms, host, _) in sorted(self.engine_set.host.items()):
@@ -808,15 +854,19 @@ class Emulator:
                 key = imp.name.decode() if imp.name else imp.ordinal
                 target = loaded and self._may_link(dll_name, key) and loaded.exports.get(key)
                 if target:
-                    self.uc.mem_write(address, struct.pack("<I", target))
+                    self.uc.mem_write(address, self.arch.pack(target))
                     continue
                 name = imp.name.decode() if imp.name else winapi.ordinal_handler_name(self.handlers, dll_name,
                                                                                          imp.ordinal)
                 if name in winapi.DATA:
-                    self.uc.mem_write(address, struct.pack("<I", self.data_import(name)))
+                    self.uc.mem_write(address, self.arch.pack(self.data_import(name)))
                     continue
+                if name not in self.handlers:  # a stand-in DLL's function, as GetProcAddress gives it
+                    stand_in = winapi.FAKE_MODULES.get(winapi._module_key(dll_name), {}).get(name)
+                    if stand_in is not None:
+                        self.handlers[name] = stand_in
                 self.imports[slot] = (dll_name, name)
-                self.uc.mem_write(address, struct.pack("<I", slot))
+                self.uc.mem_write(address, self.arch.pack(slot))
                 self.iat.setdefault(name, []).append((address, slot))
                 if name in self.handlers:
                     self._write_slot(slot, self.handlers[name][1])
@@ -832,9 +882,8 @@ class Emulator:
         or RET for a cdecl one (None), which leaves them to the caller. _on_stub sets EAX and lets it run, rather than
         setting ESP and EIP from Python, which costs Unicorn a restart of its run loop. slot_pops says what each
         slot pops, so a handler replaced by one with a different count goes back to setting them."""
-        pop = 4 * nargs if nargs else 0
-        self.slot_pops[slot] = pop
-        self.uc.mem_write(slot, b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90")
+        self.slot_pops[slot] = self.arch.popped(nargs)
+        self.uc.mem_write(slot, self.arch.slot(nargs))
         self.drop_code(slot, slot + 4)
 
     def _rewrite_slots(self) -> None:
@@ -842,7 +891,7 @@ class Emulator:
         page = bytearray(self.uc.read_bytes(STUB_BASE, STUB_SIZE))
         for slot, pop in self.slot_pops.items():
             at = slot - STUB_BASE
-            page[at:at + 4] = b"\xC3\x90\x90\x90" if not pop else b"\xC2" + struct.pack("<H", pop) + b"\x90"
+            page[at:at + 4] = self.arch.slot(pop // 4)
         self._restore_region(STUB_BASE, bytes(page))
 
     def native(self, key: str, code: bytes) -> int:
@@ -891,7 +940,7 @@ class Emulator:
                 if on:
                     target = self._routines.get(slot) or self._build_routine(slot, build)
                 if routed.get(pointer) != target:
-                    self.uc.mem_write(pointer, struct.pack("<I", target))  # data, so no translation to drop
+                    self.uc.mem_write(pointer, self.arch.pack(target))  # data, so no translation to drop
                     routed[pointer] = target
         self._routed, self._routed_for = routed, routed_for
 
@@ -930,7 +979,7 @@ class Emulator:
                 mine = named[dll_name] = self.module_named(dll_name) is module
             target = module.exports.get(key) if mine and self._may_link(dll_name, key) else None
             if target:
-                self.uc.mem_write(address, struct.pack("<I", target))
+                self.uc.mem_write(address, self.arch.pack(target))
                 name = key if isinstance(key, str) else ordinal_name(dll_name, key)
                 if name in self.iat:  # no longer a stub's, so route_fast leaves it alone
                     self.iat[name] = [entry for entry in self.iat[name] if entry[0] != address]
@@ -960,7 +1009,10 @@ class Emulator:
         size = _align(pe.OPTIONAL_HEADER.SizeOfImage)
         base = preferred = pe.OPTIONAL_HEADER.ImageBase
         if data_only:
-            base = self._free_base(base, size)
+            base = self._free_base(base if base <= arch.LOW else MODULES_64, size)
+        elif base > arch.LOW:
+            base = self._free_base(MODULES_64, size)
+            pe, image, strings = _image(data, base)
         elif self._free_base(base, size) != base and not pe.FILE_HEADER.Characteristics & 0x1:
             # Its own base is taken: Windows' loader puts it elsewhere and applies its base relocations
             # (IMAGE_FILE_RELOCS_STRIPPED is not set).
@@ -1027,6 +1079,9 @@ class Emulator:
 
     def module_named(self, name: str) -> Optional["Module"]:
         key = name.replace("/", "\\").rsplit("\\", 1)[-1].upper()
+        from .winapi import api_set_host
+
+        key = api_set_host(key)
         stem = key[:-4] if key.endswith(".DLL") else key
         return next((m for m in self.modules.values() if stem in m.names or key in m.names), None)
 
@@ -1078,17 +1133,51 @@ class Emulator:
     @property
     def last_error(self) -> int:
         """The running thread's last error (GetLastError), kept where Windows NT keeps it: in its TEB."""
-        return self.u32(TEB_BASE + TEB_LAST_ERROR)
+        return self.u32(TEB_BASE + self.arch.last_error)
 
     @last_error.setter
     def last_error(self, value: int) -> None:
-        self.uc.mem_write(TEB_BASE + TEB_LAST_ERROR, struct.pack("<I", value & 0xFFFFFFFF))
+        self.uc.mem_write(TEB_BASE + self.arch.last_error, struct.pack("<I", value & 0xFFFFFFFF))
 
     def u32(self, addr: int) -> int:
         return int.from_bytes(self.read(addr, 4), "little")
 
     def put_u32(self, addr: int, value: int) -> None:
         self.write(addr, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def ptr(self, addr: int) -> int:
+        """The pointer at an address, of the machine's size."""
+        return int.from_bytes(self.read(addr, self.pointer_size), "little")
+
+    def put_ptr(self, addr: int, value: int) -> None:
+        self.write(addr, self.arch.pack(value))
+
+    def pointers(self, addr: int, count: int) -> Tuple[int, ...]:
+        """An array of pointers."""
+        return self.arch.unpack(self.read(addr, self.pointer_size * count)) if count else ()
+
+    def vcall(self, obj: int, slot: int, *args: int, **options) -> int:
+        """Call the method in a slot of a COM object's vtable. `options` are call's."""
+        return self.call(self.ptr(self.ptr(obj) + self.pointer_size * slot), obj, *args, **options)
+
+    def result64(self, value: int) -> int:
+        """What a stub returns for a 64-bit result: EAX's part, with the rest put in EDX, or all of it for RAX."""
+        value &= 0xFFFFFFFFFFFFFFFF
+        if self.arch.bits == 64:
+            return value
+        self.uc.reg_write(UC_X86_REG_EDX, value >> 32)
+        return value & 0xFFFFFFFF
+
+    def unpack(self, fields: str, addr: int) -> tuple:
+        """The structure at an address, by its fields (Arch.layout)."""
+        layout = self.arch.layout(fields)
+        return layout.unpack(self.read(addr, layout.size))
+
+    def put(self, fields: str, addr: int, *values) -> int:
+        """Write a structure at an address, and return its size."""
+        layout = self.arch.layout(fields)
+        self.write(addr, layout.pack(*values))
+        return layout.size
 
     def cstr(self, addr: int, limit: int = 0x10000) -> bytes:
         out = bytearray()
@@ -1275,10 +1364,9 @@ class Emulator:
         lstrcpy…), with the address the stub was called from and its name. Unicorn's own write hooks don't see
         the stubs' writes, which are made from Python. Returns a function that stops watching."""
         from unicorn import UC_HOOK_MEM_WRITE
-        from unicorn.x86_const import UC_X86_REG_EIP
 
         def program(uc, access, address, size, value, _):
-            fn(uc.reg_read(UC_X86_REG_EIP), address, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little"), None)
+            fn(uc.reg_read(self.arch.ip), address, (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little"), None)
 
         def stub(in_stub, address, size):
             if address < end and address + size > begin:
@@ -1311,9 +1399,13 @@ class Emulator:
             return
         if not self.stub_calls % DEADLINE_CHECK_CALLS and self._past_deadline(dll, name, address):
             return
-        esp = uc.reg_read(UC_X86_REG_ESP)
+        wide = self.arch.bits == 64
+        esp = uc.reg_read(self.arch.sp)
         handler = self.handlers.get(name)
-        if handler is not None and handler[1] in _FRAMES and not (self.stub_readers and self.in_stub is not None):
+        if wide:
+            frame = None
+            caller = self.ptr(esp)
+        elif handler is not None and handler[1] in _FRAMES and not (self.stub_readers and self.in_stub is not None):
             # The return address and the arguments in one read, when no stub_readers would see the reads.
             frame = _FRAMES[handler[1]].unpack(uc.read_bytes(esp, 4 + 4 * handler[1]))
             caller = frame[0]
@@ -1331,8 +1423,14 @@ class Emulator:
         if nargs is None:
             # cdecl and variadic (wsprintfA): the handler reads its own
             # arguments from the address given, and the caller pops them.
-            args: Tuple[int, ...] = (esp + 4,)
+            args: Tuple[int, ...] = (self.arch.spill(self, uc, esp) if wide else esp + 4,)
             pop = 0
+        elif wide:
+            args = self.arch.arguments(self, uc, esp, nargs)
+            whole = getattr(fn, "whole_arguments", False) or self.win64_handlers.get(name) is handler
+            if not whole:
+                args = [a & 0xFFFFFFFF for a in args]
+            args, pop = tuple(args), 0
         else:
             if frame is not None:
                 args = frame[1:]
@@ -1379,25 +1477,27 @@ class Emulator:
             from unicorn import x86_const
 
             for reg, value in (ret.regs or {}).items():
-                uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
-            uc.reg_write(UC_X86_REG_ESP, ret.esp)
-            uc.reg_write(UC_X86_REG_EIP, ret.eip)
+                uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & self.arch.mask)
+            uc.reg_write(self.arch.sp, ret.esp)
+            uc.reg_write(self.arch.ip, ret.eip)
             return
-        ret = 0 if ret is None else ret & 0xFFFFFFFF
+        ret = 0 if ret is None else ret & self.arch.mask
+        if wide and ret >> 31 == 1 and name in self.signed_results:
+            ret |= 0xFFFFFFFF00000000
         if self.log_apis:
             self.api_log.append(ApiCall(name, args, ret, caller))
-        uc.reg_write(UC_X86_REG_EAX, ret)
+        uc.reg_write(self.arch.result, ret)
         if (runs == self.runs and self._error is None and not self.call_observers
                 and self.slot_pops.get(address) == pop):
             # The slot's own RET returns to the caller. Only when no code ran inside the stub (a nested call, another
             # thread), which leaves Unicorn's registers to be put back, nothing stopped the run, and no probe watches
             # (a probe's read hook would see RET read the stack).
             return
-        uc.reg_write(UC_X86_REG_ESP, esp + 4 + pop)
-        uc.reg_write(UC_X86_REG_EIP, caller)
+        uc.reg_write(self.arch.sp, esp + self.pointer_size + pop)
+        uc.reg_write(self.arch.ip, caller)
 
     def _on_bad_memory(self, uc: Uc, access: int, address: int, size: int, value: int, _user) -> bool:
-        eip = uc.reg_read(UC_X86_REG_EIP)
+        eip = uc.reg_read(self.arch.ip)
         if self.hardware_exceptions and self._fault is None:
             # As Windows does: an access violation goes to the program's exception handlers (seh.raise_fault).
             self._fault = (eip, address, access)
@@ -1429,7 +1529,7 @@ class Emulator:
         deadline = root.__dict__.get("deadline")
         if deadline is None or time.monotonic() <= deadline[0]:
             return False
-        caller = self.u32(self.uc.reg_read(UC_X86_REG_ESP))
+        caller = self.u32(self.uc.reg_read(self.arch.sp))
         self._fail("limit", f"{deadline[1]} ran past its time limit, in {dll}!{name} called from "
                             f"{self.where(caller)}", address)
         return True
@@ -1502,51 +1602,52 @@ class Emulator:
                     self.uc.emu_start(start, stop, count=count)
             except UcError as exc:
                 if self._error is None and self._fault is None:
-                    self._error = EmuError("cpu", str(exc), self.uc.reg_read(UC_X86_REG_EIP))
+                    self._error = EmuError("cpu", str(exc), self.uc.reg_read(self.arch.ip))
             if self.interrupted:
                 self._error = EmuError("interrupted", "the script running the machine was interrupted",
-                                       self.uc.reg_read(UC_X86_REG_EIP))
+                                       self.uc.reg_read(self.arch.ip))
                 break
             if self.watchdog_fired:
                 self.watchdog_fired = False
                 if self._error is None and self._fault is None:
                     self._error = EmuError("budget", f"ran the program's code for {WATCHDOG_SECONDS:g} s without "
-                                           "calling Windows", self.uc.reg_read(UC_X86_REG_EIP))
+                                           "calling Windows", self.uc.reg_read(self.arch.ip))
             if self._error is None and self._fault is None and self.stop_leaked:
                 # Another thread ran inside a stub (threads.py) and stopped its own run; Unicorn's stop reaches
                 # this run too. Carry on where it stopped.
                 self.stop_leaked = False
-                eip = self.uc.reg_read(UC_X86_REG_EIP)
+                eip = self.uc.reg_read(self.arch.ip)
                 if eip != stop and not self._yielded:
                     start = eip
                     continue
             if self._fault is None or self._error is not None:
                 break
-            from . import seh
+            from . import seh, seh64
 
             eip, address, access = self._fault
             self._fault = None
             try:
-                redirect = seh.raise_fault(self, eip, address, access)
+                redirect = (seh64 if self.arch.bits == 64 else seh).raise_fault(self, eip, address, access)
             except EmuError as exc:
                 self._error = exc
                 break
             except UcError:
                 # The stack pointer is wild, so there is nowhere to put the exception record: Windows can't dispatch
                 # the exception either, and ends the process.
-                esp = self.uc.reg_read(UC_X86_REG_ESP)
+                esp = self.uc.reg_read(self.arch.sp)
                 self._error = EmuError("exception", f"access violation (0xC0000005) at 0x{eip:08X} with no stack for "
                                        f"its handlers (ESP 0x{esp:08X})", eip)
                 break
             for reg, value in (redirect.regs or {}).items():
                 from unicorn import x86_const
 
-                self.uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & 0xFFFFFFFF)
-            self.uc.reg_write(UC_X86_REG_ESP, redirect.esp)
+                self.uc.reg_write(getattr(x86_const, f"UC_X86_REG_{reg.upper()}"), value & self.arch.mask)
+            self.uc.reg_write(self.arch.sp, redirect.esp)
             start = redirect.eip
 
     def call(self, addr: int, *args: int, budget: Optional[int] = None, this: Optional[int] = None) -> int:
-        """Call a cdecl or stdcall function and return EAX. `this` goes in ECX, for a C++ method (thiscall).
+        """Call a function and return EAX (on a 64-bit machine, the low half of RAX, which is all of a pointer or
+        HRESULT). `this` goes in ECX, for a C++ method (thiscall); a 64-bit method takes it as its first argument.
 
         `budget` caps the number of blocks of code the call runs (budget.py),
         so a mutant that sends the program into a loop ends with an EmuError
@@ -1566,7 +1667,7 @@ class Emulator:
             self._budget = budget
         if nested:
             saved = self.uc.context_save()
-            esp = (self.uc.reg_read(UC_X86_REG_ESP) - 0x200) & ~0xF
+            esp = (self.uc.reg_read(self.arch.sp) - 0x200) & ~0xF
         else:
             esp = self.stack_base + STACK_SIZE - 0x100
         stop = RETURN_ADDR - 4 * self.depth
@@ -1574,14 +1675,9 @@ class Emulator:
             # Each nesting is a unicorn run inside a hook, on the host's own stack, which runs out long before a
             # Windows thread's stack would: stop cleanly rather than let the host process crash.
             raise EmuError("nesting", f"too many nested calls (calling 0x{addr:08X})", addr)
-        frame = struct.pack(f"<I{len(args)}I", stop, *[a & 0xFFFFFFFF for a in args])
-        esp -= len(frame)
-        self.write(esp, frame)
-        self.uc.reg_write(UC_X86_REG_ESP, esp)
+        self.arch.place_call(self, esp, stop, args, this)
         if not nested:
-            self.uc.reg_write(UC_X86_REG_EBP, 0)
-        if this is not None:
-            self.uc.reg_write(UC_X86_REG_ECX, this & 0xFFFFFFFF)
+            self.uc.reg_write(self.arch.frame, 0)
         self._error = None
         self.depth += 1
         limit = self.stub_limit
@@ -1611,10 +1707,10 @@ class Emulator:
             counter.limit = blocks
         if self._error is not None:
             raise self._error
-        eip = self.uc.reg_read(UC_X86_REG_EIP)
+        eip = self.uc.reg_read(self.arch.ip)
         if eip != stop:
             raise EmuError("budget", f"stopped after {budget} blocks", eip)
-        result = self.uc.reg_read(UC_X86_REG_EAX)
+        result = self.uc.reg_read(self.arch.result) & 0xFFFFFFFF
         if nested:
             self.uc.context_restore(saved)
         return result
@@ -1630,7 +1726,7 @@ class Emulator:
         the stub runs again with the same registers and stack, as a resumed thread's stub does (threads.py), and the
         run goes on until the program returns to the original call's end or stops again (raising, as call() does).
         Only for a run stopped at depth 0, at a stub's slot."""
-        eip = self.uc.reg_read(UC_X86_REG_EIP)
+        eip = self.uc.reg_read(self.arch.ip)
         if self.depth or not STUB_BASE <= eip < RETURN_FLOOR or not self.__dict__.get("resumable_stop"):
             raise ValueError(f"nothing to resume at 0x{eip:08X}: the run didn't stop in the main thread's outermost "
                              "call")
@@ -1656,8 +1752,8 @@ class Emulator:
             self.stub_limit = limit
         if self._error is not None:
             raise self._error
-        if self.uc.reg_read(UC_X86_REG_EIP) != RETURN_ADDR:
-            raise EmuError("budget", f"stopped after {budget} blocks", self.uc.reg_read(UC_X86_REG_EIP))
+        if self.uc.reg_read(self.arch.ip) != RETURN_ADDR:
+            raise EmuError("budget", f"stopped after {budget} blocks", self.uc.reg_read(self.arch.ip))
 
     # ----- snapshots -----------------------------------------------------
 

@@ -283,7 +283,7 @@ def WaitForMultipleObjectsEx(emu, count, p_handles, wait_all, ms, alertable):
     too, after it runs (WAIT_IO_COMPLETION)."""
     from . import threads
 
-    handles = [emu.u32(p_handles + 4 * k) for k in range(count)]
+    handles = emu.pointers(p_handles, count)
 
     def ready() -> bool:
         if wait_all:
@@ -423,13 +423,13 @@ def GetQueuedCompletionStatus(emu, port, p_transferred, p_key, p_overlapped, ms)
         emu.last_error = ERROR_INVALID_HANDLE
         return 0
     if not threads.wait(emu, lambda: bool(obj["packets"]), ms, f"completion port 0x{port:X}"):
-        emu.put_u32(p_overlapped, 0)
+        emu.put_ptr(p_overlapped, 0)
         emu.last_error = WAIT_TIMEOUT
         return 0
     transferred, key, overlapped = obj["packets"].pop(0)
     emu.put_u32(p_transferred, transferred)
-    emu.put_u32(p_key, key)
-    emu.put_u32(p_overlapped, overlapped)
+    emu.put_ptr(p_key, key)
+    emu.put_ptr(p_overlapped, overlapped)
     return 1
 
 

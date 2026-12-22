@@ -32,7 +32,7 @@ class FileStream(Stream):
     def Clone(self, emu, p_out):
         other = FileStream(emu, self.path, self.writable, False)
         other.pos = self.pos
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
     def Release(self, emu):
@@ -155,7 +155,7 @@ def WrapCompressedRTFStream(emu, p_compressed, flags, p_out):
         return MAPI_E_INVALID_PARAMETER
     stream = RtfStream(emu, p_compressed, flags)
     emu.events.append(("WrapCompressedRTFStream", hex(flags)))
-    emu.put_u32(p_out, stream.address)
+    emu.put_ptr(p_out, stream.address)
     return S_OK
 
 
@@ -178,7 +178,7 @@ def _set(emu, obj, values) -> int:
     array = emu.alloc(16 * len(values))
     for i, (tag, value) in enumerate(values.items()):
         write_prop(emu, array + 16 * i, tag, value)
-    return emu.call(emu.u32(emu.u32(obj) + 0x20), obj, len(values), array, 0)  # IMAPIProp::SetProps
+    return emu.vcall(obj, 8, len(values), array, 0)  # IMAPIProp::SetProps
 
 
 @_mapi(183, 3)
@@ -202,7 +202,7 @@ def RTFSync(emu, p_message, flags, p_updated):
             updated = True
     elif flags & RTF_SYNC_BODY_CHANGED:
         tags = emu.alloc_bytes(struct.pack("<II", 1, PR_RTF_COMPRESSED))
-        emu.call(emu.u32(emu.u32(p_message) + 0x24), p_message, tags, 0)  # IMAPIProp::DeleteProps
+        emu.vcall(p_message, 9, tags, 0)  # IMAPIProp::DeleteProps
         _set(emu, p_message, {PR_RTF_IN_SYNC: 0})
         updated = True
     if p_updated:

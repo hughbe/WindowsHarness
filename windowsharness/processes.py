@@ -344,7 +344,7 @@ def DuplicateHandle(emu, src_process, handle, dst_process, p_handle, access, inh
         emu.last_error = 6
         return 0
     if p_handle:
-        emu.put_u32(p_handle, new)
+        emu.put_ptr(p_handle, new)
     return 1
 
 

@@ -383,7 +383,7 @@ def _full_name(wide):
         n = _out(emu, buf, size, path, wide)
         if p_part and size > len(path):
             k = path.rfind("\\") + 1
-            emu.put_u32(p_part, (buf + (2 * k if wide else k)) if k < len(path) else 0)
+            emu.put_ptr(p_part, (buf + (2 * k if wide else k)) if k < len(path) else 0)
         return n
     return fn
 
@@ -458,7 +458,7 @@ def _search(wide):
         n = _out(emu, buf, size, found, wide)
         if p_part and size > len(found):
             k = found.rfind("\\") + 1
-            emu.put_u32(p_part, buf + (2 * k if wide else k))
+            emu.put_ptr(p_part, buf + (2 * k if wide else k))
         return n
     return fn
 
@@ -480,6 +480,9 @@ def system_directory(emu) -> str:
 
 HANDLERS["GetWindowsDirectoryA"] = ((lambda emu, buf, size: _out(emu, buf, size, windows_directory(emu), False)), 2)
 HANDLERS["GetWindowsDirectoryW"] = ((lambda emu, buf, size: _out(emu, buf, size, windows_directory(emu), True)), 2)
+# The machine's own Windows directory, which a Terminal Server session's GetWindowsDirectory may not be. Here they're one.
+for _version in "AW":
+    HANDLERS["GetSystemWindowsDirectory" + _version] = HANDLERS["GetWindowsDirectory" + _version]
 HANDLERS["GetSystemDirectoryA"] = ((lambda emu, buf, size: _out(emu, buf, size, system_directory(emu), False)), 2)
 HANDLERS["GetSystemDirectoryW"] = ((lambda emu, buf, size: _out(emu, buf, size, system_directory(emu), True)), 2)
 

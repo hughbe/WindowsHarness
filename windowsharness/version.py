@@ -148,7 +148,7 @@ def _query(wide: bool):
         data = bytes(emu.read(p_block, total))
         found = find(data, sub or "\\")
         if found is None:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             if p_len:
                 emu.put_u32(p_len, 0)
             return 0
@@ -157,7 +157,7 @@ def _query(wide: bool):
         if kind == 1 and not wide:
             text = data[offset:offset + 2 * length].decode("utf-16-le", "replace").rstrip("\0")
             address = emu.alloc_bytes(text.encode("cp1252", "replace") + b"\0")
-        emu.put_u32(p_out, address)
+        emu.put_ptr(p_out, address)
         if p_len:
             emu.put_u32(p_len, length)
         return 1

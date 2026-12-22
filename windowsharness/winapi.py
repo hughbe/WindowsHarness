@@ -664,6 +664,17 @@ def lstrcpyA(emu, dst, src):
     return dst
 
 
+@api("CompareStringOrdinal", 5)
+def CompareStringOrdinal(emu, a, a_length, b, b_length, ignore_case):
+    """Compare by UTF-16 code units, in upper case if asked: CSTR_LESS_THAN (1), CSTR_EQUAL (2), CSTR_GREATER_THAN (3)."""
+    x, y = (emu.read(p, 2 * (lstrlenW(emu, p) if n == 0xFFFFFFFF else n)).decode("utf-16-le", "surrogatepass")
+            for p, n in ((a, a_length), (b, b_length)))
+    if ignore_case:
+        x, y = ("".join(c.upper() if len(c.upper()) == 1 else c for c in s) for s in (x, y))
+    x, y = (s.encode("utf-16-be", "surrogatepass") for s in (x, y))
+    return 2 + (x > y) - (x < y)
+
+
 @api("lstrcatA", 2)
 def lstrcatA(emu, dst, src):
     emu.copy(src, dst + len(emu.cstr(dst)), len(emu.cstr(src)) + 1)
@@ -716,7 +727,7 @@ def LoadStringW(emu, hinst, uid, buf, size):
     module = emu.module(hinst)
     text = (module.strings if module else emu.strings).get(uid, "")
     if size == 0:
-        emu.put_u32(buf, emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0") if text else 0)
+        emu.put_ptr(buf, emu.alloc_bytes(text.encode("utf-16-le") + b"\0\0") if text else 0)
         return len(text)
     text = text[: size - 1]
     emu.write(buf, text.encode("utf-16-le") + b"\0\0")
@@ -793,12 +804,8 @@ HANDLERS["timeGetTime"] = HANDLERS["GetTickCount"]
 
 @api("GetTickCount64", 0)
 def GetTickCount64(emu):
-    """Windows Vista's GetTickCount, the same clock as a 64-bit count, in EDX:EAX."""
-    from unicorn.x86_const import UC_X86_REG_EDX
-
-    value = GetTickCount(emu)
-    emu.uc.reg_write(UC_X86_REG_EDX, value >> 32)
-    return value & 0xFFFFFFFF
+    """Windows Vista's GetTickCount, the same clock as a 64-bit count."""
+    return emu.result64(GetTickCount(emu))
 
 
 @api("QueryUnbiasedInterruptTime", 1)
@@ -925,21 +932,25 @@ def WriteFile(emu, handle, buf, count, p_written, overlapped):
     return 0 if n is None else 1
 
 
-# An OVERLAPPED: Internal (the status) at 0, InternalHigh (the bytes moved) at 4, Offset at 8, OffsetHigh at 12 and
+# An OVERLAPPED, as emu.unpack reads it: Internal (the status), InternalHigh (the bytes moved), Offset, OffsetHigh and
 # hEvent at 16. A read or write with one starts at its offset and completes before the call returns, which Windows
 # allows for a handle opened with FILE_FLAG_OVERLAPPED too: the call returns TRUE rather than failing with
 # ERROR_IO_PENDING, the status is STATUS_SUCCESS and the event is signalled.
 
 
+OVERLAPPED = "PPIIP"
+
+
 def _start_overlapped(emu, handle: int, overlapped: int) -> None:
     if overlapped:
-        emu.handles[handle][1] = emu.u32(overlapped + 8) | emu.u32(overlapped + 12) << 32
+        _, _, low, high, _ = emu.unpack(OVERLAPPED, overlapped)
+        emu.handles[handle][1] = low | high << 32
 
 
 def _finish_overlapped(emu, overlapped: int, moved: int) -> None:
     if overlapped:
-        emu.write(overlapped, struct.pack("<II", 0, moved))
-        event = emu.u32(overlapped + 16)
+        emu.put("PP", overlapped, 0, moved)
+        event = emu.unpack(OVERLAPPED, overlapped)[4]
         if event:
             HANDLERS["SetEvent"][0](emu, event)
 
@@ -947,7 +958,7 @@ def _finish_overlapped(emu, overlapped: int, moved: int) -> None:
 @api("GetOverlappedResult", 4)
 def GetOverlappedResult(emu, handle, overlapped, p_moved, wait):
     """The bytes the read or write moved: every one has completed by the time it returns."""
-    emu.put_u32(p_moved, emu.u32(overlapped + 4))
+    emu.put_u32(p_moved, emu.unpack(OVERLAPPED, overlapped)[1])
     return 1
 
 
@@ -1063,7 +1074,9 @@ VER_PLATFORM_WIN32_WINDOWS, VER_PLATFORM_WIN32_NT = 1, 2
 WINDOWS_9X = (WIN95,)
 # The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
 # machine that reports that Windows or a later one.
-FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
+FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0),
+            **{name: (5, 1) for name in ("CredReadA", "CredReadW", "CredEnumerateA", "CredEnumerateW", "CredFree")},
+            "GetLongPathNameA": (5, 0), "GetLongPathNameW": (5, 0),
             "GetUserDefaultUILanguage": (5, 0), "QueueUserWorkItem": (5, 0),
             "CreateMemoryResourceNotification": (5, 1), "QueryMemoryResourceNotification": (5, 1),
             # Windows XP Service Pack 2's
@@ -1073,7 +1086,12 @@ FIRST_IN = {"ProcessIdToSessionId": (5, 0), "GetLongPathNameA": (5, 0), "GetLong
             # Windows 2000's
             "GetSystemPowerStatus": (5, 0), "CheckTokenMembership": (5, 0), "CoGetObjectContext": (5, 0), "SHGetFolderPathA": (5, 0), "SHGetFolderPathW": (5, 0), "EnumUILanguagesA": (5, 0), "EnumUILanguagesW": (5, 0), "AddAccessAllowedAceEx": (5, 0), "AddAccessDeniedAceEx": (5, 0),
             # Windows XP Service Pack 2's COM
-            "CoRegisterInitializeSpy": (5, 1), "CoRevokeInitializeSpy": (5, 1)}
+            "CoRegisterInitializeSpy": (5, 1), "CoRevokeInitializeSpy": (5, 1),
+            # Windows XP's activation contexts
+            **{name: (5, 1) for name in (
+                "CreateActCtxA", "CreateActCtxW", "AddRefActCtx", "ReleaseActCtx", "ActivateActCtx", "DeactivateActCtx",
+                "GetCurrentActCtx", "QueryActCtxW", "FindActCtxSectionStringA", "FindActCtxSectionStringW",
+                "FindActCtxSectionGuid")}}
 
 
 # What Windows 95 doesn't have that Windows NT 4.0 does: GetProcAddress gives none of these there. GetFileAttributesEx
@@ -1144,7 +1162,7 @@ def report_windows(emu, version: tuple) -> None:
 
     emu.windows_version = version
     major, minor, build, _, number = version
-    emu.write(PEB_BASE + 0xA4, struct.pack("<IIHH", major, minor, build, number << 8))
+    emu.write(PEB_BASE + emu.arch.peb_version, struct.pack("<IIHH", major, minor, build, number << 8))
     if version in WINDOWS_9X:
         _windows95_unicode_stubs(emu)
 
@@ -1440,7 +1458,7 @@ def ExpandEnvironmentStringsA(emu, src, dst, size):
 
 @api("GetStartupInfoA", 1)
 def GetStartupInfoA(emu, p):
-    emu.write(p, struct.pack("<I", 68) + bytes(64))
+    emu.put("I3P8IHHP3P", p, emu.arch.layout("I3P8IHHP3P").size, *[0] * 17)
 
 
 HANDLERS["GetStartupInfoW"] = HANDLERS["GetStartupInfoA"]  # the same STARTUPINFO, whose strings are all null
@@ -1618,18 +1636,15 @@ def VirtualQuery(emu, addr, p, size):
         for begin, end, _ in emu.uc.mem_regions():
             if begin <= addr <= end:
                 kind, prot = (MEM_IMAGE, 0x40) if begin in images else (MEM_PRIVATE, PAGE_READWRITE)
-                emu.write(p, struct.pack("<7I", page, begin, prot, end + 1 - page, MEM_COMMIT, prot, kind))
-                return 28
-        emu.write(p, struct.pack("<7I", page, 0, 0, 0x10000 - (addr & 0xFFFF), MEM_FREE, PAGE_NOACCESS, 0))
-        return 28
+                return emu.put("PPIP3I", p, page, begin, prot, end + 1 - page, MEM_COMMIT, prot, kind)
+        return emu.put("PPIP3I", p, page, 0, 0, 0x10000 - (addr & 0xFFFF), MEM_FREE, PAGE_NOACCESS, 0)
     committed = page in region[2]
     protect = region[2].get(page, 0)
     end = page
     while end < region[0] + region[1] and (end in region[2]) == committed and region[2].get(end, 0) == protect:
         end += 0x1000
-    emu.write(p, struct.pack("<7I", page, region[0], region[4], end - page, MEM_COMMIT if committed else MEM_RESERVE,
-                             protect, region[3]))
-    return 28
+    return emu.put("PPIP3I", p, page, region[0], region[4], end - page, MEM_COMMIT if committed else MEM_RESERVE, protect,
+                   region[3])
 
 
 const("VirtualLock", 2, 1)
@@ -2175,6 +2190,12 @@ LOAD_LIBRARY_AS_DATAFILE = 0x2
 ERROR_MOD_NOT_FOUND = 126
 
 
+def api_set_host(name: str) -> str:
+    """The DLL that a name in Windows' API set schema stands for: the C runtime's sets are UCRTBASE.DLL's. Any other name
+    is a DLL's own."""
+    return "UCRTBASE.DLL" if name.upper().startswith("API-MS-WIN-CRT-") else name
+
+
 def load_library_now(emu, name: str, path: str) -> int:
     """Map one of emu.libraries ({module name: path on this computer}: the DLLs a run lets the program load
     and run) and run its DllMain, as LoadLibrary does the first time. 0 when DllMain fails. As Windows' loader
@@ -2186,7 +2207,7 @@ def load_library_now(emu, name: str, path: str) -> int:
     pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
     libraries = getattr(emu, "libraries", {})
     for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
-        dependency = dll.dll.decode().upper()
+        dependency = api_set_host(dll.dll.decode().upper())
         if dependency in libraries and not emu.module_named(dependency):
             if not load_library_now(emu, dependency, libraries[dependency]):
                 return 0
@@ -2351,6 +2372,7 @@ SYSTEM_HEAP, SYSTEM_HEAP_SIZE = 0x80000000, 0x1000000
 # Windows Error Reporting (Windows Vista and later): what a program asks it to put in a crash report, which no crash
 # here sends. Each succeeds (S_OK).
 const("WerRegisterMemoryBlock", 2, 0)
+const("WerRegisterFile", 3, 0)
 const("WerUnregisterMemoryBlock", 1, 0)
 const("WerSetFlags", 1, 0)
 const("WerRegisterRuntimeExceptionModule", 2, 0)
@@ -2449,6 +2471,11 @@ def HeapFree(emu, heap, flags, block):
     return 1
 
 
+@api("HeapValidate", 3)
+def HeapValidate(emu, heap, flags, block):
+    return int(not block or block in emu.heap_sizes)
+
+
 @api("HeapSize", 3)
 def HeapSize(emu, heap, flags, block):
     if heap == SYSTEM_HEAP and is_windows95(emu):
@@ -2497,10 +2524,10 @@ def _tls_used(emu) -> set:
     return emu.state.setdefault("tls_used", set())
 
 
-def _tls_slot(index: int) -> int:
-    from .emu import TEB_BASE, TEB_TLS_SLOTS
+def _tls_slot(emu, index: int) -> int:
+    from .emu import TEB_BASE
 
-    return TEB_BASE + TEB_TLS_SLOTS + 4 * index
+    return TEB_BASE + emu.arch.tls_slots + emu.pointer_size * index
 
 
 @api("TlsAlloc", 0)
@@ -2543,7 +2570,7 @@ def TlsGetValue(emu, index):
         emu.last_error = 87
         return 0
     emu.last_error = 0
-    return emu.u32(_tls_slot(index))
+    return emu.ptr(_tls_slot(emu, index))
 
 
 @api("TlsSetValue", 2)
@@ -2553,7 +2580,7 @@ def TlsSetValue(emu, index, value):
     if index >= TLS_MINIMUM_AVAILABLE:
         emu.last_error = 87
         return 0
-    emu.put_u32(_tls_slot(index), value)
+    emu.put_ptr(_tls_slot(emu, index), value)
     return 1
 
 
@@ -3436,3 +3463,24 @@ def _wmsui32_15(emu, *args):
 
 FAKE_MODULES["WMSUI32.DLL"] = {15: (_wmsui32_15, 12)}
 
+
+def wide_versions(texts: Dict[str, Tuple[int, ...]]) -> None:
+    """Register the W version of each A function named (without its letter), which differ only in the encoding of the
+    strings they are given: the arguments numbered."""
+
+    from .user32 import _ansi
+
+    def register(name: str, strings: Tuple[int, ...]) -> None:
+        function, nargs = HANDLERS[name + "A"]
+
+        def wide(emu, *args):
+            values = list(args)
+            for i in strings:
+                values[i] = _ansi(emu, values[i])
+            return function(emu, *values)
+
+        assert name + "W" not in HANDLERS, name
+        HANDLERS[name + "W"] = (wide if strings else function, nargs)
+
+    for each, which in texts.items():
+        register(each, which)

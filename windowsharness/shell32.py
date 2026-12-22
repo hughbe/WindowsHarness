@@ -305,7 +305,7 @@ class ShellFolder(MapiObject):
             for name, full, is_dir in filesystem.entries(emu, filesystem.full_path(emu, path)):
                 if (is_dir and flags & SHCONTF_FOLDERS) or (not is_dir and flags & SHCONTF_NONFOLDERS):
                     found.append([file_item(emu, name, full, is_dir)])
-        emu.put_u32(p_out, IdListEnum(emu, found).address)
+        emu.put_ptr(p_out, IdListEnum(emu, found).address)
         return S_OK
 
     def BindToObject(self, emu, pidl, pbc, p_iid, p_out):
@@ -378,13 +378,13 @@ class IdListEnum(MapiObject):
     def Clone(self, emu, p_out):
         other = IdListEnum(emu, self.found)
         other.pos = self.pos
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
 
 @api("SHGetDesktopFolder", 1)
 def SHGetDesktopFolder(emu, p_out):
-    emu.put_u32(p_out, ShellFolder(emu, []).address)
+    emu.put_ptr(p_out, ShellFolder(emu, []).address)
     return S_OK
 
 

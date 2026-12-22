@@ -138,6 +138,38 @@ def install(emu) -> None:
     emu._mapi_vtables = emu.state["mapi_vtables"]
 
 
+# Methods that take 64-bit numbers by value: which of their arguments, counting the object as 0. A 32-bit program passes
+# each as two arguments, its low half and its high half, as the methods take them; a 64-bit one passes it whole.
+QUAD_ARGUMENTS: Dict[Tuple[str, str], Tuple[int, ...]] = {
+    ("IStream", "Seek"): (1,), ("IStream", "SetSize"): (1,), ("IStream", "CopyTo"): (2,),
+    ("IStream", "LockRegion"): (1, 3), ("IStream", "UnlockRegion"): (1, 3),
+    ("ILockBytes", "ReadAt"): (1,), ("ILockBytes", "WriteAt"): (1,), ("ILockBytes", "SetSize"): (1,),
+    ("ILockBytes", "LockRegion"): (1, 3), ("ILockBytes", "UnlockRegion"): (1, 3),
+}
+
+
+def _halves(method: Callable, quads: Tuple[int, ...]) -> Callable:
+    """A method for a 64-bit program, which gets whole arguments: those in `quads` are split in two."""
+
+    def fn(emu, *args):
+        split = []
+        for value in args:
+            split.append(value & 0xFFFFFFFF)
+            if len(split) - 1 in quads:
+                split.append(value >> 32)
+        return method(emu, *split)
+
+    fn.whole_arguments = True
+    return fn
+
+
+def _method_stub(emu, iface: str, name: str, nargs: int) -> int:
+    quads = QUAD_ARGUMENTS.get((iface, name), ())
+    if not quads or emu.pointer_size == 4:
+        return emu.add_stub("MAPI", f"{iface}::{name}", _dispatch(iface, name), nargs)
+    return emu.add_stub("MAPI", f"{iface}::{name}", _halves(_dispatch(iface, name), quads), nargs - len(quads))
+
+
 def vtable(emu, iface: str) -> int:
     """The address of an interface's vtable: stubs that call the Python object's methods. The stubs are made once
     per emulator; the table lives in emulated memory and emu.state, so a snapshot's restore keeps the two in
@@ -146,9 +178,8 @@ def vtable(emu, iface: str) -> int:
     if iface not in tables:
         slots = emu.__dict__.setdefault("_mapi_slots", {})
         if iface not in slots:
-            slots[iface] = [emu.add_stub("MAPI", f"{iface}::{name}", _dispatch(iface, name), nargs)
-                            for name, nargs in INTERFACES[iface]]
-        tables[iface] = emu.alloc_bytes(struct.pack(f"<{len(slots[iface])}I", *slots[iface]))
+            slots[iface] = [_method_stub(emu, iface, name, nargs) for name, nargs in INTERFACES[iface]]
+        tables[iface] = emu.alloc_bytes(emu.arch.pack(*slots[iface]))
     return tables[iface]
 
 
@@ -298,7 +329,7 @@ class MapiObject:
         wanted = emu.read(iid, 16) if iid else b""
         if self.supports(wanted):
             if p_out:
-                emu.put_u32(p_out, self.address)
+                emu.put_ptr(p_out, self.address)
             self.refs += 1
             return S_OK
         if wanted not in KNOWN_IIDS:
@@ -458,7 +489,7 @@ class Table(MapiObject):
                   + struct.pack("<III", 0, len(tags), props if tags else 0))
         for mask, sink in getattr(self, "sinks", []):
             if mask & 0x100:
-                emu.call(emu.u32(emu.u32(sink) + 12), sink, 1, n)  # IMAPIAdviseSink::OnNotify
+                emu.vcall(sink, 3, 1, n)  # IMAPIAdviseSink::OnNotify
 
     def SetColumns(self, emu, p_tags, flags):
         n = emu.u32(p_tags)
@@ -567,7 +598,7 @@ class ExchangeModifyTable(MapiObject):
 
     def GetTable(self, emu, flags, p_out):
         table = Table(emu, [dict(row) for row in self.spec.server_rules])
-        emu.put_u32(p_out, table.address)
+        emu.put_ptr(p_out, table.address)
         return S_OK
 
     def ModifyTable(self, emu, flags, p_rowlist):
@@ -861,7 +892,7 @@ def notify_new_mail(emu, entry_id: bytes, parent_id: bytes, message_class: str =
     emu.write(n, struct.pack("<II7I", 2, 0, len(entry_id), eid, len(parent_id), parent, 0, cls, flags) + bytes(28))
     for _, mask, sink in list(store_sinks(emu)):
         if mask & 2:
-            emu.call(emu.u32(emu.u32(sink) + 12), sink, 1, n)  # IMAPIAdviseSink::OnNotify
+            emu.vcall(sink, 3, 1, n)  # IMAPIAdviseSink::OnNotify
 
 
 def messages(emu) -> Dict[bytes, "Message"]:
@@ -895,7 +926,7 @@ class Folder(MapiObject):
         message.refs += 1
         if p_type:
             emu.put_u32(p_type, 5)  # MAPI_MESSAGE
-        emu.put_u32(p_out, message.address)
+        emu.put_ptr(p_out, message.address)
         return S_OK
 
     def GetContentsTable(self, emu, flags, p_out):
@@ -905,14 +936,14 @@ class Folder(MapiObject):
         table = Table(emu, [dict(r) for r in rows])
         table.folder = self.name
         tables(emu).append(table)
-        emu.put_u32(p_out, table.address)
+        emu.put_ptr(p_out, table.address)
         return S_OK
 
     def OpenProperty(self, emu, tag, p_iid, options, flags, p_out):
         spec = self.spec
         if tag == PR_RULES_TABLE and spec is not None and spec.exchange and self.entry_id == spec.standard.get("Inbox"):
             table = ExchangeModifyTable(emu, spec)
-            emu.put_u32(p_out, table.address)
+            emu.put_ptr(p_out, table.address)
             return S_OK
         emu.events.append(("IMAPIFolder::OpenProperty", hex(tag)))
         emu.put_u32(p_out, 0)
@@ -921,7 +952,7 @@ class Folder(MapiObject):
     def CreateMessage(self, emu, p_iid, flags, p_out):
         message = Message(emu)
         message.folder = self.name
-        emu.put_u32(p_out, message.address)
+        emu.put_ptr(p_out, message.address)
         return S_OK
 
     def _entry_list(self, emu, p_list):
@@ -1003,7 +1034,7 @@ class MessageStore(MapiObject):
             message.refs += 1
             if p_type:
                 emu.put_u32(p_type, 5)  # MAPI_MESSAGE
-            emu.put_u32(p_out, message.address)
+            emu.put_ptr(p_out, message.address)
             return S_OK
         name = self.spec.all_folders().get(entry_id)
         if name is None:
@@ -1016,7 +1047,7 @@ class MessageStore(MapiObject):
         folder.entry_id = entry_id
         if p_type:
             emu.put_u32(p_type, MAPI_FOLDER)
-        emu.put_u32(p_out, folder.address)
+        emu.put_ptr(p_out, folder.address)
         return S_OK
 
 
@@ -1067,18 +1098,18 @@ class Message(MapiObject):
     def OpenProperty(self, emu, tag, p_iid, options, flags, p_out):
         iid = emu.read(p_iid, 16) if p_iid else b""
         if tag >> 16 == PR_CLIENT_ACTIONS >> 16 and iid == IID_IEXCHANGE_RULE_ACTION and PR_CLIENT_ACTIONS in self.props:
-            emu.put_u32(p_out, ExchangeRuleAction(emu, self.props[PR_CLIENT_ACTIONS][1]).address)
+            emu.put_ptr(p_out, ExchangeRuleAction(emu, self.props[PR_CLIENT_ACTIONS][1]).address)
             return S_OK
         emu.events.append(("IMessage::OpenProperty", hex(tag), iid.hex()))
         emu.put_u32(p_out, 0)
         return MAPI_E_NO_SUPPORT
 
     def GetRecipientTable(self, emu, flags, p_out):
-        emu.put_u32(p_out, Table(emu, self.recipients).address)
+        emu.put_ptr(p_out, Table(emu, self.recipients).address)
         return S_OK
 
     def GetAttachmentTable(self, emu, flags, p_out):
-        emu.put_u32(p_out, Table(emu, self.attachments).address)
+        emu.put_ptr(p_out, Table(emu, self.attachments).address)
         return S_OK
 
     def SetReadFlag(self, emu, flags):
@@ -1167,7 +1198,7 @@ class Session(MapiObject):
         rows = [{PR_ENTRYID: spec.entry_id, PR_INSTANCE_KEY: spec.entry_id, PR_DISPLAY_NAME: spec.name,
                  PR_DEFAULT_STORE: int(spec.default), **({PR_MDB_PROVIDER: EXCHANGE_PRIVATE_STORE} if spec.exchange else {})}
                 for spec in self.store_specs]
-        emu.put_u32(p_out, Table(emu, rows).address)
+        emu.put_ptr(p_out, Table(emu, rows).address)
         return S_OK
 
     identity = b"IDENTITY:me@example.com"  # the user's own entry ID (QueryIdentity)
@@ -1182,7 +1213,7 @@ class Session(MapiObject):
             message.refs += 1
             if p_type:
                 emu.put_u32(p_type, 5)  # MAPI_MESSAGE
-            emu.put_u32(p_out, message.address)
+            emu.put_ptr(p_out, message.address)
             return S_OK
         for spec in self.store_specs:
             name = spec.all_folders().get(entry_id)
@@ -1192,7 +1223,7 @@ class Session(MapiObject):
             user = MailUser(emu, {**self.me, PR_ENTRYID: entry_id})
             if p_type:
                 emu.put_u32(p_type, 6)  # MAPI_MAILUSER
-            emu.put_u32(p_out, user.address)
+            emu.put_ptr(p_out, user.address)
             return S_OK
         emu.events.append(("IMAPISession::OpenEntry", entry_id.hex()))
         emu.put_u32(p_out, 0)
@@ -1214,7 +1245,7 @@ class Session(MapiObject):
         emu.events.append(("IMAPISession::OpenMsgStore", entry_id.hex(), flags))
         for spec in self.store_specs:
             if spec.entry_id == entry_id:
-                emu.put_u32(p_out, MessageStore(emu, spec).address)
+                emu.put_ptr(p_out, MessageStore(emu, spec).address)
                 return S_OK
         emu.put_u32(p_out, 0)
         return MAPI_E_NOT_FOUND
@@ -1222,7 +1253,7 @@ class Session(MapiObject):
     def OpenAddressBook(self, emu, ui_param, p_iid, flags, p_out):
         """The session's address book (AddrBook). The request is recorded in events."""
         emu.events.append(("IMAPISession::OpenAddressBook", flags))
-        emu.put_u32(p_out, AddrBook(emu).address)
+        emu.put_ptr(p_out, AddrBook(emu).address)
         return S_OK
 
     def OpenProfileSection(self, emu, p_uid, p_iid, flags, p_out):
@@ -1238,7 +1269,7 @@ class Session(MapiObject):
             emu.put_u32(p_out, 0)
             return MAPI_E_NOT_FOUND
         section.refs += 1
-        emu.put_u32(p_out, section.address)
+        emu.put_ptr(p_out, section.address)
         return S_OK
 
 
@@ -1258,7 +1289,7 @@ def call_method(emu, p_object: int, interface: str, method: str, *args: int) -> 
         return getattr(obj, method)(emu, *args) & 0xFFFFFFFF
     methods = _IUNKNOWN if interface == "IUnknown" else INTERFACES[interface]
     slot = [name for name, _ in methods].index(method)
-    return emu.call(emu.u32(emu.u32(p_object) + 4 * slot), p_object, *args)
+    return emu.vcall(p_object, slot, *args)
 
 
 # ----- property values ---------------------------------------------------------
@@ -1407,12 +1438,8 @@ def _mapi(ordinal: int, nargs: int):
 
 
 def _return64(emu, value: int) -> int:
-    """Return a 64-bit result in EDX:EAX, as MAPI's FILETIME helpers do."""
-    from unicorn.x86_const import UC_X86_REG_EDX
-
-    value &= 0xFFFFFFFFFFFFFFFF
-    emu.uc.reg_write(UC_X86_REG_EDX, value >> 32)
-    return value & 0xFFFFFFFF
+    """Return a 64-bit result, as MAPI's FILETIME helpers do."""
+    return emu.result64(value)
 
 
 @_mapi(76, 4)
@@ -1445,7 +1472,7 @@ class AdviseSink(MapiObject):
 
 @_mapi(36, 3)
 def HrAllocAdviseSink(emu, callback, context, p_out):
-    emu.put_u32(p_out, AdviseSink(emu, callback, context).address)
+    emu.put_ptr(p_out, AdviseSink(emu, callback, context).address)
     return S_OK
 
 
@@ -1952,7 +1979,7 @@ class ABContainer(MapiObject):
         emu.events.append(("IABContainer::GetHierarchyTable", self.spec.props.get(PR_ENTRYID), flags))
         columns = [PR_ENTRYID, PR_DISPLAY_NAME, PR_DEPTH, PR_CONTAINER_FLAGS, PR_DISPLAY_TYPE, PR_OBJECT_TYPE_TAG,
                    PR_INSTANCE_KEY_TAG]
-        emu.put_u32(p_out, LiveTable(emu, rows, columns).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, columns).address)
         return S_OK
 
     def GetContentsTable(self, emu, flags, p_out):
@@ -1968,7 +1995,7 @@ class ABContainer(MapiObject):
                      PR_INSTANCE_KEY_TAG: struct.pack("<I", i), PR_ROWID_TAG: i}
                     for i, e in enumerate(self.spec.entries)]
         columns = [PR_ENTRYID, PR_DISPLAY_NAME, PR_DISPLAY_TYPE, PR_OBJECT_TYPE_TAG, PR_INSTANCE_KEY_TAG]
-        emu.put_u32(p_out, LiveTable(emu, rows, columns).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, columns).address)
         return S_OK
 
     def OpenEntry(self, emu, size, p_entry_id, p_iid, flags, p_type, p_out):
@@ -2034,13 +2061,13 @@ class AddrBook(MapiObject):
         if container is not None:
             if p_type:
                 emu.put_u32(p_type, MAPI_ABCONT)
-            emu.put_u32(p_out, ABContainer(emu, container, container is root).address)
+            emu.put_ptr(p_out, ABContainer(emu, container, container is root).address)
             return S_OK
         one_off = parse_one_off(entry_id)
         if one_off is not None:  # MAPI opens one-off entry IDs itself, with no address book provider
             if p_type:
                 emu.put_u32(p_type, 6)  # MAPI_MAILUSER
-            emu.put_u32(p_out, MailUser(emu, one_off_props(entry_id, *one_off)).address)
+            emu.put_ptr(p_out, MailUser(emu, one_off_props(entry_id, *one_off)).address)
             return S_OK
         props = address_entry(emu, entry_id)
         if props is None:
@@ -2049,7 +2076,7 @@ class AddrBook(MapiObject):
         props = {PR_ENTRYID: entry_id, 0x0FFE0003: 6, **props}
         if p_type:
             emu.put_u32(p_type, props[0x0FFE0003])
-        emu.put_u32(p_out, MailUser(emu, props).address)
+        emu.put_ptr(p_out, MailUser(emu, props).address)
         return S_OK
 
     def ResolveName(self, emu, ui_param, flags, p_title, p_list):
@@ -2187,7 +2214,7 @@ class FormMgr(MapiObject):
         if choice is None:
             emu.put_u32(p_out, 0)
             return MAPI_E_USER_CANCEL
-        emu.put_u32(p_out, FormInfo(emu, choice).address)
+        emu.put_ptr(p_out, FormInfo(emu, choice).address)
         return S_OK
 
 
@@ -2202,7 +2229,7 @@ class FormMgr(MapiObject):
             return MAPI_E_NOT_FOUND
         form = Form(emu, message_class, message)
         target = form.persist if iid and emu.read(iid, 16) == IID_IPERSISTMESSAGE else form
-        emu.put_u32(p_out, target.address)
+        emu.put_ptr(p_out, target.address)
         return S_OK
 
     def SelectMultipleForms(self, emu, ui_param, flags, p_title, p_folder, p_in, p_out):
@@ -2239,7 +2266,7 @@ class Form(MapiObject):
         emu.events.append(("IMAPIForm::QueryInterface", wanted.hex()))
         target = self.persist if wanted == IID_IPERSISTMESSAGE else self
         target.refs += 1
-        emu.put_u32(p_out, target.address)
+        emu.put_ptr(p_out, target.address)
         return S_OK
 
     def SetViewContext(self, emu, view):
@@ -2286,7 +2313,7 @@ def _signed32(value: int) -> int:
 
 @_mapi(30, 2)
 def MAPIOpenFormMgr(emu, session, p_out):
-    emu.put_u32(p_out, FormMgr(emu).address)
+    emu.put_ptr(p_out, FormMgr(emu).address)
     return S_OK
 
 
@@ -2465,9 +2492,9 @@ class ExchExtCallback(MapiObject):
     def GetSession(self, emu, p_session, p_address_book):
         if p_session:
             self.session.refs += 1
-            emu.put_u32(p_session, self.session.address)
+            emu.put_ptr(p_session, self.session.address)
         if p_address_book:
-            emu.put_u32(p_address_book, AddrBook(emu).address)
+            emu.put_ptr(p_address_book, AddrBook(emu).address)
         return S_OK
 
     def GetWindow(self, emu, p_hwnd):
@@ -2483,7 +2510,7 @@ class ExchExtCallback(MapiObject):
         # Managing Reference Counts") have a callee that stores an interface pointer it was given AddRef it.
         # EMSUIX32 releases its own reference just after this call.
         call_method(emu, modeless, "IUnknown", "AddRef")
-        emu.put_u32(p_callback, ModelessCallback(emu).address)
+        emu.put_ptr(p_callback, ModelessCallback(emu).address)
         return S_OK
 
     def GetObject(self, emu, p_store, p_object):
@@ -2496,8 +2523,8 @@ class ExchExtCallback(MapiObject):
         if item is not None and spec is not None:
             item.refs += 1
             if p_store:
-                emu.put_u32(p_store, store.address)
-            emu.put_u32(p_object, item.address)
+                emu.put_ptr(p_store, store.address)
+            emu.put_ptr(p_object, item.address)
             return S_OK
         folder = None
         if spec is not None:

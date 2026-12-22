@@ -37,12 +37,12 @@ FEATURES = {VT_BSTR: FADF_BSTR, VT_VARIANT: FADF_VARIANT, VT_UNKNOWN: FADF_UNKNO
 
 def add_ref(emu, obj: int) -> None:
     if obj:
-        emu.call(emu.u32(emu.u32(obj) + 4), obj)
+        emu.vcall(obj, 1)
 
 
 def release(emu, obj: int) -> None:
     if obj:
-        emu.call(emu.u32(emu.u32(obj) + 8), obj)
+        emu.vcall(obj, 2)
 
 
 # ----- safe arrays ---------------------------------------------------------------------------------------------------
@@ -537,7 +537,7 @@ def _make_error_objects():
         def QueryInterface(self, emu, iid, p_out):
             # One object with two interfaces: IErrorInfo here, ICreateErrorInfo on `creator`.
             if self.creator.supports(emu.read(iid, 16)) and not self.supports(emu.read(iid, 16)):
-                emu.put_u32(p_out, self.creator.address)
+                emu.put_ptr(p_out, self.creator.address)
                 self.refs += 1
                 return S_OK
             return super().QueryInterface(emu, iid, p_out)
@@ -613,7 +613,7 @@ def _make_error_objects():
 def CreateErrorInfo(emu, p_out):
     ErrorInfo, _ = _make_error_objects()
     info = ErrorInfo(emu)
-    emu.put_u32(p_out, info.creator.address)
+    emu.put_ptr(p_out, info.creator.address)
     return S_OK
 
 

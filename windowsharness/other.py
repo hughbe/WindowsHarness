@@ -11,6 +11,7 @@ from .emu import EmuError
 import struct
 from typing import Optional
 
+from .win64 import api64
 from .winapi import HANDLERS, api, const
 
 E_FAIL = 0x80004005
@@ -152,7 +153,7 @@ CO_E_NOTINITIALIZED = 0x800401F0
 def _method(iface, name, nargs, result):
     def fn(emu, this, *args):
         if result == "self":
-            emu.put_u32(args[1], this)
+            emu.put_ptr(args[1], this)
             return S_OK
         if result == "cookie":
             emu.put_u32(args[-1], 1)
@@ -189,22 +190,20 @@ def _method(iface, name, nargs, result):
 
 def make_com_objects(emu) -> None:
     """Build one static object per interface in the COM page: emu.com_objects[name] is its address."""
-    import struct
-
     for iface, methods in INTERFACES.items():
         slots = [emu.add_stub("COM", f"{iface}::{name}", _method(iface, name, n, r), n) for name, n, r in methods]
         vtable = emu.com_top
-        emu.write(vtable, struct.pack(f"<{len(slots)}I", *slots))
-        obj = vtable + 4 * len(slots)
-        emu.write(obj, struct.pack("<I", vtable))
-        emu.com_top = obj + 4
+        emu.write(vtable, emu.arch.pack(*slots))
+        obj = vtable + emu.pointer_size * len(slots)
+        emu.put_ptr(obj, vtable)
+        emu.com_top = obj + emu.pointer_size
         emu.com_objects[iface] = obj
 
 
 def _create(name, nargs, out, iface):
     def fn(emu, *args):
         emu.events.append((name, args))
-        emu.put_u32(args[out], emu.com_objects[iface])
+        emu.put_ptr(args[out], emu.com_objects[iface])
         return S_OK
     HANDLERS[name] = (fn, nargs)
 
@@ -327,8 +326,8 @@ def IsWow64Process(emu, process, p_wow64):
 @api("GetProcessAffinityMask", 3)
 def GetProcessAffinityMask(emu, process, p_process_mask, p_system_mask):
     """The machine has one processor, which the process may run on."""
-    emu.put_u32(p_process_mask, 1)
-    emu.put_u32(p_system_mask, 1)
+    emu.put_ptr(p_process_mask, 1)
+    emu.put_ptr(p_system_mask, 1)
     return 1
 
 
@@ -344,12 +343,19 @@ def GetSystemPowerStatus(emu, p_status):
 # and a sequence number, 16 bits each. Each entry starts with the next entry's address. The harness runs one thread
 # at a time, so each operation is atomic.
 def _slist(emu, head):
+    if emu.arch.bits == 64:
+        # 16 bytes: the depth and a 48-bit sequence number, then the first entry, whose low four bits are reserved.
+        state, first = struct.unpack("<2Q", bytes(emu.uc.mem_read(head, 16)))
+        return first & ~0xF, state & 0xFFFF, state >> 16
     first, depth, sequence = struct.unpack("<IHH", bytes(emu.uc.mem_read(head, 8)))
     return first, depth, sequence
 
 
 def _set_slist(emu, head, first, depth, sequence):
-    emu.write(head, struct.pack("<IHH", first, depth & 0xFFFF, sequence & 0xFFFF))
+    if emu.arch.bits == 64:
+        emu.write(head, struct.pack("<2Q", depth & 0xFFFF | (sequence & 0xFFFFFFFFFFFF) << 16, first))
+    else:
+        emu.write(head, struct.pack("<IHH", first, depth & 0xFFFF, sequence & 0xFFFF))
 
 
 @api("InitializeSListHead", 1)
@@ -362,7 +368,7 @@ def InitializeSListHead(emu, head):
 def InterlockedPushEntrySList(emu, head, entry):
     """Puts `entry` first and gives the entry that was first."""
     first, depth, sequence = _slist(emu, head)
-    emu.put_u32(entry, first)
+    emu.put_ptr(entry, first)
     _set_slist(emu, head, entry, depth + 1, sequence + 1)
     return first
 
@@ -372,7 +378,7 @@ def InterlockedPopEntrySList(emu, head):
     """Takes the first entry off the list, or gives NULL when it is empty."""
     first, depth, sequence = _slist(emu, head)
     if first:
-        _set_slist(emu, head, emu.u32(first), depth - 1, sequence + 1)
+        _set_slist(emu, head, emu.ptr(first), depth - 1, sequence + 1)
     return first
 
 
@@ -450,7 +456,7 @@ def CoCreateInstance(emu, p_clsid, outer, context, p_iid, p_out):
     emu.events.append(("CoCreateInstance", (p_clsid, outer, context, p_iid, p_out)))
     clsid = emu.read(p_clsid, 16)
     if clsid == CLSID_OUTLOOK_APPLICATION and emu.state.get("outlook_application") is not None:
-        emu.put_u32(p_out, Automation(emu, "Application").address)
+        emu.put_ptr(p_out, Automation(emu, "Application").address)
         return S_OK
     hr, obj = com.create_instance(emu, clsid, outer, context, emu.read(p_iid, 16))
     if p_out:
@@ -503,6 +509,11 @@ const("SysFreeString", 1, 0)
 @api("SysStringLen", 1)
 def SysStringLen(emu, bstr):
     return emu.u32(bstr - 4) // 2 if bstr else 0
+
+
+@api("SysStringByteLen", 1)
+def SysStringByteLen(emu, bstr):
+    return emu.u32(bstr - 4) if bstr else 0
 
 
 VT_EMPTY, VT_I4, VT_R8, VT_DATE, VT_BSTR = 0, 3, 5, 7, 8
@@ -700,10 +711,10 @@ def CoSetState(emu, p_unknown):
     key = threads.current_id(emu)
     old = states.get(key, 0)
     if p_unknown:
-        emu.call(emu.u32(emu.u32(p_unknown) + 4), p_unknown)  # AddRef
+        emu.vcall(p_unknown, 1)  # AddRef
     states[key] = p_unknown
     if old:
-        emu.call(emu.u32(emu.u32(old) + 8), old)  # Release
+        emu.vcall(old, 2)  # Release
     return 0
 
 
@@ -716,7 +727,7 @@ def CoGetState(emu, p_out):
     emu.write(p_out, struct.pack("<I", obj))
     if not obj:
         return 1  # S_FALSE
-    emu.call(emu.u32(emu.u32(obj) + 4), obj)
+    emu.vcall(obj, 1)
     return 0
 
 
@@ -813,12 +824,10 @@ def CoGetObjectContext(emu, p_iid, p_out):
 def CoRegisterInitializeSpy(emu, spy, p_cookie):
     """Registers an IInitializeSpy, which COM keeps a reference to, and gives a cookie for revoking it. The harness
     doesn't call a spy's methods when a thread initializes COM."""
-    from .com import _vcall
-
     spies = emu.state.setdefault("initialize_spies", {})
     cookie = len(spies) + 1
     spies[cookie] = spy
-    _vcall(emu, spy, 1)  # AddRef
+    emu.vcall(spy, 1)  # AddRef
     emu.write(p_cookie, struct.pack("<Q", cookie))
     return S_OK
 
@@ -826,13 +835,16 @@ def CoRegisterInitializeSpy(emu, spy, p_cookie):
 @api("CoRevokeInitializeSpy", 2)
 def CoRevokeInitializeSpy(emu, cookie_low, cookie_high):
     """Releases the spy registered under the cookie (a ULARGE_INTEGER, passed by value)."""
-    from .com import _vcall
-
     spy = emu.state.setdefault("initialize_spies", {}).pop(cookie_low | cookie_high << 32, None)
     if spy is None:
         return 0x80070057  # E_INVALIDARG
-    _vcall(emu, spy, 2)  # Release
+    emu.vcall(spy, 2)  # Release
     return S_OK
+
+
+@api64("CoRevokeInitializeSpy", 1)
+def _revoke_initialize_spy64(emu, cookie):
+    return CoRevokeInitializeSpy(emu, cookie & 0xFFFFFFFF, cookie >> 32)
 
 
 @api("CoUninitialize", 0)
@@ -876,7 +888,7 @@ def StringFromCLSID(emu, p_clsid, p_out):
     text = guid_text(emu.read(p_clsid, 16))
     block = CoTaskMemAlloc(emu, 2 * len(text) + 2)
     emu.write(block, text.encode("utf-16-le") + b"\0\0")
-    emu.put_u32(p_out, block)
+    emu.put_ptr(p_out, block)
     return S_OK
 
 
@@ -911,7 +923,7 @@ def ProgIDFromCLSID(emu, p_clsid, p_out):
         text = "Outlook.Application.8"
         block = CoTaskMemAlloc(emu, 2 * len(text) + 2)
         emu.write(block, text.encode("utf-16-le") + b"\0\0")
-        emu.put_u32(p_out, block)
+        emu.put_ptr(p_out, block)
         return S_OK
     emu.put_u32(p_out, 0)
     return REGDB_E_CLASSNOTREG
@@ -936,8 +948,8 @@ def CoGetClassObject(emu, p_clsid, context, server_info, p_iid, p_out):
     hr, obj = com.get_class_object(emu, emu.read(p_clsid, 16), context)
     if hr == S_OK:
         out = emu.alloc(4)
-        hr = com._vcall(emu, obj, 0, p_iid, out)
-        com._vcall(emu, obj, 2)
+        hr = emu.vcall(obj, 0, p_iid, out)
+        emu.vcall(obj, 2)
         obj = emu.u32(out) if hr == S_OK else 0
     if p_out:
         emu.put_u32(p_out, obj)

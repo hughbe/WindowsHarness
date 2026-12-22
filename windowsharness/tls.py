@@ -18,13 +18,12 @@ one was), so programs without static TLS leave the heap as it was."""
 import struct
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
-TEB_TLS_POINTER = 0x2C  # TEB.ThreadLocalStoragePointer
 FIRST_COUNT = 32  # Wine's starting tls_module_count
 IMAGE_DIRECTORY_ENTRY_TLS = 9
 
 
 class Directory(NamedTuple):
-    """IMAGE_TLS_DIRECTORY32. Its addresses are virtual addresses in the mapped image."""
+    """IMAGE_TLS_DIRECTORY32 or 64. Its addresses are virtual addresses in the mapped image."""
     start: int
     end: int
     index_address: int
@@ -38,7 +37,9 @@ def directory(emu, base: int, pe) -> Optional[Directory]:
     entries = pe.OPTIONAL_HEADER.DATA_DIRECTORY
     if len(entries) <= IMAGE_DIRECTORY_ENTRY_TLS or not entries[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress:
         return None
-    return Directory(*struct.unpack("<6I", emu.read(base + entries[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress, 24)))
+    form = f"<4{emu.arch.code}2I"
+    return Directory(*struct.unpack(form, emu.read(base + entries[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress,
+                                                   struct.calcsize(form))))
 
 
 def _state(emu) -> dict:
@@ -61,10 +62,10 @@ def _block(emu, d: Directory) -> int:
 def _new_array(emu) -> int:
     """A thread's pointer array with a block for every TLS module (alloc_thread_tls)."""
     st = _state(emu)
-    array = emu.alloc(4 * st["count"])
+    array = emu.alloc(emu.pointer_size * st["count"])
     for i, d in enumerate(st["slots"]):
         if d is not None and (d.end - d.start or d.zero_fill):
-            emu.put_u32(array + 4 * i, _block(emu, d))
+            emu.put_ptr(array + emu.pointer_size * i, _block(emu, d))
     return array
 
 
@@ -73,21 +74,22 @@ def _tebs(emu) -> Iterator[Tuple[int, object]]:
     the TEB's memory, the others' in their saved TEBs (threads.py swaps the TEB as it switches)."""
     from .emu import TEB_BASE
 
-    yield emu.u32(TEB_BASE + TEB_TLS_POINTER), None
+    at = emu.arch.tls_pointer
+    yield emu.ptr(TEB_BASE + at), None
     st = emu.__dict__.get("_threads")
     for tid, t in (st["threads"].items() if st else ()):
         if tid != st["current"] and t.teb and t.state != "done":
-            yield struct.unpack_from("<I", t.teb, TEB_TLS_POINTER)[0], t
+            yield emu.arch.unpack(t.teb[at:at + emu.pointer_size])[0], t
 
 
 def _set_pointer(emu, thread, value: int) -> None:
     from .emu import TEB_BASE
 
     if thread is None:
-        emu.put_u32(TEB_BASE + TEB_TLS_POINTER, value)
+        emu.put_ptr(TEB_BASE + emu.arch.tls_pointer, value)
     else:
         teb = bytearray(thread.teb)
-        struct.pack_into("<I", teb, TEB_TLS_POINTER, value)
+        teb[emu.arch.tls_pointer:emu.arch.tls_pointer + emu.pointer_size] = emu.arch.pack(value)
         thread.teb = bytes(teb)
 
 
@@ -107,10 +109,10 @@ def module_loaded(emu, base: int, pe) -> Optional[int]:
         if not pointer:
             pointer = _new_array(emu)  # the thread's array, made now that a module needs one
         elif st["count"] > old_count:
-            grown = emu.alloc(4 * st["count"])
-            emu.write(grown, emu.read(pointer, 4 * old_count))
+            grown = emu.alloc(emu.pointer_size * st["count"])
+            emu.write(grown, emu.read(pointer, emu.pointer_size * old_count))
             pointer = grown
-        emu.put_u32(pointer + 4 * index, _block(emu, d))
+        emu.put_ptr(pointer + emu.pointer_size * index, _block(emu, d))
         _set_pointer(emu, thread, pointer)
     emu.put_u32(d.index_address, index)
     if index == len(slots):
@@ -145,19 +147,19 @@ def call_callbacks(emu, base: int, pe, reason: int) -> None:
         return
     entry = d.callbacks
     while True:
-        callback = emu.u32(entry)
+        callback = emu.ptr(entry)
         if not callback:
             return
         emu.call(callback, base, reason, 0)
-        entry += 4
+        entry += emu.pointer_size
 
 
 def blocks(emu) -> Dict[int, int]:
     """The running thread's block for each TLS index (for tests and checks)."""
     from .emu import TEB_BASE
 
-    array = emu.u32(TEB_BASE + TEB_TLS_POINTER)
+    array = emu.ptr(TEB_BASE + emu.arch.tls_pointer)
     st = emu.__dict__.get("_static_tls")
     if not array or not st:
         return {}
-    return {i: emu.u32(array + 4 * i) for i, d in enumerate(st["slots"]) if d is not None}
+    return {i: emu.ptr(array + emu.pointer_size * i) for i, d in enumerate(st["slots"]) if d is not None}

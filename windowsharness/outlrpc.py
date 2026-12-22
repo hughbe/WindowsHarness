@@ -111,8 +111,8 @@ class MapiMoniker(MapiObject):
         result = emu.alloc(4)
         emu.put_u32(result, 0)
         a, b = emu.alloc_bytes(mine[1]), emu.alloc_bytes(theirs[1])
-        hr = emu.call(emu.u32(emu.u32(helper) + 0x28), helper, len(mine[1]), a, len(theirs[1]), b, 0, result)
-        emu.call(emu.u32(emu.u32(helper) + 8), helper)  # Release
+        hr = emu.vcall(helper, 10, len(mine[1]), a, len(theirs[1]), b, 0, result)
+        emu.vcall(helper, 2)  # Release
         return not hr & 0x80000000 and emu.u32(result) != 0
 
     def _entry(self):
@@ -178,7 +178,7 @@ def MAPIUninitializeROT(emu):
 def _new_moniker(emu, key: tuple, p_out: int) -> int:
     if not p_out:
         return 0x80070057  # E_INVALIDARG
-    emu.put_u32(p_out, MapiMoniker(emu, key).address)
+    emu.put_ptr(p_out, MapiMoniker(emu, key).address)
     return S_OK
 
 
@@ -203,7 +203,7 @@ def MAPIRegisterMoniker(emu, obj, context, p_moniker, p_registration):
     table[registration] = (moniker, obj, context)
     moniker.registered = obj
     if obj:
-        emu.call(emu.u32(emu.u32(obj) + 4), obj)  # AddRef, as the running object table holds it
+        emu.vcall(obj, 1)  # AddRef, as the running object table holds it
     if p_registration:
         emu.put_u32(p_registration, registration)
     emu.events.append(("MAPIRegisterMoniker", registration))

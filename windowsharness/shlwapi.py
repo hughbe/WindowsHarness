@@ -6,11 +6,15 @@ It is a fake module that LoadLibrary finds only on a machine where Internet Expl
 (winapi.FAKE_MODULE_INSTALLED_WITH, winapi.install_component), as Windows NT 4.0 doesn't have it. What each function
 does and returns follows Wine's (dlls/kernelbase/path.c and string.c, where SHLWAPI's own forwards to them).
 
-The Path functions work on ANSI paths, stepping over a double-byte character's trail
-byte as CharNextA does; StrCpyW copies a Unicode string."""
+The Path functions' rules work on ANSI paths, stepping over a double-byte character's trail byte as CharNextA does. The
+wide versions find the place in the path by the same rules (_shape).
+
+Windows 7 comes with Internet Explorer 8, so a 64-bit machine has this DLL too (messaging.py)."""
 
 from __future__ import annotations
 
+import re
+import struct
 from typing import Optional
 
 from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS
@@ -253,8 +257,6 @@ def _path_is_unc(emu, p_path):
 def _path_is_url(emu, p_path):
     """Whether the text starts with a URL's scheme: at least two letters, digits, "+", "-" or ".", then a colon
     (Wine's ParseURL)."""
-    import re
-
     return int(bool(p_path) and re.match(rb"[A-Za-z0-9+.\-]{2,}:", emu.cstr(p_path)) is not None)
 
 
@@ -282,6 +284,114 @@ def _reg_get_us_value(emu, p_key, p_value, p_type, p_data, p_size, ignore_user, 
     return result
 
 
+# ----- wide versions --------------------------------------------------------------------------------------------------
+
+
+def _wide(emu, p: int) -> str:
+    """The Unicode string at an address, one character for each UTF-16 unit."""
+    out = bytearray()
+    while emu.read(p + len(out), 2) != b"\0\0":
+        out += emu.read(p + len(out), 2)
+    return "".join(map(chr, struct.unpack(f"<{len(out) // 2}H", out)))
+
+
+def _shape(text: str) -> bytes:
+    """A path as the rules above see it, with a letter for each character outside ASCII, so that an offset in it is an
+    offset in the path."""
+    return bytes(ord(c) if c < "\x80" else 0x78 for c in text)
+
+
+def _path_find_file_name_w(emu, p_path):
+    return p_path + 2 * file_name_offset(_shape(_wide(emu, p_path))) if p_path else 0
+
+
+def _path_strip_path_w(emu, p_path):
+    if p_path:
+        path = _wide(emu, p_path)
+        start = file_name_offset(_shape(path))
+        if start:
+            emu.write(p_path, emu.read(p_path + 2 * start, 2 * (len(path) - start + 1)))
+    return 0
+
+
+def _path_remove_file_spec_w(emu, p_path):
+    left = remove_file_spec(_shape(_wide(emu, p_path))) if p_path else None
+    if left is None:
+        return 0
+    emu.write(p_path + 2 * len(left), b"\0\0")
+    return 1
+
+
+def _path_remove_backslash_w(emu, p_path):
+    if not p_path:
+        return 0
+    path = _shape(_wide(emu, p_path))
+    last = max(len(path) - 1, 0)
+    if path[last:] == b"\\" and not is_root(path):
+        emu.write(p_path + 2 * last, b"\0\0")
+    return p_path + 2 * last
+
+
+def _path_file_exists_w(emu, p_path):
+    return int(bool(p_path) and HANDLERS["GetFileAttributesW"][0](emu, p_path) != 0xFFFFFFFF)
+
+
+def _path_is_network_path_w(emu, p_path):
+    """Whether the path is on another computer: a UNC path. The machine has no network drives."""
+    return int(bool(p_path) and _is_unc(_shape(_wide(emu, p_path)[:2])))
+
+
+def _str_chr_w(emu, p_text, ch):
+    at = _wide(emu, p_text).find(chr(ch & 0xFFFF)) if p_text else -1
+    return p_text + 2 * at if at >= 0 else 0
+
+
+def _str_cmp_i_w(emu, p_a, p_b):
+    return HANDLERS["lstrcmpiW"][0](emu, p_a, p_b)
+
+
+def _str_dup(size: int):
+    """StrDup for characters of `size` bytes: a copy in memory that LocalFree frees."""
+
+    def dup(emu, p_text):
+        if not p_text:
+            return 0
+        data = emu.cstr(p_text) + b"\0" if size == 1 else emu.read(p_text, 2 * (len(_wide(emu, p_text)) + 1))
+        copy = HANDLERS["LocalAlloc"][0](emu, 0, len(data))
+        emu.write(copy, data)
+        return copy
+
+    return dup
+
+
+def _str_to_int_ex_a(emu, p_text, flags, p_value):
+    """A number after any spaces: decimal with a sign or, if the flags have STIF_SUPPORT_HEX (1), 0x and hexadecimal."""
+    m = re.match(rb"[ \t\r\n]*(?:([+-]?)0[xX]([0-9A-Fa-f]+)|([+-]?\d+))", emu.cstr(p_text)) if p_text else None
+    if m and m.group(2) and flags & 1:
+        value = int(m.group(2), 16)
+    elif m and m.group(2):
+        value = 0  # the 0 before the x
+    elif m:
+        value = int(m.group(3))
+    else:
+        return 0
+    emu.put_u32(p_value, value & 0xFFFFFFFF)
+    return 1
+
+
+def _wnsprintf_w(emu, argp):
+    """wsprintfW into `size` characters: the length written, or -1 if the text was cut short."""
+    from .user32 import _format_wide
+
+    p_out, size, p_format = emu.pointers(argp, 3)
+    size &= 0xFFFFFFFF
+    text = _format_wide(emu, _wide(emu, p_format), argp + 3 * emu.pointer_size)
+    if not size:
+        return 0xFFFFFFFF
+    emu.write(p_out, text[:size - 1].encode("utf-16-le", "surrogatepass") + b"\0\0")
+    return len(text) if len(text) < size else 0xFFFFFFFF
+
+
 FAKE_MODULES["SHLWAPI.DLL"] = {
     "PathAddBackslashA": (_path_add_backslash, 1),
     "PathAppendA": (_path_append, 2),
@@ -294,6 +404,18 @@ FAKE_MODULES["SHLWAPI.DLL"] = {
     "PathIsURLA": (_path_is_url, 1),
     "SHRegGetUSValueA": (_reg_get_us_value, 8),
     "StrCpyW": (_str_cpy_w, 2),
+    "PathFindFileNameW": (_path_find_file_name_w, 1),
+    "PathStripPathW": (_path_strip_path_w, 1),
+    "PathRemoveFileSpecW": (_path_remove_file_spec_w, 1),
+    "PathRemoveBackslashW": (_path_remove_backslash_w, 1),
+    "PathFileExistsW": (_path_file_exists_w, 1),
+    "PathIsNetworkPathW": (_path_is_network_path_w, 1),
+    "StrChrW": (_str_chr_w, 2),
+    "StrCmpIW": (_str_cmp_i_w, 2),
+    "StrDupA": (_str_dup(1), 1),
+    "StrDupW": (_str_dup(2), 1),
+    "StrToIntExA": (_str_to_int_ex_a, 3),
+    "wnsprintfW": (_wnsprintf_w, None),
 }
 FAKE_MODULE_INSTALLED_WITH["SHLWAPI.DLL"] = INTERNET_EXPLORER_4
 for _name, _entry in FAKE_MODULES["SHLWAPI.DLL"].items():

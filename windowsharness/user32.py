@@ -19,7 +19,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .emu import EmuError
-from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, const, _signed
+from .win64 import api64
+from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, const, _signed, wide_versions
 
 WM_CREATE = 0x0001
 WM_DESTROY = 0x0002
@@ -715,14 +716,14 @@ def GetLastInputInfo(emu, p_info):
 @api("RegisterClassA", 1)
 def RegisterClassA(emu, p):
     # WNDCLASSA: style, lpfnWndProc, cbClsExtra, cbWndExtra, hInstance, hIcon, hCursor, hbrBackground, menu, class
-    style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name = struct.unpack("<10I", emu.read(p, 40))
+    style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name = emu.unpack("IPii6P", p)
     return _register(emu, name, proc, wnd_extra, style, menu, inst)
 
 
 @api("RegisterClassExA", 1)
 def RegisterClassExA(emu, p):
-    size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = struct.unpack(
-        "<12I", emu.read(p, 48))
+    size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = emu.unpack(
+        "IIPii7P", p)
     return _register(emu, name, proc, wnd_extra, style, menu, inst)
 
 
@@ -1142,7 +1143,7 @@ def DispatchMessageA(emu, p):
     """A WM_TIMER with a TIMERPROC goes to the procedure, with the tick count, not to the window. While a WM_TIMER
     is handled, a timer set (SetTimer) carries on the one that fired, for clock.skip_repeats: a program that kills
     its timer at each tick and sets a new one for the next (an animation's frames) keeps one timer firing."""
-    hwnd, msg, wparam, lparam = struct.unpack("<4I", emu.read(p, 16))
+    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
     if msg != WM_TIMER:
         return send(emu, hwnd, msg, wparam, lparam)
     from . import clock
@@ -1164,7 +1165,7 @@ def IsDialogMessageA(emu, dlg, p):
     translated and dispatched when no key of the dialog's own applies. Tab and Shift+Tab move between tab stops,
     the arrow keys within a group, Escape is Cancel, Enter the focused or default push button, and a character
     (or Alt and a character) presses the control whose label underlines it."""
-    hwnd, msg, wparam, lparam = struct.unpack("<4I", emu.read(p, 16))
+    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
     ws = windows(emu)
     if dlg not in ws or (hwnd != dlg and not _is_within(emu, hwnd, dlg)):
         return 0
@@ -3393,8 +3394,10 @@ def _format(emu, fmt: bytes, argp: int, crt: bool = False) -> bytes:
             text = (b"%" + flags + width + (b"." + prec if prec else b"") + conv) % number
             out += re.sub(rb"([eE][+-])(\d+)", lambda m: m.group(1) + m.group(2).rjust(3, b"0"), text)
             continue
-        value = emu.u32(argp)
-        argp += 4
+        value = emu.ptr(argp)
+        argp += emu.pointer_size
+        if conv != b"s":
+            value &= 0xFFFFFFFF
         if conv in (b"d", b"i"):
             text = str(_signed(value)).encode()
         elif conv == b"u":
@@ -3426,8 +3429,8 @@ def _format(emu, fmt: bytes, argp: int, crt: bool = False) -> bytes:
 
 
 def wsprintfA(emu, argp):
-    buf, fmt = emu.u32(argp), emu.u32(argp + 4)
-    text = _format(emu, emu.cstr(fmt), argp + 8)
+    buf, fmt = emu.pointers(argp, 2)
+    text = _format(emu, emu.cstr(fmt), argp + 2 * emu.pointer_size)
     emu.write(buf, text + b"\0")
     return len(text)
 
@@ -3466,7 +3469,7 @@ def GetClassInfoA(emu, inst, name, p):
     cls = _state(emu)["classes"].get(_class_name(emu, name))
     if cls is None:
         return 0
-    emu.write(p, struct.pack("<10I", cls.style, class_wndproc(emu, cls), 0, cls.extra, inst, 0, 0, 0, cls.menu_name,
+    emu.put("IPii6P", p, *(cls.style, class_wndproc(emu, cls), 0, cls.extra, inst, 0, 0, 0, cls.menu_name,
                              name))
     return 1
 
@@ -4661,7 +4664,7 @@ def GetClassLongA(emu, hwnd, index):
         return 0
     index = _signed(index)
     if index >= 0:
-        extra = win.cls.__dict__.setdefault("class_extra", bytearray(64))
+        extra = _class_extra(win)
         return struct.unpack_from("<I", extra, index)[0] if index + 4 <= len(extra) else 0
     return _class_field(win.cls, index)
 
@@ -4675,7 +4678,7 @@ def SetClassLongA(emu, hwnd, index, value):
     old = GetClassLongA(emu, hwnd, index & 0xFFFFFFFF)
     cls = win.cls
     if index >= 0:
-        extra = cls.__dict__.setdefault("class_extra", bytearray(64))
+        extra = _class_extra(win)
         if index + 4 <= len(extra):
             struct.pack_into("<I", extra, index, value)
     elif index == GCL_WNDPROC:
@@ -4691,9 +4694,47 @@ def SetClassLongA(emu, hwnd, index, value):
     return old
 
 
+def _long_ptr(get, set_, extra_bytes):
+    """GetWindowLongPtr and SetWindowLongPtr, or the class's, which only 64-bit USER32 has as functions of their own:
+    the extra bytes are read and written 8 at a time, and the fields are those of the 32-bit functions."""
+
+    def get_ptr(emu, hwnd, index):
+        hwnd, index = hwnd & 0xFFFFFFFF, _signed(index & 0xFFFFFFFF)
+        win = windows(emu).get(hwnd)
+        if win is None or index < 0:
+            return get(emu, hwnd, index & 0xFFFFFFFF)
+        extra = extra_bytes(win)
+        return struct.unpack_from("<Q", extra, index)[0] if index + 8 <= len(extra) else 0
+
+    def set_ptr(emu, hwnd, index, value):
+        hwnd, index = hwnd & 0xFFFFFFFF, _signed(index & 0xFFFFFFFF)
+        win = windows(emu).get(hwnd)
+        if win is None or index < 0:
+            return set_(emu, hwnd, index & 0xFFFFFFFF, value)
+        extra = extra_bytes(win)
+        if index + 8 > len(extra):
+            return 0
+        old = struct.unpack_from("<Q", extra, index)[0]
+        struct.pack_into("<Q", extra, index, value)
+        return old
+
+    return get_ptr, set_ptr
+
+
+def _class_extra(win) -> bytearray:
+    return win.cls.__dict__.setdefault("class_extra", bytearray(64))
+
+
+for _kind, _functions in (("Window", _long_ptr(GetWindowLongA, SetWindowLongA, lambda win: win.extra)),
+                          ("Class", _long_ptr(GetClassLongA, SetClassLongA, _class_extra))):
+    for _letter in "AW":
+        api64(f"Get{_kind}LongPtr{_letter}", 2)(_functions[0])
+        api64(f"Set{_kind}LongPtr{_letter}", 3)(_functions[1])
+
+
 @api("RegisterClassW", 1)
 def RegisterClassW(emu, p):
-    style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name = struct.unpack("<10I", emu.read(p, 40))
+    style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name = emu.unpack("IPii6P", p)
     atom = _register(emu, name if name < 0x10000 else _ansi(emu, name), proc, wnd_extra, style,
                      menu if menu < 0x10000 else _ansi(emu, menu), inst)
     cls = _state(emu)["classes"][_class_name(emu, atom)]
@@ -4704,8 +4745,8 @@ def RegisterClassW(emu, p):
 @api("RegisterClassExW", 1)
 def RegisterClassExW(emu, p):
     """WNDCLASSEXW: RegisterClassW's fields after cbSize, then the small icon."""
-    size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = struct.unpack(
-        "<12I", emu.read(p, 48))
+    size, style, proc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu, name, small = emu.unpack(
+        "IIPii7P", p)
     atom = _register(emu, name if name < 0x10000 else _ansi(emu, name), proc, wnd_extra, style,
                      menu if menu < 0x10000 else _ansi(emu, menu), inst)
     cls = _state(emu)["classes"][_class_name(emu, atom)]
@@ -4724,7 +4765,7 @@ def GetClassInfoW(emu, inst, name, p):
     it."""
     if not GetClassInfoA(emu, inst, _ansi(emu, name), p):
         return 0
-    emu.write(p + 36, struct.pack("<I", name))
+    emu.put_ptr(p + emu.arch.layout("IPii6P").size - emu.pointer_size, name)
     return 1
 
 
@@ -4813,8 +4854,8 @@ def WinHelpW(emu, hwnd, path, command, data):
 @api("wsprintfW", None)
 def wsprintfW(emu, argp):
     """wsprintfA's formats over wide strings: %s takes a wide string, %hs a narrow one."""
-    buf, fmt = emu.u32(argp), emu.u32(argp + 4)
-    text = _format_wide(emu, _wtext(emu, fmt), argp + 8)
+    buf, fmt = emu.pointers(argp, 2)
+    text = _format_wide(emu, _wtext(emu, fmt), argp + 2 * emu.pointer_size)
     emu.write(buf, text.encode("utf-16-le") + b"\0\0")
     return len(text)
 
@@ -4843,8 +4884,10 @@ def _format_wide(emu, fmt: str, argp: int) -> str:
         if conv == "%":
             out.append("%")
             continue
-        value = emu.u32(argp)
-        argp += 4
+        value = emu.ptr(argp)
+        argp += emu.pointer_size
+        if conv != "s":
+            value &= 0xFFFFFFFF
         if conv == "s":
             text = (emu.cstr(value).decode("cp1252", "replace") if size == "h" else _wtext(emu, value)) if value else "(null)"
             text = text[:int(prec)] if prec else text
@@ -4975,7 +5018,7 @@ const("ActivateKeyboardLayout", 2, KEYBOARD_LAYOUT)
 @api("GetKeyboardLayoutList", 2)
 def GetKeyboardLayoutList(emu, n, p):
     if n and p:
-        emu.put_u32(p, KEYBOARD_LAYOUT)
+        emu.put_ptr(p, KEYBOARD_LAYOUT)
     return 1
 
 
@@ -5136,7 +5179,7 @@ def _char_of(emu, vk: int) -> int:
 def TranslateMessage(emu, p):
     """WM_KEYDOWN gives WM_CHAR, WM_SYSKEYDOWN gives WM_SYSCHAR, for a key that makes a character; it is the next
     message the program gets."""
-    hwnd, msg, wparam, lparam = struct.unpack("<4I", emu.read(p, 16))
+    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
     # Alt held while digits are typed on the numeric keypad enters a character by its code, given when Alt is let
     # go: with a leading 0 the code is in the Windows (ANSI) code page, otherwise in the OEM code page (437).
     st = _state(emu)
@@ -5435,7 +5478,7 @@ def MsgWaitForMultipleObjects(emu, count, p_handles, wait_all, ms, mask):
     wait, as the function's documentation says: what was already there when it looked doesn't."""
     from . import system, threads
 
-    handles = [emu.u32(p_handles + 4 * k) for k in range(count)]
+    handles = emu.pointers(p_handles, count)
 
     def which():
         if wait_all and handles and all(system.signalled(emu, h) for h in handles):
@@ -6166,3 +6209,10 @@ def RegisterPowerSettingNotification(emu, recipient, p_setting, flags):
 @api("UnregisterPowerSettingNotification", 1)
 def UnregisterPowerSettingNotification(emu, handle):
     return int(emu.state.setdefault("power_notifications", {}).pop(handle, None) is not None)
+
+
+wide_versions({
+    "CopyAcceleratorTable": (), "CreateDialogIndirectParam": (), "CreateDialogParam": (1,), "DefDlgProc": (),
+    "FindWindowEx": (2, 3), "GetProp": (1,), "GetWindowTextLength": (), "LoadCursorFromFile": (0,), "LoadIcon": (1,),
+    "LoadImage": (1,), "MapVirtualKey": (), "PostThreadMessage": (), "RegisterClipboardFormat": (0,), "RemoveProp": (1,),
+    "SendDlgItemMessage": (), "SetProp": (1,)})

@@ -1,18 +1,19 @@
 # WindowsHarness
 
-Run old Windows programs headless, to find out what they do. The programs' own code runs in [Unicorn](https://www.unicorn-engine.org) (x86, 32-bit and 16-bit protected mode), and every call into Windows goes to a Python stand-in: kernel, window system, GDI with real font metrics, common controls and dialogs, the registry, COM and OLE, MAPI, RPC and a network. A program is driven through its own menus, dialogs, mouse and keyboard, and what it shows, draws and saves is recorded.
+Run old Windows programs headless, to find out what they do. The programs' own code runs in [Unicorn](https://www.unicorn-engine.org) (x86, in 64-bit, 32-bit and 16-bit protected mode), and every call into Windows goes to a Python stand-in: kernel, window system, GDI with real font metrics, common controls and dialogs, the registry, COM and OLE, MAPI, RPC and a network. A program is driven through its own menus, dialogs, mouse and keyboard, and what it shows, draws and saves is recorded.
 
 It started in [OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader) as the harness that runs Microsoft Organization Chart 2.0 (`ORGCHART.EXE`) to settle its file format, and grew to run:
 
 - Microsoft Organization Chart 2.0's `ORGCHART.EXE` (1995);
 - Outlook 97: `OUTLOOK.EXE` itself, its Rules Wizard (`RULESWIZ.DLL`), Exchange's Inbox and Out of Office Assistants (`EMSUIX32.DLL`), and Windows Messaging's own MAPI (`MAPI32.DLL`, `MSPST32.DLL`, `CONTAB32.DLL`), talking to an Exchange server modelled in Python (`exchange`, `exstore`);
+- the MAPI and Personal Folders provider of Outlook 98 to 2016 (`messaging`), Outlook 2016's being 64-bit;
 - Org Plus for Windows 3.0's 16-bit `OPW.EXE` and the DLLs on its disc (`win16`).
 
 It is used by these repositories, cloned beside it:
 
 - **[OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)** (`Harness/`, the `orgharness` package): Org Chart's driver (`orgharness.app`), the sample generator, the layout probes and the findings tests;
 - **[OutlookRulesReader](https://github.com/hughbe/OutlookRulesReader)**: Outlook 97 rules files made by Outlook 97 itself (`ruleswiz`, `o97corpus`, `rwzparity`);
-- **[PstReader](https://github.com/hughbe/PstReader)**: PST files made by Outlook 97's own Personal Folders provider (`realmapi`).
+- **[PstReader](https://github.com/hughbe/PstReader)**: PST files made by the Personal Folders providers of Outlook 97 to 2016 (`messaging`, `realmapi`).
 
 ## Setup
 
@@ -47,6 +48,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 
 | Module | What it is |
 |---|---|
+| `arch` | The processor a machine runs: 32-bit x86 or x64, with the registers, calling convention, structure layouts and thread and process blocks of each. |
 | `binary` | Find the programs the harness runs, extracting them the first time. |
 | `cfb` | Compound files ([MS-CFB]), the format of OLE structured storage: reading one into a tree of storages and streams, and writing a tree back out. |
 | `cfg` | Control-flow graphs of ORGCHART.EXE's functions, for following control dependence. |
@@ -77,6 +79,8 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `mapisvc` | Message services: MAPISVC.INF, and IMsgServiceAdmin over a profile. |
 | `mapisys` | The MAPI subsystem around a client: initialisation, profiles and profile administration. |
 | `mapiutil` | MAPI32's utility calls that are not about profiles, sessions or stores: streams on files, and the property-value helpers. |
+| `messaging` | Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook from 97 to 2016 installs it. |
+| `mlang` | A stand-in for MLang (MLANG.DLL), the code page library, for 64-bit machines. |
 | `msvcrt` | Python stand-ins for the Microsoft C runtime (MSVCRT.DLL) calls a program imports. |
 | `ndr` | NDR, the data representation of DCE RPC, as Windows NT 4.0's RPC run-time (RPCRT4.DLL) marshals it for the stubs MIDL generates: the interpreted ones (NdrClientCall, with an Oi procedure format string) and the inline ones, which call the run-time's helpers for each type (NdrPointerMarshall, NdrGetBuffer, NdrSendReceive and the rest). |
 | `ne` | 16-bit Windows (NE) executables read statically: their resources (dialogs, string tables), segments, entry points and relocations, disassembled with their imports named. |
@@ -108,6 +112,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `rwzparity` | Parity fuzzing: the OutlookRulesReader library against Outlook 97's own Rules Wizard. |
 | `security` | Windows NT's security calls (ADVAPI32): access tokens, SIDs, security descriptors and ACLs, for one interactive user. |
 | `seh` | Windows structured exception handling, so a program's own exception handlers run. |
+| `seh64` | Exception handling on 64-bit Windows, from each module's unwind data. |
 | `shell32` | SHELL32: the shell namespace over the emulated disk, file information, icons, dropped files, and starting documents (which only records what was asked: nothing else runs). |
 | `system` | Stand-ins for Windows' kernel objects (events, mutexes, semaphores and the rest) and the security descriptor calls. |
 | `threads` | Threads, run one at a time on the one emulated CPU. |
@@ -117,6 +122,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `user32` | A small window system for running ORGCHART.EXE headless. |
 | `vbscript` | VBScript (VBSCRIPT.DLL), which Outlook loads at start-up to see that it is installed and registered. |
 | `win16` | Run a 16-bit Windows program (an NE executable) headless, as `emu` runs a 32-bit one: Org Plus for Windows 3.0's `OPW.EXE` (OrgPlusChartReader's `orgharness.orgplus3`), with the DLLs on its disc. |
+| `win64` | What differs in 64-bit Windows' functions. |
 | `winapi` | Python stand-ins for the Win32 calls ORGCHART.EXE makes. |
 
 ## Lower level

@@ -376,7 +376,7 @@ class RulesWizard:
         entry = next(emu.base + e.address for e in emu.pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name == b"ExchEntryPoint")
         extension = emu.call(entry)
         callback = mapi.ExchExtCallback(emu, self.session)
-        emu.call(emu.u32(emu.u32(extension) + 12), extension, callback.address, EECONTEXT_VIEWER, 0)
+        emu.vcall(extension, 3, callback.address, EECONTEXT_VIEWER, 0)
         return extension, callback
 
     def rules_wizard_command(self, answers=((IDOK, {"run": True}),)) -> "ServerUpdate":
@@ -395,7 +395,7 @@ class RulesWizard:
         self.modal_answers, self.modal_dialogs = list(answers), []
         update = ServerUpdate()
         try:
-            emu.call(emu.u32(emu.u32(commands) + 4 * 5), commands, callback.address, RULES_WIZARD_COMMAND)  # DoCommand
+            emu.vcall(commands, 5, callback.address, RULES_WIZARD_COMMAND)  # DoCommand
         except EmuError as exc:
             update.error = exc
         update.changes = list(mapi.server_rule_changes(emu))

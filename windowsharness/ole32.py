@@ -49,7 +49,7 @@ INTERFACES.setdefault("IStream", _IUNKNOWN + [
     ("LockRegion", 6), ("UnlockRegion", 6), ("Stat", 3), ("Clone", 2),
 ])
 INTERFACES.setdefault("ILockBytes", _IUNKNOWN + [
-    ("ReadAt", 5), ("WriteAt", 5), ("Flush", 1), ("SetSize", 3), ("LockRegion", 6), ("UnlockRegion", 6),
+    ("ReadAt", 6), ("WriteAt", 6), ("Flush", 1), ("SetSize", 3), ("LockRegion", 6), ("UnlockRegion", 6),
     ("Stat", 3),
 ])
 INTERFACES.setdefault("IStorage", _IUNKNOWN + [
@@ -81,14 +81,16 @@ def _now(emu) -> int:
     return filetime_now(emu)
 
 
+# Structures, as emu.unpack reads them. STATSTG: the name, type and size, the times modified, created and read, the mode,
+# the kinds of lock, the class, the state bits and a reserved field. FORMATETC: the format, target device, aspect, index
+# and media. STGMEDIUM: the medium, its handle or interface, and who releases it.
+STATSTG, FORMATETC, STGMEDIUM = "PIQQQQII16sII", "HPIiI", "IPP"
+
+
 def write_statstg(emu, p, name: Optional[str], kind: int, size: int, mode: int = 0, clsid: bytes = bytes(16),
                   bits: int = 0, created: int = 0, modified: int = 0, accessed: int = 0) -> None:
-    raw = bytearray(72)
-    struct.pack_into("<IIQQQQII", raw, 0, _alloc_wide(emu, name) if name is not None else 0, kind, size,
-                     modified, created, accessed, mode, 0)
-    raw[48:64] = clsid[:16].ljust(16, b"\0")
-    struct.pack_into("<I", raw, 64, bits)
-    emu.write(p, bytes(raw))
+    emu.put(STATSTG, p, _alloc_wide(emu, name) if name is not None else 0, kind, size, modified, created, accessed, mode,
+            0, clsid[:16].ljust(16, b"\0"), bits, 0)
 
 
 def _put_seek(emu, p_new, pos):
@@ -226,7 +228,7 @@ class HGlobalStream(ByteStream):
             self.hglobal, self.delete_on_release, self.size, self.shared
         other.pos = self.pos
         self.shared[0] += 1
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
     def Release(self, emu):
@@ -245,7 +247,7 @@ def _new_hglobal(emu, hglobal: int) -> int:
 def CreateStreamOnHGlobal(emu, hglobal, delete_on_release, p_out):
     if not p_out:
         return E_INVALIDARG
-    emu.put_u32(p_out, HGlobalStream(emu, _new_hglobal(emu, hglobal), bool(delete_on_release)).address)
+    emu.put_ptr(p_out, HGlobalStream(emu, _new_hglobal(emu, hglobal), bool(delete_on_release)).address)
     return S_OK
 
 
@@ -253,7 +255,7 @@ def GetHGlobalFromStream(emu, p_stream, p_out):
     stream = objects(emu).get(p_stream)
     if not isinstance(stream, HGlobalStream):
         return E_INVALIDARG
-    emu.put_u32(p_out, stream.hglobal)
+    emu.put_ptr(p_out, stream.hglobal)
     return S_OK
 
 
@@ -327,7 +329,7 @@ class HGlobalLockBytes(MapiObject):
 def CreateILockBytesOnHGlobal(emu, hglobal, delete_on_release, p_out):
     if not p_out:
         return E_INVALIDARG
-    emu.put_u32(p_out, HGlobalLockBytes(emu, _new_hglobal(emu, hglobal), bool(delete_on_release)).address)
+    emu.put_ptr(p_out, HGlobalLockBytes(emu, _new_hglobal(emu, hglobal), bool(delete_on_release)).address)
     return S_OK
 
 
@@ -335,7 +337,7 @@ def GetHGlobalFromILockBytes(emu, p_lockbytes, p_out):
     lock = objects(emu).get(p_lockbytes)
     if not isinstance(lock, HGlobalLockBytes):
         return E_INVALIDARG
-    emu.put_u32(p_out, lock.hglobal)
+    emu.put_ptr(p_out, lock.hglobal)
     return S_OK
 
 
@@ -359,32 +361,29 @@ class GuestLockBytes:
 
     def __init__(self, emu, address: int):
         self.emu, self.address = emu, address
-        emu.call(emu.u32(emu.u32(address) + 4), address)  # AddRef
-
-    def _slot(self, n):
-        return self.emu.u32(self.emu.u32(self.address) + 4 * n)
+        emu.vcall(address, 1)  # AddRef
 
     def read_all(self) -> bytes:
         emu = self.emu
-        stat = emu.alloc(72)
-        if emu.call(self._slot(9), self.address, stat, STATFLAG_NONAME) & 0x80000000:
+        stat = emu.alloc(emu.arch.layout(STATSTG).size)
+        if emu.vcall(self.address, 9, stat, STATFLAG_NONAME) & 0x80000000:
             return b""
-        size = struct.unpack("<Q", emu.read(stat + 8, 8))[0]
+        size = emu.unpack(STATSTG, stat)[2]
         if not size:
             return b""
         buf, got = emu.alloc(size), emu.alloc(4)
-        emu.call(self._slot(3), self.address, 0, 0, buf, size, got)
+        emu.vcall(self.address, 3, *emu.arch.quad(0), buf, size, got)  # ReadAt
         return bytes(emu.read(buf, emu.u32(got)))
 
     def write_all(self, data: bytes) -> None:
         emu = self.emu
-        emu.call(self._slot(6), self.address, len(data), 0)  # SetSize
+        emu.vcall(self.address, 6, *emu.arch.quad(len(data)))  # SetSize
         buf, wrote = emu.alloc_bytes(data) if data else emu.alloc(1), emu.alloc(4)
-        emu.call(self._slot(4), self.address, 0, 0, buf, len(data), wrote)
-        emu.call(self._slot(5), self.address)  # Flush
+        emu.vcall(self.address, 4, *emu.arch.quad(0), buf, len(data), wrote)  # WriteAt
+        emu.vcall(self.address, 5)  # Flush
 
     def released(self) -> None:
-        self.emu.call(self._slot(2), self.address)  # Release
+        self.emu.vcall(self.address, 2)  # Release
 
 
 def _backing_for(emu, p_lockbytes):
@@ -450,7 +449,7 @@ class StorageStream(ByteStream):
     def Clone(self, emu, p_out):
         other = StorageStream(emu, self.doc, self.entry, self.writable)
         other.pos = self.pos
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
     def Release(self, emu):
@@ -481,7 +480,7 @@ class Storage(MapiObject):
             return STG_E_ACCESSDENIED
         existing = self.entry.child(name)
         if existing is not None and not mode & STGM_CREATE:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return STG_E_FILEALREADYEXISTS
         now = _now(emu)
         entry = self.entry.add(cfb.Entry(name, kind, created=now, modified=now))
@@ -489,7 +488,7 @@ class Storage(MapiObject):
         self.doc.changed()
         obj = StorageStream(emu, self.doc, entry, True) if kind == cfb.STGTY_STREAM else \
             Storage(emu, self.doc, entry, mode)
-        emu.put_u32(p_out, obj.address)
+        emu.put_ptr(p_out, obj.address)
         return S_OK
 
     def CreateStream(self, emu, p_name, mode, r1, r2, p_out):
@@ -501,20 +500,20 @@ class Storage(MapiObject):
     def OpenStream(self, emu, p_name, reserved, mode, r2, p_out):
         entry = self.entry.child(_wide(emu, p_name))
         if entry is None or entry.kind != cfb.STGTY_STREAM:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return STG_E_FILENOTFOUND
         writable = bool(mode & (STGM_WRITE | STGM_READWRITE))
         if writable and not self._writable():
             return STG_E_ACCESSDENIED
-        emu.put_u32(p_out, StorageStream(emu, self.doc, entry, writable).address)
+        emu.put_ptr(p_out, StorageStream(emu, self.doc, entry, writable).address)
         return S_OK
 
     def OpenStorage(self, emu, p_name, priority, mode, exclude, reserved, p_out):
         entry = self.entry.child(_wide(emu, p_name))
         if entry is None or entry.kind != cfb.STGTY_STORAGE:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return STG_E_FILENOTFOUND
-        emu.put_u32(p_out, Storage(emu, self.doc, entry, mode).address)
+        emu.put_ptr(p_out, Storage(emu, self.doc, entry, mode).address)
         return S_OK
 
     def CopyTo(self, emu, n_exclude, p_exclude, p_snb, p_dest):
@@ -527,8 +526,8 @@ class Storage(MapiObject):
         skip = set()
         if p_snb:
             i = 0
-            while emu.u32(p_snb + 4 * i):
-                skip.add(_wide(emu, emu.u32(p_snb + 4 * i)).upper())
+            while emu.ptr(p_snb + emu.pointer_size * i):
+                skip.add(_wide(emu, emu.ptr(p_snb + emu.pointer_size * i)).upper())
                 i += 1
         dest = objects(emu).get(p_dest)
         if not isinstance(dest, Storage):
@@ -570,7 +569,7 @@ class Storage(MapiObject):
         return S_OK
 
     def EnumElements(self, emu, r1, r2, r3, p_out):
-        emu.put_u32(p_out, StatEnum(emu, sorted(self.entry.children.values(),
+        emu.put_ptr(p_out, StatEnum(emu, sorted(self.entry.children.values(),
                                                 key=lambda e: cfb.sort_key(e.name))).address)
         return S_OK
 
@@ -646,7 +645,7 @@ class StatEnum(MapiObject):
         got = 0
         while got < count and self.pos < len(self.entries):
             e = self.entries[self.pos]
-            write_statstg(emu, p_stats + 72 * got, e.name, e.kind, len(e.data), 0, e.clsid, e.state_bits,
+            write_statstg(emu, p_stats + emu.arch.layout(STATSTG).size * got, e.name, e.kind, len(e.data), 0, e.clsid, e.state_bits,
                           e.created, e.modified)
             got += 1
             self.pos += 1
@@ -665,7 +664,7 @@ class StatEnum(MapiObject):
     def Clone(self, emu, p_out):
         other = StatEnum(emu, self.entries)
         other.pos = self.pos
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
 
@@ -676,17 +675,17 @@ def _open_root(emu, backing, mode: int, create: bool, p_out: int) -> int:
     else:
         data = backing.read_all()
         if not cfb.is_compound_file(data):
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return STG_E_FILEALREADYEXISTS if data else STG_E_INVALIDHEADER
         try:
             root = cfb.read(data)
         except cfb.CorruptFile:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return STG_E_DOCFILECORRUPT
     doc = Document(emu, backing, root, mode)
     if create:
         doc.save()
-    emu.put_u32(p_out, Storage(emu, doc, root, mode, is_root=True).address)
+    emu.put_ptr(p_out, Storage(emu, doc, root, mode, is_root=True).address)
     return S_OK
 
 
@@ -701,10 +700,10 @@ def StgCreateDocfile(emu, p_name, mode, reserved, p_out):
         path = filesystem.full_path(emu, f"{filesystem.temp_directory(emu).rstrip(chr(92))}\\~DF{n:04X}.TMP")
         mode |= STGM_DELETEONRELEASE | STGM_CREATE
     if not filesystem.is_dir(emu, filesystem.parent(path)):
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return STG_E_PATHNOTFOUND
     if path in emu.files and not mode & (STGM_CREATE | STGM_CONVERT):
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return STG_E_FILEALREADYEXISTS
     emu.files[path] = bytearray()
     return _open_root(emu, FileBacking(emu, path, bool(mode & STGM_DELETEONRELEASE)), mode, True, p_out)
@@ -715,7 +714,7 @@ def StgOpenStorage(emu, p_name, priority, mode, exclude, reserved, p_out):
         return STG_E_INVALIDPOINTER
     path = filesystem.full_path(emu, _wide(emu, p_name))
     if path not in emu.files:
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return STG_E_FILENOTFOUND
     return _open_root(emu, FileBacking(emu, path), mode, False, p_out)
 
@@ -833,7 +832,7 @@ def ReadFmtUserTypeStg(emu, p_storage, p_cf, p_user_type):
     if p_cf:
         emu.put_u32(p_cf, cf)
     if p_user_type:
-        emu.put_u32(p_user_type, _alloc_wide(emu, user) if user else 0)
+        emu.put_ptr(p_user_type, _alloc_wide(emu, user) if user else 0)
     return S_OK
 
 
@@ -851,7 +850,7 @@ for _fn, _n in ((CreateStreamOnHGlobal, 3), (GetHGlobalFromStream, 2), (CreateIL
 def _result(emu, p_out: int, found) -> int:
     hr, obj = found
     if p_out:
-        emu.put_u32(p_out, obj)
+        emu.put_ptr(p_out, obj)
     return hr
 
 
@@ -882,7 +881,7 @@ def CoMarshalInterThreadInterfaceInStream(emu, p_iid, unknown, p_stream):
     stream.pos = 0
     if hr:
         stream.Release(emu)
-    emu.put_u32(p_stream, 0 if hr else stream.address)
+    emu.put_ptr(p_stream, 0 if hr else stream.address)
     return hr
 
 
@@ -890,7 +889,7 @@ def CoGetInterfaceAndReleaseStream(emu, stream, p_iid, p_out):
     from . import com
 
     hr = _result(emu, p_out, com.unmarshal_interface(emu, stream, emu.read(p_iid, 16)))
-    com._vcall(emu, stream, 2)
+    emu.vcall(stream, 2)
     return hr
 
 
@@ -979,14 +978,14 @@ class BindCtx(MapiObject):
 
     def GetObjectParam(self, emu, p_key, p_out):
         punk = self.params.get(_wide(emu, p_key))
-        emu.put_u32(p_out, punk or 0)
+        emu.put_ptr(p_out, punk or 0)
         if not punk:
             return E_FAIL
         _addref(emu, punk)
         return S_OK
 
     def EnumObjectParam(self, emu, p_out):
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return E_NOTIMPL
 
     def RevokeObjectParam(self, emu, p_key):
@@ -1051,10 +1050,10 @@ class RunningObjectTable(MapiObject):
     def GetObject(self, emu, pmk, p_out):
         cookie = self._find(emu, pmk)
         if cookie is None:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return MK_E_UNAVAILABLE
         _addref(emu, self.entries[cookie][1])
-        emu.put_u32(p_out, self.entries[cookie][1])
+        emu.put_ptr(p_out, self.entries[cookie][1])
         return S_OK
 
     def NoteChangeTime(self, emu, cookie, p_time):
@@ -1071,13 +1070,13 @@ class RunningObjectTable(MapiObject):
         return S_OK
 
     def EnumRunning(self, emu, p_out):
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return E_NOTIMPL
 
 
 @api("CreateBindCtx", 2)
 def CreateBindCtx(emu, reserved, p_out):
-    emu.put_u32(p_out, BindCtx(emu).address)
+    emu.put_ptr(p_out, BindCtx(emu).address)
     return S_OK
 
 
@@ -1088,7 +1087,7 @@ def GetRunningObjectTable(emu, reserved, p_out):
         rot = emu.state["com_rot"] = RunningObjectTable(emu)
     else:
         rot.refs += 1
-    emu.put_u32(p_out, rot.address)
+    emu.put_ptr(p_out, rot.address)
     return S_OK
 
 
@@ -1113,8 +1112,8 @@ def OleRun(emu, p_unknown):
     if emu.call(emu.u32(vtable), p_unknown, iid, out) != S_OK or not emu.u32(out):
         return S_OK
     runnable = emu.u32(out)
-    result = emu.call(emu.u32(emu.u32(runnable) + 4 * 4), runnable, 0)  # IRunnableObject::Run(NULL)
-    emu.call(emu.u32(emu.u32(runnable) + 8), runnable)  # Release
+    result = emu.vcall(runnable, 4, 0)  # IRunnableObject::Run(NULL)
+    emu.vcall(runnable, 2)  # Release
     return result
 
 
@@ -1141,7 +1140,7 @@ class ClipboardData(MapiObject):
         return list(emu.state.get("clipboard", {}))
 
     def _check(self, emu, p_fmt) -> int:
-        fmt, _ptd, aspect, _index, tymed = struct.unpack("<HxxIIiI", emu.read(p_fmt, 20))
+        fmt, _ptd, aspect, _index, tymed = emu.unpack(FORMATETC, p_fmt)
         if fmt not in self._formats(emu):
             return DV_E_FORMATETC
         if not tymed & TYMED_HGLOBAL:
@@ -1161,7 +1160,7 @@ class ClipboardData(MapiObject):
         if data:  # an empty block is discarded, with nothing to lock
             emu.write(HANDLERS["GlobalLock"][0](emu, handle), data)
         HANDLERS["GlobalUnlock"][0](emu, handle)
-        emu.write(p_medium, struct.pack("<III", TYMED_HGLOBAL, handle, 0))  # STGMEDIUM: the caller frees it
+        emu.put(STGMEDIUM, p_medium, TYMED_HGLOBAL, handle, 0)  # STGMEDIUM: the caller frees it
         return S_OK
 
     def GetDataHere(self, emu, p_fmt, p_medium):
@@ -1172,8 +1171,8 @@ class ClipboardData(MapiObject):
 
     def GetCanonicalFormatEtc(self, emu, p_in, p_out):
         if p_out:
-            emu.write(p_out, emu.read(p_in, 20))
-            emu.put_u32(p_out + 4, 0)  # ptd
+            fmt, _ptd, aspect, index, tymed = emu.unpack(FORMATETC, p_in)
+            emu.put(FORMATETC, p_out, fmt, 0, aspect, index, tymed)
         return 0x00040130  # DATA_S_SAMEFORMATETC
 
     def SetData(self, emu, p_fmt, p_medium, release):
@@ -1181,9 +1180,9 @@ class ClipboardData(MapiObject):
 
     def EnumFormatEtc(self, emu, direction, p_out):
         if direction != DATADIR_GET:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return E_NOTIMPL
-        emu.put_u32(p_out, FormatEnumerator(emu, self._formats(emu)).address)
+        emu.put_ptr(p_out, FormatEnumerator(emu, self._formats(emu)).address)
         return S_OK
 
     def DAdvise(self, emu, p_fmt, flags, sink, p_conn):
@@ -1207,8 +1206,8 @@ class FormatEnumerator(MapiObject):
 
     def Next(self, emu, count, p_out, p_fetched):
         got = self.formats[self.at:self.at + count]
-        for i, fmt in enumerate(got):
-            emu.write(p_out + 20 * i, struct.pack("<HxxIIiI", fmt, 0, DVASPECT_CONTENT, -1, TYMED_HGLOBAL))
+        for fmt in got:
+            p_out += emu.put(FORMATETC, p_out, fmt, 0, DVASPECT_CONTENT, -1, TYMED_HGLOBAL)
         self.at += len(got)
         if p_fetched:
             emu.put_u32(p_fetched, len(got))
@@ -1223,7 +1222,7 @@ class FormatEnumerator(MapiObject):
         return S_OK
 
     def Clone(self, emu, p_out):
-        emu.put_u32(p_out, FormatEnumerator(emu, self.formats, self.at).address)
+        emu.put_ptr(p_out, FormatEnumerator(emu, self.formats, self.at).address)
         return S_OK
 
 
@@ -1236,13 +1235,13 @@ def offer_clipboard_formats(emu, data_object: int) -> None:
     clipboard.clear()
     if not data_object:
         return
-    p_enum = emu.alloc_bytes(bytes(4))
+    p_enum = emu.alloc_bytes(bytes(8))
     if call_method(emu, data_object, "IDataObject", "EnumFormatEtc", 1, p_enum) != S_OK or not emu.u32(p_enum):
         return
     enum = emu.u32(p_enum)
-    p_format, p_fetched = emu.alloc_bytes(bytes(20)), emu.alloc_bytes(bytes(4))
+    p_format, p_fetched = emu.alloc_bytes(bytes(32)), emu.alloc_bytes(bytes(4))
     while call_method(emu, enum, "IEnumFORMATETC", "Next", 1, p_format, p_fetched) == S_OK and emu.u32(p_fetched) == 1:
-        fmt, _ptd, _aspect, _index, tymed = struct.unpack("<HxxIIiI", emu.read(p_format, 20))
+        fmt, _ptd, _aspect, _index, tymed = emu.unpack(FORMATETC, p_format)
         clipboard.setdefault(fmt, Delayed(tymed))
     call_method(emu, enum, "IUnknown", "Release")
 
@@ -1253,11 +1252,11 @@ def render_clipboard_format(emu, fmt: int, tymed: int):
     obj = emu.state.get("ole_clipboard")
     if not obj:
         return None
-    p_format = emu.alloc_bytes(struct.pack("<HHIIiI", fmt, 0, 0, 1, -1, tymed))  # DVASPECT_CONTENT
-    p_medium = emu.alloc_bytes(bytes(12))
+    p_format = emu.alloc_bytes(emu.arch.layout(FORMATETC).pack(fmt, 0, 1, -1, tymed))  # DVASPECT_CONTENT
+    p_medium = emu.alloc_bytes(bytes(24))
     if call_method(emu, obj, "IDataObject", "GetData", p_format, p_medium) != S_OK:
         return None
-    kind, handle = struct.unpack("<II", emu.read(p_medium, 8))
+    kind, handle = emu.unpack(STGMEDIUM, p_medium)[:2]
     if kind in (0x10, 0x40):  # TYMED_GDI, TYMED_ENHMF: the clipboard owns the object
         return handle
     size = HANDLERS["GlobalSize"][0](emu, handle) if handle else 0
@@ -1276,7 +1275,7 @@ def OleGetClipboard(emu, p_out):
         call_method(emu, obj, "IUnknown", "AddRef")
     else:
         obj = ClipboardData(emu).address
-    emu.put_u32(p_out, obj)
+    emu.put_ptr(p_out, obj)
     return S_OK
 
 
@@ -1291,7 +1290,7 @@ INTERFACE_IIDS.setdefault("IRunnableObject", (struct.pack("<IHH", 0x126, 0, 0) +
 def OleSetContainedObject(emu, unknown, contained):
     """The object's IRunnableObject::SetContainedObject; an object without that interface gives E_NOINTERFACE."""
     out = emu.alloc(4)
-    emu.put_u32(out, 0)
+    emu.put_ptr(out, 0)
     hr = call_method(emu, unknown, "IUnknown", "QueryInterface",
                      emu.alloc_bytes(INTERFACE_IIDS["IRunnableObject"][0]), out)
     runnable = emu.u32(out)
@@ -1314,7 +1313,7 @@ DV_E_NOIVIEWOBJECT = 0x80040140
 def OleDraw(emu, unknown, aspect, hdc, p_rect):
     """The object's IViewObject::Draw, for the whole object (lindex -1) into the rectangle, given as a RECTL."""
     out = emu.alloc(4)
-    emu.put_u32(out, 0)
+    emu.put_ptr(out, 0)
     hr = call_method(emu, unknown, "IUnknown", "QueryInterface",
                      emu.alloc_bytes(INTERFACE_IIDS["IViewObject"][0]), out)
     view = emu.u32(out)
@@ -1341,7 +1340,7 @@ def OleRegGetUserType(emu, p_clsid, form, p_out):
     from . import com, registry
     from .other import CoTaskMemAlloc, guid_text
 
-    emu.put_u32(p_out, 0)
+    emu.put_ptr(p_out, 0)
     key = "CLSID\\" + guid_text(emu.read(p_clsid, 16))
     if registry._find(emu, (com.HKEY_CLASSES_ROOT, key)) is None:
         return com.REGDB_E_CLASSNOTREG
@@ -1353,7 +1352,7 @@ def OleRegGetUserType(emu, p_clsid, form, p_out):
         raise NotImplementedError(f"OleRegGetUserType: {key} has no user type names")
     block = CoTaskMemAlloc(emu, 2 * len(name) + 2)
     emu.write(block, name.encode("utf-16-le") + b"\0\0")
-    emu.put_u32(p_out, block)
+    emu.put_ptr(p_out, block)
     return S_OK
 
 
@@ -1580,12 +1579,12 @@ class DataCache(MapiObject):
             return super().QueryInterface(emu, iid, p_out)
         self.refs += 1
         if p_out:
-            emu.put_u32(p_out, found.address)
+            emu.put_ptr(p_out, found.address)
         return S_OK
 
     # IOleCache
     def Cache(self, emu, p_fmt, advf, p_conn):
-        fmt, _ptd, aspect, lindex, _tymed = struct.unpack("<HxxIIiI", emu.read(p_fmt, 20))
+        fmt, _ptd, aspect, lindex, _tymed = emu.unpack(FORMATETC, p_fmt)
         node = next((n for n in self.nodes if n["aspect"] == aspect and n["fmt"] in (fmt, 0)), None)
         if node is None:
             node = {"fmt": fmt, "aspect": aspect, "lindex": lindex, "advf": advf, "conn": len(self.nodes) + 1}
@@ -1609,8 +1608,8 @@ class DataCache(MapiObject):
 
     def SetData(self, emu, p_fmt, p_medium, release):
         """A metafile picture for a cached aspect: kept as its MS-WMF bytes and METAFILEPICT extents."""
-        fmt, _ptd, aspect, _lindex, _tymed = struct.unpack("<HxxIIiI", emu.read(p_fmt, 20))
-        tymed, handle = struct.unpack("<II", emu.read(p_medium, 8))
+        fmt, _ptd, aspect, _lindex, _tymed = emu.unpack(FORMATETC, p_fmt)
+        tymed, handle = emu.unpack(STGMEDIUM, p_medium)[:2]
         node = next((n for n in self.nodes if n["aspect"] == aspect and n["fmt"] in (fmt, 0)), None)
         if node is None:
             return OLE_E_BLANK
@@ -1728,7 +1727,7 @@ class DataCache(MapiObject):
 
     # IDataObject, through its facet
     def GetData(self, emu, p_fmt, p_medium):
-        fmt, _ptd, aspect, _lindex, tymed = struct.unpack("<HxxIIiI", emu.read(p_fmt, 20))
+        fmt, _ptd, aspect, _lindex, tymed = emu.unpack(FORMATETC, p_fmt)
         node = self._node(aspect)
         if node is None:
             return OLE_E_BLANK
@@ -1739,11 +1738,11 @@ class DataCache(MapiObject):
         emu.write(HANDLERS["GlobalLock"][0](emu, handle),
                   struct.pack("<iiiI", MM_ANISOTROPIC, node["width"], node["height"], metafile))
         HANDLERS["GlobalUnlock"][0](emu, handle)
-        emu.write(p_medium, struct.pack("<III", TYMED_MFPICT, handle, 0))
+        emu.put(STGMEDIUM, p_medium, TYMED_MFPICT, handle, 0)
         return S_OK
 
     def QueryGetData(self, emu, p_fmt):
-        fmt, _ptd, aspect, _lindex, tymed = struct.unpack("<HxxIIiI", emu.read(p_fmt, 20))
+        fmt, _ptd, aspect, _lindex, tymed = emu.unpack(FORMATETC, p_fmt)
         if self._node(aspect) is None:
             return OLE_E_BLANK
         return S_OK if fmt == CF_METAFILEPICT and tymed & TYMED_MFPICT else DV_E_FORMATETC
@@ -1829,23 +1828,23 @@ class EmbeddingHelper(MapiObject):
         wanted = emu.read(iid, 16) if iid else b""
         if wanted == IID_IUNKNOWN:
             self.refs += 1
-            emu.put_u32(p_out, self.address)
+            emu.put_ptr(p_out, self.address)
             return S_OK
         if wanted in (INTERFACE_IIDS["IOleCache"][0], INTERFACE_IIDS["IOleCache2"][0]):
             self.cache.refs += 1
-            emu.put_u32(p_out, self.cache.address)
+            emu.put_ptr(p_out, self.cache.address)
             return S_OK
         if wanted == INTERFACE_IIDS["IOleCacheControl"][0]:
             self.refs += 1
-            emu.put_u32(p_out, self.control.address)
+            emu.put_ptr(p_out, self.control.address)
             return S_OK
         if wanted == INTERFACE_IIDS["IRunnableObject"][0]:
             self.refs += 1
-            emu.put_u32(p_out, self.runnable.address)
+            emu.put_ptr(p_out, self.runnable.address)
             return S_OK
         if self.inner:
             return call_method(emu, self.inner, "IUnknown", "QueryInterface", iid, p_out)
-        emu.put_u32(p_out, 0)
+        emu.put_ptr(p_out, 0)
         return 0x80004002  # E_NOINTERFACE
 
 
@@ -1916,7 +1915,7 @@ def OleCreateEmbeddingHelper(emu, p_clsid, outer, flags, factory, iid, p_out):
     if factory and not flags & EMBDHLP_DELAYCREATE:
         hr = helper.create(emu)
         if hr != S_OK:
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return hr
     hr = helper.QueryInterface(emu, iid, p_out)
     helper.Release(emu)

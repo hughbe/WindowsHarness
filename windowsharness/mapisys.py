@@ -269,7 +269,7 @@ class ProfAdmin(MapiObject):
         for i, name in enumerate(profile_names(emu)):
             rows.append({PR_DISPLAY_NAME_A: name, PR_DEFAULT_PROFILE: int(name.lower() == default),
                          PR_INSTANCE_KEY: struct.pack("<I", i + 1), PR_ROWID: i})
-        emu.put_u32(p_out, Table(emu, rows).address)
+        emu.put_ptr(p_out, Table(emu, rows).address)
         return S_OK
 
     def CreateProfile(self, emu, p_name, p_password, ui_param, flags):
@@ -315,21 +315,17 @@ class ProfAdmin(MapiObject):
             emu.put_u32(p_out, 0)
             return MAPI_E_NOT_FOUND
         from . import mapisvc
-        emu.put_u32(p_out, mapisvc.ServiceAdmin(emu, name).address)
+        emu.put_ptr(p_out, mapisvc.ServiceAdmin(emu, name).address)
         return S_OK
 
 
 @_mapi(19, 2)
 def MAPIAdminProfiles(emu, flags, p_out):
-    emu.put_u32(p_out, ProfAdmin(emu).address)
+    emu.put_ptr(p_out, ProfAdmin(emu).address)
     return S_OK
 
 
 # ----- HrQueryAllRows, which works on any table, the program's or ours ---------------------------------------------
-
-def _method(emu, obj: int, slot: int, *args: int) -> int:
-    return emu.call(emu.u32(emu.u32(obj) + 4 * slot), obj, *args)
-
 
 # IMAPITable's vtable slots
 T_SETCOLUMNS, T_SEEKROW, T_RESTRICT, T_SORTTABLE, T_QUERYROWS = 7, 10, 14, 17, 19
@@ -340,22 +336,22 @@ def HrQueryAllRows(emu, table, p_tags, p_restriction, p_sort, max_rows, p_rows):
     """Set the columns, restrict, sort, go to the start and read every row (up to max_rows, if not 0), as MAPI's
     own HrQueryAllRows does through the table's methods. MAPI_E_TABLE_TOO_BIG if there are more than max_rows."""
     if p_tags:
-        hr = _method(emu, table, T_SETCOLUMNS, p_tags, 0)
+        hr = emu.vcall(table, T_SETCOLUMNS, p_tags, 0)
         if hr & 0x80000000:
             return hr
     if p_restriction:
-        hr = _method(emu, table, T_RESTRICT, p_restriction, 0)
+        hr = emu.vcall(table, T_RESTRICT, p_restriction, 0)
         if hr & 0x80000000:
             return hr
     if p_sort:
-        hr = _method(emu, table, T_SORTTABLE, p_sort, 0)
+        hr = emu.vcall(table, T_SORTTABLE, p_sort, 0)
         if hr & 0x80000000 and hr != 0x80040102:  # a table that can't sort still gives its rows
             return hr
-    hr = _method(emu, table, T_SEEKROW, 0, 0, 0)  # BOOKMARK_BEGINNING
+    hr = emu.vcall(table, T_SEEKROW, 0, 0, 0)  # BOOKMARK_BEGINNING
     if hr & 0x80000000:
         return hr
     want = max_rows if max_rows else 0x7FFFFFFF
-    hr = _method(emu, table, T_QUERYROWS, want if not max_rows else max_rows + 1, 0, p_rows)
+    hr = emu.vcall(table, T_QUERYROWS, want if not max_rows else max_rows + 1, 0, p_rows)
     if hr & 0x80000000:
         return hr
     rows = emu.u32(p_rows)
@@ -618,13 +614,13 @@ class ProfileSession(MapiObject):
         if data is None:
             emu.put_u32(p_out, 0)
             return MAPI_E_NOT_FOUND
-        emu.put_u32(p_out, mapistore.StoreObject(emu, data).address)
+        emu.put_ptr(p_out, mapistore.StoreObject(emu, data).address)
         return S_OK
 
     def OpenAddressBook(self, emu, ui_param, p_iid, flags, p_out):
         from .mapi import AddrBook
 
-        emu.put_u32(p_out, AddrBook(emu).address)
+        emu.put_ptr(p_out, AddrBook(emu).address)
         return S_OK
 
     def OpenProfileSection(self, emu, p_uid, p_iid, flags, p_out):
@@ -636,7 +632,7 @@ class ProfileSession(MapiObject):
                 emu.put_u32(p_out, 0)
                 return MAPI_E_NOT_FOUND
             set_section(emu, self.profile, uid, {})
-        emu.put_u32(p_out, ProfileSectionObject(emu, self.profile, uid).address)
+        emu.put_ptr(p_out, ProfileSectionObject(emu, self.profile, uid).address)
         return S_OK
 
     def GetStatusTable(self, emu, flags, p_out):
@@ -668,7 +664,7 @@ class ProfileSession(MapiObject):
         if entry_id.startswith(b"STATUS:"):
             if p_type:
                 emu.put_u32(p_type, 2)  # MAPI_STATUS
-            emu.put_u32(p_out, StatusObject(emu).address)
+            emu.put_ptr(p_out, StatusObject(emu).address)
             return S_OK
         data = self._store_for(entry_id)
         if data is not None:
@@ -680,7 +676,7 @@ class ProfileSession(MapiObject):
             user = MailUser(emu, one_off_props(entry_id, *one_off))
             if p_type:
                 emu.put_u32(p_type, 6)  # MAPI_MAILUSER
-            emu.put_u32(p_out, user.address)
+            emu.put_ptr(p_out, user.address)
             return S_OK
         from .mapi import AddrBook
         return AddrBook(emu).OpenEntry(emu, size, p_entry_id, p_iid, flags, p_type, p_out) \
@@ -762,7 +758,7 @@ class ProfileSession(MapiObject):
     def AdminServices(self, emu, flags, p_out):
         from . import mapisvc
 
-        emu.put_u32(p_out, mapisvc.ServiceAdmin(emu, self.profile).address)
+        emu.put_ptr(p_out, mapisvc.ServiceAdmin(emu, self.profile).address)
         return S_OK
 
     def ShowForm(self, emu, *args):
@@ -792,7 +788,7 @@ def MAPILogonEx(emu, ui_param, p_profile, p_password, flags, p_out):
         if not flags & MAPI_USE_DEFAULT:
             emu.events.append(("MAPILogonEx", "Choose Profile", found))  # the dialog, with its first choice taken
     session = ProfileSession(emu, found, flags)
-    emu.put_u32(p_out, session.address)
+    emu.put_ptr(p_out, session.address)
     return S_OK
 
 

@@ -363,7 +363,7 @@ def deliver(emu) -> int:
     sent = 0
     while pending(emu):
         sink, notification = pending(emu).pop(0)
-        emu.call(emu.u32(emu.u32(sink) + 12), sink, 1, notification)  # IMAPIAdviseSink::OnNotify
+        emu.vcall(sink, 3, 1, notification)  # IMAPIAdviseSink::OnNotify
         sent += 1
     return sent
 
@@ -809,12 +809,12 @@ def write_rowset(emu, rows: List[Dict[int, object]], columns: List[int]) -> int:
 
 def _add_ref(emu, obj: int) -> None:
     if obj:
-        emu.call(emu.u32(emu.u32(obj) + 4), obj)
+        emu.vcall(obj, 1)
 
 
 def _release(emu, obj: int) -> None:
     if obj:
-        emu.call(emu.u32(emu.u32(obj) + 8), obj)
+        emu.vcall(obj, 2)
 
 
 def new_connection(emu) -> int:
@@ -995,7 +995,7 @@ class PropObject(MapiObject):
                     n += 1
                 except ValueError:
                     pass
-            emu.call(emu.u32(emu.u32(p_dest) + 4 * 7), p_dest, n, array, 0)  # IMAPIProp::SetProps
+            emu.vcall(p_dest, 7, n, array, 0)  # IMAPIProp::SetProps
         if p_problems:
             emu.put_u32(p_problems, 0)
         return S_OK
@@ -1014,7 +1014,7 @@ class PropObject(MapiObject):
             stream = Stream(emu, self, t, b"" if (flags & MAPI_CREATE and options & 2) or value is None
                             else _stream_bytes(t, value), bool(flags & MAPI_MODIFY))
             props  # the stream writes back through this object
-            emu.put_u32(p_out, stream.address)
+            emu.put_ptr(p_out, stream.address)
             return S_OK
         emu.put_u32(p_out, 0)
         return MAPI_E_NO_SUPPORT
@@ -1128,15 +1128,15 @@ class Stream(MapiObject):
         return STG_E_INVALIDFUNCTION
 
     def Stat(self, emu, p_stat, flags):
-        emu.write(p_stat, bytes(72))
-        emu.put_u32(p_stat + 4, 2)  # STGTY_STREAM
-        emu.write(p_stat + 8, struct.pack("<Q", len(self.data)))
+        from .ole32 import write_statstg
+
+        write_statstg(emu, p_stat, None, 2, len(self.data))  # STGTY_STREAM
         return S_OK
 
     def Clone(self, emu, p_out):
         other = Stream(emu, self.owner, self.tag, bytes(self.data), self.writable)
         other.pos = self.pos
-        emu.put_u32(p_out, other.address)
+        emu.put_ptr(p_out, other.address)
         return S_OK
 
     def Release(self, emu):
@@ -1209,7 +1209,7 @@ class StoreObject(PropObject):
             self.refs += 1
             if p_type:
                 emu.put_u32(p_type, MAPI_STORE)
-            emu.put_u32(p_out, self.address)
+            emu.put_ptr(p_out, self.address)
             return S_OK
         else:
             node = self.data.node_of(entry_id)
@@ -1219,7 +1219,7 @@ class StoreObject(PropObject):
         obj = open_node(emu, self.data, node, bool(flags & MAPI_MODIFY))
         if p_type:
             emu.put_u32(p_type, MAPI_FOLDER if node.kind == "folder" else MAPI_MESSAGE)
-        emu.put_u32(p_out, obj.address)
+        emu.put_ptr(p_out, obj.address)
         return S_OK
 
     def SetReceiveFolder(self, emu, p_class, flags, size, p_entry_id):
@@ -1257,7 +1257,7 @@ class StoreObject(PropObject):
             return [{PR_ENTRYID: self.data.entry_id(nid), PR_MESSAGE_CLASS: cls, PR_RECORD_KEY: self.data.uid,
                      PR_INSTANCE_KEY: struct.pack("<I", i + 1)}
                     for i, (cls, nid) in enumerate(self.data.receive.items())]
-        emu.put_u32(p_out, LiveTable(emu, rows, [PR_ENTRYID, PR_MESSAGE_CLASS, PR_RECORD_KEY]).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, [PR_ENTRYID, PR_MESSAGE_CLASS, PR_RECORD_KEY]).address)
         return S_OK
 
     def StoreLogoff(self, emu, p_flags):
@@ -1275,7 +1275,7 @@ class StoreObject(PropObject):
         def rows():
             return [message_row(self.data, self.data.nodes[nid]) for nid in self.data.outgoing
                     if nid in self.data.nodes]
-        emu.put_u32(p_out, LiveTable(emu, rows, [PR_ENTRYID, PR_SUBMIT_FLAGS]).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, [PR_ENTRYID, PR_SUBMIT_FLAGS]).address)
         return S_OK
 
     def SetLockState(self, emu, p_message, state):
@@ -1372,7 +1372,7 @@ class FolderObject(PropObject):
 
         columns = [PR_ENTRYID, PR_INSTANCE_KEY, PR_DISPLAY_NAME, PR_SUBJECT, PR_MESSAGE_CLASS, PR_MESSAGE_FLAGS,
                    PR_MESSAGE_SIZE, PR_LAST_MODIFICATION_TIME]
-        emu.put_u32(p_out, LiveTable(emu, rows, columns, (data.uid, node.nid)).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, columns, (data.uid, node.nid)).address)
         return S_OK
 
     def GetHierarchyTable(self, emu, flags, p_out):
@@ -1396,7 +1396,7 @@ class FolderObject(PropObject):
 
         columns = [PR_ENTRYID, PR_INSTANCE_KEY, PR_DISPLAY_NAME, PR_CONTENT_COUNT, PR_CONTENT_UNREAD, PR_SUBFOLDERS,
                    PR_DEPTH, PR_OBJECT_TYPE, PR_CONTAINER_CLASS]
-        emu.put_u32(p_out, LiveTable(emu, rows, columns, (data.uid, node.nid)).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, columns, (data.uid, node.nid)).address)
         return S_OK
 
     def OpenProperty(self, emu, t, p_iid, options, flags, p_out):
@@ -1409,7 +1409,7 @@ class FolderObject(PropObject):
         if t == PR_RULES_TABLE and self.data.server_rules is not None and self.node.nid == self.data.receive.get("ipm"):
             from .mapi import ExchangeModifyTable  # the server's rules for the mailbox's Inbox
 
-            emu.put_u32(p_out, ExchangeModifyTable(emu, self.data).address)
+            emu.put_ptr(p_out, ExchangeModifyTable(emu, self.data).address)
             return S_OK
         return super().OpenProperty(emu, t, p_iid, options, flags, p_out)
 
@@ -1424,7 +1424,7 @@ class FolderObject(PropObject):
         if flags & MAPI_ASSOCIATED:
             node.props[PR_MESSAGE_FLAGS] |= MSGFLAG_ASSOCIATED
         message = MessageObject(emu, self.data, node, True, new=True, associated=bool(flags & MAPI_ASSOCIATED))
-        emu.put_u32(p_out, message.address)
+        emu.put_ptr(p_out, message.address)
         return S_OK
 
     def _entry_list(self, emu, p_list) -> List[bytes]:
@@ -1506,7 +1506,7 @@ class FolderObject(PropObject):
             child = self.data.nodes.get(nid)
             if child is not None and str(get(child.props, PR_DISPLAY_NAME) or "").lower() == name.lower():
                 if flags & OPEN_IF_EXISTS:
-                    emu.put_u32(p_out, FolderObject(emu, self.data, child).address)
+                    emu.put_ptr(p_out, FolderObject(emu, self.data, child).address)
                     return S_OK
                 emu.put_u32(p_out, 0)
                 return MAPI_E_COLLISION
@@ -1518,7 +1518,7 @@ class FolderObject(PropObject):
         child = self.data.new_node("folder", self.node.nid, props)
         self.node.folders.append(child.nid)
         notify(emu, self.data, fnevObjectCreated, child)
-        emu.put_u32(p_out, FolderObject(emu, self.data, child).address)
+        emu.put_ptr(p_out, FolderObject(emu, self.data, child).address)
         return S_OK
 
     def CopyFolder(self, emu, size, p_entry_id, p_iid, p_dest, p_name, ui_param, progress, flags):
@@ -1757,7 +1757,7 @@ class MessageObject(PropObject):
 
         columns = [PR_ROWID, PR_DISPLAY_NAME, tag(0x3003, PT_STRING8), tag(0x3002, PT_STRING8), PR_RECIPIENT_TYPE,
                    PR_ENTRYID]
-        emu.put_u32(p_out, LiveTable(emu, rows, columns).address)
+        emu.put_ptr(p_out, LiveTable(emu, rows, columns).address)
         return S_OK
 
     def ModifyRecipients(self, emu, flags, p_list):
@@ -1802,7 +1802,7 @@ class MessageObject(PropObject):
         if attach is None:
             emu.put_u32(p_out, 0)
             return MAPI_E_NOT_FOUND
-        emu.put_u32(p_out, AttachObject(emu, self, num, attach).address)
+        emu.put_ptr(p_out, AttachObject(emu, self, num, attach).address)
         return S_OK
 
     def CreateAttach(self, emu, p_iid, flags, p_num, p_out):
@@ -1810,7 +1810,7 @@ class MessageObject(PropObject):
         self.work.next_attach += 1
         attach = Node(0, "attach", 0, {PR_ATTACH_NUM: num, PR_RENDERING_POSITION: 0xFFFFFFFF})
         emu.put_u32(p_num, num)
-        emu.put_u32(p_out, AttachObject(emu, self, num, attach, new=True).address)
+        emu.put_ptr(p_out, AttachObject(emu, self, num, attach, new=True).address)
         return S_OK
 
     def DeleteAttach(self, emu, num, ui_param, progress, flags):
@@ -1877,7 +1877,7 @@ class AttachObject(PropObject):
                 embedded = Node(0, "message", 0, {PR_MESSAGE_FLAGS: MSGFLAG_UNSENT | MSGFLAG_READ})
                 self.work.embedded = embedded
             message = MessageObject(emu, self.message.data, embedded, True, new=True, embedded_in=self)
-            emu.put_u32(p_out, message.address)
+            emu.put_ptr(p_out, message.address)
             return S_OK
         return super().OpenProperty(emu, t, p_iid, options, flags, p_out)
 

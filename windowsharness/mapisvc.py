@@ -288,7 +288,7 @@ class ServiceAdmin(MapiObject):
                                                            PR_SERVICE_ENTRY_NAME)}
             row.update({PR_INSTANCE_KEY: uid, PR_ROWID: i})
             rows.append(row)
-        emu.put_u32(p_out, Table(emu, rows).address)
+        emu.put_ptr(p_out, Table(emu, rows).address)
         return S_OK
 
     def CreateMsgService(self, emu, p_service, p_display, ui_param, flags):
@@ -321,21 +321,21 @@ class ServiceAdmin(MapiObject):
         from .mapisys import ProfileSectionObject
 
         uid = emu.read(p_uid, 16) if p_uid else mapisys.GLOBAL_SECTION
-        emu.put_u32(p_out, ProfileSectionObject(emu, self.profile, uid).address)
+        emu.put_ptr(p_out, ProfileSectionObject(emu, self.profile, uid).address)
         return S_OK
 
     def MsgServiceTransportOrder(self, emu, count, p_uids, flags):
         return S_OK
 
     def AdminProviders(self, emu, p_uid, flags, p_out):
-        emu.put_u32(p_out, ProviderAdmin(emu, self.profile, emu.read(p_uid, 16)).address)
+        emu.put_ptr(p_out, ProviderAdmin(emu, self.profile, emu.read(p_uid, 16)).address)
         return S_OK
 
     def SetPrimaryIdentity(self, emu, p_uid, flags):
         return S_OK
 
     def GetProviderTable(self, emu, flags, p_out):
-        emu.put_u32(p_out, Table(emu, _provider_rows(emu, self.profile, None)).address)
+        emu.put_ptr(p_out, Table(emu, _provider_rows(emu, self.profile, None)).address)
         return S_OK
 
 
@@ -360,12 +360,12 @@ class ProviderAdmin(MapiObject):
         return S_OK
 
     def GetProviderTable(self, emu, flags, p_out):
-        emu.put_u32(p_out, Table(emu, _provider_rows(emu, self.profile, self.service_uid)).address)
+        emu.put_ptr(p_out, Table(emu, _provider_rows(emu, self.profile, self.service_uid)).address)
         return S_OK
 
     def OpenProfileSection(self, emu, p_uid, p_iid, flags, p_out):
         from .mapisys import ProfileSectionObject
 
         uid = emu.read(p_uid, 16) if p_uid else self.service_uid
-        emu.put_u32(p_out, ProfileSectionObject(emu, self.profile, uid).address)
+        emu.put_ptr(p_out, ProfileSectionObject(emu, self.profile, uid).address)
         return S_OK

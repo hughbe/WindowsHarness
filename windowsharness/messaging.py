@@ -1,4 +1,4 @@
-"""Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook installs it.
+r"""Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook installs it.
 
 Each version's files come from its own CD image, checked against their SHA-256 and cached the first time:
 
@@ -12,6 +12,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 | 2007 | 12.0.4518.1014 | `Ultimater.WW/UltrWW.cab`, `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `Office.en-us/msvcr80.dll` | OUTLOOK2007_ISO, or `OUTLOOK2007.ISO` in the cache |
 | 2010 | 14.0.4760.1000 | `ProPlus.WW/ProPsWW.cab` and `ProPsWW2.cab`, and `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2010_ISO, or `OUTLOOK2010.ISO` in the cache |
 | 2013 | 15.0.4420.1017 | `ProPlus.WW/propsww.cab` and `propsww2.cab`, and `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL | OUTLOOK2013_ISO, or `OUTLOOK2013.ISO` in the cache |
+| 2016 | 16.0.4266.1001 (x64) | `proplus.ww/propsww.cab` and `propsww2.cab`, `outlook.en-us/outlklr.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `office.en-us/officelr.cab` for MSO's English resources | OUTLOOK2016_ISO |
 
 Outlook 98's MAPI32.DLL, GAPI32.DLL and SCANPST.EXE are 5.5.2174.0. Extracting them needs `bsdtar` and `cabextract`.
 
@@ -63,9 +64,17 @@ language pack publishes for it. Without the version of the last Office installed
 MSO also starts Windows 7's graphics libraries: Direct2D, DirectWrite and DXGI (directx.py), GDI+ 1.1 (gdiplus.py)
 and the Desktop Window Manager's library (user32.py). No Outlook image has them, so the harness stands in for them.
 
+Outlook 2016's files are the 64-bit ones, so its machine is a 64-bit one (arch.X64). Its MAPI is laid out as Outlook
+2013's is, in `MICROSOFT OFFICE\OFFICE16`, without a MAPI stub: no image has a 64-bit MAPI32.DLL, so programs call
+OLMAPI32.DLL's own functions. It uses the Visual C++ 2015 run-time library, VCRUNTIME140.DLL, MSVCP140.DLL and
+UCRTBASE.DLL. Office 2016 divides its shared code between MSO.DLL and four more DLLs, MSO20WIN32CLIENT.DLL,
+MSO30WIN32CLIENT.DLL, MSO40UIWIN32CLIENT.DLL and MSO99LWIN32CLIENT.DLL. The machine records Office 2016 with Windows
+Installer as it does Office 2013. No image has 64-bit files from Internet Explorer, so the harness stands in for its
+MLang (mlang.py) and SHLWAPI.DLL (shlwapi.py).
+
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
-2013 needs Windows 7 with Service Pack 1.
+2013 and 2016 need Windows 7 with Service Pack 1.
 
 Outlook 2002 to 2013 need Internet Explorer 5.01 or later. Each gets Internet Explorer 5.01's MLang and Outlook
 Express MIME library (INETCOMM.DLL) with the files they need, from the Outlook 2002 CD's Office System Pack
@@ -84,11 +93,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from typing import Dict, Tuple
 
 from . import binary
 
-VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013")
+VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013", "2016")
+# The versions whose files are 64-bit, which run on 64-bit Windows.
+X64_VERSIONS = ("2016",)
 
 OUTLOOK98_ISO = os.environ.get("OUTLOOK98_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK98.ISO"))
 # The cabinets that hold Windows Messaging for NT on the Outlook 98 CD, and the cabinet set inside them.
@@ -364,6 +376,149 @@ OUTLOOK2013_PLACES = {**{name: where.replace(OUTLOOK2007_FOLDER, OUTLOOK2013_FOL
                          for name, where in OUTLOOK2007_PLACES.items() if name != "RTFHTML.DLL"},
                       "OUTLMIME.DLL": OUTLOOK2013_FOLDER, "SCNPST64C.DLL": OUTLOOK2013_FOLDER}
 
+OUTLOOK2016_ISO = os.environ.get("OUTLOOK2016_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2016.ISO"))
+# Outlook 2016's files, which are 64-bit: the name they're installed under, where they are on the disc, the cabinet member,
+# and their SHA-256.
+_O2K16 = "Microsoft Office 2016 (x64)/" + "Setup Office16.0.5149.1000 (x64)/" * 2
+_O2K16_OFFICE, _O2K16_OFFICE2 = _O2K16 + "proplus.ww/propsww.cab", _O2K16 + "proplus.ww/propsww2.cab"
+_O2K16_ENGLISH, _O2K16_OFFICE_ENGLISH = _O2K16 + "outlook.en-us/outlklr.cab", _O2K16 + "office.en-us/officelr.cab"
+_VC140 = ".A38EBF59_3A35_3759_B824_C9816882FA56"
+OUTLOOK2016_FILES: Dict[str, Tuple[str, str, str]] = {
+    "OLMAPI32.DLL": (_O2K16_OFFICE, "OLMAPI32.DLL",
+        "20dbf2b71da58e09647e8e4b71e9412efc89df3c0a3b56a4afef8ac82a84b1d0"),
+    "MSPST32.DLL": (_O2K16_OFFICE2, "MSPST32.DLL_0004",
+        "2e98cee04302937550b2566387e69e6815e10d767a11a52be4f43c016447048a"),
+    "PSTPRX32.DLL": (_O2K16_OFFICE2, "PSTPRX32.DLL",
+        "fd46b34a3d23a0b48427b8e562e4c042034e2e4aa946f3c6480339a8d82df814"),
+    "CONTAB32.DLL": (_O2K16_OFFICE2, "CONTAB32.DLL",
+        "e8b674dbaa6c63e0ceafe7277f1d6ce480faa00bb1fef45828c4183cf387923d"),
+    "SCANPST.EXE": (_O2K16_OFFICE2, "SCANPST.EXE_0002",
+        "9dc65f5e862d918adfcda57c6d21eb5f829f50097f1509e4f47fa17acecd87b8"),
+    "SCNPST32.DLL": (_O2K16_OFFICE2, "SCNPST32.DLL",
+        "28d85c139f90c80e8b7794c43f4fdbf96c3d698fbff2eeccba003d46183fc780"),
+    "SCNPST64.DLL": (_O2K16_OFFICE, "SCNPST64.DLL",
+        "0fb30dd29394bee6b7d6264afa667714b2e7102e80e95a87ccfb198e603bccc8"),
+    "SCNPST64C.DLL": (_O2K16_OFFICE2, "SCNPST64C.DLL",
+        "57bb18a27e97cbd468d3101c649242c1b6b4e3e655c0ccb44318c34bb3f66345"),
+    "OUTLMIME.DLL": (_O2K16_OFFICE, "OUTLMIME.DLL",
+        "9d14e4e1faa23abb836d9377b92ca131d2d2c2253e9e0c101c7b2f348f24f86c"),
+    "EXSEC32.DLL": (_O2K16_OFFICE2, "EXSEC32.DLL_0001",
+        "aa4b9762e02ce036f0ac13d3afcdcafd109cb6410c6bae2c9b424620e1a402af"),
+    "MSO.DLL": (_O2K16_OFFICE, "MSO.DLL.x64",
+        "b380cc9de4ebc6cf7d15399779f3f0e9e34179dc395a93831004858ff9e43da4"),
+    "MSO20WIN32CLIENT.DLL": (_O2K16_OFFICE2, "MSO20WIN32CLIENT.DLL.x64",
+        "d3f4eb034aaa36d1d14742fbddbe641dd6b1b93f19b1dad2afb7909c213cd356"),
+    "MSO30WIN32CLIENT.DLL": (_O2K16_OFFICE, "MSO30WIN32CLIENT.DLL.x64",
+        "20779cf4018562aecdfef7ddcaa9230eb193d652b10a956626fca44a5816dee6"),
+    "MSO40UIWIN32CLIENT.DLL": (_O2K16_OFFICE2, "MSO40UIWIN32CLIENT.DLL.x64",
+        "8fc2da18efffc5514a29c661b74785a014d0ec87055375f6ebe93f2728767eeb"),
+    "MSO99LWIN32CLIENT.DLL": (_O2K16_OFFICE2, "MSO99LWIN32CLIENT.DLL.x64",
+        "5df51bebe1364ccce208e064e2087ec0512322ecf988a774d043f342611997bb"),
+    "MSORES.DLL": (_O2K16_OFFICE, "MSORES.DLL",
+        "b21f05fcf8eb2b384530e2a4247656bc78aedd9d73b87d41c51314aae1b28e79"),
+    "MSO40UIRES.DLL": (_O2K16_OFFICE, "MSO40UIRES.DLL",
+        "0f4e0cf0091b42072dd7dc4db4f36c8c8c904debb9db29294cf531274e738089"),
+    "MSO99LRES.DLL": (_O2K16_OFFICE, "MSO99LRES.DLL",
+        "f3c30a398f44a8d05c2656e560023a56864a591cf5a22925819f06c90dcedce5"),
+    "MSOINTL.DLL": (_O2K16_OFFICE_ENGLISH, "MSOINTL.DLL.x64.1033",
+        "705a929eeb4499904c53830512b39890085f5a80c68214011ef3d71544112c6f"),
+    "MSOINTL30.DLL": (_O2K16_OFFICE_ENGLISH, "MSOINTL30.DLL.x64.1033",
+        "4fa3c6c3759928fc6ba3a6812385cde96e53931cf9e892f9dc0878ba62e9247d"),
+    "OFFICE.ODF": (_O2K16_OFFICE2, "OFFICE.ODF",
+        "1ffa5a06fc6c2fb4e4158f6c14819be65293a780d01163fe8de043cbdc29e310"),
+    "MSMAPI32.DLL": (_O2K16_ENGLISH, "MSMAPI32.DLL_0001_1033",
+        "64ac7ff3aa0c74858ddc1d1c46966adf8967075adcda36fd2c48ae8461c5cb36"),
+    "MAPIR.DLL": (_O2K16_ENGLISH, "MAPIR.DLL_1033",
+        "22489e8bd537e20f8e16876ef6ee5196ff82d7dcb0db645391d6977b06150f64"),
+    "UCRTBASE.DLL": (_O2K16_OFFICE2, "ucrtbase.dll" + _VC140,
+        "df09c3a623fd9be6775e265113825b370b60b23058064eb4e0697daab7d7ed7f"),
+    "VCRUNTIME140.DLL": (_O2K16_OFFICE2, "vcruntime140.dll" + _VC140,
+        "3bdbecfc7c1da7c08fd789de4d585c54724ff0d6913f17a5fadf4da5bbc82b16"),
+    "MSVCP140.DLL": (_O2K16_OFFICE2, "msvcp140.dll" + _VC140,
+        "3b7d488655c0daf0e3b1ecdde5ecf4220b064134ed771d967aed36f6784e4e4c"),
+}
+OUTLOOK2016_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE16"
+_O2K16_SHARED = "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE16"
+# Office's shared code, which is five DLLs from Office 2016 on, with the resources of three of them.
+OUTLOOK2016_SHARED = ("MSO.DLL", "MSO20WIN32CLIENT.DLL", "MSO30WIN32CLIENT.DLL", "MSO40UIWIN32CLIENT.DLL",
+                      "MSO99LWIN32CLIENT.DLL", "MSORES.DLL", "MSO40UIRES.DLL", "MSO99LRES.DLL")
+_OFFICE_CORE, _OFFICE_MAPI = "{5812C571-53F0-4467-BEFA-0A4F47A9437C}", "{FE56DB90-29C0-449D-BECC-05507A7CA813}"
+_OFFICE_INTL, _OFFICE_INTL30 = "{27E507A1-383D-4951-90D0-0D023EE7CFA1}", "{649F3D21-143E-49D0-BB6A-042BFDEA988D}"
+# The qualifiers that Office's package publishes its shared DLLs under.
+_O2K16_QUALIFIERS = {"MSO.DLL": "mso16.x64.dll", "MSORES.DLL": "msores.x64.dll", "MSO40UIRES.DLL": "mso40uires.x64.dll",
+                     "MSO99LRES.DLL": "mso99lres.x64.dll",
+                     **{name: name.lower() + ".x64" for name in OUTLOOK2016_SHARED if name.endswith("CLIENT.DLL")}}
+OUTLOOK2016_COMPONENTS = tuple(
+    (category, qualifier, where.replace(OUTLOOK2010_FOLDER, OUTLOOK2016_FOLDER))
+    for category, qualifier, where in OUTLOOK2010_COMPONENTS if category != "{FF1D0740-D227-11D1-A4B0-006008AF820E}"
+) + (
+    ("{6DB1921F-8B40-4406-A18B-E906DBEEF0C9}", "1033\\NT", OUTLOOK2007_MAPI_FOLDER + "\\MSMAPI32.DLL"),
+    ("{6DB1921F-8B40-4406-A18B-E906DBEEF0C9}", "1033\\95", OUTLOOK2007_MAPI_FOLDER + "\\MSMAPI32.DLL"),
+    ("{7425164B-BCD4-4668-A042-612643C453E4}", "outlmime.dll", OUTLOOK2016_FOLDER + "\\OUTLMIME.DLL"),
+    (_OFFICE_CORE, "outlook.exe", OUTLOOK2016_FOLDER + "\\OUTLOOK.EXE"),
+    (_OFFICE_CORE, "outlook.x64.exe", OUTLOOK2016_FOLDER + "\\OUTLOOK.EXE"),
+    (_OFFICE_INTL, "x64\\1033", _O2K16_SHARED + "\\1033\\MSOINTL.DLL"),
+    (_OFFICE_INTL30, "x64\\1033", _O2K16_SHARED + "\\1033\\MSOINTL30.DLL"),
+) + tuple((_OFFICE_CORE, qualifier, _O2K16_SHARED + "\\" + name) for name, qualifier in _O2K16_QUALIFIERS.items())
+# As OUTLOOK2013_ON_DEMAND: the feature Office installs before it uses each of these.
+OUTLOOK2016_ON_DEMAND = tuple(
+    ("{5D99B316-7DFC-4BCF-97B3-050068BB1431}", f"{category},{qualifier}", feature)
+    for category, qualifier, feature in (
+        (_OFFICE_INTL, "x64\\1033", "ProductFiles"), (_OFFICE_INTL30, "x64\\1033", "ProductFiles"),
+        (_OFFICE_MAPI, "1033\\msmapi32.dll", "OutlookMAPI2"), (_OFFICE_MAPI, "olmapi32.dll", "OutlookMAPI2"),
+        (_OFFICE_CORE, "outlook.exe", "OUTLOOKFiles"), (_OFFICE_CORE, "outlook.x64.exe", "OUTLOOKFiles"),
+        *((_OFFICE_CORE, qualifier, "ProductFiles") for qualifier in _O2K16_QUALIFIERS.values())))
+# Office 2016 Professional Plus and its English language pack, as Office 2013's.
+OUTLOOK2016_LANGUAGE_PRODUCT = "{90160000-006E-0409-1000-0000000FF1CE}"
+OUTLOOK2016_LANGUAGE_COMPONENTS = {"{5D9B88DF-18F2-4B73-92C2-AD964965B824}": _O2K16_SHARED + "\\1033\\MSOINTL.DLL",
+                                   "{E1760BF0-B0AB-4862-867B-56BD3981DAC4}": _O2K16_SHARED + "\\1033\\MSOINTL30.DLL"}
+OUTLOOK2016_PRODUCT = "{90160000-0011-0000-1000-0000000FF1CE}"
+OUTLOOK2016_PRODUCT_COMPONENTS = {
+    "{625F5772-C1B3-497E-8ABE-7254EDB00506}": _O2K16_SHARED + "\\MSO.DLL",
+    "{A820B15C-F05C-49DD-B05B-E7948CB3AEF2}": _O2K16_SHARED + "\\MSO20WIN32CLIENT.DLL",
+    "{CE3C46A5-EDD5-4D56-87B0-073D04FE768E}": _O2K16_SHARED + "\\MSO30WIN32CLIENT.DLL",
+    "{E8F487B5-C1F1-424C-B9E9-478A8592BF7D}": _O2K16_SHARED + "\\MSO40UIWIN32CLIENT.DLL",
+    "{D513C1C1-0D62-4114-AFD4-E29D49506AB6}": _O2K16_SHARED + "\\MSO99LWIN32CLIENT.DLL",
+    "{7C6D92EF-7B45-46E5-8670-819663220E4E}": OUTLOOK2016_FOLDER + "\\OUTLOOK.EXE",
+    "{328BD6A3-6251-4CC0-B5B5-E5B125D3C531}": _O2K16_SHARED + "\\CULTURES\\OFFICE.ODF",
+}
+OUTLOOK2016_PLACES = {name: where.replace(OUTLOOK2013_FOLDER, OUTLOOK2016_FOLDER)
+                      for name, where in OUTLOOK2013_PLACES.items()}
+
+
+@dataclass(frozen=True)
+class OfficePackage:
+    """What an Office version's packages record with Windows Installer, beyond the components they publish. Office's
+    shared code looks these up when OLMAPI32.DLL starts it."""
+
+    product: str
+    components: Dict[str, str]
+    features: Tuple[str, ...]
+    on_demand: Tuple[Tuple[str, str, str], ...]
+    language_product: str
+    language_components: Dict[str, str]
+    language_features: Tuple[str, ...]
+    keys: str
+    # The files outside Outlook's folder and the system folder: name and path.
+    shared: Dict[str, str]
+
+
+OFFICE_PACKAGES = {
+    "2013": OfficePackage(
+        OUTLOOK2013_PRODUCT, OUTLOOK2013_PRODUCT_COMPONENTS, OUTLOOK2013_FEATURES, OUTLOOK2013_ON_DEMAND,
+        OUTLOOK2013_LANGUAGE_PRODUCT, OUTLOOK2013_LANGUAGE_COMPONENTS, OUTLOOK2013_LANGUAGE_FEATURES,
+        OUTLOOK2013_PRODUCT_KEYS, {
+            "MSOINTL.DLL": OUTLOOK2013_MSOINTL,
+            "OFFICE.ODF": OUTLOOK2013_PRODUCT_COMPONENTS["{080A94E3-1259-405C-A648-155E8DB6AB6C}"]}),
+    "2016": OfficePackage(
+        OUTLOOK2016_PRODUCT, OUTLOOK2016_PRODUCT_COMPONENTS, OUTLOOK2013_FEATURES, OUTLOOK2016_ON_DEMAND,
+        OUTLOOK2016_LANGUAGE_PRODUCT, OUTLOOK2016_LANGUAGE_COMPONENTS, OUTLOOK2013_LANGUAGE_FEATURES,
+        OUTLOOK2013_PRODUCT_KEYS.replace("15.0.4420.1017", "16.0.4266.1001").replace("15.0", "16.0"), {
+            **{name: _O2K16_SHARED + "\\" + name for name in OUTLOOK2016_SHARED},
+            "MSOINTL.DLL": _O2K16_SHARED + "\\1033\\MSOINTL.DLL", "MSOINTL30.DLL": _O2K16_SHARED + "\\1033\\MSOINTL30.DLL",
+            "OFFICE.ODF": _O2K16_SHARED + "\\CULTURES\\OFFICE.ODF"}),
+}
+
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
 # which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet
 # Explorer 5.01's:
@@ -419,7 +574,7 @@ OFFICE_SHARED_FOLDERS = {"2002": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHA
                          "2003": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE11",
                          "2007": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE12",
                          "2010": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE14",
-                         "2013": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15"}
+                         "2013": "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE15", "2016": _O2K16_SHARED}
 
 # Where Outlook 2000's setup puts its MAPI, and the keys that lead the MAPI stub to it: the default mail client, and
 # that client's MAPI. Setup writes the client's key with DLLPath (DATA1.MSI), and the stub finds MSMAPI32.DLL through
@@ -441,6 +596,11 @@ OUTLOOK2002_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MAPI\\1033"
 # Outlook 2003's setup uses a folder of its own, MSMAPI rather than MAPI.
 OUTLOOK2003_MAPI_FOLDER = "C:\\PROGRAM FILES\\COMMON FILES\\SYSTEM\\MSMAPI\\1033"
 MAPI_FOLDERS = {"2000": OUTLOOK2000_MAPI_FOLDER, "2002": OUTLOOK2002_MAPI_FOLDER, "2003": OUTLOOK2003_MAPI_FOLDER}
+# Where the Visual C++ 2005 and 2008 run-time libraries go on Windows XP: their assemblies' side-by-side folders, from the
+# Directory tables of UltimaterWW.msi and ProPlusWW.msi. The libraries refuse to start in the system folder there.
+_WINSXS = "C:\\WINDOWS\\WINSXS\\X86_MICROSOFT."
+RUNTIME_FOLDERS = {"2007": _WINSXS + "VC80.CRT_1FC8B3B9A1E18E3B_8.0.50727.42_X-WW_0DE06ACD",
+                   "2010": _WINSXS + "VC90.CRT_1FC8B3B9A1E18E3B_9.0.30729.4148_X-WW_D495AC4E"}
 
 # Outlook 97's Inbox Repair Tool, which binary.py doesn't list.
 OUTLOOK97_SCANPST = ("Office/WMS/WinNT/scanpst.exe", "292ee2b4bd46838ed4fc4e5e60acdcf24d4c558f021c65583626b010af9fd6e0")
@@ -461,14 +621,18 @@ MAPI_FILES = {
              "EXSEC32.DLL", "RTFHTML.DLL"),
     "2013": ("MAPI32.DLL", "OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL",
              "EXSEC32.DLL", "OUTLMIME.DLL"),
+    "2016": ("OLMAPI32.DLL", "MSMAPI32.DLL", "MSPST32.DLL", "PSTPRX32.DLL", "CONTAB32.DLL", "MAPIR.DLL", "EXSEC32.DLL",
+             "OUTLMIME.DLL"),
 }
 # The DLLs that hold each version's Inbox Repair Tool, beside SCANPST.EXE.
 SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL"),
-                 "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
+                 "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
+                 "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),
-           "2013": ("MSVCR100.DLL", "MSVCP100.DLL")}
+           "2013": ("MSVCR100.DLL", "MSVCP100.DLL"),
+           "2016": ("UCRTBASE.DLL", "VCRUNTIME140.DLL", "MSVCP140.DLL")}
 # The setup table whose AddMapiSvcLine lines make each version's MAPISVC.INF. Later versions' CDs have the file itself.
 SETUP_TABLE = {"97": "OUTLOOK.STF", "98": "MPINT.STF"}
 
@@ -750,6 +914,13 @@ def path(version: str, name: str) -> str:
         if not os.path.exists(target):
             _extract_outlook2010()
         return target
+    if version == "2016":
+        if name not in OUTLOOK2016_FILES:
+            raise KeyError(f"Outlook 2016's {name} isn't known")
+        target = os.path.join(binary.CACHE_DIR, "outlook2016", name)
+        if not os.path.exists(target):
+            _extract_office_cabinets("2016", OUTLOOK2016_ISO, OUTLOOK2016_FILES)
+        return target
     if version == "2013":
         if name == "MAPI32.DLL":
             return path("2003", name)
@@ -779,7 +950,8 @@ def install_mapi(emu, version: str = "97") -> None:
 
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
-    places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES, "2013": OUTLOOK2013_PLACES}.get(version, {})
+    places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES, "2013": OUTLOOK2013_PLACES,
+              "2016": OUTLOOK2016_PLACES}.get(version, {})
     for name in MAPI_FILES[version]:
         data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
@@ -796,22 +968,24 @@ def install_mapi(emu, version: str = "97") -> None:
         if version in ("2010", "2013"):
             for name in ("MSORES.DLL", "OFFICE.ODF", "MSOINTL.DLL"):
                 libraries[name] = path(version, name)
-        if version == "2013":
-            emu.files[OUTLOOK2013_PRODUCT_COMPONENTS["{080A94E3-1259-405C-A648-155E8DB6AB6C}"]] = bytearray(
-                read(version, "OFFICE.ODF"))
+        if version in OFFICE_PACKAGES:
+            for name, where in OFFICE_PACKAGES[version].shared.items():
+                emu.files[where] = bytearray(read(version, name))
+                libraries[name] = path(version, name)
     if version in MAPI_FOLDERS:
         from . import registry
 
         for name in MAPI_FILES[version][1:]:
             emu.files[MAPI_FOLDERS[version] + "\\" + name] = bytearray(read(version, name))
+        # MSMAPI32.DLL reads the MAPISVC.INF beside it.
+        emu.files[MAPI_FOLDERS[version] + "\\MAPISVC.INF"] = bytearray(read(version, "MAPISVC.INF"))
         registry.import_registration(emu, OUTLOOK2000_KEYS, {"<mapi folder>": MAPI_FOLDERS[version]})
     if version == "2003":
         from . import msi
 
         for category, qualifier, name in OUTLOOK2003_COMPONENTS:
             msi.publish(emu, category, qualifier, OUTLOOK2003_MAPI_FOLDER + "\\" + name)
-        for name in ("MAPISVC.INF", "SCANPST.EXE"):
-            emu.files[OUTLOOK2003_MAPI_FOLDER + "\\" + name] = bytearray(read(version, name))
+        emu.files[OUTLOOK2003_MAPI_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
         emu.files[OUTLOOK2003_FOLDER + "\\RTFHTML.DLL"] = bytearray(read(version, "RTFHTML.DLL"))
         libraries["RTFHTML.DLL"] = path(version, "RTFHTML.DLL")
         registry.import_registration(emu, OUTLOOK2003_KEYS, {"<outlook folder>": OUTLOOK2003_FOLDER})
@@ -822,21 +996,21 @@ def install_mapi(emu, version: str = "97") -> None:
             msi.publish(emu, category, qualifier, where)
         emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2007_FOLDER})
-    if version in ("2010", "2013"):
+    if version in ("2010", "2013", "2016"):
         from . import msi, registry
 
         folder, components = {"2010": (OUTLOOK2010_FOLDER, OUTLOOK2010_COMPONENTS),
-                              "2013": (OUTLOOK2013_FOLDER, OUTLOOK2013_COMPONENTS)}[version]
+                              "2013": (OUTLOOK2013_FOLDER, OUTLOOK2013_COMPONENTS),
+                              "2016": (OUTLOOK2016_FOLDER, OUTLOOK2016_COMPONENTS)}[version]
         for category, qualifier, where in components:
             msi.publish(emu, category, qualifier, where)
-        if version == "2013":
-            msi.install_product(emu, OUTLOOK2013_PRODUCT, OUTLOOK2013_PRODUCT_COMPONENTS, OUTLOOK2013_FEATURES)
-            for category, qualifier, feature in OUTLOOK2013_ON_DEMAND:
+        if version in OFFICE_PACKAGES:
+            package = OFFICE_PACKAGES[version]
+            msi.install_product(emu, package.product, package.components, package.features)
+            for category, qualifier, feature in package.on_demand:
                 msi.publish(emu, category, qualifier, "", feature)
-            msi.install_product(emu, OUTLOOK2013_LANGUAGE_PRODUCT, OUTLOOK2013_LANGUAGE_COMPONENTS,
-                                OUTLOOK2013_LANGUAGE_FEATURES)
-            registry.import_registration(emu, OUTLOOK2013_PRODUCT_KEYS, {})
-            emu.files[OUTLOOK2013_MSOINTL] = bytearray(read(version, "MSOINTL.DLL"))
+            msi.install_product(emu, package.language_product, package.language_components, package.language_features)
+            registry.import_registration(emu, package.keys, {})
         emu.files[folder + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": folder})
     if version in ("2002", "2003", "2007", "2010", "2013"):
@@ -873,14 +1047,17 @@ def emulator(version: str = "97"):
     # After the machine: making it imports these modules in the order they depend on each other.
     from . import mapisvc, registry
     from .filesystem import system_directory
-    from .winapi import WIN7_SP1, XP_SP2, XP_SP3, report_windows
+    from . import mlang, shlwapi
+    from .winapi import WIN7_SP1, XP_SP2, XP_SP3, install_component, report_windows
 
     if version == "2007":
         report_windows(emu, XP_SP2)  # Office 2007 needs Windows XP with Service Pack 2
     if version == "2010":
         report_windows(emu, XP_SP3)  # Office 2010 needs Windows XP with Service Pack 3
-    if version == "2013":
-        report_windows(emu, WIN7_SP1)  # Office 2013 needs Windows 7 with Service Pack 1
+    if version in ("2013", "2016"):
+        report_windows(emu, WIN7_SP1)  # Office 2013 and 2016 need Windows 7 with Service Pack 1
+    if version in X64_VERSIONS:
+        install_component(emu, shlwapi.INTERNET_EXPLORER_4)  # Windows 7 has Internet Explorer 8, so SHLWAPI.DLL
 
     # MAPI's runs, of hundreds of millions of blocks, run uncounted, as Outlook's do (emu.BLOCKS_PER_STUB_CALL).
     emu.uncounted_over = 20_000_000
@@ -888,14 +1065,15 @@ def emulator(version: str = "97"):
     emu.module_path = (folder + "\\SCANPST.EXE").encode()
     emu.files[folder + "\\SCANPST.EXE"] = bytearray(program)
     registry.install_windows_keys(emu)
+    if version in X64_VERSIONS:
+        mlang.install(emu)
     libraries = emu.__dict__.setdefault("libraries", {})
     for name in RUNTIME[version] + SCANPST_FILES.get(version, ()):
-        emu.files[folder + "\\" + name] = bytearray(read(version, name))
+        place = RUNTIME_FOLDERS.get(version, folder) if name in RUNTIME[version] else folder
+        emu.files[place + "\\" + name] = bytearray(read(version, name))
         libraries[name] = path(version, name)
     if version in SETUP_TABLE:
         mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))
-    elif version not in ("2007", "2010", "2013"):
-        emu.files[mapisvc.inf_path(emu)] = bytearray(read(version, "MAPISVC.INF"))
     install_mapi(emu, version)
     emu.windows_fpu()
     emu.hardware_exceptions = True
