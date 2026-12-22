@@ -364,8 +364,8 @@ def activate(emu, hwnd: int, focus: bool = False) -> int:
     if hwnd == old:
         return old
     if hwnd:
-        cbt = emu.alloc(8)
-        emu.write(cbt, struct.pack("<II", 0, old))  # CBTACTIVATESTRUCT: fMouse, hWndActive
+        cbt = emu.alloc(16)
+        emu.put("IP", cbt, 0, old)  # CBTACTIVATESTRUCT: fMouse, hWndActive
         if _cbt(emu, HCBT_ACTIVATE, hwnd, cbt):
             return 0
     st["active"] = hwnd  # recorded first, as Windows does, so the windows told see the new state
@@ -571,7 +571,7 @@ def _mdi_client_proc(emu, win: Window, msg, wparam, lparam):
         return 1
     if msg == WM_MDICREATE:
         # MDICREATESTRUCTA: szClass, szTitle, hOwner, x, y, cx, cy, style, lParam
-        cls, title, owner, x, y, cx, cy, style, param = struct.unpack("<9I", emu.read(lparam, 36))
+        cls, title, owner, x, y, cx, cy, style, param = emu.unpack("3P5IP", lparam)
         child = create_window(emu, 0x40, cls, title, style | WS_CHILD | WS_VISIBLE, x, y, cx, cy,
                               win.hwnd, 0, owner, lparam)
         if child:
@@ -611,7 +611,7 @@ def _updown_proc(emu, win: Window, msg, wparam, lparam):
     (dlls/comctl32/updown.c, DEFAULT_WIDTH): a program that makes one as wide as its buddy and then measures it, as
     Outlook's date box (MLVIEW_DATE) does, gets the narrow control. The rest is DefWindowProc's."""
     if msg == WM_CREATE:
-        cy = emu.u32(lparam + 0x10)
+        cy = emu.unpack(CREATESTRUCT, lparam)[4]
         win.style &= ~WS_BORDER
         if not win.style & UDS_HORZ:
             set_window_pos(emu, win.hwnd, 0, 0, 0, UDS_DEFAULT_WIDTH, cy, SWP_NOZORDER | SWP_NOMOVE)
@@ -657,9 +657,7 @@ def create_window(emu, exstyle, cls_ptr, name, style, x, y, w, h, parent, menu, 
         st["windows"][parent].children.append(hwnd)
 
     # CREATESTRUCTA, which WM_NCCREATE and WM_CREATE point to
-    cs = emu.alloc(48)
-    emu.write(cs, struct.pack("<12I", param, inst, menu, parent, h & 0xFFFFFFFF, w & 0xFFFFFFFF,
-                              y & 0xFFFFFFFF, x & 0xFFFFFFFF, style, name, cls_ptr, exstyle))
+    cs = _new_create_struct(emu, param, inst, menu, parent, x, y, w, h, style, name, cls_ptr, exstyle)
     call_cbt_hooks(emu, hwnd, cs)
     if not send(emu, hwnd, WM_NCCREATE, 0, cs):
         destroy_window(emu, hwnd)
@@ -991,6 +989,25 @@ def _wanted(emu, target: int, msg: int, hwnd: int, low: int, high: int) -> bool:
     return target == hwnd or _is_within(emu, target, hwnd)
 
 
+# The structures window messages point to, by their fields (Arch.layout). MSG: window, message, wParam, lParam, time and
+# the cursor's place. CREATESTRUCT: parameter, instance, menu, parent, height, width, y, x, style, name, class and extended
+# style. WINDOWPOS: window, the one it goes behind, x, y, width, height and flags. PAINTSTRUCT, up to the fields the program
+# reads: the DC, whether to erase, and the rectangle.
+MSG, CREATESTRUCT, WINDOWPOS, PAINTSTRUCT = "PI2PI2i", "4P4iI2PI", "2P4iI", "PI4i"
+PAINTSTRUCT_SIZES = {4: 64, 8: 72}
+
+
+def _put_message(emu, p, hwnd, msg, wparam=0, lparam=0, at=(0, 0)) -> None:
+    emu.put(MSG, p, hwnd, msg, wparam & emu.arch.mask, lparam & emu.arch.mask, 0, *at)
+
+
+def _new_create_struct(emu, param, inst, menu, parent, x, y, w, h, style, name, cls, exstyle) -> int:
+    cs = emu.alloc(emu.arch.layout(CREATESTRUCT).size)
+    emu.put(CREATESTRUCT, cs, param, inst, menu, parent, _signed(h & 0xFFFFFFFF), _signed(w & 0xFFFFFFFF),
+            _signed(y & 0xFFFFFFFF), _signed(x & 0xFFFFFFFF), style, name, cls, exstyle)
+    return cs
+
+
 def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> bool:
     """The next message the filter lets through, in Windows' order: posted messages and input as they came, then
     WM_PAINT for a window with something to paint (which stays until it is painted), then WM_TIMER. What is in the
@@ -1004,7 +1021,7 @@ def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> 
             if not (low or high) or low <= WM_PAINT <= high:
                 target = _needs_paint(emu, lambda h: _wanted(emu, h, WM_PAINT, hwnd, low, high))
                 if target:
-                    emu.write(p, struct.pack("<7I", target, WM_PAINT, 0, 0, 0, 0, 0))
+                    _put_message(emu, p, target, WM_PAINT)
                     return True
             post_due_timers(emu)
             _look_at_queue(emu, looks_at & QS_TIMER)  # timers that were due before the thread looked
@@ -1024,7 +1041,7 @@ def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> 
                     if msg in (0x0201, 0x0204, 0x0207) and not _mouse_activate(emu, target, msg):
                         return _take_message(emu, p, remove, hwnd, low, high)  # MA_*ANDEAT: the press is dropped
                 pt = emu.state.get("cursor", (0, 0)) if 0x0200 <= msg <= 0x020A else (0, 0)
-                emu.write(p, struct.pack("<5I2i", target, msg, wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF, 0, *pt))
+                _put_message(emu, p, target, msg, wparam, lparam, pt)
                 return True
     return False
 
@@ -1097,7 +1114,7 @@ def GetMessageA(emu, p, hwnd, low, high):
     while not _take_message(emu, p, True, hwnd, low, high):
         if not _input_ready(emu, hwnd, low, high):
             wait_for_user(emu, resumable=True)
-    return 0 if emu.u32(p + 4) == WM_QUIT else 1
+    return 0 if emu.unpack(MSG, p)[1] == WM_QUIT else 1
 
 
 @api("PeekMessageA", 5)
@@ -1143,7 +1160,7 @@ def DispatchMessageA(emu, p):
     """A WM_TIMER with a TIMERPROC goes to the procedure, with the tick count, not to the window. While a WM_TIMER
     is handled, a timer set (SetTimer) carries on the one that fired, for clock.skip_repeats: a program that kills
     its timer at each tick and sets a new one for the next (an animation's frames) keeps one timer firing."""
-    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
+    hwnd, msg, wparam, lparam = emu.unpack(MSG, p)[:4]
     if msg != WM_TIMER:
         return send(emu, hwnd, msg, wparam, lparam)
     from . import clock
@@ -1165,7 +1182,7 @@ def IsDialogMessageA(emu, dlg, p):
     translated and dispatched when no key of the dialog's own applies. Tab and Shift+Tab move between tab stops,
     the arrow keys within a group, Escape is Cancel, Enter the focused or default push button, and a character
     (or Alt and a character) presses the control whose label underlines it."""
-    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
+    hwnd, msg, wparam, lparam = emu.unpack(MSG, p)[:4]
     ws = windows(emu)
     if dlg not in ws or (hwnd != dlg and not _is_within(emu, hwnd, dlg)):
         return 0
@@ -1505,13 +1522,13 @@ def set_window_pos(emu, hwnd, after, x, y, w, h, flags) -> int:
         flags &= ~SWP_SHOWWINDOW
     else:
         flags &= ~SWP_HIDEWINDOW
-    pos = emu.alloc(28)
+    pos = emu.alloc(emu.arch.layout(WINDOWPOS).size)
     if not flags & SWP_NOSENDCHANGING:
-        emu.write(pos, struct.pack("<2I4iI", hwnd, after, x, y, w, h, flags))
+        emu.put(WINDOWPOS, pos, hwnd, after, x, y, w, h, flags)
         send(emu, hwnd, WM_WINDOWPOSCHANGING, 0, pos)
         if hwnd not in ws:
             return 0
-        _, _, x, y, w, h, flags = struct.unpack("<2I4iI", emu.read(pos, 28))
+        _, _, x, y, w, h, flags = emu.unpack(WINDOWPOS, pos)
     old_client = (win.rect[0] + win.nc[0], win.rect[1] + win.nc[1], *win.client_size)
     win.rect = [x, y, w, h]
     if not flags & SWP_NOZORDER:
@@ -1537,7 +1554,7 @@ def set_window_pos(emu, hwnd, after, x, y, w, h, flags) -> int:
         _invalidate_under(emu, win)
     elif not flags & SWP_NOCLIENTSIZE and not flags & SWP_NOREDRAW and win.visible:
         invalidate(emu, hwnd, None, True, True)
-    emu.write(pos, struct.pack("<2I4iI", hwnd, after, x, y, w, h, flags))
+    emu.put(WINDOWPOS, pos, hwnd, after, x, y, w, h, flags)
     send(emu, hwnd, WM_WINDOWPOSCHANGED, 0, pos)
     if hwnd not in ws:
         return 1
@@ -1969,7 +1986,7 @@ def pump(emu, seconds: float) -> int:
     of messages dispatched."""
     from . import clock, threads
 
-    msg = emu.alloc(28)
+    msg = emu.alloc(emu.arch.layout(MSG).size)
     end = clock.now(emu) + int(seconds * 1_000_000)
     dispatched = 0
     while clock.now(emu) < end:
@@ -2011,7 +2028,8 @@ def BeginPaint(emu, hwnd, p):
         win.update, win.erase = None, False
     if erase:
         erase = not send(emu, hwnd, WM_ERASEBKGND, hdc, 0)
-    emu.write(p, struct.pack("<2I4i", hdc, int(erase), *area) + bytes(64 - 24))
+    emu.write(p, bytes(PAINTSTRUCT_SIZES[emu.pointer_size]))
+    emu.put(PAINTSTRUCT, p, hdc, int(erase), *area)
     return hdc
 
 
@@ -2205,7 +2223,7 @@ def TranslateAcceleratorA(emu, hwnd, table, p):
     its Shift, Ctrl and Alt; a character entry the character (with Alt, a WM_SYSCHAR). The window's menu is told
     first (WM_INITMENU, and WM_INITMENUPOPUP for the popup holding the item), and a greyed or disabled item, a
     disabled window or a mouse capture sends nothing. TRUE when an entry matched."""
-    _, msg, wparam, lparam = struct.unpack("<4I", emu.read(p, 16))
+    _, msg, wparam, lparam = emu.unpack(MSG, p)[:4]
     if msg not in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_CHAR, WM_SYSCHAR) or hwnd not in windows(emu):
         return 0
     entries = _accelerators(emu).get(table)
@@ -2682,7 +2700,7 @@ def modal_dialog(emu, inst, tmpl, parent, proc, param) -> int:
     if win is None:
         return 0xFFFFFFFF
     win.modal = {"ended": False, "result": 0, "owner": owner if owner_was_enabled else 0}
-    p = emu.alloc(28)
+    p = emu.alloc(emu.arch.layout(MSG).size)
     try:
         while hwnd in windows(emu) and not win.modal["ended"]:
             if not _take_message(emu, p):
@@ -2694,8 +2712,9 @@ def modal_dialog(emu, inst, tmpl, parent, proc, param) -> int:
                 if not _input_ready(emu):
                     wait_for_user(emu)
                 continue
-            if struct.unpack_from("<I", emu.read(p + 4, 4))[0] == WM_QUIT:
-                PostQuitMessage(emu, emu.u32(p + 8))
+            _, msg, code = emu.unpack(MSG, p)[:3]
+            if msg == WM_QUIT:
+                PostQuitMessage(emu, code)
                 break
             if not IsDialogMessageA(emu, hwnd, p):
                 TranslateMessage(emu, p)
@@ -2715,7 +2734,7 @@ def deliver_waiting(emu) -> bool:
     left. GetMessage takes sent messages first, then posted messages, then input (GetMessage's remarks), so input
     stays in the queue. A WM_QUIT stops it and stays in the queue: Wine's DIALOG_DoDialogBox posts it again and ends
     the dialog. Returns False when it stopped at a WM_QUIT."""
-    p = emu.alloc(28)
+    p = emu.alloc(emu.arch.layout(MSG).size)
     while True:
         deliver_sent(emu)
         queue = _state(emu)["queue"]
@@ -2725,7 +2744,7 @@ def deliver_waiting(emu) -> bool:
         if queue[index][1] == WM_QUIT:
             return False
         target, msg, wparam, lparam = queue.pop(index)[:4]
-        emu.write(p, struct.pack("<7I", target, msg, wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF, 0, 0, 0))
+        _put_message(emu, p, target, msg, wparam, lparam)
         DispatchMessageA(emu, p)
 
 
@@ -3151,10 +3170,10 @@ def calc_client(emu, hwnd: int, moved: bool = False) -> None:
     window = (x, y, x + w, y + h)
     if moved:
         old = (x + win.nc[0], y + win.nc[1], x + w - win.nc[2], y + h - win.nc[3])
-        params = emu.alloc(52)
-        pos = emu.alloc(28)
-        emu.write(pos, struct.pack("<2I4iI", hwnd, 0, x, y, w, h, 0))
-        emu.write(params, struct.pack("<12iI", *window, *window, *old, pos))
+        params = emu.alloc(emu.arch.layout("12iP").size)
+        pos = emu.alloc(emu.arch.layout(WINDOWPOS).size)
+        emu.put(WINDOWPOS, pos, hwnd, 0, x, y, w, h, 0)
+        emu.put("12iP", params, *window, *window, *old, pos)
         send(emu, hwnd, WM_NCCALCSIZE, 1, params)
         got = struct.unpack("<4i", emu.read(params, 16))
     else:
@@ -3692,8 +3711,8 @@ def call_cbt_hooks(emu, hwnd, create_struct) -> None:
     """Tell the WH_CBT hooks that a window is being created, as Windows does before WM_NCCREATE."""
     if not any(h["kind"] == WH_CBT for h in _hooks(emu)):
         return
-    cbt = emu.alloc(8)
-    emu.write(cbt, struct.pack("<II", create_struct, 0))
+    cbt = emu.alloc(16)
+    emu.put("2P", cbt, create_struct, 0)  # CBT_CREATEWND: the CREATESTRUCT and the window it goes behind
     call_hooks(emu, WH_CBT, HCBT_CREATEWND, hwnd, cbt)  # the most recent hook, which passes it on
 
 
@@ -3831,8 +3850,7 @@ def _create_dialog(emu, inst, tmpl, parent, proc, param) -> int:
     st["windows"][hwnd] = win
     if parent in st["windows"]:
         st["windows"][parent].children.append(hwnd)
-    cs = emu.alloc(48)
-    emu.write(cs, struct.pack("<12I", param, inst, menu, parent, 0, 0, 0, 0, tmpl.style, 0, 0, 0))
+    cs = _new_create_struct(emu, param, inst, menu, parent, 0, 0, 0, 0, tmpl.style, 0, 0, 0)
     call_cbt_hooks(emu, hwnd, cs)
     # CreateWindowEx's WM_NCCREATE and WM_CREATE, through the window procedure the CBT hook may have subclassed
     # (MFC's, whose dialogs can handle WM_CREATE). The dialog procedure is set once the window exists.
@@ -3901,8 +3919,8 @@ def dialog_message(emu, hwnd, msg, wparam, lparam) -> int:
     proc = getattr(win, "dlgproc", 0)
     result = 0
     if proc:
-        if len(win.extra) >= 4:
-            struct.pack_into("<I", win.extra, 0, 0)  # DWL_MSGRESULT
+        if len(win.extra) >= emu.pointer_size:
+            struct.pack_into("<" + emu.arch.code, win.extra, 0, 0)  # DWL_MSGRESULT
         # a system dialog's own procedure (COMDLG32's, here in Python) or the program's
         result = proc(emu, hwnd, msg, wparam, lparam) if callable(proc) else emu.call(proc, hwnd, msg, wparam, lparam)
         win = windows(emu).get(hwnd)
@@ -3914,7 +3932,7 @@ def dialog_message(emu, hwnd, msg, wparam, lparam) -> int:
         return dialog_default(emu, hwnd, msg, wparam, lparam)
     if msg in _DIRECT_RESULT:
         return result
-    return struct.unpack_from("<I", win.extra, 0)[0] if len(win.extra) >= 4 else result
+    return struct.unpack_from("<" + emu.arch.code, win.extra, 0)[0] if len(win.extra) >= emu.pointer_size else result
 
 
 def _dialog_focus_target(emu, hwnd: int) -> int:
@@ -5179,7 +5197,7 @@ def _char_of(emu, vk: int) -> int:
 def TranslateMessage(emu, p):
     """WM_KEYDOWN gives WM_CHAR, WM_SYSKEYDOWN gives WM_SYSCHAR, for a key that makes a character; it is the next
     message the program gets."""
-    hwnd, msg, wparam, lparam = emu.unpack("PI2P", p)
+    hwnd, msg, wparam, lparam = emu.unpack(MSG, p)[:4]
     # Alt held while digits are typed on the numeric keypad enters a character by its code, given when Alt is let
     # go: with a leading 0 the code is in the Windows (ANSI) code page, otherwise in the OEM code page (437).
     st = _state(emu)

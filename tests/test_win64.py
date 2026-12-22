@@ -206,6 +206,50 @@ def test_window_data_is_read_and_written_eight_bytes_at_a_time(emu):
     assert get(emu, 0x99, 8) == set_(emu, 0x99, 8, 1) == 0 and len(window.extra) == 12  # past the end
 
 
+WM_CREATE, WM_WINDOWPOSCHANGED, WM_NCCALCSIZE, WM_COMMAND, WM_QUIT = 0x1, 0x47, 0x83, 0x111, 0x12
+
+
+def test_what_messages_point_to_has_64_bit_fields(emu):
+    """The offsets are those of WINUSER.H's structures in a 64-bit program."""
+    seen = {}
+
+    def proc(emu, win, msg, wparam, lparam):
+        if msg == WM_CREATE:  # CREATESTRUCT: lpCreateParams, hMenu, cy, cx, y, x and style
+            seen["create"] = (emu.ptr(lparam), emu.ptr(lparam + 16), struct.unpack("<4iI", emu.read(lparam + 32, 20)))
+            seen["class"] = emu.cstr(emu.ptr(lparam + 64))
+        elif msg == WM_WINDOWPOSCHANGED:  # WINDOWPOS: hwnd, x, y, cx and cy
+            seen["position"] = (emu.ptr(lparam), struct.unpack("<4i", emu.read(lparam + 16, 16)))
+        elif msg == WM_NCCALCSIZE and wparam:  # NCCALCSIZE_PARAMS: three rectangles, then the WINDOWPOS
+            seen["frame"] = struct.unpack("<4i", emu.read(emu.ptr(lparam + 48) + 16, 16))
+        elif msg == WM_COMMAND:
+            seen["command"] = (wparam, lparam)
+        return user32.default_proc(emu, win.hwnd, msg, wparam, lparam)
+
+    user32._state(emu)["classes"]["REC"] = user32.WindowClass("REC", 0, 0, python_proc=proc)
+    hwnd = user32.create_window(emu, 0, emu.alloc_bytes(b"REC\0"), 0, 0x10000000, 3, 4, 100, 20, 0, 0x77, 0, 0x1234)
+    assert seen["create"] == (0x1234, 0x77, (20, 100, 4, 3, 0x10000000)) and seen["class"] == b"REC"
+
+    user32.set_window_pos(emu, hwnd, 0, 5, 6, 50, 60, 0)
+    assert seen["position"] == (hwnd, (5, 6, 50, 60)) and seen["frame"] == (5, 6, 50, 60)
+
+    call = lambda name, *args: emu.handlers[name][0](emu, *args)  # noqa: E731
+    paint = emu.alloc_bytes(b"\xFF" * 80)  # PAINTSTRUCT: hdc, fErase, rcPaint, and 72 bytes in all
+    update = tuple(user32.windows(emu)[hwnd].update)
+    hdc = call("BeginPaint", hwnd, paint)
+    assert emu.ptr(paint) == hdc and struct.unpack("<4i", emu.read(paint + 12, 16)) == update
+    assert emu.read(paint + 64, 16) == bytes(8) + b"\xFF" * 8
+
+    msg = emu.alloc_bytes(b"\xFF" * 56)  # MSG: hwnd, message, wParam, lParam, time and pt, and 48 bytes in all
+    call("PostMessageA", hwnd, WM_COMMAND, 0x3F3, 0x123456789A)
+    assert call("GetMessageA", msg, 0, 0, 0) == 1
+    assert emu.ptr(msg) == hwnd and emu.u32(msg + 8) == WM_COMMAND
+    assert (emu.ptr(msg + 16), emu.ptr(msg + 24)) == (0x3F3, 0x123456789A) and emu.read(msg + 48, 8) == b"\xFF" * 8
+    call("DispatchMessageA", msg)
+    assert seen["command"] == (0x3F3, 0x123456789A)
+    call("PostQuitMessage", 7)
+    assert call("GetMessageA", msg, 0, 0, 0) == 0 and (emu.u32(msg + 8), emu.ptr(msg + 16)) == (WM_QUIT, 7)
+
+
 # ----- exceptions ------------------------------------------------------------------------------------------------------
 # Unwind information for a function that starts with sub rsp, 28h or sub rsp, 38h.
 FRAME_28, FRAME_38 = bytes.fromhex("01040100 04420000"), bytes.fromhex("01040100 04620000")
