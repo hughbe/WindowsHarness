@@ -3397,6 +3397,38 @@ def test_a_forward_with_the_pr_flavor_is_marked_as_automatically_forwarded(flavo
         assert forward[0][exstore.SENDER["NAME"]] == "Sam Hill"
 
 
+def test_a_forward_with_the_at_flavor_sends_the_message_as_an_attachment():
+    """MS-OXORULE 2.2.5.1.1: AT (0x4) "forwards the message as an attachment". Bob gets a message from Kim, the
+    rule's owner, whose one attachment is the message Sam sent. No Outlook: the server model alone."""
+    import struct
+
+    from windowsharness import exchange, exstore
+    from windowsharness.emu import Emulator
+
+    server = exchange.install(Emulator(), exchange.ExchangeServer(
+        mailboxes=[exchange.Mailbox("kim", "Kim Ellis", "kim@example.com"),
+                   exchange.Mailbox("bob", "Bob Jones", "bob@example.com")], connectors={"SMTP": []}))
+    kim, bob = (server.store(m).special[exstore.SPECIAL.index("Inbox")] for m in server.mailboxes)
+    w = exstore.Out()
+    w.u16(1)  # RecipientCount, then one RecipientBlockData (2.2.5.1.2.4)
+    w.u8(0)
+    w.u16(3)
+    for tag, value in ((0x3002001E, "SMTP"), (0x3003001E, "bob@example.com"), (0x0C150003, 1)):
+        w.u32(tag)
+        w.value(tag & 0xFFFF, value)
+    data = bytes(w.data)
+    raw = struct.pack("<HHBII", 1, 9 + len(data), exstore.OP_FORWARD, 0x4, 0) + data
+    kim.rules.append({exstore.PR_RULE_ID: 1, exstore.PR_RULE_SEQUENCE: 1, exstore.PR_RULE_STATE: 1,
+                      exstore.PR_RULE_ACTIONS: exstore.Encoded(raw, exstore.read_actions(exstore.In(raw)))})
+    server.deliver("kim", {exstore.PR_SUBJECT: "x", exstore.SENDER["NAME"]: "Sam Hill"})
+    (forward,) = bob.messages
+    (attachment,) = forward.attachments
+    assert forward.props[exstore.SENDER["NAME"]] == "Kim Ellis" and exstore.PR_SUBJECT not in forward.props
+    assert attachment.embedded.props[exstore.PR_SUBJECT] == "x"
+    assert attachment.embedded.props[exstore.SENDER["NAME"]] == "Sam Hill"
+    assert [m.props[exstore.PR_SUBJECT] for m in kim.messages] == ["x"]
+
+
 def _bare_session():
     """A server with Kim's mailbox in a bare emulator (no Outlook), and a session logged on to it as LogonId 0."""
     from windowsharness import exchange, exstore

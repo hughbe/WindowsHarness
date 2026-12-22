@@ -129,6 +129,7 @@ def install(emu: Emulator, chosen: bool = True) -> None:
                 programs.add(name)
     _custom_actions(emu)
     registry.import_registration(emu, OUTLOOK_EXPRESS)
+    _mlang(emu)
     _type_libraries(emu, components)
     if chosen:
         registry.import_registration(emu, STARTUP_WIZARD)
@@ -178,6 +179,24 @@ OUTLOOK_EXPRESS = """REGEDIT4
 "Version"="5,00,2314,1300"
 "IsInstalled"=dword:00000001
 """
+
+
+def _mlang(emu: Emulator) -> None:
+    """Internet Explorer 5.0's MLang, with which RTFHTML.DLL makes HTML from a message's rich text when Outlook forwards
+    or saves it: in the system folder, and its class registered by its own DllRegisterServer, which is how the FIXIE.INF
+    in the same cabinet registers it ("%11%\\mlang.dll|DllRegisterServer")."""
+    from .emu import EmuError
+    from .winapi import load_library_now
+
+    source = binary.path("OL2000/IE5/MLANG.DLL")
+    with open(source, "rb") as f:
+        emu.files[SYSTEM.upper() + "\\MLANG.DLL"] = bytearray(f.read())
+    emu.libraries["MLANG.DLL"] = source
+    if not emu.module_named("MLANG.DLL") and not load_library_now(emu, "MLANG.DLL", source):
+        raise EmuError("dllmain", "MLANG.DLL's DllMain failed", 0)
+    hr = emu.call(emu.module_named("MLANG.DLL").exports["DllRegisterServer"]) & 0xFFFFFFFF
+    if hr:
+        raise EmuError("setup", f"MLANG.DLL's DllRegisterServer failed: {hr:#x}", 0)
 
 
 def _type_libraries(emu: Emulator, components) -> None:

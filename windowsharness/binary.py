@@ -911,6 +911,36 @@ OUTLOOK2000_FILES = {
 }
 
 
+# Internet Explorer 5.0's MLang, the code page converter that Outlook 2000's RTFHTML.DLL makes HTML with. Outlook 2000's
+# setup installs Internet Explorer from the disc's IE5/EN folder. {name: SHA-256}, cached under OL2000/IE5/. The files
+# are in IENT_1.CAB, the first of a set of cabinets that IENT_S1.CAB to IENT_S4.CAB hold one each.
+OUTLOOK2000_IE5_FILES = {"MLANG.DLL": "811c4d2460b0b7ff59a38f1918017c34988c2bccb43f5aff6108f08041fccac7"}
+
+
+def _extract_outlook2000_ie5() -> None:
+    """Every file OUTLOOK2000_IE5_FILES lists, unpacked from the disc's image, each checked against its SHA-256."""
+    from . import messaging
+
+    image = messaging.plain_image(messaging.OUTLOOK2000_ISO, "outlook2000")
+    _need_cabextract()
+    with tempfile.TemporaryDirectory() as tmp:
+        outer = [f"IE5/EN/IENT_S{i}.CAB" for i in range(1, 5)]
+        subprocess.run(["bsdtar", "-xf", image, "-C", tmp, *outer], check=True)
+        for cabinet in outer:
+            subprocess.run(["cabextract", "-q", "-d", tmp, os.path.join(tmp, cabinet)], check=True,
+                           stderr=subprocess.DEVNULL)  # each has bytes after its end, which cabextract warns of
+        for name, sha256 in OUTLOOK2000_IE5_FILES.items():
+            subprocess.run(["cabextract", "-q", "-d", tmp, "-F", name, os.path.join(tmp, "IENT_1.CAB")], check=True)
+            with open(os.path.join(tmp, name), "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            if digest != sha256:
+                raise RuntimeError(f"{name} from IENT_1.CAB in {messaging.OUTLOOK2000_ISO} has SHA-256 {digest}, "
+                                   f"not {sha256}")
+            target = os.path.join(CACHE_DIR, "OL2000", "IE5", name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.move(os.path.join(tmp, name), target)
+
+
 def _extract_outlook2000(name: str) -> None:
     """Every file OUTLOOK2000_FILES lists, unpacked from the disc's image once, each checked against its SHA-256."""
     from . import messaging
@@ -952,6 +982,8 @@ def path(name: str = "ORGCHART.EXE") -> str:
             _extract_adcontac(name)
         elif name in OUTLOOK98_FILES:
             _extract_outlook98(name)
+        elif name.startswith("OL2000/IE5/") and name[len("OL2000/IE5/"):] in OUTLOOK2000_IE5_FILES:
+            _extract_outlook2000_ie5()
         elif name.startswith("OL2000/") and name[len("OL2000/"):] in OUTLOOK2000_FILES:
             _extract_outlook2000(name)
         else:

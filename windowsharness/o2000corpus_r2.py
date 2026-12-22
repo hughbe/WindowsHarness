@@ -20,13 +20,15 @@ What each session recorded is written as JSON to the folder in R2_NOTES (when it
 from __future__ import annotations
 
 import sys
+import struct
 from dataclasses import replace
 from typing import Callable, Dict, List, Optional, Sequence
 
 from . import clock, exstore, o2000corpus, o2000corpus_r1 as r1, o97corpus as c, o98corpus_r2 as r2, outlook97
 from .o97corpus import Case, RuleSpec, Session
-from .o97corpus_run import BUDGET, BUSINESS, MANUALLY, click_main_window, remember, server_of
-from .o98corpus_r2 import (ARCHIVE, FLAG_REQUEST, PR_FLAG_STATUS, PR_IMPORTANCE, PR_SUBJECT, PROJECTS, SENT_TO, Mail,
+from .o97corpus_run import BUDGET, BUSINESS, MANUALLY, click_main_window, delete_mailbox_folder, remember, send, server_of
+from .o97corpus_ui import UPDATE_NOW
+from .o98corpus_r2 import (ARCHIVE, FLAG_REQUEST, PR_BODY, PR_FLAG_STATUS, PR_IMPORTANCE, PR_SUBJECT, PROJECTS, SENT_TO, Mail,
                            deliveries)
 
 PREFIX = "Outlook2000"
@@ -115,10 +117,18 @@ def result(emu, pst: bool) -> dict:
                                            for m in r2.sent_messages(emu, s) if m["folder"] == "(sent)"],
             "mailbox": r2.mailbox_contents(emu), "server_rules": r2.server_rows(emu),
             "deferred": [{f"{t:08X}": r2._short(v) for t, v in sorted(m.props.items())} for m in deferred.messages],
-            "ran": emu.state.get("ran", []), "result_windows": emu.state.get("result_windows", {}),
-            "windows": r2.top_windows(emu), "sounds": emu.state.get("sounds_played", []),
+            "ran": emu.state.get("ran", []), "result_windows": result_windows(emu),
+            "windows": emu.state.get("windows") or r2.top_windows(emu), "sounds": emu.state.get("sounds_played", []),
             "dialogs": [e[1] for e in emu.events if e[0] == "DialogBox"],
             "asked": [e for e in emu.events if e[0] in EVENTS]}
+
+
+def result_windows(emu) -> dict:
+    """Rules in Error and New Messages of Interest: {title: (visible, minimised, rows)}, as they were after the mail
+    (a `remember` step), or as the session's end left them."""
+    if "result_windows" not in emu.state:
+        remember(emu)
+    return emu.state.get("result_windows", {})
 
 
 def is_outlooks_own(subject) -> bool:
@@ -200,12 +210,13 @@ def session(stem: str, name: str, mails: Sequence[Mail], pst: bool, checks: Sequ
             before: Sequence[Callable] = (), after: Sequence[Callable] = (), **more) -> Session:
     """A session in which `before` is done, each of `mails` arrives, and `after` is done. In Personal Folders Outlook is
     ended just after it has run the rules on the first message, before the user can do more, so only one message
-    arrives, and there is no export (`cut_after`: the steps that may be left)."""
+    arrives, and there is no export. In the mailbox it lives longer, and ends at its own time after a rule Outlook
+    itself runs. The steps from the mail's arrival on may be left (`may_leave`); the checks say whether the rule ran."""
     wait = [waited(SECONDS_BEFORE_MAIL)] if pst else []
     deliver = deliveries(mails, pst)
+    more.setdefault("may_leave", (len(deliver) if pst else 0) + len(after))
     if pst:
         more.setdefault("export", False)
-        more.setdefault("may_leave", len(deliver) + len(after))
     return Session(name, [o2000corpus.assistant_seen, watching, *before, *wait, *deliver, *after],
                    seen(stem, name, pst, *checks), **more)
 
@@ -257,8 +268,343 @@ def condition_cases(pst: bool) -> List[Case]:
     return out
 
 
+# ----- several words, and "from senders on my Exception List" -------------------------------------------------------
+
+def imported_as(change: Callable[[bytes], bytes]) -> List[Callable]:
+    """The rule exported, deleted, and its file imported with `change` made to it."""
+    return (c.export_to(r1.SAVED) + [r1.edited(r1.SAVED, change)] + c.press(0, c.DELETE) + c.import_from(r1.SAVED))
+
+
+def word_cases(pst: bool) -> List[Case]:
+    """Conditions and exceptions with two words: mail with the first, with the second, and with neither."""
+    target, where = (ARCHIVE, "Archive") if pst else (PROJECTS, "Projects")
+    end = "" if pst else "_Server"
+    move = (0x12C, c.folder(target))
+    out = []
+    for element, kind in ((0xCD, "Conditions"), (0xCF, "Conditions"), (0x1F9, "Exceptions")):
+        value = (element, c.words("alpha", "beta"))
+        in_body = {PR_BODY: "It says beta."} if element == 0xCF else {}
+        start = "Budget " if element == 0x1F9 else ""
+        mails = [Mail(start + "alpha one"), Mail(start + ("body" if in_body else "beta two"), props=in_body),
+                 Mail(start + "gamma three")]
+        matched, other = [m.subject for m in mails[:2]], [mails[2].subject]
+        moved, kept = (matched, other) if kind == "Conditions" else (other, matched)
+        rule = (RuleSpec([value], [move], name="Words") if kind == "Conditions"
+                else RuleSpec([BUDGET], [move], [value], name="Words"))
+        name = f"Run_Words_0x{element:04X}{end}"
+        stem = f"{PREFIX}_{kind}_{name}"
+        if pst:
+            sessions = [session(stem, f"Mail{i}", [m], pst, [tested(element), holds(
+                **{"Inbox": [m.subject] if m.subject in kept else [], where: [m.subject] if m.subject in moved else []})])
+                        for i, m in enumerate(mails, 1)]
+        else:
+            sessions = [session(stem, "Mail", mails, pst, [holds(**{"Inbox": kept, where: moved})])]
+        out.append(running(name, kind, f"`0x{element:04X}` with two words, alpha and beta, in a rule that moves messages to "
+                           f"{where}; " + ", ".join(f"\"{m.subject}\"" for m in mails) + " arrive"
+                           + (" (the second has beta in its body)" if in_body else ""), [rule], pst, sessions))
+    return out
+
+
+def exception_list_cases() -> List[Case]:
+    """`0x00E9`, which the Rules Wizard doesn't offer, from a file made from an export: "sent directly to me" (0x00C8)
+    made `0x00E9` with its list's name, as o98corpus_r3d's."""
+    from .o98corpus_r3d import EXCEPTION_LIST, element_changed
+
+    made = RuleSpec([c.SENT_DIRECTLY], [(0x12C, c.folder(ARCHIVE))], name="Exception list")
+    name = "Run_0x00E9"
+    stem = f"{PREFIX}_Conditions_{name}"
+    imported = c.expected(made)
+    imported["elements"] = ["0x00E9", "0x012C"]
+    mails = [Mail("Plain"), Mail("Cc me", to=("bob",), cc=("kim",), me=2, sender="zoe"),
+             Mail("Exception", props={r2.JUNK_PROPERTY: 3})]
+    return [running(name, "Conditions", "\"sent directly to me, move it to Archive\" exported, its `0x00C8` made `0x00E9` "
+                    "(\"from senders on my Exception List\") in the file, and imported; an ordinary message, one from someone "
+                    "else with Kim in Cc, and one whose junk-mail property 0x1083 is 3 arrive", [made], True,
+                    [session(stem, f"Mail{i}", [m], True, [tested(0xE9), holds(**{"Inbox": [], "Archive": [m.subject]})])
+                     for i, m in enumerate(mails, 1)], window=imported_as(element_changed(0xC8, 0xE9, EXCEPTION_LIST)),
+                    expect=[imported])]
+
+
+# ----- actions ------------------------------------------------------------------------------------------------------
+
+def windows_kept(emu) -> None:
+    """A step: the result windows and the open windows' titles, kept as they are after the mail."""
+    remember(emu)
+    emu.state["windows"] = r2.top_windows(emu)
+
+
+def asked_to_start(program: str) -> Check:
+    """Outlook called ShellExecute with this program."""
+    def check(got) -> List[str]:
+        return [] if any(e[0] == "ShellExecute" and program.upper() in [str(x).upper() for x in e] for e in got["asked"]
+                         ) else [f"{program} wasn't started: {got['asked']}"]
+    return check
+
+
+def action_ran(element: int) -> Check:
+    """Outlook itself ran this action."""
+    def check(got) -> List[str]:
+        return [] if ["action", f"0x{element:04X}"] in [list(e[:2]) for e in got["ran"]] else [
+            f"Outlook didn't run 0x{element:04X}: {got['ran']}"]
+    return check
+
+
+def played(path: str) -> Check:
+    def check(got) -> List[str]:
+        return [] if any(str(w).upper() == path.upper() for w, _ in got["sounds"]) else [f"sounds {got['sounds']}"]
+    return check
+
+
+TEMPLATE = "C:\\TEMPLATES\\REPLY.OFT"
+PROGRAM = "C:\\WINDOWS\\NOTEPAD.EXE"
+
+
+def redirected(data: bytes) -> bytes:
+    """A rules file with its one "forward as an attachment" (0x0147) made "redirect" (0x0144)."""
+    old, new = (struct.pack("<II", element, 1) for element in (0x147, 0x144))
+    assert data.count(old) == 1
+    return data.replace(old, new)
+
+
+def program_there(emu) -> None:
+    """A step: a file at the path of the program the rule starts. It is one byte, and nothing runs it."""
+    emu.files[PROGRAM] = bytearray(b"x")
+
+
+def in_the_outbox(subject: str) -> Check:
+    """Personal Folders: Outlook made a message with this subject to send (it waits in the Outbox for MAPI's spooler,
+    which Outlook is ended before)."""
+    def check(got) -> List[str]:
+        there = [name for name in ("Outbox", "Sent Items") for s in got["folders"].get(name, []) if s == subject]
+        return [] if there or subject in [m["subject"] for m in got["sent"]] else [f"no {subject!r}: {got['folders']}"]
+    return check
+
+
+def action_cases(pst: bool) -> List[Case]:
+    """Each received action in a rule "with Budget in the subject" (o98corpus_r2.action_cases), and the ones Outlook
+    2000 adds. "Budget review" arrives; the conditions' cases have a message the rule doesn't apply to."""
+    from .o97corpus_r4y import template_saved
+
+    target, where = (ARCHIVE, "Archive") if pst else (PROJECTS, "Projects")
+    end = "" if pst else "_Server"
+    budget = Mail("Budget review")
+    from_lee = replace(budget, smtp_sender=SENT_TO)
+    flagged = replace(budget, props={PR_FLAG_STATUS: 2, FLAG_REQUEST: "Follow up"})
+    forwarded = in_the_outbox("FW: Budget review") if pst else sent("Budget review")
+    ran = (lambda element: action_ran(element)) if pst else (lambda element: None)
+    stays = holds(Inbox=["Budget review"])
+    # each: (element, value, steps before the mail, the mail, checks, what it covers)
+    table = [
+        (0x12C, c.folder(target), [], budget, [holds(**{where: ["Budget review"], "Inbox": []})], f"move it to {where}"),
+        (0x139, c.folder(target), [], budget, [holds(**{where: ["Budget review"]}), stays], f"move a copy to {where}"),
+        (0x12D, None, [], budget, [holds(**{"Deleted Items": ["Budget review"], "Inbox": []})], "delete it"),
+        (0x14A, None, [], budget, [holds(**{"Deleted Items": [], "Inbox": []}), action_ran(0x14A)],
+         "permanently delete it"),
+        (0x12E, None, [], budget, [forwarded, stays], "forward it to Alice Example (an SMTP contact)"),
+        (0x147, c.people(c.BOB), [], budget, [stays], "forward it to Bob Jones as an attachment"),
+        (0x148, None, [], budget, [stays, action_ran(0x148)], "print it, with no printer on the machine"),
+        (0x144, c.people(c.BOB), [], budget, [], "redirect it to Bob Jones"),
+        (0x12F, None, [template_saved(TEMPLATE)], from_lee, [stays, action_ran(0x12F)],
+         f"reply using {TEMPLATE}, an Outlook template saved by Outlook's object model before the mail, which comes from "
+         "lee@example.com, an Internet sender"),
+        (0x130, None, [], budget, [stays, action_ran(0x130)], "notify me using \"New mail from the boss\""),
+        (0x131, None, [], budget, [prop_is("Budget review", PR_FLAG_STATUS, 2)], "flag it for Follow up in 3 days"),
+        (0x132, None, [], flagged, [prop_is("Budget review", PR_FLAG_STATUS, None)],
+         "clear the Message flag, on Budget mail that arrives flagged (PR_FLAG_STATUS 2, PidLidFlagRequest \"Follow up\")"),
+        (0x133, None, [], budget, [stays, action_ran(0x133)], "assign it to the Business category"),
+        (0x136, None, [], budget, [stays, played("C:\\WINDOWS\\MEDIA\\DING.WAV")], "play C:\\WINDOWS\\MEDIA\\DING.WAV"),
+        (0x149, None, [program_there], budget, [stays, asked_to_start(PROGRAM)],
+         f"start {PROGRAM}, a file of one byte, which the harness doesn't let run"),
+        (0x137, None, [], budget, [prop_is("Budget review", PR_IMPORTANCE, 2)], "mark it as High importance"),
+        (0x13F, None, [], budget, [action_ran(0x13F)], "perform the custom action Add Sender to Contacts (Microsoft's "
+         "AdContac)"),
+        (0x142, None, [], budget, [stays], "stop processing more rules, alone"),
+    ]
+    out = []
+    for element, value, before, mail, checks, text in table:
+        name = f"Run_0x{element:04X}{end}"
+        stem = f"{PREFIX}_Actions_{name}"
+        value = value if value is not None else r1.plain(element)
+        window, more = [], {}
+        rule = RuleSpec([BUDGET], [(element, value)], name=f"Element 0x{element:04X}")
+        if pst and element == 0x144:
+            # Redirect isn't offered with Personal Folders the default store: the rule is made with 0x0147, which has
+            # the same parameter, and comes from a file changed to 0x0144
+            rule, imported = RuleSpec([BUDGET], [(0x147, value)], name=rule.name), c.expected(rule)
+            window, more = imported_as(redirected), {"expect": [imported]}
+        # New Messages of Interest stays in front; a click in the explorer gives it the activation back
+        after = [] if pst else [windows_kept] + ([click_main_window] if element == 0x130 else [])
+        out.append(running(name, "Actions", f"\"with Budget in the subject, {text}\"; \"Budget review\" arrives"
+                           + ("; the rule is imported from a file, made from an export with `0x0147`, because the Rules "
+                              "Wizard doesn't offer `0x0144` with Personal Folders the default store" if window else ""),
+                           [rule], pst, [session(stem, "Mail", [mail], pst, checks, before=before, after=after)],
+                           window, **more))
+    out.append(stop_case(pst, budget, end))
+    return out
+
+
+def stop_case(pst: bool, budget: Mail, end: str) -> Case:
+    name = f"Run_Stop_TwoRules{end}"
+    first = RuleSpec([BUDGET], [BUSINESS, (0x142, None)], name="First")
+    second = RuleSpec([BUDGET], [(0x137, c.importance(2))], name="Second")
+    return running(name, "Actions", "two rules for Budget mail, the first in the list \"assign it to the Business category\" "
+                   "and \"stop processing more rules\", the second \"mark it as High importance\"; Budget mail arrives: the "
+                   "second doesn't run", [second, first], pst,
+                   [session(f"{PREFIX}_Actions_{name}", "Mail", [budget], pst,
+                            [prop_is("Budget review", PR_IMPORTANCE, 1), action_ran(0x142)])])
+
+
+# ----- rules for sent mail -------------------------------------------------------------------------------------------
+
+def sent_with(subject: str, tag: int, value) -> Check:
+    """The message sent with this subject has the property `tag` equal to `value`."""
+    def check(got) -> List[str]:
+        values = [m["props"].get(f"{tag:08X}") for m in got["sent_messages"]
+                  if m["props"].get(f"{PR_SUBJECT:08X}") == subject]
+        return [] if values and all(v == value for v in values) else [f"{subject!r} went with 0x{tag:08X} {values}"]
+    return check
+
+
+def sent_cases() -> List[Case]:
+    """Rules for sent mail (o98corpus_r2.sent_cases): "with Budget in the subject" and an action, or a condition or
+    exception and "mark it as High importance"; two messages written in Outlook's form and sent."""
+    out = []
+
+    def add(element: int, rule: RuleSpec, text: str, mails, checks) -> None:
+        name = f"Run_0x{element:04X}_Sent"
+        steps = [step for to, subject in mails for step in send(to, subject) + [c.settled()]]
+        stem = f"{PREFIX}_SentRules_{name}"
+        out.append(running(name, "SentRules", f"a rule for sent messages, {text}; " + " and ".join(
+            f"\"{subject}\" to {to}" for to, subject in mails) + " written in Outlook's form and sent", [rule], False,
+            [session(stem, "Mail", [], False, checks, after=steps)]))
+
+    both = [(SENT_TO, "Budget numbers"), (SENT_TO, "Lunch plans")]
+    went = sent("Budget numbers", "Lunch plans")
+    for element, value, check, text in [
+            (0x139, c.folder(["Mailbox - kim", "Projects"]), holds(Projects=["Budget numbers"]), "move a copy to Projects"),
+            (0x131, None, sent_with("Budget numbers", PR_FLAG_STATUS, 2), "flag it for Follow up in 3 days"),
+            (0x133, None, None, "assign it to the Business category"),
+            (0x137, None, sent_with("Budget numbers", PR_IMPORTANCE, 2), "mark it as High importance"),
+            (0x138, None, sent_with("Budget numbers", r2.PR_SENSITIVITY, 3), "mark it as Confidential"),
+            (0x13A, None, sent_with("Budget numbers", r2.PR_READ_RECEIPT_REQUESTED, True), "notify me when it is read"),
+            (0x13B, None, sent_with("Budget numbers", r2.PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED, True),
+             "notify me when it is delivered"),
+            (0x13C, c.people(c.BOB), None, "Cc the message to Bob Jones"),
+            (0x13E, None, None, "defer delivery by 30 minutes"),
+            (0x13F, None, None, "perform the custom action Add Sender to Contacts"),
+            (0x142, None, None, "stop processing more rules, alone")]:
+        rule = RuleSpec([BUDGET], [(element, value if value is not None else r1.plain(element))], event="sent",
+                        name=f"Element 0x{element:04X}")
+        add(element, rule, f"\"with Budget in the subject, {text}\"", both, [went, check, action_ran(element)])
+    high = (0x137, c.importance(2))
+    for element, exception, value, yes, no in [
+            (0xCC, 0x1F8, c.people(c.BOB), ("bob", "To Bob"), (SENT_TO, "To Lee")),
+            (0xE5, 0x211, c.words("example.org"), ("lee@example.org", "To Lee org"), (SENT_TO, "To Lee com")),
+            (0xCD, 0x1F9, None, (SENT_TO, "Monthly report"), (SENT_TO, "Lunch plans")),
+            (0xCF, 0x1FB, None, (SENT_TO, "Monthly report"), (SENT_TO, "Lunch plans"))]:
+        for ident in (element, exception):
+            under_test = (ident, value if value is not None else r1.plain(ident))
+            rule = RuleSpec([under_test] if ident == element else [], [high], [] if ident == element else [under_test],
+                            event="sent", name=f"Element 0x{ident:04X}")
+            marked, plain_ = (yes, no) if ident == element else (no, yes)
+            add(ident, rule, f"`0x{ident:04X}` and \"mark it as High importance\"", [yes, no],
+                [sent_with(marked[1], PR_IMPORTANCE, 2), sent_with(plain_[1], PR_IMPORTANCE, 1), tested(ident)])
+    return out
+
+
+# ----- Rules in Error, and the server --------------------------------------------------------------------------------
+
+def template_gone(emu) -> None:
+    emu.files.pop(TEMPLATE.upper(), None)
+
+
+def error_cases() -> List[Case]:
+    """Rules whose action fails (o98corpus_r2.error_cases, o98corpus_r3d.failing_cases): the folder or the reply
+    template deleted, then Budget mail. In the mailbox the files are the ones saved after the failure."""
+    out = []
+    for pst in (True, False):
+        target, where = (ARCHIVE, "Archive") if pst else (PROJECTS, "Projects")
+        gone = [delete_mailbox_folder(where)]
+        for name, actions, before, text in [
+                ("MissingFolder", [(0x12C, c.folder(target))], gone, f"move it to {where}\"; {where} deleted"),
+                ("MissingFolder_AndCategory", [(0x12C, c.folder(target)), BUSINESS], gone,
+                 f"move it to {where} and assign it to the Business category\"; {where} deleted"),
+                ("CopyMissingFolder", [(0x139, c.folder(target))], gone, f"move a copy to {where}\"; {where} deleted"),
+                ("MissingTemplate", [(0x12F, r1.plain(0x12F))], [template_gone],
+                 f"reply using {TEMPLATE}\"; there is no such file")]:
+            case = f"Error_{name}" + ("" if pst else "_Server")
+            stem = f"{PREFIX}_RulesInError_{case}"
+            rule = RuleSpec([BUDGET], actions, name="Budget")
+            after = [] if pst else [c.settled(), windows_kept, r2.results_closed]
+            stays = holds(Inbox=["Budget review"])
+            off = {} if pst or name == "MissingTemplate" else dict(expect=[c.expected(rule) | {"enabled": False}],
+                                                                   expect_own=[c.expected(rule)])
+            out.append(running(case, "RulesInError", f"\"with Budget in the subject, {text}, then Budget mail arrives",
+                               [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, [stays], before=before,
+                                                     after=after)], **off))
+    return out
+
+
+def rules_noted(stem: str):
+    """A check on the first session: what the server holds, and the dialogs shown."""
+    def check(emu, built) -> List[str]:
+        r2._note(stem, shown=built.messages, server_rules=r2.server_rows(emu),
+                 dialogs=[e[1] for e in emu.events if e[0] == "DialogBox"], windows=r2.top_windows(emu))
+        return []
+    return check
+
+
+def server_cases() -> List[Case]:
+    """What "Update server" uploads at each of its values, Outlook started again with the server's rules or with others
+    there, and deferred action messages left while Outlook wasn't running (o98corpus_r2.server_cases)."""
+    wizard = list(o2000corpus.OUTLOOK2000.rules_wizard)
+    move = RuleSpec([BUDGET], [(0x12C, c.folder(PROJECTS))], name="To Projects")
+    copy = RuleSpec([BUDGET], [(0x139, c.folder(PROJECTS))], name="Copy to Projects")
+    category = RuleSpec([BUDGET], [BUSINESS], name="Category")
+    budget, seen_ = Mail("Budget review"), [o2000corpus.assistant_seen]
+
+    def stem(name: str) -> str:
+        return f"{PREFIX}_Server_{name}"
+
+    def made(name: str, rule: RuleSpec, text: str, window: List[Callable], **more) -> Case:
+        return Case(name, "Server", f"{IN_MAILBOX.split(',')[0]}: {text}", [rule], window + seen_,
+                    check=rules_noted(stem(name)), **more)
+
+    def again(name: str, source: str, text: str, *steps: Callable, start=None, check=None, **more) -> Case:
+        return Case(name, "Server", f"Outlook started again after {source}, {text}", [], [*steps, *seen_],
+                    start=start, starts_with=source, check=check or rules_noted(stem(name)), **more)
+    return [
+        made("Update_Automatically", move, "\"with Budget in the subject, move it to Projects\", and OK, with Update server "
+             "Automatically, its default", []),
+        made("Update_Manually", move, "the same rule; Options, Update server Manually, OK; OK: what reaches the server; "
+             "then, in another session, Budget mail arrives", list(MANUALLY),
+             later=[session(stem("Update_Manually"), "Mail", [budget], False, export=False)]),
+        made("Update_Now", move, "the same rule; Options, Update server Manually, Update Now, OK; OK: what reaches the "
+             "server", [c.click(c.OPTIONS), c.click(c.UPDATE_MANUALLY), c.click(UPDATE_NOW), c.click(c.IDOK)]),
+        made("Update_BackToAutomatically", move, "the same rule; Options, Update server Manually, OK; Options, "
+             "Automatically, OK; OK: what reaches the server",
+             list(MANUALLY) + [c.click(c.OPTIONS), c.click(c.UPDATE_AUTOMATICALLY), c.click(c.IDOK)]),
+        made("Upload_Copy", copy, "\"with Budget in the subject, move a copy to Projects\", and OK", []),
+        made("Upload_Category", category, "\"with Budget in the subject, assign it to the Business category\" "
+             "(client-only), and OK; then, in another session, the category is run on Budget mail delivered while Outlook "
+             "wasn't running", [],
+             later=[session(stem("Upload_Category"), "WhileClosed", [], False, after=[c.settled()],
+                            server_setup=r2._deliver_while_closed("Budget review"))]),
+        again("Start_ReadBack", "Update_Automatically", "with the rules it uploaded on the server: whether the Rules Wizard "
+              "opens with no question", expect=[c.expected(move)]),
+        again("Start_Conflict_Client", "Update_Automatically", "with no rules on the server (a new server): the client's "
+              "and the server's rules differ when the Rules Wizard opens; Client", start=wizard + [c.click(c.CONFLICT_CLIENT)],
+              server_from="", expect=[c.expected(move)]),
+        again("Start_Conflict_Server", "Update_Automatically", "with Upload_Copy's server (\"move a copy to Projects\", "
+              "uploaded in another session): the client's and the server's rules differ when the Rules Wizard opens; Server",
+              start=wizard + [c.click(c.CONFLICT_SERVER)], server_from="Upload_Copy", expect=[c.expected(copy)]),
+    ]
+
+
 def cases() -> List[Case]:
-    return condition_cases(True) + condition_cases(False)
+    return (condition_cases(True) + condition_cases(False) + word_cases(True) + word_cases(False)
+            + exception_list_cases() + action_cases(True) + action_cases(False) + sent_cases() + error_cases()
+            + server_cases())
 
 
 SECTIONS = {

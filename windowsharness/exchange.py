@@ -207,6 +207,19 @@ class ExchangeServer:
                 # it as automatically forwarded (2.2.5.1.1), which is PidTagAutoForwarded (MS-OXCMSG 2.2.1.20). No
                 # section names a change for a flavor without NC, so the model makes none: the copy is the message
                 # as delivered. Tests and cases check only that a forward without NC arrives, and who it goes to.
+                # AT (0x4) "forwards the message as an attachment" (2.2.5.1.1): a new message from the rules' owner with
+                # the message embedded in it (afEmbeddedMessage, MS-OXCMSG 2.2.2.9). No section gives the new message
+                # a subject or a body, so it has none here.
+                if action["flavor"] & 0x4:
+                    outer = {exstore.PR_MESSAGE_CLASS: "IPM.Note"}
+                    for names in (exstore.SENDER, exstore.SENT_REPRESENTING) if owner is not None else ():
+                        outer.update({names[k]: v for k, v in owner.items() if k in names})
+                    name = exstore.with_subject(message.props).get(exstore.PR_SUBJECT, "")
+                    embedded = exstore.Attachment(0, message, {
+                        exstore.PR_ATTACH_METHOD: exstore.ATTACH_EMBEDDED_MSG, PR_ATTACH_FILENAME: name,
+                        exstore.PR_RENDERING_POSITION: 0}, embedded=message)
+                    self.send(mailbox, outer, recipients, attachments=[embedded], source=store)
+                    continue
                 props = dict(message.props)
                 if action["flavor"] & 0x1:
                     props[PR_AUTO_FORWARDED] = True
