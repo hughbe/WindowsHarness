@@ -68,6 +68,15 @@ def menu_item(text: bytes):
     return step
 
 
+def menu_texts(emu) -> List[str]:
+    """The texts drawn in the open command bar menu, in the order drawn."""
+    popup = [h for h, w in user32.windows(emu).items() if w.cls.name == "MSOCOMMANDBARPOPUP" and w.visible][-1]
+    user32.invalidate(emu, popup)
+    start = len(emu.gdi_log)
+    user32.send(emu, popup, 0x000F)  # WM_PAINT
+    return [args[1].decode("cp1252", "replace") for name, _hdc, args, _t in emu.gdi_log[start:] if name == "Text"]
+
+
 def open_menu(text: bytes):
     """A step: click the menu `text` in the active window's menu bar."""
     def step(emu):

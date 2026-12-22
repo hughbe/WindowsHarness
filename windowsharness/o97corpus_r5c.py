@@ -21,7 +21,7 @@ import struct
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .o97corpus import (DELETE_IT, IDOK, MODIFY, RULES_FILE, RULES_WIZARD, SENT_DIRECTLY, Built, Case, RuleSpec,
-                        click, expected, import_from, options, press, select_rule)
+                        click, current, expected, import_from, options, press, select_rule)
 from .o97corpus import BOB, CONVERT_NO, CONVERT_YES, people
 from .o97corpus_run import BUSINESS
 from .o97corpus_r3a import A
@@ -35,16 +35,17 @@ SUFFIX = "\tBuild as I go"  # after a rule's name in the file: the wizard's temp
 
 # ----- Outlook ending: the user's last steps, taken in a check -------------------------------------------------------
 
-def _file(emu, path: str = RULES_FILE) -> Optional[bytes]:
-    data = emu.files.get(path.upper())
+def _file(emu, path: Optional[str] = None) -> Optional[bytes]:
+    """The bytes of the file at `path` (None: Outlook's own rules file, in the corpus being made)."""
+    data = emu.files.get((path or current().rules_file).upper())
     return bytes(data) if data is not None else None
 
 
 def ends_outlook(name: str, steps: Sequence[Callable], fault: int, read: Optional[int], more: Optional[Callable] = None,
-                 then: Sequence[tuple] = ()):
+                 then: Sequence[tuple] = (), module: str = "RULESWIZ.DLL", preferred: int = PREFERRED_BASE):
     """A check, and the user's last steps: `steps` in Outlook, which end it. Outlook must end with
-    STATUS_ACCESS_VIOLATION from a read of `read` (None: any address) by the RULESWIZ.DLL instruction at `fault` (the
-    file's address),
+    STATUS_ACCESS_VIOLATION from a read of `read` (None: any address) by the instruction at `fault` (the file's
+    address) of `module`, whose ImageBase is `preferred`,
     which no handler of Outlook's catches: Windows' UnhandledExceptionFilter is asked, and its error report is left on.
     `then` are the events that follow while Windows unwinds the stack before it ends the process (another access
     violation, say), as emu.events records them. The rules file must be as the case left it.
@@ -58,13 +59,13 @@ def ends_outlook(name: str, steps: Sequence[Callable], fault: int, read: Optiona
         before, events, messages = _file(emu), len(emu.events), len(emu.messages)
         left = outlook97.drive(emu, list(steps))
         stopped = outlook97.resume(emu)
-        base = emu.module_named("RULESWIZ.DLL").base
-        at = fault - PREFERRED_BASE + base
+        base = emu.module_named(module).base
+        at = fault - preferred + base
         seen = {"stopped": stopped.kind, "exit_code": getattr(emu, "exit_code", None),
                 "events": [e for e in emu.events[events:] if e[0] in ("AccessViolation", "UnhandledExceptionFilter",
                                                                        "ApplicationErrorBox")],
                 "messages": list(emu.messages[messages:]), "steps_left": len(left),
-                "rules_file_kept": _file(emu) == before, "ruleswiz_base": base}
+                "rules_file_kept": _file(emu) == before, "base": base}
         problems = []
         if stopped.kind != "exit":
             problems.append(f"Outlook didn't end: {stopped}")

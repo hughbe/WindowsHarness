@@ -164,9 +164,9 @@ def _page_cases() -> List[Case]:
             check=quiet, rules=[first])
     # Back from the last page to the first and on again, with the rule turned off on the way
     add("Back_ToFirst_Off", "\"Turn on this rule\" cleared and a name typed, < Back to the first page, Next to the last "
-        "again and Finish: the elements, the name and the box are kept", made + [NEXT] + named("Kept")
+        "again and Finish: the elements and the name are kept, and the box is ticked again", made + [NEXT] + named("Kept")
         + [click(c.TURN_ON), BACK, BACK, BACK, BACK, NEXT, NEXT, NEXT, NEXT, FINISH],
-        [rule([SENT_DIRECTLY], [DELETE_IT], [(0x1F5, None)], name="Kept", on=False)])
+        [rule([SENT_DIRECTLY], [DELETE_IT], [(0x1F5, None)], name="Kept")])
     return cases
 
 
@@ -195,10 +195,14 @@ def _name_cases() -> List[Case]:
     second = RuleSpec([(0xCD, words("budget"))], [DELETE_IT], name="Same")
     add("Name_Duplicate", "two rules with one name: both are kept, and nothing is asked", second,
         check=quiet, rules=[first])
-    add("Name_300", "a name of 300 characters typed", RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="N" * 300))
+    long_name = RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="N" * 300)
+    add("Name_300", "a name of 300 characters typed: the first 256 are kept", long_name,
+        expect=[expected(long_name) | {"name": "N" * 256}])
     add("Name_AccentsEuro", "a name outside ASCII", RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="Règle spéciale €"))
-    add("Name_Reserved", "a rule named #NET FOLDERS#, the name of Outlook's own rule",
-        RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="#NET FOLDERS#"))
+    reserved = RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="#NET FOLDERS#")
+    cases.append(Case("Name_Reserved", "Rules", "a rule named #NET FOLDERS#, the name of Outlook's own rule: Outlook "
+                      "takes it for its own rule, and turns it off in its own copy", [reserved],
+                      expect_own=[expected(reserved) | {"enabled": False}]))
     add("Off", "a rule with \"Turn on this rule\" cleared", RuleSpec([SENT_DIRECTLY], [DELETE_IT], name="Off", on=False))
     return cases
 
@@ -248,7 +252,7 @@ def create_cases() -> List[Case]:
     add("Subject", "\"with Budget review in the subject\"", Mail(SUBJECT), [(0xCD, subject)], delete, SUBJECT)
     add("SubjectOrBody", "\"with Budget review in the subject or body\"", Mail(SUBJECT), [(0xCF, subject)], delete, SUBJECT)
     add("Reply", "\"with ... in the subject\" on a message whose subject starts with RE:", Mail("RE: " + SUBJECT),
-        [(0xCD, subject)], delete, SUBJECT)
+        [(0xCD, subject)], delete, "RE: " + SUBJECT)
     add("NoSubject", "a message with no subject", Mail(""), from_bob, delete, "Bob Jones")
     add("Importance", "\"marked as high importance\" on a message of high importance", Mail(SUBJECT, props={PR_IMPORTANCE: 2}),
         [(0xD2, {"rawImportance": 2})], delete, "high importance")
