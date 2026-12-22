@@ -130,7 +130,7 @@ def test_a_path_is_typed_only_when_the_file_dialog_opened(monkeypatch):
         machine = Machine()
         machine.on_idle = lambda emu: None
         machine.on_idle.steps = ["Cancel"]
-        monkeypatch.setattr(o97corpus, "has_control", lambda emu, ident: opened)
+        monkeypatch.setattr(o98corpus, "file_name_box", lambda emu: 39 if opened else 0)
         _click, give_path = o98corpus.office_file_dialog("C:\\OUT.RWZ", 3205)
         give_path(machine)
         assert (len(machine.on_idle.steps) > 1) == opened and machine.on_idle.steps[-1] == "Cancel"

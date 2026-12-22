@@ -463,7 +463,7 @@ def test_on_windows_95_a_program_gets_outlook_s_object_model_from_another_proces
             found["subject"] = item.get("Subject")
             found["spooler"] = spooler
 
-        com._call_as(spooler, min(threads._state(spooler)["threads"]), run)
+        com.run_as(spooler, min(threads._state(spooler)["threads"]), run)
 
     steps = outlook97.drive(emu, [_checked(server), from_the_spooler])
     assert outlook97.start(emu).kind == "idle" and not steps
