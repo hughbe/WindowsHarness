@@ -26,7 +26,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 from . import clock, exstore, o2000corpus, o2000corpus_r1 as r1, o97corpus as c, o98corpus_r2 as r2, outlook97
 from .o97corpus import Case, RuleSpec, Session
-from .o97corpus_run import BUDGET, BUSINESS, MANUALLY, click_main_window, delete_mailbox_folder, remember, send, server_of
+from .o97corpus_run import BUDGET, BUSINESS, MANUALLY, click_main_window, delete_mailbox_folder, remember, server_of
 from .o97corpus_ui import UPDATE_NOW
 from .o98corpus_r2 import (ARCHIVE, FLAG_REQUEST, PR_BODY, PR_FLAG_STATUS, PR_IMPORTANCE, PR_SUBJECT, PROJECTS, SENT_TO, Mail,
                            deliveries)
@@ -211,10 +211,11 @@ def session(stem: str, name: str, mails: Sequence[Mail], pst: bool, checks: Sequ
     """A session in which `before` is done, each of `mails` arrives, and `after` is done. In Personal Folders Outlook is
     ended just after it has run the rules on the first message, before the user can do more, so only one message
     arrives, and there is no export. In the mailbox it lives longer, and ends at its own time after a rule Outlook
-    itself runs. The steps from the mail's arrival on may be left (`may_leave`); the checks say whether the rule ran."""
+    itself runs. The steps after the last message's arrival may be left (`may_leave`), the wait for the rules to run
+    included; the checks say whether they ran."""
     wait = [waited(SECONDS_BEFORE_MAIL)] if pst else []
     deliver = deliveries(mails, pst)
-    more.setdefault("may_leave", (len(deliver) if pst else 0) + len(after))
+    more.setdefault("may_leave", (len(deliver) if pst else min(len(deliver), 1)) + len(after))
     if pst:
         more.setdefault("export", False)
     return Session(name, [o2000corpus.assistant_seen, watching, *before, *wait, *deliver, *after],
@@ -420,7 +421,7 @@ def action_cases(pst: bool) -> List[Case]:
         (0x131, None, [], budget, [prop_is("Budget review", PR_FLAG_STATUS, 2)], "flag it for Follow up in 3 days"),
         (0x132, None, [], flagged, [prop_is("Budget review", PR_FLAG_STATUS, None)],
          "clear the Message flag, on Budget mail that arrives flagged (PR_FLAG_STATUS 2, PidLidFlagRequest \"Follow up\")"),
-        (0x133, None, [], budget, [stays, action_ran(0x133)], "assign it to the Business category"),
+        (0x133, None, [], budget, [stays, action_ran(0x133), categorised("Budget review", "Business")], "assign it to the Business category"),
         (0x136, None, [], budget, [stays, played("C:\\WINDOWS\\MEDIA\\DING.WAV")], "play C:\\WINDOWS\\MEDIA\\DING.WAV"),
         (0x149, None, [program_there], budget, [stays, asked_to_start(PROGRAM)],
          f"start {PROGRAM}, a file of one byte, which the harness doesn't let run"),
@@ -443,10 +444,14 @@ def action_cases(pst: bool) -> List[Case]:
             window, more = imported_as(redirected), {"expect": [imported]}
         # New Messages of Interest stays in front; a click in the explorer gives it the activation back
         after = [] if pst else [windows_kept] + ([click_main_window] if element == 0x130 else [])
+        ends = {}
+        if element == 0x13F:  # AdContac ends Outlook, as it does Outlook 98 (o98corpus_r2.ends_by_abort)
+            after, ends = [waited(30)], {"ends": "ExitProcess(3)"}
         out.append(running(name, "Actions", f"\"with Budget in the subject, {text}\"; \"Budget review\" arrives"
                            + ("; the rule is imported from a file, made from an export with `0x0147`, because the Rules "
                               "Wizard doesn't offer `0x0144` with Personal Folders the default store" if window else ""),
-                           [rule], pst, [session(stem, "Mail", [mail], pst, checks, before=before, after=after)],
+                           [rule], pst, [session(stem, "Mail", [mail], pst, checks, before=before, after=after,
+                                                 **ends)],
                            window, **more))
     out.append(stop_case(pst, budget, end))
     return out
@@ -465,6 +470,20 @@ def stop_case(pst: bool, budget: Mail, end: str) -> Case:
 
 # ----- rules for sent mail -------------------------------------------------------------------------------------------
 
+def object_model_send(to: str, subject: str) -> Callable:
+    """A step: a message made and sent by a program through Outlook's own object model: CreateItem(olMailItem), To,
+    Subject, Body, Send. Outlook 98's round typed it in Outlook's form (o97corpus_run.send), but the licence
+    verification ends Outlook 2000 when its message window opens."""
+    def step(emu) -> None:
+        from . import com
+
+        item = com.create_object(emu, "Outlook.Application").call("CreateItem", 0)
+        for name, value in (("To", to), ("Subject", subject), ("Body", "Hi there")):
+            item.put(name, value)
+        item.call("Send")
+    return step
+
+
 def sent_with(subject: str, tag: int, value) -> Check:
     """The message sent with this subject has the property `tag` equal to `value`."""
     def check(got) -> List[str]:
@@ -476,15 +495,15 @@ def sent_with(subject: str, tag: int, value) -> Check:
 
 def sent_cases() -> List[Case]:
     """Rules for sent mail (o98corpus_r2.sent_cases): "with Budget in the subject" and an action, or a condition or
-    exception and "mark it as High importance"; two messages written in Outlook's form and sent."""
+    exception and "mark it as High importance"; two messages sent through Outlook's object model."""
     out = []
 
     def add(element: int, rule: RuleSpec, text: str, mails, checks) -> None:
         name = f"Run_0x{element:04X}_Sent"
-        steps = [step for to, subject in mails for step in send(to, subject) + [c.settled()]]
+        steps = [step for to, subject in mails for step in (object_model_send(to, subject), c.settled())]
         stem = f"{PREFIX}_SentRules_{name}"
         out.append(running(name, "SentRules", f"a rule for sent messages, {text}; " + " and ".join(
-            f"\"{subject}\" to {to}" for to, subject in mails) + " written in Outlook's form and sent", [rule], False,
+            f"\"{subject}\" to {to}" for to, subject in mails) + " sent through Outlook's object model", [rule], False,
             [session(stem, "Mail", [], False, checks, after=steps)]))
 
     both = [(SENT_TO, "Budget numbers"), (SENT_TO, "Lunch plans")]
@@ -527,6 +546,21 @@ def template_gone(emu) -> None:
     emu.files.pop(TEMPLATE.upper(), None)
 
 
+def archive_deleted(emu) -> None:
+    """A session's setup: Archive deleted from Personal Folders by another MAPI program before Outlook starts. Deleted
+    while Outlook 2000 runs, the licence verification ends it before the mail."""
+    from . import realmapi as rm
+
+    rm.initialize(emu)
+    session = rm.logon(emu, "Outlook")
+    store = rm.default_store(emu, session)
+    top = rm.ipm_subtree(emu, store)
+    row = next(r for r in rm.subfolders(emu, top) if r[rm.PR_DISPLAY_NAME] == "Archive")
+    rm.delete_folder(emu, top, row[rm.PR_ENTRYID])
+    rm.logoff(emu, session)
+    rm.uninitialize(emu)
+
+
 def error_cases() -> List[Case]:
     """Rules whose action fails (o98corpus_r2.error_cases, o98corpus_r3d.failing_cases): the folder or the reply
     template deleted, then Budget mail. In the mailbox the files are the ones saved after the failure."""
@@ -545,13 +579,24 @@ def error_cases() -> List[Case]:
             stem = f"{PREFIX}_RulesInError_{case}"
             rule = RuleSpec([BUDGET], actions, name="Budget")
             after = [] if pst else [c.settled(), windows_kept, r2.results_closed]
+            more = {}
+            if pst and before == gone:
+                before, more = [], {"setup": archive_deleted}
             stays = holds(Inbox=["Budget review"])
             off = {} if pst or name == "MissingTemplate" else dict(expect=[c.expected(rule) | {"enabled": False}],
                                                                    expect_own=[c.expected(rule)])
             out.append(running(case, "RulesInError", f"\"with Budget in the subject, {text}, then Budget mail arrives",
                                [rule], pst, [session(stem, "Mail", [Mail("Budget review")], pst, [stays], before=before,
-                                                     after=after)], **off))
+                                                     after=after, **more)], **off))
     return out
+
+
+def categorised(subject: str, category: str) -> Check:
+    """The message has the category: one of its named properties is the list with it alone (Keywords)."""
+    def check(got) -> List[str]:
+        found = [m for m in got["messages"] if m["subject"] == subject]
+        return [] if any([category] in m["props"].values() for m in found) else [f"{subject!r} isn't in {category}"]
+    return check
 
 
 def rules_noted(stem: str):
@@ -597,7 +642,8 @@ def server_cases() -> List[Case]:
         made("Upload_Category", category, "\"with Budget in the subject, assign it to the Business category\" "
              "(client-only), and OK; then, in another session, the category is run on Budget mail delivered while Outlook "
              "wasn't running", [],
-             later=[session(stem("Upload_Category"), "WhileClosed", [], False, after=[c.settled()],
+             later=[session(stem("Upload_Category"), "WhileClosed", [], False, [categorised("Budget review", "Business")],
+                            after=[c.settled()],
                             server_setup=r2._deliver_while_closed("Budget review"))]),
         again("Start_ReadBack", "Update_Automatically", "with the rules it uploaded on the server: whether the Rules Wizard "
               "opens with no question", expect=[c.expected(move)]),
@@ -610,10 +656,28 @@ def server_cases() -> List[Case]:
     ]
 
 
+def restamped(stamp: int) -> Callable:
+    """A setup: the version stamp of Outlook's own rules file changed on the disk before it starts."""
+    def setup(emu) -> None:
+        data = emu.files[o2000corpus.OUTLOOK2000.rules_file.upper()]
+        data[:4] = struct.pack("<I", stamp)
+    return setup
+
+
+def stamp_cases() -> List[Case]:
+    """Outlook started with its own rules file stamped 980412 or 980414, one below and one above its own 980413
+    (o2000corpus_r1 imported such files)."""
+    move = c.expected(RuleSpec([BUDGET], [(0x12C, c.folder(PROJECTS))], name="To Projects"))
+    return [Case(f"Own_Stamp{stamp}", "Versions", "Outlook started again after Update_Automatically, with the version stamp "
+                 f"of its own rules file changed to {stamp} on the disk", [], [o2000corpus.assistant_seen], expect=[move],
+                 starts_with="Update_Automatically", profile_setup=restamped(stamp),
+                 check=rules_noted(f"{PREFIX}_Versions_Own_Stamp{stamp}")) for stamp in (980412, 980414)]
+
+
 def cases() -> List[Case]:
     return (condition_cases(True) + condition_cases(False) + word_cases(True) + word_cases(False)
             + exception_list_cases() + action_cases(True) + action_cases(False) + sent_cases() + error_cases()
-            + server_cases())
+            + server_cases() + stamp_cases())
 
 
 SECTIONS = {
@@ -625,8 +689,8 @@ SECTIONS = {
                   "with two words.",
     "Actions": "Each received action in a rule \"with Budget in the subject\", in Personal Folders (run by Outlook "
                "2000) and, in the `_Server` cases, in the mailbox with the rules uploaded; \"Budget review\" arrives.",
-    "SentRules": "Rules for sent messages: messages written in Outlook 2000's own form and sent through the Exchange "
-                 "server.",
+    "SentRules": "Rules for sent messages: messages a program sends through Outlook 2000's object model and the "
+                 "Exchange server. Outlook 2000 is ended when its own message window opens.",
     "RulesInError": "Rules whose action fails as Outlook 2000 or the server runs it: what Outlook shows, and the "
                     "rule's Enabled and RunError in the rules file, when Outlook lived long enough to save it again.",
     "Server": "The rules on the Exchange server: what each \"Update server\" setting uploads, Outlook started again "
@@ -635,6 +699,8 @@ SECTIONS = {
     "Exceptions": "Each received exception, run as the conditions are, in a rule \"with Budget in the subject\": the "
                   "message the exception matches stays in the Inbox, and the other is moved.",
 }
+
+SECTIONS["Versions"] = "Outlook 2000's own rules file with another version stamp, read as it starts."
 
 INTRO = list(o2000corpus.INTRO) + [
     "This is the second round: Outlook 2000's rules run on mail that arrives and mail it sends, and what it puts on "

@@ -884,6 +884,7 @@ class Session:
     steps: Sequence[Callable]
     check: Optional[Callable] = None  # check(emu, built) -> problems, for this session
     export: bool = True
+    ends: Optional[str] = None  # how the session is to end, when a rule ends Outlook: part of the stop's text
     may_leave: int = 0  # how many of `steps` may not have been taken when Outlook ends itself (Corpus.ends_itself)
     server_setup: Optional[Callable] = None  # server_setup(server): what happened there since the first session
     setup: Optional[Callable] = None  # setup(emu): done on the machine before Outlook starts (a file deleted, say)
@@ -1223,8 +1224,13 @@ def _later_session(case: Case, session: Session, left: _Left, built: Built, cove
     emu.set_deadline(case_seconds(), f"case {case.name}, {session.name}")
     try:
         stopped = outlook97.resume(emu)
-        cut = _ended_itself(stopped) and len(steps) <= len(after) + session.may_leave
-        if cut:
+        cut = _ended_itself(stopped) and session.ends is None and len(steps) <= len(after) + session.may_leave
+        if session.ends is not None:
+            if session.ends not in str(stopped):
+                here.errors.append(f"ended with {stopped}, not {session.ends}")
+            built.cut.append(f"{session.name}, by {session.ends}")
+            cut = True
+        elif cut:
             built.cut.append(f"{session.name}, " + (f"with {len(steps)} steps left" if steps else "at its end"))
         elif stopped.kind != "idle":
             here.errors.append(str(stopped))
