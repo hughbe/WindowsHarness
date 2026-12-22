@@ -804,16 +804,26 @@ HANDLERS["CredFree"] = (lambda emu, p: 0, 1)
 
 ERROR_NONE_MAPPED = 1332
 _NAME_SAM_COMPATIBLE = 2
+ERROR_MORE_DATA = 234
 
 
 @api("GetUserNameExW", 3)
 def GetUserNameExW(emu, name_format, p_name, p_size):
-    """The user's name in a format: DOMAIN\\user. The machine isn't in a domain, so the user has none of the others."""
+    """The user's name in a format. The machine isn't in a domain, so there is only DOMAIN\\user (NameSamCompatible).
+    The size is in characters: the buffer's with room for the NUL, then the name's without it, or the size needed with
+    it when the name doesn't fit."""
     emu.events.append(("GetUserNameExW", name_format))
-    emu.last_error = ERROR_NONE_MAPPED
-    if name_format == _NAME_SAM_COMPATIBLE:
-        raise NotImplementedError("GetUserNameExW(NameSamCompatible)")
-    return 0
+    if name_format != _NAME_SAM_COMPATIBLE:
+        emu.last_error = ERROR_NONE_MAPPED
+        return 0
+    name = DOMAIN_NAME + "\\" + USER_NAME
+    if emu.u32(p_size) <= len(name):
+        emu.put_u32(p_size, len(name) + 1)
+        emu.last_error = ERROR_MORE_DATA
+        return 0
+    emu.write(p_name, (name + "\0").encode("utf-16-le"))
+    emu.put_u32(p_size, len(name))
+    return 1
 
 
 FAKE_MODULES["SECUR32.DLL"] = {"GetUserNameExW": (GetUserNameExW, 3)}

@@ -379,3 +379,58 @@ def test_a_user_outside_a_domain_has_no_display_name(emu):
     size = emu.alloc_bytes(struct.pack("<I", 100))
     assert emu.handlers["GetUserNameExW"][0](emu, 3, emu.alloc(200), size) == 0  # NameDisplay
     assert emu.last_error == 1332  # ERROR_NONE_MAPPED
+
+
+def test_a_user_outside_a_domain_has_the_machine_s_name_before_theirs(emu):
+    call, name = emu.handlers["GetUserNameExW"][0], emu.alloc(200)
+    size = emu.alloc_bytes(struct.pack("<I", 2))
+    assert call(emu, 2, name, size) == 0 and emu.last_error == 234  # NameSamCompatible, ERROR_MORE_DATA
+    needed = emu.u32(size)
+    assert call(emu, 2, name, size) == 1 and emu.u32(size) == needed - 1
+    assert emu.read(name, 2 * needed).decode("utf-16-le") == "COMPUTER\\User\0"
+
+
+def test_a_path_becomes_an_item_list(emu):
+    parse, path_of = (emu.handlers[name][0] for name in ("SHParseDisplayName", "SHGetPathFromIDListW"))
+    emu.files["C:\\NOTES.TXT"] = bytearray(b"notes")
+    p_list, attributes, path = emu.alloc_bytes(b"\xff" * 8), emu.alloc(4), emu.alloc(520)
+    name = emu.alloc_bytes("C:\\NOTES.TXT\0".encode("utf-16-le"))
+    assert parse(emu, name, 0, p_list, 0x60000000, attributes) == 0
+    assert emu.u32(attributes) == 0x40000000  # SFGAO_FILESYSTEM, and not SFGAO_FOLDER
+    assert path_of(emu, emu.ptr(p_list), path) == 1
+    assert emu.read(path, 26).decode("utf-16-le").upper() == "C:\\NOTES.TXT\0"
+    name = emu.alloc_bytes("C:\\MISSING.TXT\0".encode("utf-16-le"))
+    assert parse(emu, name, 0, p_list, 0, 0) == 0x80070002 and emu.ptr(p_list) == 0
+    assert parse(emu, 0, 0, p_list, 0, 0) == 0x80070057
+
+
+def test_a_program_can_put_its_own_code_in_front_of_a_function(emu):
+    from windowsharness import emu as machine
+
+    handler, nargs = emu.handlers["SysAllocStringByteLen"]
+    function = emu.add_stub("OLEAUT32.DLL", "SysAllocStringByteLen", handler, nargs)
+    assert function == emu.add_stub("OLEAUT32.DLL", "SysAllocStringByteLen", handler, nargs)
+    text = emu.alloc_bytes(b"abcd")
+    assert emu.read(emu.call(function, text, 4), 4) == b"abcd"
+    first = emu.read(function, 5)
+    # The function's first instruction, then a jump to the rest of it
+    copy = emu.alloc_bytes(first + b"\xFF\x25\0\0\0\0" + struct.pack("<Q", function + 5))
+    # Asks for two bytes rather than four, then goes on to the function: MOV EDX, 2; JMP copy
+    own = emu.alloc_bytes(b"\xBA\2\0\0\0\xFF\x25\0\0\0\0" + struct.pack("<Q", copy))
+    emu.write(function, b"\xE9" + struct.pack("<i", own - (function + 5)))
+    string = emu.call(function, text, 4)
+    assert emu.u32(string - 4) == 2 and emu.read(string, 2) == b"ab"
+    assert machine.STUB_BASE <= function < machine.RETURN_FLOOR
+
+
+def test_a_program_s_jump_over_a_function_runs_whole(emu):
+    """Office 2016's MSO99LWIN32CLIENT.DLL writes MOV RAX, address; JMP RAX over SetUnhandledExceptionFilter."""
+    name = "SetUnhandledExceptionFilter"
+    function = emu.add_stub("KERNEL32.dll", name, *emu.handlers[name])
+    calls = []
+    after = emu.add_stub("KERNEL32.dll", "After", lambda emu: calls.append(1) or 5, 0)
+    assert emu.handlers["VirtualProtect"][0](emu, function, 12, 0x40, emu.alloc(4)) == 1
+    mine = emu.alloc_bytes(b"\xB8\x2A\0\0\0\xC3")  # MOV EAX, 42; RET
+    emu.write(function, b"\x48\xB8" + struct.pack("<Q", mine) + b"\xFF\xE0")
+    assert emu.call(function, 0) == 42
+    assert emu.call(after) == 5 and calls == [1]

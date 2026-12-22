@@ -1075,7 +1075,7 @@ VER_PLATFORM_WIN32_WINDOWS, VER_PLATFORM_WIN32_NT = 1, 2
 WINDOWS_9X = (WIN95,)
 # The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
 # machine that reports that Windows or a later one.
-FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0),
+FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0), "SHParseDisplayName": (5, 1),
             "AddClipboardFormatListener": (6, 0), "RemoveClipboardFormatListener": (6, 0),
             "RegisterApplicationRecoveryCallback": (6, 0), "UnregisterApplicationRecoveryCallback": (6, 0),
             "RegisterApplicationRestart": (6, 0), "UnregisterApplicationRestart": (6, 0),

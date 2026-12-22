@@ -77,6 +77,10 @@ class Arch:
         """The arguments that pass a 64-bit number by value."""
         return (value,) if self.pointer == 8 else (value & 0xFFFFFFFF, value >> 32)
 
+    # The instruction a function starts with, where a program may write a jump over it (emu.HOOKED_BY_PROGRAMS)
+    entry = b""
+    jump = 8  # the room for a jump a program writes over a function, in whole slots: JMP rel32, five bytes
+
     def slot(self, nargs: Optional[int]) -> bytes:
         """The return a stub's slot holds, four bytes."""
         raise NotImplementedError
@@ -115,6 +119,10 @@ class X64(Arch):
     teb_pages, stack_base, stack_limit, teb_self, process_id, thread_id = 2, 0x08, 0x10, 0x30, 0x40, 0x48
     tls_pointer, peb, last_error, tls_slots = 0x58, 0x60, 0x68, 0x1480
     peb_image, peb_heap, peb_processors, peb_version = 0x10, 0x30, 0xB8, 0x118
+    # MOV [RSP+8], RBX, a common first instruction: it saves a register in the space every caller leaves the function.
+    # A three-byte NOP after it fills the eight bytes.
+    entry = b"\x48\x89\x5C\x24\x08\x0F\x1F\x00"
+    jump = 12  # MOV RAX, imm64; JMP RAX
     registers = (x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_R8, x86.UC_X86_REG_R9)
 
     def place_call(self, emu, sp, stop, args, this=None):

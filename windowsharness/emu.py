@@ -89,9 +89,15 @@ NO_LIMIT = (1 << 64) - 1  # the block limit of an uncounted run
 MAX_DEPTH = 48  # nested calls (stubs calling back into the program) before giving up
 RETURN_FLOOR = RETURN_ADDR - 0x400  # nested calls return a little lower; threads lower still (threads.py)
 THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4 * k when it ends
-# The functions programs write a jump over (5 bytes), so their stubs take two slots: Office 2013's MSO.DLL does it to
-# SetUnhandledExceptionFilter, so that nothing replaces its own filter.
+# The functions programs write a jump over, so their stubs have room for one (Arch.jump): Office 2013's and 2016's
+# shared code does it to SetUnhandledExceptionFilter, so that nothing replaces its own filter.
 PATCHED_BY_PROGRAMS = {"SetUnhandledExceptionFilter"}
+# The functions a 64-bit program puts code of its own in front of, and still calls: Office 2016's MSO.DLL copies the
+# instructions at the start of each, writes a jump over them, and calls the function through its copy, which goes on
+# after them. So on a 64-bit machine they start with an instruction (Arch.entry), as Windows' do, and every caller
+# gets the one address (entry_stub).
+HOOKED_BY_PROGRAMS = {"OleLoadFromStream", "SysAllocStringByteLen", "SysFreeString", "VariantChangeType",
+                      "VariantClear", "SHParseDisplayName"}
 ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
 ROUTINE_SIZE = 0x10000
 # Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds
@@ -534,7 +540,10 @@ class Emulator:
         self.link_only: Dict[str, set] = {}
         # The stubs a program has asked to write to, with the return each held then (writable_stubs).
         self.writable_slots: Dict[int, bytes] = {}
+        self.jump_room: Dict[int, int] = {}  # {an address in the room for a jump: its stub} (PATCHED_BY_PROGRAMS)
         self.slot_pops: Dict[int, int] = {}  # what each stub slot's RET pops (_write_slot)
+        self.entry_stubs: Dict[str, int] = {}  # the functions that start with an instruction, by name (entry_stub)
+        self.entries: set = set()  # the addresses of their instructions, which aren't stubs
         # Each import bound to a stub: [(address of its pointer, slot)] by name, for route_fast.
         self.iat: Dict[str, List[Tuple[int, int]]] = {}
         # Imports answered by x86 code while nothing observes the stubs (add_routine, route_fast): the handler the
@@ -826,14 +835,40 @@ class Emulator:
 
     def add_stub(self, dll: str, name: str, fn: Callable, nargs: Optional[int]) -> int:
         """A new stub address, for code the program calls through a pointer (COM methods)."""
+        if self.arch.entry and name in HOOKED_BY_PROGRAMS:
+            self.handlers[name] = (fn, nargs)
+            return self.entry_stub(dll, name)
         slot = self.next_slot
         if slot >= RETURN_FLOOR:
             raise MemoryError("no stub slots left")
-        self.next_slot += 4
+        self.next_slot += self._stub_size(slot, name)
         self.imports[slot] = (dll, name)
         self.handlers[name] = (fn, nargs)
         self._write_slot(slot, nargs)
         return slot
+
+    def _stub_size(self, slot: int, name) -> int:
+        """How many bytes the stub at `slot` takes: four, or room for a jump in a function programs write one over."""
+        if name not in PATCHED_BY_PROGRAMS:
+            return 4
+        self.jump_room.update({address: slot for address in range(slot, slot + self.arch.jump)})
+        return self.arch.jump
+
+    def entry_stub(self, dll: str, name: str) -> int:
+        """The address of a function in HOOKED_BY_PROGRAMS on a machine whose functions start with an instruction:
+        that instruction (Arch.entry), then the function's stub."""
+        if name not in self.entry_stubs:
+            address, slot = self.next_slot, self.next_slot + len(self.arch.entry)
+            if slot >= RETURN_FLOOR:
+                raise MemoryError("no stub slots left")
+            self.next_slot = slot + 4
+            self.entry_stubs[name] = address
+            self.entries.update(range(address, slot))
+            self.uc.mem_write(address, self.arch.entry)
+            self.drop_code(address, slot)
+            self.imports[slot] = (dll, name)
+            self._write_slot(slot, self.handlers[name][1])
+        return self.entry_stubs[name]
 
     def import_slot(self, dll: str, name: str) -> int:
         """A stub address for a function the DLL exports but the emulator doesn't stand in for, as an import slot
@@ -870,6 +905,13 @@ class Emulator:
                     stand_in = winapi.FAKE_MODULES.get(winapi._module_key(dll_name), {}).get(name)
                     if stand_in is not None:
                         self.handlers[name] = stand_in
+                if self.arch.entry and name in HOOKED_BY_PROGRAMS and name in self.handlers:
+                    self.next_slot = slot
+                    self.uc.mem_write(address, self.arch.pack(self.entry_stub(dll_name, name)))
+                    self.__dict__.setdefault("stub_imports", []).append(
+                        (address, dll_name, imp.name.decode() if imp.name else imp.ordinal))
+                    slot = self.next_slot
+                    continue
                 self.imports[slot] = (dll_name, name)
                 self.uc.mem_write(address, self.arch.pack(slot))
                 self.iat.setdefault(name, []).append((address, slot))
@@ -878,7 +920,7 @@ class Emulator:
                 # Remembered, so a DLL loaded later can still be linked to (_link_to).
                 self.__dict__.setdefault("stub_imports", []).append(
                     (address, dll_name, imp.name.decode() if imp.name else imp.ordinal))
-                slot += 8 if name in PATCHED_BY_PROGRAMS else 4
+                slot += self._stub_size(slot, name)
         assert slot < RETURN_FLOOR
         self.next_slot = slot
 
@@ -904,6 +946,10 @@ class Emulator:
         for slot, pop in self.slot_pops.items():
             at = slot - STUB_BASE
             page[at:at + 4] = self.arch.slot(pop // 4)
+        for address in self.entry_stubs.values():
+            at, size = address - STUB_BASE, len(self.arch.entry)
+            if not any(page[at:at + size]):  # not one the snapshot holds, which may have a program's jump in it
+                page[at:at + size] = self.arch.entry
         self._restore_region(STUB_BASE, bytes(page))
 
     def native(self, key: str, code: bytes) -> int:
@@ -1403,8 +1449,12 @@ class Emulator:
     def _on_stub(self, uc: Uc, address: int, size: int, _user) -> None:
         if address >= RETURN_FLOOR:
             return
-        if self.writable_slots and self.writable_slots.get(address) not in (None, uc.read_bytes(address, 4)):
-            return  # the program has put code of its own here, which runs instead
+        if self.writable_slots:
+            slot = self.jump_room.get(address, address)
+            if self.writable_slots.get(slot) not in (None, uc.read_bytes(slot, 4)):
+                return  # the program has put code of its own here, which runs instead
+        if address in self.entries:
+            return  # the instruction a function starts with, or the program's jump over it
         self.stub_calls += 1
         imported = self.imports.get(address)
         dll, name = imported if imported is not None else ("?", f"stub 0x{address:08X}")

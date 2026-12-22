@@ -452,6 +452,11 @@ OUTLOOK2016_FILES: Dict[str, Tuple[str, str, str]] = {
         "3bdbecfc7c1da7c08fd789de4d585c54724ff0d6913f17a5fadf4da5bbc82b16"),
     "MSVCP140.DLL": (_O2K16_OFFICE2, "msvcp140.dll" + _VC140,
         "3b7d488655c0daf0e3b1ecdde5ecf4220b064134ed771d967aed36f6784e4e4c"),
+    # Outlook's own code and English texts, for outlook2016_rules.py.
+    "OUTLOOK.EXE": (_O2K16_OFFICE, "OUTLOOK.EXE",
+        "d222716e536097aeff1a3b9d2906b577e2f9a11b90aaf3415a61bf25e4f5f79b"),
+    "OUTLLIBR.DLL": (_O2K16_ENGLISH, "OUTLLIBR.DLL_1033",
+        "bdea90bfd29db22e4f7728b4794ff44591650e37d103cfeff8492b3c7ed3a860"),
 }
 OUTLOOK2016_FOLDER = "C:\\PROGRAM FILES\\MICROSOFT OFFICE\\OFFICE16"
 _O2K16_SHARED = "C:\\PROGRAM FILES\\COMMON FILES\\MICROSOFT SHARED\\OFFICE16"

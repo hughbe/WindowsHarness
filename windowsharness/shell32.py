@@ -282,11 +282,11 @@ class ShellFolder(MapiObject):
             else base.rstrip("\\") + "\\" + name
         full = filesystem.full_path(emu, path)
         if full not in emu.files and not filesystem.is_dir(emu, full):
-            emu.put_u32(p_out, 0)
+            emu.put_ptr(p_out, 0)
             return 0x80070002  # HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         whole = read_pidl(emu, pidl_for_path(emu, full))
         relative = whole[len(self.items):] if whole[:len(self.items)] == self.items else whole
-        emu.put_u32(p_out, make_pidl(emu, relative))
+        emu.put_ptr(p_out, make_pidl(emu, relative))
         if p_eaten:
             emu.put_u32(p_eaten, len(name))
         if p_attributes:
@@ -327,8 +327,8 @@ class ShellFolder(MapiObject):
 
     def GetAttributesOf(self, emu, count, p_pidls, p_inout):
         value = emu.u32(p_inout)
-        for i in range(count):
-            value &= _attributes_of(emu, self._full(emu, emu.u32(p_pidls + 4 * i)))
+        for pidl in emu.pointers(p_pidls, count):
+            value &= _attributes_of(emu, self._full(emu, pidl))
         emu.put_u32(p_inout, value)
         return S_OK
 
@@ -386,6 +386,19 @@ class IdListEnum(MapiObject):
 def SHGetDesktopFolder(emu, p_out):
     emu.put_ptr(p_out, ShellFolder(emu, []).address)
     return S_OK
+
+
+@api("SHParseDisplayName", 5)
+def SHParseDisplayName(emu, p_name, pbc, p_out, wanted, p_attributes):
+    """The desktop folder's own ParseDisplayName, as in Wine. The item list is NULL when it fails."""
+    emu.put_ptr(p_out, 0)
+    if not p_name:
+        return E_INVALIDARG
+    attributes = emu.alloc_bytes(struct.pack("<I", wanted))
+    result = ShellFolder(emu, []).ParseDisplayName(emu, 0, pbc, p_name, 0, p_out, attributes)
+    if p_attributes:
+        emu.put_u32(p_attributes, emu.u32(attributes))
+    return result
 
 
 # ----- file information and icons ---------------------------------------------------------------------------------
