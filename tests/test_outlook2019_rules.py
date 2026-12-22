@@ -26,6 +26,10 @@ def test_outlook_isn_t_started(emu):
     assert not {"CreateWindowExA", "CreateWindowExW", "MsiCollectUserInfo"} & {event[0] for event in emu.events}
 
 
+def test_mapi_makes_a_profile_with_a_personal_folders_file(emu):
+    assert bytes(emu.files["C:\\RULES.PST"][:4]) == b"!BDN"
+
+
 def test_every_export_reads_back(emu):
     for data, mode in ((OUTLOOK2002_FILE, OWN), (OUTLOOK97_FILE, IMPORT)):
         rules = Rules(emu)
