@@ -179,6 +179,14 @@ def prop_is(subject: str, tag: int, value) -> Check:
     return check
 
 
+def prop_is_not(subject: str, tag: int, value) -> Check:
+    """No copy of the message `subject` in the default store has the property `tag` equal to `value`."""
+    def check(got) -> List[str]:
+        values = [m["props"].get(f"{tag:08X}") for m in copies(got, subject)]
+        return [] if values and value not in values else [f"{subject!r}: 0x{tag:08X} is {values}"]
+    return check
+
+
 def sent(*subjects: str) -> Check:
     def check(got) -> List[str]:
         return [f"{s!r} wasn't sent ({got['sent']})" for s in subjects if s not in [m["subject"] for m in got["sent"]]]
@@ -294,12 +302,10 @@ def word_cases(pst: bool) -> List[Case]:
                 else RuleSpec([BUDGET], [move], [value], name="Words"))
         name = f"Run_Words_0x{element:04X}{end}"
         stem = f"{PREFIX}_{kind}_{name}"
-        if pst:
-            sessions = [session(stem, f"Mail{i}", [m], pst, [tested(element), holds(
-                **{"Inbox": [m.subject] if m.subject in kept else [], where: [m.subject] if m.subject in moved else []})])
-                        for i, m in enumerate(mails, 1)]
-        else:
-            sessions = [session(stem, "Mail", mails, pst, [holds(**{"Inbox": kept, where: moved})])]
+        ran = [tested(element)] if pst else []  # the server tests the mailbox's rules
+        sessions = [session(stem, f"Mail{i}", [m], pst, ran + [holds(
+            **{"Inbox": [m.subject] if m.subject in kept else [], where: [m.subject] if m.subject in moved else []})])
+                    for i, m in enumerate(mails, 1)]
         out.append(running(name, kind, f"`0x{element:04X}` with two words, alpha and beta, in a rule that moves messages to "
                            f"{where}; " + ", ".join(f"\"{m.subject}\"" for m in mails) + " arrive"
                            + (" (the second has beta in its body)" if in_body else ""), [rule], pst, sessions))
@@ -445,8 +451,10 @@ def action_cases(pst: bool) -> List[Case]:
         # New Messages of Interest stays in front; a click in the explorer gives it the activation back
         after = [] if pst else [windows_kept] + ([click_main_window] if element == 0x130 else [])
         ends = {}
-        if element == 0x13F:  # AdContac ends Outlook, as it does Outlook 98 (o98corpus_r2.ends_by_abort)
-            after, ends = [waited(30)], {"ends": "ExitProcess(3)"}
+        if element == 0x13F:
+            after = [waited(30)]
+            if not pst:  # AdContac ends Outlook, as it does Outlook 98 (o98corpus_r2.ends_by_abort)
+                ends = {"ends": "ExitProcess(3)"}
         out.append(running(name, "Actions", f"\"with Budget in the subject, {text}\"; \"Budget review\" arrives"
                            + ("; the rule is imported from a file, made from an export with `0x0147`, because the Rules "
                               "Wizard doesn't offer `0x0144` with Personal Folders the default store" if window else ""),
@@ -465,7 +473,8 @@ def stop_case(pst: bool, budget: Mail, end: str) -> Case:
                    "and \"stop processing more rules\", the second \"mark it as High importance\"; Budget mail arrives: the "
                    "second doesn't run", [second, first], pst,
                    [session(f"{PREFIX}_Actions_{name}", "Mail", [budget], pst,
-                            [prop_is("Budget review", PR_IMPORTANCE, 1), action_ran(0x142)])])
+                            [prop_is_not("Budget review", PR_IMPORTANCE, 2), action_ran(0x142),
+                             categorised("Budget review", "Business")])])
 
 
 # ----- rules for sent mail -------------------------------------------------------------------------------------------
@@ -493,37 +502,70 @@ def sent_with(subject: str, tag: int, value) -> Check:
     return check
 
 
+def only_budget(tag: int, value) -> Check:
+    """"Budget numbers" was sent with this property, and "Lunch plans" with another value or without it."""
+    def check(got) -> List[str]:
+        other = [m["props"].get(f"{tag:08X}") for m in got["sent_messages"]
+                 if m["props"].get(f"{PR_SUBJECT:08X}") == "Lunch plans"]
+        return sent_with("Budget numbers", tag, value)(got) + (
+            [f"'Lunch plans' went with 0x{tag:08X} {other}"] if value in other else [])
+    return check
+
+
+def only_budget_categorised(got) -> List[str]:
+    """"Budget numbers" was sent in the category Business, and "Lunch plans" wasn't."""
+    marked = {m["props"].get(f"{PR_SUBJECT:08X}") for m in got["sent_messages"] if ["Business"] in m["props"].values()}
+    return [] if marked == {"Budget numbers"} else [f"sent in Business: {marked}"]
+
+
+def copied_to_bob(got) -> List[str]:
+    """Bob Jones was a recipient of "Budget numbers" and not of "Lunch plans"."""
+    copied = {m["subject"] for m in got["sent"] if "Bob Jones" in m.get("to", [])}
+    return [] if copied == {"Budget numbers"} else [f"sent to Bob Jones: {copied}"]
+
+
+def deferred_30_minutes(got) -> List[str]:
+    """PR_DEFERRED_DELIVERY_TIME of "Budget numbers" is 30 minutes, to the nearest one, after it was submitted; "Lunch
+    plans" has none."""
+    after = {m["props"].get(f"{PR_SUBJECT:08X}"): round((m["props"]["000F0040"] - m["props"]["00390040"]) / 600_000_000)
+             for m in got["sent_messages"] if "000F0040" in m["props"]}
+    return [] if after == {"Budget numbers": 30} else [f"deferred by, in minutes: {after}"]
+
+
 def sent_cases() -> List[Case]:
     """Rules for sent mail (o98corpus_r2.sent_cases): "with Budget in the subject" and an action, or a condition or
     exception and "mark it as High importance"; two messages sent through Outlook's object model."""
     out = []
 
-    def add(element: int, rule: RuleSpec, text: str, mails, checks) -> None:
+    def add(element: int, rule: RuleSpec, text: str, mails, checks, **more) -> None:
         name = f"Run_0x{element:04X}_Sent"
         steps = [step for to, subject in mails for step in (object_model_send(to, subject), c.settled())]
         stem = f"{PREFIX}_SentRules_{name}"
         out.append(running(name, "SentRules", f"a rule for sent messages, {text}; " + " and ".join(
             f"\"{subject}\" to {to}" for to, subject in mails) + " sent through Outlook's object model", [rule], False,
-            [session(stem, "Mail", [], False, checks, after=steps)]))
+            [session(stem, "Mail", [], False, checks, after=steps, **more)]))
 
     both = [(SENT_TO, "Budget numbers"), (SENT_TO, "Lunch plans")]
     went = sent("Budget numbers", "Lunch plans")
     for element, value, check, text in [
             (0x139, c.folder(["Mailbox - kim", "Projects"]), holds(Projects=["Budget numbers"]), "move a copy to Projects"),
-            (0x131, None, sent_with("Budget numbers", PR_FLAG_STATUS, 2), "flag it for Follow up in 3 days"),
-            (0x133, None, None, "assign it to the Business category"),
-            (0x137, None, sent_with("Budget numbers", PR_IMPORTANCE, 2), "mark it as High importance"),
-            (0x138, None, sent_with("Budget numbers", r2.PR_SENSITIVITY, 3), "mark it as Confidential"),
-            (0x13A, None, sent_with("Budget numbers", r2.PR_READ_RECEIPT_REQUESTED, True), "notify me when it is read"),
-            (0x13B, None, sent_with("Budget numbers", r2.PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED, True),
+            (0x131, None, only_budget(PR_FLAG_STATUS, 2), "flag it for Follow up in 3 days"),
+            (0x133, None, only_budget_categorised, "assign it to the Business category"),
+            (0x137, None, only_budget(PR_IMPORTANCE, 2), "mark it as High importance"),
+            (0x138, None, only_budget(r2.PR_SENSITIVITY, 3), "mark it as Confidential"),
+            (0x13A, None, only_budget(r2.PR_READ_RECEIPT_REQUESTED, True), "notify me when it is read"),
+            (0x13B, None, only_budget(r2.PR_ORIGINATOR_DELIVERY_REPORT_REQUESTED, True),
              "notify me when it is delivered"),
-            (0x13C, c.people(c.BOB), None, "Cc the message to Bob Jones"),
-            (0x13E, None, None, "defer delivery by 30 minutes"),
-            (0x13F, None, None, "perform the custom action Add Sender to Contacts"),
+            (0x13C, c.people(c.BOB), copied_to_bob, "Cc the message to Bob Jones"),
+            (0x13E, None, deferred_30_minutes, "defer delivery by 30 minutes"),
+            (0x13F, None, None, "perform the custom action Add Sender to Contacts"),  # ends Outlook
             (0x142, None, None, "stop processing more rules, alone")]:
         rule = RuleSpec([BUDGET], [(element, value if value is not None else r1.plain(element))], event="sent",
                         name=f"Element 0x{element:04X}")
-        add(element, rule, f"\"with Budget in the subject, {text}\"", both, [went, check, action_ran(element)])
+        # AdContac compares a value with a string at a pointer it never set (ADCONTAC.DLL+0x1C29), since the message has no
+        # sender before it is submitted: an access violation, which ends Outlook
+        checks, more = ([went, check], {}) if element != 0x13F else ([], {"ends": "ExitProcess(3221225477)"})
+        add(element, rule, f"\"with Budget in the subject, {text}\"", both, checks + [action_ran(element)], **more)
     high = (0x137, c.importance(2))
     for element, exception, value, yes, no in [
             (0xCC, 0x1F8, c.people(c.BOB), ("bob", "To Bob"), (SENT_TO, "To Lee")),
