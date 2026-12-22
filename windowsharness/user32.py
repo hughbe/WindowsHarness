@@ -2590,7 +2590,7 @@ def DialogBoxParamA(emu, inst, template, parent, proc, param):
 def DialogBoxIndirectParamA(emu, inst, template, parent, proc, param):
     from . import dialogs
 
-    tmpl = dialogs.parse(emu.read(template, 0x4000))
+    tmpl = dialogs.template_at(emu, template)
     emu.events.append(("DialogBox", tmpl.title))
     if not getattr(emu, "run_modal_dialogs", False):
         return 2
@@ -3632,7 +3632,7 @@ def call_cbt_hooks(emu, hwnd, create_struct) -> None:
 def CreateDialogIndirectParamA(emu, inst, template, parent, proc, param):
     from . import dialogs
 
-    tmpl = dialogs.parse(emu.read(template, 0x4000))
+    tmpl = dialogs.template_at(emu, template)
     hwnd = _create_dialog(emu, inst, tmpl, parent, proc, param)
     emu.events.append(("CreateDialogIndirectParamA", hwnd, tmpl.title))
     return hwnd

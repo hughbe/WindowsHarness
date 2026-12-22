@@ -80,7 +80,11 @@ class Release:
     type_library: str = "MSOUTL8.OLB"  # Outlook's object library, in the Office folder
     setup_registry: str = SETUP_REGISTRY
     setup_table: str = "OUTLOOK.STF"  # the setup table that holds MAPISVC.INF's lines (AddMapiSvcLine)
-    register_forms: bool = True  # whether setup registers the .cfg forms (register_forms)
+    # The forms setup copies to Outlook's Forms folder, by name: (the file's cache name, its setup section); and those
+    # setup's RegisterForm registers, in order (register_forms). None: Outlook 97's (OUTLOOK97_FORMS, REGISTERED_FORMS)
+    forms: Optional[Dict[str, Tuple[str, str]]] = None
+    registered_forms: Optional[Tuple[str, ...]] = None
+    removed_form_sections: Optional[Tuple[str, ...]] = None  # the sections removed after that (REMOVED_FORM_SECTIONS)
     # Internet Explorer's version, for a release that needs it installed first (shlwapi.install_internet_explorer)
     internet_explorer: Optional[str] = None
 
@@ -165,8 +169,7 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
 
         install_mapi(emu)
         realmapi.initialize(emu)
-        if outlook.register_forms:
-            register_forms(emu)
+        register_forms(emu)
         if profile:
             realmapi.create_profile(emu, profile, PST)
         realmapi.uninitialize(emu)
@@ -384,19 +387,20 @@ FORMCONTAINER_INSTALL_FORM = 4
 
 
 def register_forms(emu) -> List[Tuple[str, int]]:
-    """Setup's Typical install of Outlook's forms (OUTLOOK.STF group 3002): their .cfg and icon files are copied to
-    Outlook's Forms folder, and each form in REGISTERED_FORMS is installed in the local forms registry, as setup's
-    RegisterForm custom action (in off97_bb.dll, which is stood in for here) does it: MAPIOpenLocalFormContainer,
-    then IMAPIFormContainer::InstallForm(0, MAPIFORM_INSTALL_OVERWRITEONCONFLICT, path) for each. The registry is
-    MAPI's forms registry provider's (EMSUIX32.DLL), so its own code writes the registry. MAPI must be
-    initialised. Returns each form's name with InstallForm's result."""
-    from . import realmapi
-
-    for name in binary.OUTLOOK97_FORMS:
-        emu.files[(FORMS + "\\" + name).upper()] = bytearray(_read(name))
-    results = install_forms(emu, [FORMS + "\\" + name for name in REGISTERED_FORMS])
-    for name, (section, _) in binary.OUTLOOK97_FORMS.items():
-        if section in REMOVED_FORM_SECTIONS:
+    """Setup's Typical install of the forms of the release installed (for Outlook 97, OUTLOOK.STF group 3002): their
+    .cfg and icon files are copied to Outlook's Forms folder, and each form it registers (REGISTERED_FORMS) is
+    installed in the local forms registry, as setup's RegisterForm custom action (in off97_bb.dll or, for Outlook 98,
+    ol98cah.dll, which is stood in for here) does it: MAPIOpenLocalFormContainer, then
+    IMAPIFormContainer::InstallForm(0, MAPIFORM_INSTALL_OVERWRITEONCONFLICT, path) for each. The registry is MAPI's
+    forms registry provider's (EMSUIX32.DLL), so its own code writes the registry. MAPI must be initialised. Returns
+    each form's name with InstallForm's result."""
+    outlook = release(emu)
+    forms = outlook.forms or {name: (name, section) for name, (section, _) in binary.OUTLOOK97_FORMS.items()}
+    for name, (cached, _section) in forms.items():
+        emu.files[(FORMS + "\\" + name).upper()] = bytearray(_read(cached))
+    results = install_forms(emu, [FORMS + "\\" + name for name in outlook.registered_forms or REGISTERED_FORMS])
+    for name, (_cached, section) in forms.items():
+        if section in (outlook.removed_form_sections or REMOVED_FORM_SECTIONS):
             del emu.files[(FORMS + "\\" + name).upper()]
     emu.events.append(("register_forms", results))
     return results

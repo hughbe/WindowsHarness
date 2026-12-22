@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from . import outlook97
+from . import binary, outlook97
 from .emu import Emulator
 
 OFFICE = outlook97.OFFICE
@@ -50,9 +50,10 @@ SETUP_REGISTRY = r"""REGEDIT4
 """
 
 # CORE.STF line 55's "OutCore Files Group", copied into the Outlook folder (CORE.INF): its data files
-OFFICE_FILES = ("OUTLBAR.INF", "OUTFORM.DAT", "WELCOME.MSG")
-_CORE = OFFICE_FILES + ("EXSEC32.DLL", "OUTLOOK.EXE", "OUTLLIB.DLL", "MSO97.DLL", "MSO7ENU.DLL", "OUTLRPC.DLL", "OUTLOOK.SRG", "OUTLSPEC.INI",
-         "RICHED20.DLL", "STDOLE2.TLB", "MSOUTL85.OLB", "ASYCFILT.DLL", "DLGSETP.DLL")
+OFFICE_FILES = ("OUTLBAR.INF", "OUTFORM.DAT", "WELCOME.MSG",
+                "FILTERS.TXT")  # FILTERS.TXT: line 78, the junk e-mail filter's description, to the same folder
+_CORE = OFFICE_FILES + ("EXSEC32.DLL", "OUTLAS.DLL", "OUTLOOK.EXE", "OUTLLIB.DLL", "MSO97.DLL", "MSO7ENU.DLL", "OUTLRPC.DLL",
+         "OUTLOOK.SRG", "OUTLSPEC.INI", "RICHED20.DLL", "STDOLE2.TLB", "MSOUTL85.OLB", "ASYCFILT.DLL", "DLGSETP.DLL")
 _MPINT = ("MPINT.STF", "MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MAPISP32.EXE", "EMSUIX32.DLL",
           "WMSUI32.DLL", "RICHED32.DLL", "MSVCRT.DLL", "MINET32.DLL", "EMSABP32.DLL", "EMSMDB32.DLL", "EMSUI32.DLL")
 # The extension files in the Addins folder: those Outlook 97's setup copies that Outlook 98's packages also have, and
@@ -61,19 +62,33 @@ _MPINT = ("MPINT.STF", "MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL"
 ADDIN_FILES = ("dlgsetp.ecf", "cserve.ecf", "msn.ecf", "EMSUIX.ECF", "MAIL3.ECF", "MSFSMENU.ECF", "MSFSPROP.ECF",
                "ccmxp.ecf", "minet.ecf", "msspc.ecf", "awfext.ecf", "rwiz1.ecf")
 
+# MPINT.STF line 772: the forms copied to the Office folder's Forms. Lines 779 to 781 and, unless Schedule+ is Outlook's
+# calendar, 786 register them, and 787 removes the sections "cfg", "cfg icos1" and "cfg icos2" again.
+FORMS = {name: ("OL98/FORMS/" + name, section) for name, (_member, section, _) in binary.OUTLOOK98_FORMS.items()}
+REGISTERED_FORMS = (
+    "activity.cfg", "appt.cfg", "contact.cfg", "doc.cfg", "exitem.cfg", "ipm.cfg", "note.cfg", "ooftmpl.cfg",
+    "post.cfg", "postit.cfg", "remote.cfg",
+    "repltmpl.cfg", "report.cfg", "resend.cfg", "task.cfg", "taskreq.cfg",
+    "secure.cfg", "sign.cfg", "smimes.cfg", "smimee.cfg", "taskdec.cfg", "taskupd.cfg", "taskacc.cfg", "cnfnot.cfg",
+    "cnfres.cfg", "recall.cfg", "rclrpt.cfg",
+    "schdcncl.cfg", "schdreq.cfg", "schdresn.cfg", "schdresp.cfg", "schdrest.cfg")
+
 OUTLOOK98 = outlook97.Release(
     "Outlook 98",
     files={**{name: "OL98/" + name for name in _CORE + _MPINT + tuple(a.upper() for a in ADDIN_FILES)}},
     srg_files=("OUTLOOK.SRG",),
     office_files=OFFICE_FILES,
     # CORE.STF line 409: Outlook's S/MIME security (ExSec32.dll), which a message form loads, in the system folder
-    libraries={"EXSEC32.DLL": None},
+    # OUTLAS.DLL, the junk e-mail filter, is in the Office folder ("OutCore Files Group", line 55)
+    libraries={"EXSEC32.DLL": None, "OUTLAS.DLL": OFFICE},
     addin_files=ADDIN_FILES,
     actors=(),
     type_library="MSOUTL85.OLB",
     setup_registry=SETUP_REGISTRY,
     setup_table="MPINT.STF",
-    register_forms=False,
+    forms=FORMS,
+    registered_forms=REGISTERED_FORMS,
+    removed_form_sections=("cfg", "cfg icos1", "cfg icos2"),
     internet_explorer="4.72.3110.8",
 )
 

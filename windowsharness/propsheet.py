@@ -96,7 +96,7 @@ class Sheet:
         # DS_CONTROL, without a caption, frame or popup style, with WS_EX_CONTROLPARENT; it goes in the page area.
         from . import dialogs
 
-        tmpl = dialogs.parse(emu.read(template, 0x4000))
+        tmpl = dialogs.template_at(emu, template)
         tmpl.style = (tmpl.style | 0x40000000 | 0x00010000 | 0x400) & ~(0x80 | 0x00C00000 | 0x00080000 | 0x80000000
                                                                        | 0x08000000 | 0x10000000 | 0x00040000)
         tmpl.exstyle = getattr(tmpl, "exstyle", 0) | 0x10000
@@ -132,7 +132,7 @@ class Sheet:
             if not found:
                 return b""
             template = found[0]
-        return dialogs.parse(emu.read(template, 0x4000)).title or b""
+        return dialogs.template_at(emu, template).title or b""
 
     def select(self, index: int) -> bool:
         """Change to another tab, as a click on it does: the page shown is asked first (PSN_KILLACTIVE) and may
@@ -381,7 +381,7 @@ def _layout(emu, sheet: Sheet, wizard: bool) -> None:
             if not found:
                 continue
             template = found[0]
-        tmpl = dialogs.parse(emu.read(template, 0x4000))
+        tmpl = dialogs.template_at(emu, template)
         units = user32.dialog_base_units(tmpl)
         _, _, w, h = user32.dialog_units(tmpl.rect, units)
         width, height = max(width, w), max(height, h)

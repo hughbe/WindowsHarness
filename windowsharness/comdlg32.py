@@ -452,7 +452,7 @@ def _init(emu, hwnd: int, st: dict) -> int:
         instance = emu.u32(p + O_INSTANCE)
         child = None
         if flags & OFN_ENABLETEMPLATEHANDLE:
-            child = dialogs.parse(emu.read(instance, 0x4000))
+            child = dialogs.template_at(emu, instance)
         elif flags & OFN_ENABLETEMPLATE:
             name = emu.u32(p + O_TEMPLATE)
             child = dialogs.template(emu, emu.cstr(name).decode("cp1252") if name >= 0x10000 else name, instance)

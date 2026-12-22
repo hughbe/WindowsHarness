@@ -19,6 +19,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from unicorn import UcError
+
 from .emu import EmuError
 
 WM_INITDIALOG = 0x0110
@@ -59,6 +61,21 @@ def _sz_or_ord(data: bytes, pos: int):
     while data[end:end + 2] != b"\0\0":
         end += 2
     return data[pos:end].decode("utf-16-le"), end + 2
+
+
+def template_at(emu, address: int) -> Template:
+    """The dialog template at `address` in the program's memory. A template doesn't say how long it is, so what is there is read a
+    page at a time, up to the end of the memory the program has there (a template in a block from the heap may end next to it)."""
+    data = b""
+    while len(data) < 0x4000:
+        at = address + len(data)
+        try:
+            data += bytes(emu.read(at, 0x1000 - (at & 0xFFF)))
+        except UcError:
+            if not data:
+                raise
+            break
+    return parse(data)
 
 
 def parse(data: bytes) -> Template:

@@ -757,3 +757,14 @@ def test_a_snapshot_keeps_the_reservations_it_had():
     emu.restore(before)
     assert winapi.VirtualAlloc(emu, 0x3F000000, 0x10000, both, 4) == 0x3F000000
     assert emu.read(0x3F000000, 4) == bytes(4)
+
+
+def test_wide_string_functions_take_each_wchar_t_as_it_is(emulator):
+    """wcsncpy and wcsrchr take each wchar_t for a character, among them half of a surrogate pair, which data that isn't text can hold."""
+    from windowsharness import msvcrt
+
+    emu = emulator
+    source, copy = emu.alloc(16), emu.alloc(16)
+    emu.write(source, b"A\0\x00\xd8B\0\0\0")
+    assert msvcrt.wcsncpy(emu, copy, source, 4) == copy and emu.read(copy, 8) == b"A\0\x00\xd8B\0\0\0"
+    assert msvcrt.wcsrchr(emu, source, 0xD800) == source + 2

@@ -125,3 +125,18 @@ def test_a_new_message_closed_without_saving_in_outlook_started_again():
         assert (stopped.kind, str(stopped), steps) == ("exit", "exit at 0x00000000: ExitProcess(0)", []), emu.messages
         assert emu.messages == ["Do you want to save changes?"]
         kept = outlook97.machine(emu)
+
+
+def test_setup_s_forms_and_junk_filter_are_installed():
+    """MPINT.STF line 778 registers Outlook 98's 32 forms in the local forms registry, through EMSUIX32.DLL's own code,
+    and 787 removes the files that "Visuals for Forms Design" would keep. CORE.STF lines 55 and 78 copy the junk
+    e-mail filter, OUTLAS.DLL, and FILTERS.TXT to the Office folder."""
+    from windowsharness import outlook97, outlook98
+
+    emu = outlook98.emulator(profile=None)
+    results = next(e for e in emu.events if e[0] == "register_forms")[1]
+    assert [name for name, _ in results] == list(outlook98.REGISTERED_FORMS)
+    assert [r for _, r in results] == [0] * 32
+    kept = {p.rsplit("\\", 1)[1] for p in emu.files if p.startswith(outlook97.FORMS.upper() + "\\")}
+    assert "SCHDREQ.CFG" in kept and "SCDREQL.ICO" in kept and "NOTE.CFG" not in kept
+    assert outlook98.OFFICE + "\\FILTERS.TXT" in emu.files and outlook98.OFFICE + "\\OUTLAS.DLL" in emu.files

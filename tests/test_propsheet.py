@@ -1,5 +1,7 @@
 """Property sheets' and wizards' layout (propsheet._layout), as Wine's COMCTL32 lays them out."""
 
+import struct
+
 import pytest
 
 from windowsharness import propsheet, user32
@@ -50,3 +52,17 @@ def test_a_wizard_s_back_and_next_touch_and_cancel_ends_a_padding_from_the_right
     assert [ws[buttons[i]].rect for i in (propsheet.IDC_BACK, propsheet.IDC_NEXT, 2)] == [
         [-275, 11, 83, 23], [-192, 11, 83, 23], [-96, 11, 83, 23]]
     assert ws[sheet.hwnd].client_size == (0, 47)
+
+
+def test_a_page_s_template_may_end_where_the_program_s_memory_does(emu):
+    """A dialog template has no length, so dialogs.template_at reads up to the end of the memory it is in: a template whose last
+    byte is the last one mapped is read whole."""
+    from windowsharness import dialogs
+
+    text = "Other".encode("utf-16-le") + b"\0\0"
+    data = struct.pack("<IIHhhhh", 0x40000000, 0, 0, 1, 2, 30, 40) + b"\0\0\0\0" + text
+    page = 0x7E000000
+    emu.uc.mem_map(page, 0x1000)
+    emu.uc.mem_write(page + 0x1000 - len(data), data)
+    template = dialogs.template_at(emu, page + 0x1000 - len(data))
+    assert (template.title, template.rect, template.controls) == ("Other", (1, 2, 30, 40), [])

@@ -24,7 +24,7 @@ from typing import Callable, Dict, List
 
 from . import o97corpus as c, o98corpus
 
-NOTES = os.environ.get("R3_NOTES")
+NOTES = os.environ.get("R3_NOTES") or os.environ.get("R4_NOTES")  # the folder the notes go to, when set
 W = list(o98corpus.OUTLOOK98.rules_wizard)  # Tools > Rules Wizard...
 
 # The first page's list: the two events, then the templates

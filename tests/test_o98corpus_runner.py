@@ -147,3 +147,14 @@ def test_round_3_case_names_are_new(monkeypatch):
     earlier = {(case.section, case.name) for case in o98corpus_r1.cases()} | {
         (case.section, name) for case in o98corpus_r2.cases() for name in (case.name, "Run_" + case.name)}
     assert not {(case.section, case.name) for case in o98corpus_r3.cases()} & earlier
+
+
+def test_round_4_case_names_are_new(monkeypatch):
+    """Round 4's stems are unique, and none is one of an earlier round's."""
+    from windowsharness import o98corpus_r2, o98corpus_r3, o98corpus_r4
+
+    monkeypatch.setattr(o97corpus, "_CURRENT", [o98corpus_r4.ROUND4])
+    mine = [(case.section, case.name) for case in o98corpus_r4.cases()]
+    assert len(mine) == len(set(mine)) and {section for section, _ in mine} == set(o98corpus_r4.SECTIONS)
+    earlier = {(case.section, name) for case in o98corpus_r2.cases() for name in (case.name, "Run_" + case.name)}
+    assert not set(mine) & (earlier | {(case.section, case.name) for round in (o98corpus_r1, o98corpus_r3) for case in round.cases()})

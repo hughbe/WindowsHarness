@@ -46,11 +46,13 @@ def _variadic(*names: str):
 
 
 def _wstr(emu, addr: int) -> str:
+    """A string of wchar_t, each a character of the result. The C functions take a wchar_t for what it is ("Copy characters
+    of one string to another", wcsncpy), so half of a surrogate pair is one too."""
     out = bytearray()
     while True:
         ch = emu.read(addr + len(out), 2)
         if ch == b"\0\0":
-            return out.decode("utf-16-le")
+            return "".join(map(chr, struct.unpack(f"<{len(out) // 2}H", out)))
         out += ch
 
 
@@ -252,7 +254,7 @@ def wcschr(emu, s, ch):
 
 @crt("wcscpy")
 def wcscpy(emu, dst, src):
-    emu.write(dst, _wstr(emu, src).encode("utf-16-le") + b"\0\0")
+    emu.write(dst, _wstr(emu, src).encode("utf-16-le", "surrogatepass") + b"\0\0")
     return dst
 
 
@@ -797,7 +799,7 @@ def _rotr(emu, value, shift):
 @crt("wcsncpy")
 def wcsncpy(emu, dst, src, count):
     text = _wstr(emu, src)[:count]
-    emu.write(dst, text.encode("utf-16-le") + bytes(2 * (count - len(text))))
+    emu.write(dst, text.encode("utf-16-le", "surrogatepass") + bytes(2 * (count - len(text))))
     return dst
 
 
