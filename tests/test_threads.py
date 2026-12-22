@@ -503,3 +503,26 @@ def test_a_sleep_ends_at_its_time_although_another_process_s_timer_is_late():
     before = clock.now(emu)
     threads.Sleep(emu, 10)
     assert clock.now(emu) - before == 10_000
+
+
+def test_a_task_that_queues_itself_again_lets_the_other_threads_run():
+    """A thread of a thread pool takes a packet from its completion port and posts another, without end. A thread made
+    after it still gets a turn."""
+    emu = machine()
+    marks = []
+
+    def mark(emu, n):
+        marks.append(n)
+        assert len(marks) < 100, "the second thread never ran"
+        return 0
+
+    emu.handlers["Mark"] = (mark, 1)
+    port, out = system.CreateIoCompletionPort(emu, 0xFFFFFFFF, 0, 0, 0), emu.alloc(4)
+    task = (Code(emu).push(1).call("Mark")
+            .push(0).push(0).push(0).push(port).call("PostQueuedCompletionStatus")
+            .push(0xFFFFFFFF).push(out).push(out).push(out).push(port).call("GetQueuedCompletionStatus"))
+    task.raw(b"\xE9" + struct.pack("<i", -len(b"".join(task.parts)) - 5))  # jmp to the start
+    threads.create(emu, task.place(), 0, 0)
+    threads.create(emu, Code(emu).push(2).call("Mark").raw(b"\xC2\x04\x00").place(), 0, 0)  # ret 4
+    assert threads.wait(emu, lambda: 2 in marks, 1000, "the second thread")
+    assert marks == [1, 2]

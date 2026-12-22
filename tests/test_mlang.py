@@ -1,5 +1,7 @@
 """The MLang stand-in (mlang.py) against the real 32-bit MLANG.DLL: both get the same calls in the same emulator."""
+import itertools
 import struct
+from string import ascii_lowercase
 
 import pytest
 
@@ -7,10 +9,10 @@ from windowsharness import com, mlang, ole32, other, seh64
 from test_messaging import machine
 from test_win64 import image
 from windowsharness.emu import EmuError, Emulator
-from windowsharness.mlang_tables import CHARSETS, CODE_PAGES, MIMECONTF_MIME_REGISTRY
+from windowsharness.mlang_tables import CHARSETS, CODE_PAGES, LANGUAGES, MIMECONTF_MIME_REGISTRY
 
-GET_CODE_PAGE_INFO, GET_CHARSET_INFO, IS_CONVERTIBLE, TO_UNICODE, FROM_UNICODE, IN_STREAM, SET_MIME_SOURCE = (
-    4, 7, 8, 10, 11, 18, 26)
+GET_CODE_PAGE_INFO, GET_CHARSET_INFO, IS_CONVERTIBLE, TO_UNICODE, FROM_UNICODE, LCID_FROM_NAME, IN_STREAM, \
+    SET_MIME_SOURCE = 4, 7, 8, 10, 11, 14, 18, 26
 IID = mlang.INTERFACES["IMultiLanguage2"][0]
 
 
@@ -73,6 +75,23 @@ def test_charset_info(both, source):
     known = [name for table in CHARSETS.values() for name in table]
     for name in known + [n.upper() for n in known] + ["", "none-such", "windows-1252 "]:
         same(both, info(GET_CHARSET_INFO, 120, other.alloc_bstr(both[0], name)))
+
+
+def test_language_names(both, source):
+    """Every language of two letters, with and without a country, and names MLang knows only in part or not at all."""
+    letters = ["".join(pair) for pair in itertools.product(ascii_lowercase, repeat=2)]
+    odd = ["", "e", "-", "EN-US", "en-", "en-us ", "en_us", "enu", "english", "sr-Latn-CS", "i-default", "x-klingon"]
+
+    def call(name):
+        def give(emu, ml):
+            p_lcid = emu.alloc_bytes(b"\xCC" * 4)
+            return emu.vcall(ml, LCID_FROM_NAME, p_lcid, other.alloc_bstr(emu, name)) & 0xFFFFFFFF, emu.u32(p_lcid)
+        return give
+
+    for name in [*LANGUAGES, *letters, *(name + "-us" for name in letters), *odd]:
+        same(both, call(name))
+    for args in ((0, other.alloc_bstr(both[0], "en")), (both[0].alloc(4), 0)):
+        assert same(both, lambda emu, ml: emu.vcall(ml, LCID_FROM_NAME, *args) & 0xFFFFFFFF) == mlang.E_INVALIDARG
 
 
 def test_a_source_that_does_not_exist(both):

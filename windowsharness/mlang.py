@@ -13,7 +13,7 @@ from __future__ import annotations
 import struct
 
 from .emu import EmuError
-from .mlang_tables import CHARSETS, CODE_PAGES, MIMECONTF_MIME_REGISTRY
+from .mlang_tables import CHARSETS, CODE_PAGES, LANGUAGES, MIMECONTF_MIME_REGISTRY
 from .other import read_bstr
 from .standin import INTERFACES, StandIn, iid
 from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS
@@ -186,6 +186,17 @@ class MultiLanguage(StandIn):
             emu.write(out, text[:room])
         emu.put_u32(p_room, len(text) // unit if fits else 0)
         return fits
+
+    def GetLcidFromRfc1766(self, emu, p_lcid, name):
+        """S_FALSE when only the language, the name's first two letters, is known."""
+        if not p_lcid or not name:
+            return E_INVALIDARG
+        text = read_bstr(emu, name).lower()
+        found = LANGUAGES.get(text, LANGUAGES.get(text[:2]))
+        if found is None:
+            return E_FAIL
+        emu.put_u32(p_lcid, found)
+        return S_OK if text in LANGUAGES else S_FALSE
 
     def ConvertStringInIStream(self, emu, p_mode, flags, fallback, source, target, stream_in, stream_out):
         """The rest of one stream, converted and written to the other."""

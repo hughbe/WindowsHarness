@@ -415,13 +415,16 @@ def PostQueuedCompletionStatus(emu, port, transferred, key, overlapped):
 @api("GetQueuedCompletionStatus", 5)
 def GetQueuedCompletionStatus(emu, port, p_transferred, p_key, p_overlapped, ms):
     """The first packet on the port, waiting for one for up to `ms`. On a timeout the OVERLAPPED pointer is NULL and
-    the last error WAIT_TIMEOUT."""
+    the last error WAIT_TIMEOUT. When a packet is there already, the other threads get a turn first: a thread pool's
+    task that queues itself again (Office's does) would otherwise keep them from running."""
     from . import threads
 
     obj = objects(emu).get(port)
     if obj is None or obj["kind"] != "completion port":
         emu.last_error = ERROR_INVALID_HANDLE
         return 0
+    if obj["packets"]:
+        threads.yield_turn(emu)
     if not threads.wait(emu, lambda: bool(obj["packets"]), ms, f"completion port 0x{port:X}"):
         emu.put_ptr(p_overlapped, 0)
         emu.last_error = WAIT_TIMEOUT

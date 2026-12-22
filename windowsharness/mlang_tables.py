@@ -1,5 +1,6 @@
 """What Internet Explorer 5.01's MLANG.DLL 5.00.2919.6304 says of each code page and charset it knows, as its
-GetCodePageInfo and GetCharsetInfo give them. mlang.py answers from these tables. The DLL has a set of tables for
+GetCodePageInfo and GetCharsetInfo give them, and of each language name, as its GetLcidFromRfc1766 gives it. mlang.py
+answers from these tables. The DLL has a set of tables for
 each source that SetMimeDBSource names: the registry, as its own DllRegisterServer fills it, and the DLL itself."""
 
 MIMECONTF_MIME_REGISTRY, MIMECONTF_MIME_LATEST = 0x20000000, 0x40000000
@@ -615,4 +616,26 @@ CHARSETS = {
         "x-user-defined": (50000, 50000, "x-user-defined"),
         "x-x-big5": (950, 950, "x-x-big5"),
     },
+}
+
+# The locale ID of each RFC 1766 language name.
+LANGUAGES = {
+    "af": 0x436, "ar": 0x1, "as": 0x44d, "az": 0x82c, "be": 0x423, "bg": 0x402, "bn": 0x445, "ca": 0x403, "cs": 0x405,
+    "da": 0x406, "de": 0x407, "el": 0x408, "en": 0x9, "es": 0x40a, "et": 0x425, "eu": 0x42d, "fa": 0x429, "fi": 0x40b,
+    "fo": 0x438, "fr": 0x40c, "gd": 0x43c, "gu": 0x447, "he": 0x40d, "hi": 0x439, "hr": 0x41a, "hu": 0x40e, "hy": 0x42b,
+    "id": 0x421, "is": 0x40f, "it": 0x410, "ja": 0x411, "ka": 0x437, "kk": 0x43f, "kn": 0x44b, "ko": 0x412, "lt": 0x427,
+    "lv": 0x426, "mk": 0x42f, "ml": 0x44c, "mr": 0x44e, "ms": 0x43e, "mt": 0x43a, "ne": 0x861, "nl": 0x413, "no": 0x414,
+    "or": 0x448, "pa": 0x446, "pl": 0x415, "pt": 0x816, "rm": 0x417, "ro": 0x418, "ru": 0x419, "sa": 0x44f, "sb": 0x42e,
+    "sk": 0x41b, "sl": 0x424, "sq": 0x41c, "sr": 0xc1a, "sv": 0x41d, "sw": 0x441, "sx": 0x430, "ta": 0x449, "te": 0x44a,
+    "th": 0x41e, "tn": 0x432, "tr": 0x41f, "ts": 0x431, "tt": 0x444, "uk": 0x422, "ur": 0x420, "uz": 0x443, "vi": 0x42a,
+    "xh": 0x434, "yi": 0x43d, "zh": 0x4, "zu": 0x435, "ar-ae": 0x3801, "ar-bh": 0x3c01, "ar-dz": 0x1401, "ar-eg": 0xc01,
+    "ar-iq": 0x801, "ar-jo": 0x2c01, "ar-kw": 0x3401, "ar-lb": 0x3001, "ar-ly": 0x1001, "ar-ma": 0x1801, "ar-om":
+    0x2001, "ar-qa": 0x4001, "ar-sa": 0x401, "ar-sy": 0x2801, "ar-tn": 0x1c01, "ar-ye": 0x2401, "de-at": 0xc07, "de-ch":
+    0x807, "de-li": 0x1407, "de-lu": 0x1007, "en-au": 0xc09, "en-bz": 0x2809, "en-ca": 0x1009, "en-gb": 0x809, "en-ie":
+    0x1809, "en-jm": 0x2009, "en-nz": 0x1409, "en-ph": 0x3409, "en-tt": 0x2c09, "en-us": 0x409, "en-za": 0x1c09,
+    "en-zw": 0x3009, "es-bo": 0x400a, "es-cl": 0x340a, "es-co": 0x240a, "es-cr": 0x140a, "es-do": 0x1c0a, "es-ec":
+    0x300a, "es-gt": 0x100a, "es-hn": 0x480a, "es-mx": 0x80a, "es-ni": 0x4c0a, "es-pa": 0x180a, "es-pe": 0x280a,
+    "es-pr": 0x500a, "es-py": 0x3c0a, "es-sv": 0x440a, "es-uy": 0x380a, "es-ve": 0x200a, "fr-be": 0x80c, "fr-ca": 0xc0c,
+    "fr-ch": 0x100c, "fr-lu": 0x140c, "fr-mc": 0x180c, "it-ch": 0x810, "nl-be": 0x813, "pt-br": 0x416, "ro-mo": 0x818,
+    "ru-mo": 0x819, "sv-fi": 0x81d, "zh-cn": 0x804, "zh-hk": 0xc04, "zh-sg": 0x1004, "zh-tw": 0x404,
 }
