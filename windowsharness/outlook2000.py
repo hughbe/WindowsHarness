@@ -16,7 +16,8 @@ stub, which finds MSMAPI32.DLL, Outlook's MAPI 5.5, through Windows Installer (m
 
 from __future__ import annotations
 
-from functools import lru_cache
+import dataclasses
+from functools import lru_cache, partial
 from typing import Dict, Optional, Tuple
 
 from . import binary, messaging, outlook97, registry
@@ -96,8 +97,9 @@ def path(file: str) -> Optional[str]:
     return binary.path("OL2000/" + file) if file in binary.OUTLOOK2000_FILES else None
 
 
-def install(emu: Emulator) -> None:
-    """What Outlook 2000's setup puts on the machine."""
+def install(emu: Emulator, chosen: bool = True) -> None:
+    """What Outlook 2000's setup puts on the machine, and with `chosen` what the Startup wizard leaves when the user
+    chooses Corporate or Workgroup in it (STARTUP_WIZARD), so that Outlook starts without it."""
     p = package()
 
     def read(file: str) -> Optional[bytes]:
@@ -122,6 +124,29 @@ def install(emu: Emulator) -> None:
     _custom_actions(emu)
     registry.import_registration(emu, OUTLOOK_EXPRESS)
     _type_libraries(emu, components)
+    if chosen:
+        registry.import_registration(emu, STARTUP_WIZARD)
+
+
+# What the Startup wizard (STARTWIZ.DLL), which Outlook runs the first time, leaves when "Corporate or Workgroup" is
+# chosen on its E-mail Service Options page: the mail support, and the component that leads the MAPI stub to
+# MSMAPI32.DLL. tests/test_outlook2000.py runs the wizard and compares.
+STARTUP_WIZARD = """REGEDIT4
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Office\\9.0\\Outlook\\Setup]
+"MailSupport"=dword:00000001
+"PIMOnly"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Office\\8.0\\Outlook\\Setup]
+"MailSupport"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\Mail\\Microsoft Outlook]
+"MSIComponentID"="{FF1D0740-D227-11D1-A4B0-006008AF820E}"
+
+[HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\9.0\\Outlook\\Setup]
+"MailSupport"=dword:00000001
+"PrimaryClient"=dword:00000000
+"""
 
 
 def _custom_actions(emu: Emulator) -> None:
@@ -172,5 +197,7 @@ OUTLOOK2000 = outlook97.Release(
 
 def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = True, **kwargs) -> Emulator:
     """An emulator with Outlook 2000 installed and a profile named `profile`, made with Outlook 2000's own MAPI
-    (outlook97.emulator with OUTLOOK2000)."""
-    return outlook97.emulator(profile=profile, real_mapi=real_mapi, outlook=OUTLOOK2000, **kwargs)
+    (outlook97.emulator with OUTLOOK2000). Without a profile it is as setup leaves it, and Outlook starts with its
+    Startup wizard, then the Microsoft Outlook Setup Wizard, which makes the profile."""
+    release = OUTLOOK2000 if profile else dataclasses.replace(OUTLOOK2000, install=partial(install, chosen=False))
+    return outlook97.emulator(profile=profile, real_mapi=real_mapi, outlook=release, **kwargs)
