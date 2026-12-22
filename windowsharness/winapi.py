@@ -1473,12 +1473,28 @@ def _region(emu, addr):
     return next((r for r in regions(emu) if r[0] <= addr < r[0] + r[1]), None)
 
 
+def _reserve_at(emu, addr, size, protect):
+    """The region for a reservation of [addr, addr + size), or None if the range isn't free."""
+    from .emu import USER_SPACE_END, USER_SPACE_START
+
+    base, end = addr & ~0xFFFF, (addr + size + 0xFFF) & ~0xFFF
+    if not size or base < USER_SPACE_START or end > USER_SPACE_END or emu._free_base(base, end - base) != base:
+        return None
+    emu.map_memory(base, end - base)
+    emu.reservations[base] = end - base
+    regions(emu).append([base, end - base, {}, MEM_PRIVATE, protect])
+    return regions(emu)[-1]
+
+
 @api("VirtualAlloc", 4)
 def VirtualAlloc(emu, addr, size, kind, protect):
     """Reserves on 64 KB boundaries and commits whole pages, as Windows does. Committed pages read as zeros the
-    first time."""
+    first time. A reservation at an address asked for starts at the 64 KB boundary below it, and fails if anything in
+    its range is taken."""
     if addr:
         region = _region(emu, addr)
+        if region is None and kind & MEM_RESERVE:
+            region = _reserve_at(emu, addr, size, protect)
         if region is None:
             emu.last_error = 487  # ERROR_INVALID_ADDRESS
             return 0
@@ -1511,6 +1527,8 @@ def VirtualFree(emu, addr, size, kind):
             emu.last_error = 87  # ERROR_INVALID_PARAMETER
             return 0
         regions(emu).remove(region)
+        if addr in emu.reservations:
+            emu.unmap_memory(addr, emu.reservations.pop(addr))
         return 1
     start, end = addr & ~0xFFF, (addr + size + 0xFFF) & ~0xFFF
     if not size:
@@ -1559,6 +1577,17 @@ def VirtualProtect(emu, addr, size, protect, p_old):
                 region[2][page] = protect
     if p_old:
         emu.put_u32(p_old, old)
+    return 1
+
+
+@api("FlushInstructionCache", 3)
+def FlushInstructionCache(emu, process, base, size):
+    """Drops the translations of the code in the range, or all of them without one. A program calls it after writing
+    code: Outlook 2013's MSO.DLL does, in memory it asks VirtualAlloc for."""
+    if base and size:
+        emu.drop_code(base, base + size)
+    else:
+        emu.flush_code()
     return 1
 
 

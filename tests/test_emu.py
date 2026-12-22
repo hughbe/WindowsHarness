@@ -707,3 +707,53 @@ def test_a_region_mapped_after_a_larger_one_keeps_its_translated_code():
     uc.emu_start(code, code + 0x20)
     # The block before the end address is always translated again; the block at `code` should not be.
     assert code not in translated
+
+
+def test_virtual_alloc_reserves_at_the_address_asked_for():
+    """Outlook 2013's MSO.DLL asks for executable memory from 0x3F000000 up, and tries every free address in turn
+    until it gets some. VirtualFree gives the range back."""
+    from windowsharness import winapi
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    alloc, reserve, commit = winapi.VirtualAlloc, winapi.MEM_RESERVE, winapi.MEM_COMMIT
+    assert alloc(emu, 0x3F000000, 0x10000, reserve | commit, 0x40) == 0x3F000000
+    assert emu.read(0x3F000000, 0x10000) == bytes(0x10000)
+    emu.write(0x3F000000, b"\xb8\x07\x00\x00\x00\xc3")  # mov eax, 7; ret
+    assert emu.call(0x3F000000) == 7
+    emu.write(0x3F000001, b"\x08")
+    assert winapi.HANDLERS["FlushInstructionCache"][0](emu, 0xFFFFFFFF, 0x3F000000, 6) == 1
+    assert emu.call(0x3F000000) == 8
+    out = emu.alloc(28)
+    assert winapi.VirtualQuery(emu, 0x3F001000, out, 28) == 28
+    assert struct.unpack("<7I", emu.read(out, 28)) == (0x3F001000, 0x3F000000, 0x40, 0xF000, commit, 0x40,
+                                                       winapi.MEM_PRIVATE)
+    # A reservation starts on a 64 KB boundary, and fails where something in its range is taken or no reservation is.
+    assert alloc(emu, 0x3F028000, 0x1000, reserve, 4) == 0x3F028000
+    assert winapi._region(emu, 0x3F028000)[:2] == [0x3F020000, 0x9000]
+    for address, size, kind in ((0x3EFF0000, 0x20000, reserve), (HEAP_BASE, 0x1000, reserve), (0x7FFF0000, 0x1000, reserve),
+                                (0x3F100000, 0x1000, commit)):
+        assert alloc(emu, address, size, kind, 4) == 0
+        assert emu.last_error == 487
+    assert winapi.VirtualFree(emu, 0x3F000000, 0, winapi.MEM_RELEASE) == 1
+    assert all(not b <= 0x3F000000 <= e for b, e, _ in emu.uc.mem_regions())
+    assert alloc(emu, 0x3F000000, 0x10000, reserve | commit, 0x40) == 0x3F000000
+    assert emu.read(0x3F000000, 6) == bytes(6)
+
+
+def test_a_snapshot_keeps_the_reservations_it_had():
+    from windowsharness import winapi
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    both = winapi.MEM_RESERVE | winapi.MEM_COMMIT
+    before = emu.snapshot()
+    winapi.VirtualAlloc(emu, 0x3F000000, 0x10000, both, 4)
+    emu.write(0x3F000000, b"kept")
+    kept = emu.snapshot()
+    winapi.VirtualFree(emu, 0x3F000000, 0, winapi.MEM_RELEASE)
+    emu.restore(kept)
+    assert emu.read(0x3F000000, 4) == b"kept"
+    emu.restore(before)
+    assert winapi.VirtualAlloc(emu, 0x3F000000, 0x10000, both, 4) == 0x3F000000
+    assert emu.read(0x3F000000, 4) == bytes(4)

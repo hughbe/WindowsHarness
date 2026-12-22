@@ -31,7 +31,7 @@ import pickle
 import struct
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 import pefile
@@ -451,6 +451,8 @@ class Emulator:
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
         self.heap_segment = HEAP_BASE  # where the segment heap_top is in starts (_new_heap_segment)
+        # What VirtualAlloc mapped at an address the program asked for: its size, by where it starts.
+        self.reservations: Dict[int, int] = {}
         self.heap_full: List[Tuple[int, int, int]] = []  # earlier segments: (start, the top they were left at, end)
         # every range the heap has mapped, (start, end), in this run or one a restore undid (which stays mapped)
         self.heap_mappings: List[Tuple[int, int]] = [(HEAP_BASE, HEAP_BASE + HEAP_SIZE)]
@@ -1663,7 +1665,7 @@ class Emulator:
             py_state = pickle.dumps(py_state, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:  # state a pickle can't hold, such as a lambda
             py_state = copy.deepcopy(py_state)
-        return Snapshot(self.uc.context_save(), regions, py_state)
+        return Snapshot(self.uc.context_save(), regions, py_state, dict(self.reservations))
 
     _SAVED = ("heap_top", "heap_end", "heap_segment", "heap_full", "heap_sizes", "heap_capacity", "heap_free",
               "files", "handles", "state", "_routines", "_routine_top")
@@ -1711,6 +1713,13 @@ class Emulator:
     def restore(self, snap: "Snapshot") -> None:
         self.uc.context_restore(snap.context)
         self._drop_stale_code()
+        for base, size in list(self.reservations.items()):
+            if snap.reservations.get(base) != size:
+                self.unmap_memory(base, self.reservations.pop(base))
+        for base, size in snap.reservations.items():
+            if base not in self.reservations:
+                self.map_memory(base, size)
+                self.reservations[base] = size
         saved = dict(snap.regions)
         for begin, end, _ in list(self.uc.mem_regions()):
             # what this run keeps of the region (the heap up to its present top), before the snapshot's top is back
@@ -1749,3 +1758,4 @@ class Snapshot:
     context: object
     regions: List[Tuple[int, bytes]]
     py_state: object  # the Python state, pickled, or deep-copied if it can't be
+    reservations: Dict[int, int] = field(default_factory=dict)  # Emulator.reservations
