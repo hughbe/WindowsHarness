@@ -2141,6 +2141,42 @@ def CreateDIBSection(emu, hdc, p_info, usage, p_bits, section, offset):
                                             "info": _info_bytes(emu, p_info)}))
 
 
+def _section_colours(emu, hdc) -> Optional[tuple]:
+    """(the DIB section selected into `hdc`, its header's size, its number of colours), or None when it isn't one
+    with a colour table."""
+    d = dc(emu, hdc)
+    o = obj(emu, d.objects.get(OBJ_BITMAP)) if d else None
+    if o is None or "bits" not in o.data or "info" not in o.data or o.data["bpp"] > 8:
+        return None
+    size, _, _, _, _, colours = _header(o.data["info"])
+    return (o, size, colours) if size >= 40 else None
+
+
+@api("GetDIBColorTable", 4)
+def GetDIBColorTable(emu, hdc, start, count, p):
+    """RGBQUADs of the selected DIB section's colour table, as many as it has from `start`; 0 for anything else."""
+    found = _section_colours(emu, hdc)
+    if found is None or start >= found[2]:
+        return 0
+    o, size, colours = found
+    count = min(count, colours - start)
+    emu.write(p, o.data["info"][size + 4 * start:size + 4 * (start + count)])
+    return count
+
+
+@api("SetDIBColorTable", 4)
+def SetDIBColorTable(emu, hdc, start, count, p):
+    found = _section_colours(emu, hdc)
+    if found is None or start >= found[2]:
+        return 0
+    o, size, colours = found
+    count = min(count, colours - start)
+    info = o.data["info"]
+    o.data["info"] = info[:size + 4 * start] + emu.read(p, 4 * count) + info[size + 4 * (start + count):]
+    o.data.pop("image", None)
+    return count
+
+
 @api("GetBitmapBits", 3)
 def GetBitmapBits(emu, bitmap, size, p):
     o = obj(emu, bitmap)

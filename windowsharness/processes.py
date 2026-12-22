@@ -58,6 +58,11 @@ SHARED_STATE: Dict[str, Callable[[], object]] = {
     "file_opens": dict,
     "com_classes": dict,
     "password_cache": dict,
+    # what Windows Installer has installed and published (msi.py)
+    "published_components": dict,
+    "published_app_data": dict,
+    "installed_products": dict,
+    "installed_features": dict,
     "components": set,  # what is installed on top of Windows (winapi.install_component)
 }
 # Emulator attributes every process shares: the DLLs a run lets programs load, and the programs it lets them start

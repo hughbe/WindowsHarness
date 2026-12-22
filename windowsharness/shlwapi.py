@@ -6,7 +6,7 @@ It is a fake module that LoadLibrary finds only on a machine where Internet Expl
 (winapi.FAKE_MODULE_INSTALLED_WITH, winapi.install_component), as Windows NT 4.0 doesn't have it. What each function
 does and returns follows Wine's (dlls/kernelbase/path.c and string.c, where SHLWAPI's own forwards to them).
 
-PathAddBackslashA, PathAppendA and PathStripPathA work on ANSI paths, stepping over a double-byte character's trail
+The Path functions work on ANSI paths, stepping over a double-byte character's trail
 byte as CharNextA does; StrCpyW copies a Unicode string."""
 
 from __future__ import annotations
@@ -183,10 +183,116 @@ def _str_cpy_w(emu, p_dst, p_src):
     return p_dst
 
 
+def _path_find_file_name(emu, p_path):
+    return p_path + file_name_offset(emu.cstr(p_path)) if p_path else 0
+
+
+def _is_drive(path: bytes) -> bool:
+    return path[:1].isalpha() and path[1:2] == b":"
+
+
+def remove_file_spec(path: bytes) -> Optional[bytes]:
+    """Wine's PathRemoveFileSpec: `path` without its last component and the backslash before it, but never without
+    its root. None when there was nothing to take away."""
+    if not path:
+        return None
+    if _is_drive(path):
+        root = 3 if path[2:3] == b"\\" else 2
+    else:
+        root = 1 if path[:1] == b"\\" else 0
+        if path[root + 1:root + 2] != b"?":
+            if path[root:root + 1] == b"\\":
+                root += 1
+            if root > 1 and _is_drive(path[root:]):
+                root += 2
+            if path[root:root + 1] == b"\\" and path[root + 1:root + 2] not in (b"", b"\\"):
+                root += 1
+    last = path.rfind(b"\\", root)
+    if last > root:
+        return path[:last - 1] if path[last - 1:last] == b"\\" else path[:last]
+    return path[:root] if len(path) > root else None
+
+
+def _path_remove_file_spec(emu, p_path):
+    left = remove_file_spec(emu.cstr(p_path)) if p_path else None
+    if left is None:
+        return 0
+    emu.write(p_path + len(left), b"\0")
+    return 1
+
+
+def is_root(path: bytes) -> bool:
+    """Wine's PathIsRoot: "\\", "X:\\", or a UNC path of a server, or of a server and a share, and nothing after."""
+    if _is_unc(path):
+        return path.count(b"\\", 2) <= 1 and not (len(path) > 2 and path.endswith(b"\\"))
+    return path == b"\\" or (len(path) == 3 and path[1:] == b":\\")
+
+
+def _path_remove_backslash(emu, p_path):
+    """The address of the path's last character, where a backslash is replaced by the terminating zero, unless the
+    path is a root."""
+    if not p_path:
+        return 0
+    path = emu.cstr(p_path)
+    last = (list(_chars(emu, path)) or [0])[-1]
+    if path[last:] == b"\\" and not is_root(path):
+        emu.write(p_path + last, b"\0")
+    return p_path + last
+
+
+def _path_file_exists(emu, p_path):
+    from .winapi import HANDLERS
+
+    return int(bool(p_path) and HANDLERS["GetFileAttributesA"][0](emu, p_path) != 0xFFFFFFFF)
+
+
+def _path_is_unc(emu, p_path):
+    return int(bool(p_path) and _is_unc(emu.cstr(p_path)))
+
+
+def _path_is_url(emu, p_path):
+    """Whether the text starts with a URL's scheme: at least two letters, digits, "+", "-" or ".", then a colon
+    (Wine's ParseURL)."""
+    import re
+
+    return int(bool(p_path) and re.match(rb"[A-Za-z0-9+.\-]{2,}:", emu.cstr(p_path)) is not None)
+
+
+def _reg_get_us_value(emu, p_key, p_value, p_type, p_data, p_size, ignore_user, p_default, default_size):
+    """A value from the user's copy of the key (HKEY_CURRENT_USER), unless `ignore_user`, else the machine's
+    (HKEY_LOCAL_MACHINE), else the default the caller gives (Microsoft's SHRegGetUSValue)."""
+    from .winapi import HANDLERS
+
+    def call(name, *args):
+        return HANDLERS[name][0](emu, *args)
+
+    opened = emu.alloc(4)
+    result = 2  # ERROR_FILE_NOT_FOUND
+    for root in (0x80000001, 0x80000002)[1 if ignore_user else 0:]:
+        result = call("RegOpenKeyExA", root, p_key, 0, 0x20019, opened)  # KEY_READ
+        if result == 0:
+            result = call("RegQueryValueExA", emu.u32(opened), p_value, 0, p_type, p_data, p_size)
+            call("RegCloseKey", emu.u32(opened))
+        if result == 0:
+            return 0
+    if p_default and default_size and p_data and p_size and emu.u32(p_size) >= default_size:
+        emu.write(p_data, emu.read(p_default, default_size))
+        emu.put_u32(p_size, default_size)
+        return 0
+    return result
+
+
 FAKE_MODULES["SHLWAPI.DLL"] = {
     "PathAddBackslashA": (_path_add_backslash, 1),
     "PathAppendA": (_path_append, 2),
     "PathStripPathA": (_path_strip_path, 1),
+    "PathFindFileNameA": (_path_find_file_name, 1),
+    "PathRemoveFileSpecA": (_path_remove_file_spec, 1),
+    "PathRemoveBackslashA": (_path_remove_backslash, 1),
+    "PathFileExistsA": (_path_file_exists, 1),
+    "PathIsUNCA": (_path_is_unc, 1),
+    "PathIsURLA": (_path_is_url, 1),
+    "SHRegGetUSValueA": (_reg_get_us_value, 8),
     "StrCpyW": (_str_cpy_w, 2),
 }
 FAKE_MODULE_INSTALLED_WITH["SHLWAPI.DLL"] = INTERNET_EXPLORER_4

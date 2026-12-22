@@ -6,7 +6,7 @@ Each version's files come from its own CD image, checked against their SHA-256 a
 |---|---|---|---|
 | 97 | 5.0.1457.3 | `Office/WMS/WinNT` | OUTLOOK97_ISO, or `binary.py`'s default |
 | 98 | 5.5.2175.1 | `EN/OL98/MPINT.CAB`, `MPINT_2S.CAB` and `MPINT_3S.CAB`, which hold the cabinet set `mpint_1.cab` to `mpint_3.cab` | OUTLOOK98_ISO, or `OUTLOOK98.ISO` in the cache |
-| 2000 | 5.5.2817.0 | `PFILES/COMMON/SYSTEM/MAPI/1033` and its `NT` folder, uncompressed | OUTLOOK2000_ISO, or `OUTLOOK2000.ISO` in the cache |
+| 2000 | 5.5.2817.0 | `PFILES/COMMON/SYSTEM/MAPI/1033` and its `NT` folder, uncompressed | OUTLOOK2000_ISO, or the disc's place under `~/Downloads/Outlook` |
 | 2002 | 10.0.2623 | `OFFICE1.CAB`, the cabinet `OUTLOOK.MSI` installs from, and `FILES/OSP/1033/OSP1.CAB` for the run-time library | OUTLOOK2002_ISO, or `OUTLOOK2002.ISO` in the cache |
 | 2003 | 11.0.5604 | `L2561403.CAB`, `O1561403.CAB` for MSO.DLL, and for the run-time library the merge module `MSDE/MSM/msvcrt.msm` in `MSDE2000/MSDE2KS3.EXE` | OUTLOOK2003_ISO, or `OUTLOOK2003.ISO` in the cache |
 | 2007 | 12.0.4518.1014 | `Ultimater.WW/UltrWW.cab`, `Outlook.en-us/OutlkLR.cab` for the English MSMAPI32.DLL and MAPIR.DLL, and `Office.en-us/msvcr80.dll` | OUTLOOK2007_ISO, or `OUTLOOK2007.ISO` in the cache |
@@ -112,7 +112,8 @@ OUTLOOK98_FILES: Dict[str, Tuple[str, str]] = {
     "MPINT.STF": ("mpint.stf", "31683f164457726ac3ce828d50ca46c67f6eb5e8d87e941840612019ba6b26a4"),
 }
 
-OUTLOOK2000_ISO = os.environ.get("OUTLOOK2000_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2000.ISO"))
+OUTLOOK2000_ISO = os.environ.get("OUTLOOK2000_ISO", os.path.expanduser(
+    "~/Downloads/Outlook/Outlook 2000/1999-05_X04-85647_X04-85647_MSOUTLK9/image/MSOUTLK9.mdf"))
 _O2K = "PFILES/COMMON/SYSTEM/MAPI/1033/"
 OUTLOOK2000_FILES: Dict[str, Tuple[str, str]] = {
     "MAPI32.DLL": (_O2K + "NT/MAPI32.DLL", "919f699618ebd74d8eb5836de150e0bfcbd363070532396fca64671bef845304"),
@@ -506,7 +507,7 @@ def _extract_outlook98() -> None:
             shutil.move(extracted, os.path.join(target, name))
 
 
-def _plain_image(image: str, folder: str) -> str:
+def plain_image(image: str, folder: str) -> str:
     """An ISO 9660 image of 2,048-byte sectors: `image` itself, or for an image of raw sectors (2,352 bytes, or 2,448
     with subchannel data, as an MDF has), its data copied into the cache's `folder` the first time."""
     with open(image, "rb") as f:
@@ -529,7 +530,7 @@ def _extract_outlook2000() -> None:
     """Every file of Outlook 2000's that OUTLOOK2000_FILES lists, into the cache."""
     if not os.path.exists(OUTLOOK2000_ISO):
         raise RuntimeError(f"The Outlook 2000 CD image wasn't found at {OUTLOOK2000_ISO}: set OUTLOOK2000_ISO")
-    image = _plain_image(OUTLOOK2000_ISO, "outlook2000")
+    image = plain_image(OUTLOOK2000_ISO, "outlook2000")
     target = os.path.join(binary.CACHE_DIR, "outlook2000")
     os.makedirs(target, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -545,7 +546,7 @@ def _extract_outlook2002() -> None:
     """Every file of Outlook 2002's that OUTLOOK2002_FILES lists, into the cache."""
     if not os.path.exists(OUTLOOK2002_ISO):
         raise RuntimeError(f"The Outlook 2002 CD image wasn't found at {OUTLOOK2002_ISO}: set OUTLOOK2002_ISO")
-    image = _plain_image(OUTLOOK2002_ISO, "outlook2002")
+    image = plain_image(OUTLOOK2002_ISO, "outlook2002")
     target = os.path.join(binary.CACHE_DIR, "outlook2002")
     os.makedirs(target, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -570,7 +571,7 @@ def _extract_outlook2003() -> None:
     """Every file of Outlook 2003's that OUTLOOK2003_FILES lists, and its run-time library, into the cache."""
     if not os.path.exists(OUTLOOK2003_ISO):
         raise RuntimeError(f"The Outlook 2003 DVD image wasn't found at {OUTLOOK2003_ISO}: set OUTLOOK2003_ISO")
-    image = _plain_image(OUTLOOK2003_ISO, "outlook2003")
+    image = plain_image(OUTLOOK2003_ISO, "outlook2003")
     target = os.path.join(binary.CACHE_DIR, "outlook2003")
     os.makedirs(target, exist_ok=True)
     installer, module, member, sha256 = OUTLOOK2003_RUNTIME
@@ -599,7 +600,7 @@ def _extract_outlook2007() -> None:
     """Every file of Outlook 2007's that OUTLOOK2007_FILES lists, into the cache."""
     if not os.path.exists(OUTLOOK2007_ISO):
         raise RuntimeError(f"The Outlook 2007 DVD image wasn't found at {OUTLOOK2007_ISO}: set OUTLOOK2007_ISO")
-    image = _plain_image(OUTLOOK2007_ISO, "outlook2007")
+    image = plain_image(OUTLOOK2007_ISO, "outlook2007")
     target = os.path.join(binary.CACHE_DIR, "outlook2007")
     os.makedirs(target, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -621,7 +622,7 @@ def _extract_office_cabinets(version: str, iso: str, files: Dict[str, Tuple[str,
     """Every file that `files` lists, from the cabinets on Office 2010's or 2013's DVD, into the cache."""
     if not os.path.exists(iso):
         raise RuntimeError(f"The Outlook {version} DVD image wasn't found at {iso}: set OUTLOOK{version}_ISO")
-    image = _plain_image(iso, f"outlook{version}")
+    image = plain_image(iso, f"outlook{version}")
     target = os.path.join(binary.CACHE_DIR, f"outlook{version}")
     os.makedirs(target, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -666,7 +667,7 @@ def _extract_ie5() -> None:
     if not os.path.exists(OUTLOOK2002_ISO):
         raise RuntimeError(f"The Outlook 2002 CD image, which has Internet Explorer 5.01, wasn't found at "
                            f"{OUTLOOK2002_ISO}: set OUTLOOK2002_ISO")
-    image = _plain_image(OUTLOOK2002_ISO, "outlook2002")
+    image = plain_image(OUTLOOK2002_ISO, "outlook2002")
     target = os.path.join(binary.CACHE_DIR, "ie5")
     os.makedirs(target, exist_ok=True)
     nt_set = [f"{_OSP_IE5}IENT_S{n}.CAB" for n in range(1, 6)]

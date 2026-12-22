@@ -1301,10 +1301,10 @@ def _get_proc_address(emu, module, name):
         exports = emu._exports = {}
         from .emu import export_table
 
-        for ordinal, name, rva, _ in export_table(emu.pe):  # a program has none
+        for ordinal, exported, rva, _ in export_table(emu.pe):  # most programs have none
             exports[ordinal] = emu.base + rva
-            if name:
-                exports[name] = emu.base + rva
+            if exported:
+                exports[exported] = emu.base + rva
     key = name if name < 0x10000 else emu.cstr(name).decode("cp1252")
     address = exports.get(key, 0)
     emu.events.append(("GetProcAddress", key, address))

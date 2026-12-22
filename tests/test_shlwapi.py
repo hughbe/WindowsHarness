@@ -85,3 +85,41 @@ def test_install_internet_explorer_gives_its_version_where_programs_read_it(emu)
     table = registry.table(emu)
     values = table[table.find((0x80000002, "SOFTWARE\\Microsoft\\Internet Explorer"))]
     assert values["Version"][1] == b"4.72.3110.8\0"
+
+
+@pytest.mark.parametrize("path, result, left", [
+    (b"C:\\Windows\\outlook.exe", 1, b"C:\\Windows"), (b"C:\\outlook.exe", 1, b"C:\\"), (b"C:\\", 0, b"C:\\"),
+    (b"outlook.exe", 1, b""), (b"\\\\server\\share\\file", 1, b"\\\\server\\share"), (b"", 0, b"")])
+def test_path_remove_file_spec_takes_the_last_component_but_never_the_root(emu, path, result, left):
+    winapi.install_component(emu, shlwapi.INTERNET_EXPLORER_4)
+    buf = emu.alloc_bytes(path + b"\0")
+    assert _call(emu, "PathRemoveFileSpecA", buf) == result
+    assert emu.cstr(buf) == left
+
+
+@pytest.mark.parametrize("path, left", [(b"C:\\Windows\\", b"C:\\Windows"), (b"C:\\", b"C:\\"), (b"C:\\a", b"C:\\a")])
+def test_path_remove_backslash_keeps_a_root(emu, path, left):
+    winapi.install_component(emu, shlwapi.INTERNET_EXPLORER_4)
+    buf = emu.alloc_bytes(path + b"\0")
+    assert _call(emu, "PathRemoveBackslashA", buf) == buf + len(path) - 1
+    assert emu.cstr(buf) == left
+
+
+@pytest.mark.parametrize("path, url", [(b"http://a", 1), (b"mailto:kim", 1), (b"C:\\a", 0), (b"name", 0)])
+def test_path_is_url_needs_a_scheme_longer_than_a_drive_letter(emu, path, url):
+    winapi.install_component(emu, shlwapi.INTERNET_EXPLORER_4)
+    assert _call(emu, "PathIsURLA", emu.alloc_bytes(path + b"\0")) == url
+
+
+def test_sh_reg_get_us_value_reads_the_users_value_then_the_machines_then_the_default(emu):
+    from windowsharness import registry
+
+    winapi.install_component(emu, shlwapi.INTERNET_EXPLORER_4)
+    registry.import_registration(emu, "REGEDIT4\n[HKEY_CURRENT_USER\\Software\\T]\n\"a\"=\"user\"\n"
+                                      "[HKEY_LOCAL_MACHINE\\Software\\T]\n\"a\"=\"machine\"\n\"b\"=\"all\"\n")
+    key, out, size = emu.alloc_bytes(b"Software\\T\0"), emu.alloc(32), emu.alloc(4)
+    default = emu.alloc_bytes(b"none\0")
+    for name, ignore, wanted in ((b"a", 0, b"user"), (b"a", 1, b"machine"), (b"b", 0, b"all"), (b"c", 0, b"none")):
+        emu.put_u32(size, 32)
+        assert _call(emu, "SHRegGetUSValueA", key, emu.alloc_bytes(name + b"\0"), 0, out, size, ignore, default, 5) == 0
+        assert emu.cstr(out) == wanted

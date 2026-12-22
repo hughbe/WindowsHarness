@@ -87,6 +87,12 @@ class Release:
     removed_form_sections: Optional[Tuple[str, ...]] = None  # the sections removed after that (REMOVED_FORM_SECTIONS)
     # Internet Explorer's version, for a release that needs it installed first (shlwapi.install_internet_explorer)
     internet_explorer: Optional[str] = None
+    # A release that Windows Installer installs: install(emu) puts everything its setup does on the machine, in place of
+    # the steps emulator() takes for Outlook 97 and 98 from the fields above (install_from_setup_tables)
+    install: Optional[Callable[[Emulator], None]] = None
+    program: Optional[str] = None  # OUTLOOK.EXE's name in binary.py, for such a release
+    folder: str = OFFICE  # the folder of OUTLOOK.EXE and the DLLs
+    office: str = "MSO97.DLL"  # Office's shared code, loaded before OUTLLIB.DLL, which imports from it
 
 
 OUTLOOK97 = Release("Outlook 97")
@@ -113,7 +119,7 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
     (codepages.set_ansi_code_page).
 
     `outlook` is the release installed: OUTLOOK97, or another whose files and setup differ (outlook98.OUTLOOK98)."""
-    emu = Emulator(binary.path(outlook.files.get("OUTLOOK.EXE", "OUTLOOK.EXE")))
+    emu = Emulator(binary.path(outlook.program or outlook.files.get("OUTLOOK.EXE", "OUTLOOK.EXE")))
     emu.outlook_release = outlook
     if outlook.internet_explorer:
         from . import shlwapi
@@ -131,12 +137,44 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
     # Outlook's runs, with budgets of hundreds of millions, run uncounted (emu.BLOCKS_PER_STUB_CALL): counting
     # costs a third of the time. A small budget a test gives is still counted exactly.
     emu.uncounted_over = 20_000_000
-    emu.module_path = (OFFICE + "\\OUTLOOK.EXE").encode()
-    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read(installed_copy(emu, "OUTLOOK.EXE")))
+    emu.module_path = (outlook.folder + "\\OUTLOOK.EXE").encode()
     emu.__dict__.setdefault("programs", set()).add("OUTLOOK.EXE")  # COM may start it again as a server (-Embedding)
     registry.install_windows_keys(emu)
-    install_cd_libraries(emu)
     mapi.install(emu)
+    # Office's own message boxes, answered as MessageBoxA answers, and the Assistant's welcome, closed
+    emu.answer_first = [answer_office_message, close_welcome]
+    (outlook.install or install_from_setup_tables)(emu)
+    emu.windows_fpu()
+    emu.hardware_exceptions = True
+    if real_mapi:
+        from . import realmapi
+
+        if outlook.install is None:
+            install_mapi(emu)
+        if outlook.install is None or profile:
+            realmapi.initialize(emu)
+            if outlook.install is None:
+                register_forms(emu)
+            if profile:
+                realmapi.create_profile(emu, profile, PST)
+            realmapi.uninitialize(emu)
+    elif profile:
+        mapisys.setup_profile(emu, profile, PST)
+    emu.run_modal_dialogs = True  # a modal dialog runs and waits for the user, as on Windows
+    from .winapi import load_library_now
+
+    for name in (outlook.office, "OUTLLIB.DLL"):  # as Windows' loader does: what each imports from first
+        if not emu.module_named(name) and not load_library_now(emu, name, emu.libraries[name]):
+            raise EmuError("dllmain", f"{name}'s DllMain failed", 0)
+    return emu
+
+
+def install_from_setup_tables(emu: Emulator) -> None:
+    """What Outlook 97's setup, or Outlook 98's, puts on the machine for the release (Release): its files, the values
+    its setup table writes, Exchange's extension, GAPI32.DLL and MAPISVC.INF."""
+    outlook = release(emu)
+    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read(installed_copy(emu, "OUTLOOK.EXE")))
+    install_cd_libraries(emu)
     emu.data_libraries = {"MSO7ENU.DLL": binary.path(installed_copy(emu, "MSO7ENU.DLL"))}
     from .filesystem import system_directory
 
@@ -156,36 +194,14 @@ def emulator(profile: Optional[str] = "Outlook", real_mapi: bool = False, window
         path = (ACTORS + "\\" + name).upper()
         emu.files[path] = bytearray(_read(installed_copy(emu, name.upper())))
         emu.state.setdefault("file_spelling", {})[path] = ACTORS + "\\" + name
-    # Office's own message boxes, answered as MessageBoxA answers, and the Assistant's welcome, closed
-    emu.answer_first = [answer_office_message, close_welcome]
     registry.import_registration(emu, outlook.setup_registry)
     install_exchange_extension(emu)
     install_gapi(emu)
     mapisvc.install_inf(emu, mapisvc.build_inf(_read(installed_copy(emu, outlook.setup_table)).decode("cp1252")))
-    emu.windows_fpu()
-    emu.hardware_exceptions = True
-    if real_mapi:
-        from . import realmapi
-
-        install_mapi(emu)
-        realmapi.initialize(emu)
-        register_forms(emu)
-        if profile:
-            realmapi.create_profile(emu, profile, PST)
-        realmapi.uninitialize(emu)
-    elif profile:
-        mapisys.setup_profile(emu, profile, PST)
-    emu.run_modal_dialogs = True  # a modal dialog runs and waits for the user, as on Windows
-    from .winapi import load_library_now
-
     for name in ("MSO97.DLL", "OUTLLIB.DLL", "DLGSETP.DLL"):  # DLGSETP.DLL: Core Files' line 5530
         emu.files[OFFICE + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
         # for a second Outlook (OLE's -Embedding)
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
-    for name in ("MSO97.DLL", "OUTLLIB.DLL"):  # as Windows' loader does: what each imports from first
-        if not emu.module_named(name) and not load_library_now(emu, name, binary.path(installed_copy(emu, name))):
-            raise EmuError("dllmain", f"{name}'s DllMain failed", 0)
-    return emu
 
 
 def machine(emu) -> dict:
@@ -287,7 +303,8 @@ def register_automation(emu: Emulator) -> None:
     from .filesystem import system_directory
     from .winapi import load_library_now
 
-    if not emu.module_named("OLEAUT32.DLL") and not load_library_now(emu, "OLEAUT32.DLL", binary.path("OLEAUT32.DLL")):
+    if not emu.module_named("OLEAUT32.DLL") and not load_library_now(emu, "OLEAUT32.DLL",
+                                                                     emu.libraries["OLEAUT32.DLL"]):
         raise EmuError("dllmain", "OLEAUT32.DLL's DllMain failed", 0)
     exports = emu.module_named("OLEAUT32.DLL").exports
     if emu.call(exports["DllRegisterServer"]) != 0:

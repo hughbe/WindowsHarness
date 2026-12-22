@@ -16,7 +16,7 @@ from typing import List, Optional, Tuple
 
 from . import filesystem
 from .mapi import INTERFACES, S_OK, MapiObject, _IUNKNOWN, objects
-from .winapi import HANDLERS, api, const
+from .winapi import HANDLERS, ORDINAL_NAMES, api, const
 
 E_FAIL, E_INVALIDARG, E_NOTIMPL, E_NOINTERFACE = 0x80004005, 0x80070057, 0x80004001, 0x80004002
 S_FALSE = 1
@@ -195,6 +195,9 @@ def _get_special_folder_path(wide: bool):
 
 HANDLERS["SHGetSpecialFolderPathA"] = (_get_special_folder_path(False), 4)
 HANDLERS["SHGetSpecialFolderPathW"] = (_get_special_folder_path(True), 4)
+# Exported only by ordinal before version 4.71, on Windows NT 4.0 too, where it is SHGetSpecialFolderPathW (Geoff
+# Chappell's "SHELL32 4.00 Ordinal-Only Exports"). Office 2000's MSO9.DLL gets both of these that way.
+ORDINAL_NAMES["SHELL32"] = {65: "InvalidateDriveType", 175: "SHGetSpecialFolderPathW"}
 
 
 @api("SHGetSpecialFolderLocation", 3)
@@ -640,19 +643,27 @@ def _drop_names(emu, hdrop) -> List[str]:
         q += step
 
 
-@api("DragQueryFileA", 4)
-def DragQueryFileA(emu, hdrop, index, buf, size):
-    names = _drop_names(emu, hdrop)
-    if index == 0xFFFFFFFF:
-        return len(names)
-    if index >= len(names):
-        return 0
-    data = names[index].encode("cp1252", "replace")
-    if not buf:
-        return len(data)
-    data = data[: max(size, 1) - 1]
-    emu.write(buf, data + b"\0")
-    return len(data)
+def _drag_query_file(wide: bool):
+    def handler(emu, hdrop, index, buf, size):
+        """The number of files dropped (index 0xFFFFFFFF), or one's name, cut to fit `size` characters; without a
+        buffer, its length."""
+        names = _drop_names(emu, hdrop)
+        if index == 0xFFFFFFFF:
+            return len(names)
+        if index >= len(names):
+            return 0
+        unit = 2 if wide else 1
+        data = names[index].encode("utf-16-le") if wide else names[index].encode("cp1252", "replace")
+        if not buf:
+            return len(data) // unit
+        data = data[: (max(size, 1) - 1) * unit]
+        emu.write(buf, data + b"\0" * unit)
+        return len(data) // unit
+    return handler
+
+
+HANDLERS["DragQueryFileA"] = (_drag_query_file(False), 4)
+HANDLERS["DragQueryFileW"] = (_drag_query_file(True), 4)
 
 
 @api("DragQueryPoint", 2)
@@ -757,16 +768,22 @@ HANDLERS["ShellExecuteA"] = (_shell_execute(False), 6)
 HANDLERS["ShellExecuteW"] = (_shell_execute(True), 6)
 
 
-@api("ShellExecuteExA", 1)
-def ShellExecuteExA(emu, p):
-    size, mask, hwnd, verb, file, params, folder, show = struct.unpack("<8I", emu.read(p, 32))
-    text = (lambda q: emu.cstr(q).decode("cp1252") if q else "")
-    result = shell_execute(emu, text(verb) or "open", text(file), text(params), text(folder), show)
-    emu.put_u32(p + 32, result)  # hInstApp
-    if result <= 32:
-        emu.last_error = 2
-        return 0
-    return 1
+def _shell_execute_ex(wide: bool):
+    def handler(emu, p):
+        """SHELLEXECUTEINFO, whose layout is the same for both, with ANSI or Unicode strings."""
+        size, mask, hwnd, verb, file, params, folder, show = struct.unpack("<8I", emu.read(p, 32))
+        text = (lambda q: filesystem._text(emu, q, wide) if q else "")
+        result = shell_execute(emu, text(verb) or "open", text(file), text(params), text(folder), show)
+        emu.put_u32(p + 32, result)  # hInstApp
+        if result <= 32:
+            emu.last_error = 2
+            return 0
+        return 1
+    return handler
+
+
+HANDLERS["ShellExecuteExA"] = (_shell_execute_ex(False), 1)
+HANDLERS["ShellExecuteExW"] = (_shell_execute_ex(True), 1)
 
 
 def _find_executable(wide: bool):

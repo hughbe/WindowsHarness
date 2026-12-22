@@ -330,3 +330,20 @@ def test_enum_fonts_lists_each_face_once(emu, monkeypatch):
     faces = [face for face, *_ in seen]
     assert len(faces) == len(set(faces)) and "Arial" in faces
     assert {(face, c) for face, c, _, _ in seen if face in ("Arial", "Wingdings")} == {("Arial", 0), ("Wingdings", 2)}
+
+
+def test_a_dib_sections_colour_table_is_read_and_set_through_its_dc(emu):
+    """GetDIBColorTable and SetDIBColorTable give and take the RGBQUADs of the DIB section selected into the DC, and
+    return how many, which stops at the table's end; a DC with no DIB section gives 0."""
+    colours = [struct.pack("<4B", i, 2 * i, 3 * i, 0) for i in range(16)]
+    info = emu.alloc_bytes(struct.pack("<IiiHHIIiiII", 40, 8, 2, 1, 4, 0, 0, 0, 0, 0, 0) + b"".join(colours))
+    hdc = call(emu, "CreateCompatibleDC", 0)
+    out = emu.alloc(64)
+    assert call(emu, "GetDIBColorTable", hdc, 0, 16, out) == 0
+    call(emu, "SelectObject", hdc, call(emu, "CreateDIBSection", hdc, info, 0, 0, 0, 0))
+    assert call(emu, "GetDIBColorTable", hdc, 14, 16, out) == 2
+    assert emu.read(out, 8) == colours[14] + colours[15]
+    white = emu.alloc_bytes(b"\xff\xff\xff\0")
+    assert call(emu, "SetDIBColorTable", hdc, 3, 1, white) == 1
+    assert call(emu, "GetDIBColorTable", hdc, 2, 3, out) == 3
+    assert emu.read(out, 12) == colours[2] + b"\xff\xff\xff\0" + colours[4]
