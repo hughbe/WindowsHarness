@@ -4,8 +4,9 @@ the 64-bit DLL.
 
 It has the IMultiLanguage2 methods Outlook calls there. The code page and charset tables are those of the 32-bit
 MLANG.DLL that the older versions of Outlook run with (mlang_tables.py), and tests/test_mlang.py gives both the same
-calls. Text is converted by MultiByteToWideChar and WideCharToMultiByte, as MLANG.DLL does it. UTF-8
-that isn't valid, UTF-7 and the East Asian and Indic encodings (NOT_CONVERTED) aren't modelled, and stop the run.
+calls. Text is converted by MultiByteToWideChar and WideCharToMultiByte, as MLANG.DLL does it, except UTF-8, which
+MLANG.DLL converts by itself. UTF-7 and the East Asian and Indic encodings (NOT_CONVERTED) aren't modelled, and stop
+the run.
 """
 
 from __future__ import annotations
@@ -76,13 +77,80 @@ def _check_convertible(cp: int) -> None:
         raise EmuError("unsupported", f"MLang's conversion of code page {cp} isn't modelled", 0)
 
 
+def decode_utf8(data: bytes) -> tuple[list[tuple[int, bool]], int]:
+    """(the UTF-16 units MLANG.DLL gives for UTF-8, each with whether the length it gives counts the unit when it's the
+    first that doesn't fit in the buffer, how many bytes it says it read). It accepts overlong forms,
+    surrogates and lead bytes up to 0xFF, and keeps the low 16 bits of a value that isn't from four bytes. A
+    continuation byte with no lead byte gives nothing. A lead byte in the middle of a sequence ends it and gives a
+    space, and isn't itself read as a lead byte. An ASCII byte there is given, and the sequence goes on after it."""
+    units, missing, value, pair, unread = [], 0, 0, False, 0
+    for byte in data:
+        if byte < 0x80:
+            units.append((byte, True))
+            unread = 0
+        elif byte < 0xC0:
+            if missing:
+                value = value << 6 | byte & 0x3F
+                missing -= 1
+                unread += 1
+                if not missing:
+                    if pair:
+                        units += [(0xD7C0 + (value >> 10) & 0xFFFF, True), (0xDC00 | value & 0x3FF, False)]
+                    else:
+                        units.append((value & 0xFFFF, False))
+                    pair, unread = False, 0
+        elif missing:
+            units.append((0x20, True))
+            missing = unread = 0
+        else:
+            length = next((n for n in range(2, 8) if not byte & 0x80 >> n), 8)
+            missing = length - 1
+            # After a four-byte sequence that ended early, the next sequence adds to its value and gives a pair too.
+            if length == 4 or not pair:
+                value = byte & 0x7F >> length
+            pair, unread = pair or length == 4, int(length != 4)
+    # The bytes of a sequence that isn't complete are left for the next call, up to three, less a four-byte lead.
+    return units, len(data) - min(unread, 3)
+
+
+def _utf8_stream(data: bytes) -> bytes:
+    """A stream's UTF-8 as UTF-16. MLANG.DLL converts 2,048 bytes at a time, each time starting with the bytes the last
+    time didn't read, which matters only for UTF-8 that isn't valid."""
+    out, at, left = [], 0, b""
+    while at < len(data):
+        end = at + 2048 - len(left)
+        part = left + data[at:end]
+        units, read = decode_utf8(part)
+        out += [unit for unit, _ in units]
+        at, left = end, part[read:]
+    return struct.pack(f"<{len(out)}H", *out)
+
+
+def _utf8_length_past(text: str, room: int) -> int:
+    """The length MLANG.DLL gives for text whose UTF-8 is longer than the buffer: up to the end of the first character
+    that doesn't fit. A high surrogate without a low one is written with the character after it."""
+    length = held = 0
+    for index, character in enumerate(text):
+        size = len(character.encode("utf-8", "surrogatepass"))
+        high = 0xD800 <= ord(character) < 0xDC00 and index < len(text) - 1
+        if high or size == 4:
+            length, held = length + held, 0
+            if length > room:
+                break
+        if high:
+            held = size
+            continue
+        length, held = length + held + size, 0
+        if length > room:
+            break
+    return length
+
+
 def _to_unicode(emu, cp: int, data: bytes) -> bytes:
     _check_convertible(cp)
     if cp == 65001:
-        try:
-            return data.decode("utf-8").encode("utf-16-le")
-        except UnicodeDecodeError:
-            raise EmuError("unsupported", "MLang's conversion of UTF-8 that isn't valid isn't modelled", 0) from None
+        units, _ = decode_utf8(data)
+        return struct.pack(f"<{len(units)}H", *(unit for unit, _ in units))
     return _convert(emu, "MultiByteToWideChar", READ_AS.get(cp, cp), data, len(data), 2)[0]
 
 
@@ -164,24 +232,38 @@ class MultiLanguage(StandIn):
         return S_OK
 
     def ConvertStringToUnicode(self, emu, p_mode, cp, source, p_count, out, p_room):
+        if cp == 65001:
+            units, read = decode_utf8(bytes(emu.read(source, emu.u32(p_count))))
+            room = emu.u32(p_room) if out else 0
+            text = struct.pack(f"<{len(units)}H", *(unit for unit, _ in units))
+            if room:
+                emu.write(out, text[:2 * room])
+            if room and len(units) > room:
+                emu.put_u32(p_room, room + units[room][1])
+                return E_FAIL
+            emu.put_u32(p_room, len(units))
+            emu.put_u32(p_count, read)
+            return S_OK
         text = _to_unicode(emu, cp, bytes(emu.read(source, emu.u32(p_count))))
-        return S_OK if self._give(emu, cp, text, 2, out, p_room) else E_FAIL
+        return S_OK if self._give(emu, text, 2, out, p_room) else E_FAIL
 
     def ConvertStringFromUnicode(self, emu, p_mode, cp, source, p_count, out, p_room):
         text, replaced = _from_unicode(emu, cp, bytes(emu.read(source, 2 * emu.u32(p_count))))
-        if self._give(emu, cp, text, 1, out, p_room):
+        room = emu.u32(p_room) if out else 0
+        if self._give(emu, text, 1, out, p_room):
             return S_FALSE if replaced else S_OK
+        if cp == 65001:
+            emu.put_u32(p_room, _utf8_length_past(text.decode("utf-8", "surrogatepass"), room))
+            return E_FAIL
         emu.put_u32(p_count, 0)
         return E_FAIL
 
     @staticmethod
-    def _give(emu, cp: int, text: bytes, unit: int, out: int, p_room: int) -> bool:
+    def _give(emu, text: bytes, unit: int, out: int, p_room: int) -> bool:
         """The text and its length, or the length alone with no buffer or a size of 0. When the buffer is too short,
         the part that fits, a length of 0, and False."""
         room = unit * emu.u32(p_room)
         fits = not out or not room or len(text) <= room
-        if not fits and cp == 65001:
-            raise EmuError("unsupported", "MLang's conversion of UTF-8 to a buffer that is too short isn't modelled", 0)
         if out:
             emu.write(out, text[:room])
         emu.put_u32(p_room, len(text) // unit if fits else 0)
@@ -215,6 +297,8 @@ class MultiLanguage(StandIn):
         if source == UNICODE:
             text, replaced = _from_unicode(emu, target, data)
             hr = S_FALSE if replaced else S_OK
+        elif source == 65001:
+            text = _utf8_stream(data)
         else:
             text = _to_unicode(emu, source, data)
         if text:

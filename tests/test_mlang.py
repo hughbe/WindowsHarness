@@ -1,5 +1,6 @@
 """The MLang stand-in (mlang.py) against the real 32-bit MLANG.DLL: both get the same calls in the same emulator."""
 import itertools
+import random
 import struct
 from string import ascii_lowercase
 
@@ -106,8 +107,7 @@ def test_every_code_page_converts_to_and_from_unicode(both):
 
 
 CONVERTED = [cp for cp in CODE_PAGES[MIMECONTF_MIME_REGISTRY] if cp not in mlang.NOT_CONVERTED]
-# The buffer sizes to convert into, None for no buffer. The stand-in stops on UTF-8 for a buffer that is too short.
-ROOMS = {False: (None, 0, 2, 3, 0x1000), True: (None, 0, 0x1000)}
+ROOMS = (None, 0, 2, 3, 0x1000)  # the buffer sizes to convert into, None for no buffer
 
 
 def convert(slot, cp, data, unit_in, unit_out, room):
@@ -124,7 +124,7 @@ def convert(slot, cp, data, unit_in, unit_out, room):
 @pytest.mark.parametrize("cp", CONVERTED)
 def test_from_unicode(both, cp):
     for text in ("", "abc", "abc é€Ω", "žāĀ—", "漢字 x", "\0a\0", "x😀y", "é" * 700):
-        for room in ROOMS[cp == 65001]:
+        for room in ROOMS:
             same(both, convert(FROM_UNICODE, cp, text.encode("utf-16-le"), 2, 1, room))
 
 
@@ -132,14 +132,40 @@ def test_from_unicode(both, cp):
 def test_to_unicode(both, cp):
     for text in (b"", b"abc", bytes(range(128)) if cp == 65001 else bytes(range(256)), "é€漢".encode(),
                  b"q" * 1500):
-        for room in ROOMS[cp == 65001]:
+        for room in ROOMS:
             same(both, convert(TO_UNICODE, cp, text, 1, 2, room))
+
+
+def random_utf8(number):
+    """Short texts, most of them not valid UTF-8: mostly lead bytes of every length, or mostly continuation bytes."""
+    rnd = random.Random(number)
+    common = b"Ab\0\x80\xbf\xa9\x82\xac\x9f\x98\xc0\xc2\xc3\xdf\xe0\xe2\xed\xef\xf0\xf4\xf7\xf8\xfb\xfc\xfd\xfe\xff"
+    for index in range(1500):
+        yield bytes(rnd.randrange(0x80, 0xC0) if index % 2 and rnd.random() < 0.6 else rnd.choice(common)
+                    if rnd.random() < 0.8 else rnd.randrange(256) for _ in range(rnd.randrange(1, 14))), rnd.randrange(1, 9)
+
+
+def test_utf8_that_is_not_valid(both):
+    for data, room in random_utf8(1):
+        for size in (None, room, 0x1000):
+            same(both, convert(TO_UNICODE, 65001, data, 1, 2, size))
+
+
+def test_unpaired_surrogates_to_utf8(both):
+    rnd = random.Random(2)
+    for _ in range(600):
+        units = [rnd.choice((0x41, 0, 0xE9, 0x7FF, 0x800, 0x20AC, 0xD83D, 0xDBFF, 0xDC00, 0xDE00, 0xFFFF))
+                 for _ in range(rnd.randrange(1, 7))]
+        for size in (None, rnd.randrange(1, 12), 0x1000):
+            same(both, convert(FROM_UNICODE, 65001, struct.pack(f"<{len(units)}H", *units), 2, 1, size))
 
 
 @pytest.mark.parametrize("source, target, data", [
     (1200, 1252, "Héllo €".encode("utf-16-le")), (1200, 1252, "漢 x".encode("utf-16-le")),
     (1252, 1200, "Héllo €".encode("cp1252")), (1200, 1252, b""), (1252, 1200, b""),
     (1200, 1252, ("é漢" * 5000).encode("utf-16-le")), (1252, 1200, b"\xe9z" * 9000),
+    (65001, 1200, b"a\xff\xe9b\xc3"), (65001, 1200, b"\xe2\x82" * 3000), (65001, 1200, b"\xf0\x9f\x98a\xc3\xa9" * 2000),
+    (65001, 1200, b"".join(data for data, _ in random_utf8(3))), (65001, 1200, b"\xf0\x9f\x98" * 4000),
     (65001, 1200, "é€漢z".encode() * 1500), (1200, 65001, ("é€漢z" * 1500).encode("utf-16-le")),
 ])
 def test_streams(both, source, target, data):
@@ -170,12 +196,9 @@ def test_what_is_not_modelled_stops_the_run(both):
                        (IS_CONVERTIBLE, (1252, 1253)), (SET_MIME_SOURCE, (mlang.MIMECONTF_MIME_IE4,))):
         with pytest.raises(EmuError, match="isn't modelled"):
             emu.vcall(ours, slot, *args)
-    for cp, data in ((65000, b"a"), (932, b"a"), (1200, b"a\0"), (50220, b"a"), (52936, b"a"), (9999, b"a"),
-                (65001, b"a\xff")):
+    for cp, data in ((65000, b"a"), (932, b"a"), (1200, b"a\0"), (50220, b"a"), (52936, b"a"), (9999, b"a")):
         with pytest.raises(EmuError, match="isn't modelled"):
             convert(TO_UNICODE, cp, data, 1, 2, 64)(emu, ours)
-    with pytest.raises(EmuError, match="isn't modelled"):
-        convert(TO_UNICODE, 65001, b"abc", 1, 2, 2)(emu, ours)
 
 
 def test_an_x64_machine_creates_it():
