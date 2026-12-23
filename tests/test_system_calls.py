@@ -378,7 +378,9 @@ def test_a_local_atom_goes_with_its_last_delete(emu):
     assert atom >= 0xC000 and winapi.AddAtomA(emu, other_case) == atom
     assert winapi.GetAtomNameA(emu, atom, buf, 16) == 5 and emu.cstr(buf) == b"Hello"
     assert winapi.DeleteAtom(emu, atom) == 0 and winapi.FindAtomA(emu, name) == atom
-    assert winapi.FindAtomW(emu, emu.alloc_bytes("hello\0".encode("utf-16-le"))) == atom
+    wide = emu.alloc_bytes("hello\0".encode("utf-16-le"))
+    assert winapi.FindAtomW(emu, wide) == atom == winapi.AddAtomW(emu, wide)
+    assert winapi.DeleteAtom(emu, atom) == 0
     assert winapi.DeleteAtom(emu, atom) == 0 and winapi.FindAtomA(emu, name) == 0
     assert winapi.DeleteAtom(emu, atom) == atom and emu.last_error == 6  # ERROR_INVALID_HANDLE
     assert winapi.AddAtomA(emu, emu.alloc_bytes(b"#1234\0")) == 1234 == winapi.FindAtomA(emu, 1234)
@@ -416,3 +418,11 @@ def test_each_module_modelled_in_python_has_a_handle_of_its_own():
     names = list(winapi.FAKE_MODULES)
     source = [winapi._fake_module_handle(name) for name in names]
     assert len(set(source)) == len(names) and max(source) < winapi.SYSTEM_MODULE_BASE
+
+
+def test_no_screen_saver_runs_and_a_window_keeps_how_see_through_it_is(emu):
+    from windowsharness import user32
+
+    out = emu.alloc_bytes(b"\xCC" * 4)
+    assert user32.SystemParametersInfoA(emu, 0x72, 0, out, 0) == 1 and emu.u32(out) == 0  # SPI_GETSCREENSAVERRUNNING
+    assert user32.SetLayeredWindowAttributes(emu, 0x9999, 0, 128, 2) == 0 and emu.last_error == 1400

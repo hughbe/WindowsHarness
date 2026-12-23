@@ -4,11 +4,13 @@ The rules are in the format of Outlook 2002, which every later version imports. 
 message as read.
 """
 import importlib
+import struct
 
 import pytest
 
-from windowsharness import clock, realmapi, rulemessages
+from windowsharness import clock, forks, realmapi, registry, rulemessages
 from windowsharness.emu import EmuError
+from windowsharness.mapisys import HKCU
 from windowsharness.outlook2002_run import ARRIVED, IN_FOLDER, SENT
 
 IMPORT = 2
@@ -173,3 +175,80 @@ def test_an_action_that_needs_office_stops_before_office_starts(outlook):
     """Office's start-up asks for a licence, so nothing here runs it."""
     with pytest.raises(EmuError, match="office-start"):
         run(outlook, PRINT, "Plain")
+
+
+# From RSS feeds with "News" in the title (Outlook 2007's format); an alert e-mail with the ID {ALERT-ID} (Outlook 2003's);
+# the sender is in the address book "Contacts", whose entry ID here is 0000000001020304.
+FEED = bytes.fromhex(
+    "804f1200000014060000000000000000000000000000000000000000000000000100000001000000000000000100804f"
+    "12000752005300530046006500650064000100000000000000000000000000000000000000570000000400ffff00000c"
+    "004352756c65456c656d656e749001000001000000000000000100000001806400000001000000000000000100000001"
+    "80f50000000100000000000000046e0065007700730001804c0100000000000000000000020000000000000000000000"
+    "00000000")
+ALERT = bytes.fromhex(
+    "e0c81000000014040000000000000000000000000000000000000000000000000100000001000000000000000100e0c8"
+    "10000741006c006500720074004900640001000000000000000000000000000000000000007b0000000400ffff00000c"
+    "004352756c65456c656d656e749001000001000000000000000100000001806400000001000000000000000100000001"
+    "80f3000000010000000000000016530074006f0063006b00200061006c0065007200740001007b0041004c0045005200"
+    "54002d00490044007d0001804c010000000000000000000002000000000000000000000000000000")
+ADDRESS_BOOK = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f000b410064006400720065007300730042006f006f006b0001000000000000000000000000000000000000006b0000"
+    "000400ffff00000c004352756c65456c656d656e74900100000100000000000000010000000180640000000100000000"
+    "000000010000000180f000000001000000000000000800000000000000010203040843006f006e007400610063007400"
+    "730001804c010000000000000000000002000000000000000000000000000000")
+OFFICE = {"2007": "12.0", "2010": "14.0", "2013": "15.0"}
+
+
+def _message(monkeypatch, name, props=(), **spec):
+    monkeypatch.setitem(rulemessages.MESSAGES, name, {**dict(props), **spec})
+
+
+def test_an_rss_condition_needs_the_setting_and_the_feeds_whole_name(outlook, monkeypatch):
+    """The setting is EnableRulesOnAllRss under the version's own key. Office reads it once, so each half has its own copy
+    of the machine."""
+    module, box = outlook
+    version = module.__name__.split("outlook")[1][:-4]
+    if version in ("2002", "2003"):
+        pytest.skip("the condition came with Outlook 2007")
+    for name, feed in (("News", "NEWS"), ("Longer", "News today")):
+        _message(monkeypatch, name, props={rulemessages.PR_MESSAGE_CLASS: "IPM.Post.Rss"}, named=[
+            (rulemessages.PSETID_POST_RSS, rulemessages.RSS_SUBSCRIPTION, 0x001E, feed)])
+
+    def matches(on):
+        if on:
+            path = f"Software\\Microsoft\\Office\\{OFFICE.get(version, '16.0')}\\Outlook\\Options\\RSS"
+            registry.table(box.emu)[(HKCU, path)] = {"EnableRulesOnAllRss": (4, struct.pack("<I", 1))}
+        return [run(outlook, FEED, name)[0] for name in ("News", "Longer")]
+
+    assert dict(forks.each([False, True], matches, workers=2)) == {False: [False, False], True: [True, False]}
+
+
+def test_an_alerts_id_is_searched_for_in_the_header_case_sensitively(outlook, monkeypatch):
+    if outlook[0].__name__.endswith("outlook2002_run"):
+        pytest.skip("the condition came with Outlook 2003")
+    for name, header in (("Alert", "X-Alert: {ALERT-ID}\r\n"), ("Lower", "X-Alert: {alert-id}\r\n")):
+        _message(monkeypatch, name, props={rulemessages.PR_TRANSPORT_MESSAGE_HEADERS: header})
+    assert run(outlook, ALERT, "Alert")[0] and not run(outlook, ALERT, "Lower")[0]
+
+
+def test_the_sender_is_looked_up_in_the_address_list_by_address_and_type(outlook, monkeypatch):
+    """The Outlook Address Book with Bob in a contacts folder, in a copy of the machine whose session is opened again."""
+    module, box = outlook
+    emu, placeholder = box.emu, struct.pack("<I", 8) + bytes.fromhex("0000000001020304")
+    _message(monkeypatch, "Bob", **{"from": ("Someone", "BOB@EXAMPLE.COM")})
+    _message(monkeypatch, "OtherType", props={0x0C1E001E: "EX"}, **{"from": ("Bob", "bob@example.com")})
+    _message(monkeypatch, "SameName", **{"from": ("Bob Example", "other@example.com")})
+
+    def matches(_):
+        contacts = realmapi.create_folder(emu, realmapi.ipm_subtree(emu, box.store), "Friends", "IPF.Contact")
+        realmapi.create_contact(emu, contacts, "Bob Example", "bob@example.com")
+        realmapi.add_contacts_list(emu, box.session, box.store, contacts, "Friends")
+        box.session = realmapi.logon(emu, "Rules")
+        emu.put_ptr(box._at(box.SESSION), box.session)
+        [entry] = [r[realmapi.PR_ENTRYID] for r in realmapi.address_lists(emu, box.session) if r[realmapi.PR_DEPTH] == 1]
+        data = ADDRESS_BOOK.replace(placeholder, struct.pack("<I", len(entry)) + entry)
+        return [run(outlook, data, name)[0] for name in ("Bob", "OtherType", "SameName")]
+
+    [(_, found)] = forks.each([0], matches, workers=1)
+    assert found == [True, False, False]

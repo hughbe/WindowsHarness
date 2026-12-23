@@ -371,3 +371,32 @@ def test_a_dc_s_character_set_is_its_font_s(emu):
     """GetTextCharset is GetTextCharsetInfo(hdc, NULL, 0), as Microsoft documents it."""
     hdc = call(emu, "CreateCompatibleDC", 0)
     assert call(emu, "GetTextCharset", hdc) == call(emu, "GetTextCharsetInfo", hdc, 0, 0)
+
+
+def test_the_world_transform_needs_the_advanced_mode_and_is_the_identity(emu):
+    hdc = call(emu, "CreateCompatibleDC", 0)
+    identity, moved = (emu.alloc_bytes(struct.pack("<6f", 1, 0, 0, 1, dx, 0)) for dx in (0, 5))
+    assert call(emu, "SetWorldTransform", hdc, identity) == 0 == call(emu, "ModifyWorldTransform", hdc, 0, 1)
+    assert call(emu, "SetGraphicsMode", hdc, 2) == 1 and call(emu, "SetGraphicsMode", hdc, 2) == 2
+    assert call(emu, "SetWorldTransform", hdc, identity) == 1 == call(emu, "ModifyWorldTransform", hdc, 0, 1)
+    out = emu.alloc(24)
+    assert call(emu, "GetWorldTransform", hdc, out) == 1 and emu.read(out, 24) == emu.read(identity, 24)
+    with pytest.raises(NotImplementedError):
+        call(emu, "SetWorldTransform", hdc, moved)
+
+
+def test_gradient_fill_records_each_rectangle_with_its_colours(emu):
+    hdc = call(emu, "CreateCompatibleDC", 0)
+    vertices = emu.alloc_bytes(struct.pack("<2i4H", 0, 0, 0xFF00, 0, 0, 0) + struct.pack("<2i4H", 9, 5, 0, 0, 0x8000, 0))
+    emu.gdi_log.clear()
+    assert gdi32.GradientFill(emu, hdc, vertices, 2, emu.alloc_bytes(struct.pack("<2I", 0, 1)), 1, 0) == 1
+    [(name, _, args, _)] = emu.gdi_log
+    assert (name, args) == ("GradientFill", (0, ((0, 0, (255, 0, 0)), (9, 5, (0, 0, 128)))))
+    assert gdi32.GradientFill(emu, hdc, vertices, 2, emu.alloc_bytes(struct.pack("<2I", 0, 2)), 1, 0) == 0
+
+
+@pytest.mark.parametrize("version, found", [((4, 0, 1381, "", 0), False), ((5, 1, 2600, "", 0), True)])
+def test_msimg32_came_after_windows_nt_4(version, found):
+    emu = Emulator()
+    emu.windows_version = version
+    assert bool(HANDLERS["LoadLibraryA"][0](emu, emu.alloc_bytes(b"msimg32.dll\0"))) == found

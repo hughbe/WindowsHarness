@@ -4083,13 +4083,31 @@ def GetTopWindow(emu, hwnd):
     return win.children[0] if win and win.children else 0
 
 
-SPI_GETWORKAREA = 0x30
+@api("NotifyWinEvent", 4)
+def NotifyWinEvent(emu, event, hwnd, object_id, child_id):
+    """Tells the programs that asked with SetWinEventHook, such as a screen reader. This machine has none."""
+
+
+@api("SetLayeredWindowAttributes", 4)
+def SetLayeredWindowAttributes(emu, hwnd, color_key, alpha, flags):
+    """How see-through a window is. Nothing here mixes a window with what is behind it, so it is only kept."""
+    if hwnd not in windows(emu):
+        emu.last_error = 1400  # ERROR_INVALID_WINDOW_HANDLE
+        return 0
+    emu.state.setdefault("layered_windows", {})[hwnd] = color_key, alpha & 0xFF, flags
+    return 1
+
+
+SPI_GETWORKAREA, SPI_GETSCREENSAVERRUNNING = 0x30, 0x72
 
 
 @api("SystemParametersInfoA", 4)
 def SystemParametersInfoA(emu, action, param, p, flags):
     if action == SPI_GETWORKAREA:
         _rect(emu, p, 0, 0, *SCREEN)
+        return 1
+    if p and action == SPI_GETSCREENSAVERRUNNING:  # a BOOL: this machine never runs one
+        emu.put_u32(p, 0)
         return 1
     if p and action == 0x29:  # SPI_GETNONCLIENTMETRICS: zeros, after the size the caller set
         size = emu.u32(p)

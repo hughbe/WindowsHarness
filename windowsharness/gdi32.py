@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
-from .winapi import HANDLERS, api, const, _signed, wide_versions
+from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, const, _signed, wide_versions
 
 OBJ_PEN, OBJ_BRUSH, OBJ_DC, OBJ_PAL, OBJ_FONT, OBJ_BITMAP, OBJ_REGION, OBJ_METAFILE = 1, 2, 3, 5, 6, 7, 8, 9
 
@@ -56,6 +56,7 @@ class DC:
     arc_direction: int = 1  # AD_COUNTERCLOCKWISE
     justification: List[int] = field(default_factory=lambda: [0, 0])
     icm_mode: int = 1  # ICM_OFF
+    graphics_mode: int = 1  # GM_COMPATIBLE
     path: Optional[list] = None  # the figures of a path being built (BeginPath) or closed, else None
     in_path: bool = False
 
@@ -390,6 +391,47 @@ def SetMapMode(emu, hdc, mode):
         per_inch = {2: 254, 3: 2540, 4: 100, 5: 1000, 6: 1440}[mode]
         d.window_ext, d.viewport_ext = [per_inch, per_inch], [LOGPIXELS, -LOGPIXELS]
     return old
+
+
+GM_COMPATIBLE, GM_ADVANCED = 1, 2
+IDENTITY = 1.0, 0.0, 0.0, 1.0, 0.0, 0.0  # an XFORM: eM11, eM12, eM21, eM22, eDx, eDy
+
+
+@api("SetGraphicsMode", 2)
+def SetGraphicsMode(emu, hdc, mode):
+    """The old mode. GM_ADVANCED allows a world transform, of which there is only the identity here."""
+    d = dc(emu, hdc)
+    if d is None or mode not in (GM_COMPATIBLE, GM_ADVANCED):
+        return 0
+    old, d.graphics_mode = d.graphics_mode, mode
+    return old
+
+
+@api("GetWorldTransform", 2)
+def GetWorldTransform(emu, hdc, p_xform):
+    if dc(emu, hdc) is None or not p_xform:
+        return 0
+    emu.write(p_xform, struct.pack("<6f", *IDENTITY))
+    return 1
+
+
+@api("SetWorldTransform", 2)
+def SetWorldTransform(emu, hdc, p_xform):
+    d = dc(emu, hdc)
+    if d is None or d.graphics_mode != GM_ADVANCED:
+        return 0
+    if struct.unpack("<6f", emu.read(p_xform, 24)) != IDENTITY:
+        raise NotImplementedError("SetWorldTransform with a transform that isn't the identity")
+    return 1
+
+
+@api("ModifyWorldTransform", 3)
+def ModifyWorldTransform(emu, hdc, p_xform, mode):
+    """MWT_IDENTITY (1) resets the transform and ignores p_xform; the other two multiply it by p_xform."""
+    d = dc(emu, hdc)
+    if d is None or d.graphics_mode != GM_ADVANCED or mode not in (1, 2, 3):
+        return 0
+    return 1 if mode == 1 else SetWorldTransform(emu, hdc, p_xform)
 
 
 @api("GetMapMode", 1)
@@ -1569,6 +1611,36 @@ def PatBlt(emu, hdc, x, y, w, h, rop):
 @api("BitBlt", 9)
 def BitBlt(emu, hdc, x, y, w, h, src, sx, sy, rop):
     return _log(emu, "BitBlt", hdc, tuple(_signed(v) for v in (x, y, w, h)), src, rop)
+
+
+# ----- MSIMG32.DLL, from Windows 98 and 2000 ----------------------------------------------------------------
+# Programs load it by name. Its drawing is recorded like GDI32's; AlphaBlend's and TransparentBlt's pixels aren't mixed.
+
+
+def GradientFill(emu, hdc, p_vertices, vertex_count, p_mesh, mesh_count, mode):
+    """Each rectangle (or triangle, GRADIENT_FILL_TRIANGLE) as its corners: x, y and the 8-bit red, green and blue."""
+    if dc(emu, hdc) is None or mode not in (0, 1, 2):
+        return 0
+    vertices = [struct.unpack("<2i4H", emu.read(p_vertices + 16 * i, 16)) for i in range(vertex_count)]
+    corners = 3 if mode == 2 else 2
+    for i in range(mesh_count):
+        indexes = struct.unpack(f"<{corners}I", emu.read(p_mesh + 4 * corners * i, 4 * corners))
+        if max(indexes) >= vertex_count:
+            return 0
+        _log(emu, "GradientFill", hdc, mode, tuple(
+            (x, y, (r >> 8, g >> 8, b >> 8)) for x, y, r, g, b, _alpha in (vertices[k] for k in indexes)))
+    return 1
+
+
+def _blend(name):
+    def fn(emu, hdc, x, y, w, h, src, sx, sy, sw, sh, how):
+        return _log(emu, name, hdc, tuple(_signed(v) for v in (x, y, w, h)), src, how) if dc(emu, hdc) else 0
+    return fn, 11
+
+
+FAKE_MODULES["MSIMG32.DLL"] = {"GradientFill": (GradientFill, 6), "AlphaBlend": _blend("AlphaBlend"),
+                               "TransparentBlt": _blend("TransparentBlt")}
+FAKE_MODULE_FIRST_IN["MSIMG32.DLL"] = (4, 10)
 
 
 @api("StretchDIBits", 13)

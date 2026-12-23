@@ -379,3 +379,14 @@ def test_emptying_the_clipboard_takes_a_data_object_off_it(emu):
     _call(emu, "OleSetClipboard", offer.address)
     _call(emu, "EmptyClipboard")
     assert emu.state.get("ole_clipboard") is None and not _call(emu, "IsClipboardFormatAvailable", 0xC001)
+
+
+def test_prop_variant_clear_frees_what_the_value_points_to(emu):
+    text, clip = _call(emu, "CoTaskMemAlloc", 8), _call(emu, "CoTaskMemAlloc", 8)
+    value = emu.alloc_bytes(struct.pack("<HHHHII", 30, 0, 0, 0, text, 0))  # VT_LPSTR
+    assert _call(emu, "PropVariantClear", value) == 0 and emu.read(value, 16) == bytes(16)
+    value = emu.alloc_bytes(struct.pack("<HHHHII", 65, 0, 0, 0, 8, clip))  # VT_BLOB
+    assert _call(emu, "PropVariantClear", value) == 0 and emu.read(value, 16) == bytes(16)
+    assert _call(emu, "PropVariantClear", 0) == 0
+    value = emu.alloc_bytes(struct.pack("<HHHHII", 0x0FFF, 0, 0, 0, 1, 0))
+    assert _call(emu, "PropVariantClear", value) == 0x80030057  # STG_E_INVALIDPARAMETER

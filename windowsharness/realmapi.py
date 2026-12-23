@@ -619,3 +619,45 @@ def create_personal_list(emu, session: int, name: str, members) -> None:
         _create_from_template(emu, dist_list, "", {PR_DISPLAY_NAME: display, PR_ADDRTYPE: address_type,
                                                    PR_EMAIL_ADDRESS: address})
     check("SaveChanges", vcall(emu, dist_list, PROP_SAVE_CHANGES, 0))
+
+
+# ----- the Outlook Address Book (CONTAB32's "CONTAB" service) -----------------------------------------------------------
+# The provider's profile section lists the Contacts folders it shows, one item of each property for each folder. Outlook
+# writes them when a folder is made an address book; the names are this module's.
+
+PR_CONTAB_FOLDERS, PR_CONTAB_MASKS, PR_CONTAB_FLAGS, PR_CONTAB_STORES = 0x66201102, 0x66211003, 0x66251003, 0x66261102
+PR_CONTAB_NAMES = 0x6627101F, 0x6628101F, 0x6629101F  # the folder's name, its store's, and the one shown
+PR_STORE_SUPPORT_MASK, PR_PROVIDER_DISPLAY, PR_PROVIDER_UID = 0x340D0003, 0x3006001E, 0x300C0102
+SERVICEADMIN_OPEN_SECTION, SERVICEADMIN_GET_PROVIDERS = 10, 14
+FORCE_ACCESS = 0x80000  # OpenProfileSection: a provider's section too
+ABCONTAINER_GET_HIERARCHY, CONVENIENT_DEPTH = 15, 1
+PR_DEPTH = 0x30050003
+
+
+def add_contacts_list(emu, session: int, store: int, folder: int, name: str) -> None:
+    """The Outlook Address Book added to the session's profile, showing one Contacts folder. The provider reads its list
+    as it logs on, so the address list is there for the next session that opens the profile."""
+    title = "Outlook Address Book"
+    add_session_service(emu, session, "CONTAB", title, {})
+    services, out = session_services(emu, session), emu.alloc(8)
+    check("GetProviderTable", vcall(emu, services, SERVICEADMIN_GET_PROVIDERS, 0, out))
+    uid = [r[PR_PROVIDER_UID] for r in all_rows(emu, emu.ptr(out)) if r.get(PR_PROVIDER_DISPLAY) == title][-1]
+    check("OpenProfileSection", vcall(emu, services, SERVICEADMIN_OPEN_SECTION, emu.alloc_bytes(uid), 0,
+                                      MAPI_MODIFY | FORCE_ACCESS, out))
+    section = emu.ptr(out)
+    names = dict(zip(PR_CONTAB_NAMES, ([name], ["Personal Folders"], [name])))
+    set_props(emu, section, {
+        PR_CONTAB_FOLDERS: [get_prop(emu, folder, PR_ENTRYID)], PR_CONTAB_FLAGS: [0], **names,
+        PR_CONTAB_STORES: [get_prop(emu, store, PR_ENTRYID)],
+        PR_CONTAB_MASKS: [get_prop(emu, store, PR_STORE_SUPPORT_MASK)]})
+    check("SaveChanges", vcall(emu, section, PROP_SAVE_CHANGES, KEEP_OPEN_READWRITE))
+
+
+def address_lists(emu, session: int) -> List[Dict[int, object]]:
+    """The session's address lists, with their depth (PR_DEPTH) in the address book: IAddrBook::OpenEntry with no entry
+    ID, then its hierarchy table."""
+    out, kind = emu.alloc(8), emu.alloc(4)
+    check("OpenAddressBook", vcall(emu, session, SESSION_OPEN_ADDRESS_BOOK, 0, 0, AB_NO_DIALOG, out))
+    check("OpenEntry", vcall(emu, emu.ptr(out), ADDRBOOK_OPEN_ENTRY, 0, 0, 0, 0, kind, out))
+    check("GetHierarchyTable", vcall(emu, emu.ptr(out), ABCONTAINER_GET_HIERARCHY, CONVENIENT_DEPTH, out))
+    return all_rows(emu, emu.ptr(out))

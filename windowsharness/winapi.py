@@ -2284,6 +2284,7 @@ FAKE_MODULES: Dict[str, Dict[str, Tuple[Callable, int]]] = {}
 FAKE_MODULE_BASE = 0x00E00000  # the first 16; SYSTEM_MODULE_BASE is after them
 MORE_FAKE_MODULES_BASE = 0x00D80000  # the next 8, up to FAKE_MODULE_BASE
 LAST_FAKE_MODULES_BASE = 0x00C00000  # and the 16 after those, up to the activation contexts (actctx.FIRST)
+LATER_FAKE_MODULES = ("MSIMG32.DLL",)
 FAKE_MODULE_LOADERS: Dict[str, Callable] = {}  # module name: what loading it does, run once
 # The fake modules that are part of Windows only from a version on: {module name: (major, minor)}. LoadLibrary
 # doesn't find them on earlier versions.
@@ -2305,7 +2306,8 @@ def _installed(emu, module: str) -> bool:
 
 
 def _fake_module_handle(name: str) -> int:
-    names = list(FAKE_MODULES)  # in the order they were added, so adding one never moves another
+    # In the order they were added, and then the ones added since, so adding one never moves another.
+    names = [n for n in FAKE_MODULES if n not in LATER_FAKE_MODULES] + list(LATER_FAKE_MODULES)
     if name not in names:
         return 0
     index = names.index(name)
@@ -2580,6 +2582,10 @@ def _find_atom(emu, text: bytes) -> int:
     return atom
 
 
+def _wide_atom_name(emu, name: int) -> bytes:
+    return emu.read(name, 2 * lstrlenW(emu, name)).decode("utf-16-le").encode("cp1252", "replace")
+
+
 @api("FindAtomA", 1)
 def FindAtomA(emu, name):
     atom = _integer_atom(emu, name)
@@ -2590,7 +2596,7 @@ def FindAtomA(emu, name):
 def FindAtomW(emu, name):
     if name < 0x10000:
         return name
-    text = emu.read(name, 2 * lstrlenW(emu, name)).decode("utf-16-le").encode("cp1252", "replace")
+    text = _wide_atom_name(emu, name)
     return int(text[1:]) if text[:1] == b"#" and text[1:].isdigit() else _find_atom(emu, text)
 
 
@@ -2607,6 +2613,11 @@ def AddAtomA(emu, name):
     atom = next(a for a in range(0xC000, 0x10000) if a not in table)
     table[atom] = [text, 1]
     return atom
+
+
+@api("AddAtomW", 1)
+def AddAtomW(emu, name):
+    return name if name < 0x10000 else AddAtomA(emu, emu.alloc_bytes(_wide_atom_name(emu, name) + b"\0"))
 
 
 @api("DeleteAtom", 1)

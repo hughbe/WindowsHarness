@@ -1959,3 +1959,64 @@ def OleCreateEmbeddingHelper(emu, p_clsid, outer, flags, factory, iid, p_out):
     hr = helper.QueryInterface(emu, iid, p_out)
     helper.Release(emu)
     return hr
+
+
+# ----- property values (PROPVARIANT, propidlbase.h): 8 bytes of type, then the value -----------------------------
+
+STG_E_INVALIDPARAMETER = 0x80030057
+_VT_VECTOR, _VT_BSTR, _VT_LPSTR, _VT_LPWSTR, _VT_CF, _VT_CLSID = 0x1000, 8, 30, 31, 71, 72
+_VT_BLOBS = (65, 70)  # VT_BLOB, VT_BLOB_OBJECT: a size, then a pointer
+_VT_OBJECTS = (9, 13, 66, 67, 68, 69, 73)  # VT_DISPATCH, VT_UNKNOWN, VT_STREAM to VT_STORED_OBJECT, VT_VERSIONED_STREAM
+_VT_PLAIN = (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 14, 16, 17, 18, 19, 20, 21, 22, 23, 64)  # nothing to free
+_VT_SIZES = {2: 2, 3: 4, 4: 4, 5: 8, 6: 8, 7: 8, 10: 4, 11: 2, 16: 1, 17: 1, 18: 2, 19: 4, 20: 8, 21: 8, 64: 8}
+
+
+@api("PropVariantClear", 1)
+def PropVariantClear(emu, p):
+    """Free what the value owns and set it to VT_EMPTY, as Microsoft's page and Wine's PropVariantClear have it. A type
+    that isn't valid in a PROPVARIANT gives STG_E_INVALIDPARAMETER, and the value is still emptied."""
+    from .winapi import HANDLERS
+
+    if not p:
+        return 0
+    free, size = HANDLERS["CoTaskMemFree"][0], emu.pointer_size
+    kind = emu.u16(p)
+    base, result = kind & ~_VT_VECTOR, 0
+
+    def release(base: int, at: int) -> bool:
+        if base in _VT_PLAIN:
+            return True
+        if base in (_VT_LPSTR, _VT_LPWSTR, _VT_CLSID):
+            free(emu, emu.ptr(at))
+        elif base == _VT_BSTR:
+            HANDLERS["SysFreeString"][0](emu, emu.ptr(at))
+        elif base in _VT_BLOBS:
+            free(emu, emu.ptr(at + size))
+        elif base == _VT_CF:
+            clip = emu.ptr(at)
+            if clip:
+                free(emu, emu.ptr(clip + 8))
+                free(emu, clip)
+        elif base in _VT_OBJECTS:
+            if emu.ptr(at):
+                emu.vcall(emu.ptr(at), 2)
+        else:
+            return False
+        return True
+
+    if kind & _VT_VECTOR:
+        count, items = emu.u32(p + 8), emu.ptr(p + 8 + size)
+        if base in (_VT_LPSTR, _VT_LPWSTR, _VT_BSTR):
+            for i in range(count):
+                release(base, items + size * i)
+        elif base == 12:  # VT_VARIANT
+            for i in range(count):
+                PropVariantClear(emu, items + (8 + 2 * size) * i)
+        elif base not in _VT_SIZES and base != _VT_CLSID:
+            result = STG_E_INVALIDPARAMETER
+        if not result:
+            free(emu, items)
+    elif not release(base, p + 8):
+        result = STG_E_INVALIDPARAMETER
+    emu.write(p, bytes(8 + 2 * size))
+    return result
