@@ -12,9 +12,10 @@ from __future__ import annotations
 import struct
 from typing import Callable, Dict
 
+from . import smallblocks
 from .winapi import JBE, JE, JNE, _Asm
 
-JB, JAE = "0f82", "0f83"
+JA, JB, JAE, JNS = "0f87", "0f82", "0f83", "0f89"
 
 
 def _word(k: int) -> int:
@@ -23,7 +24,7 @@ def _word(k: int) -> int:
     return ROUTINE_SCRATCH + 8 * k
 
 
-RCX, RDX, RAX, FLAGS, RESULT = (_word(k) for k in range(5))
+RCX, RDX, RAX, FLAGS, RESULT, RDI, SIZE, BLOCK = (_word(k) for k in range(8))
 
 
 def _leaf(body: Callable[[_Asm], None]) -> Callable[[int, int], bytes]:
@@ -116,6 +117,83 @@ def _leave(a):
     a.label("done")("31c0").jump("e9", "return")
 
 
+def _try_enter(a):
+    """TryEnterCriticalSection: _enter, or 0 for a section another thread holds."""
+    _pointer(a, "rcx")
+    a("658b142548000000")("488b4110")("4885c0").jump(JE, "take")
+    a("4839d0").jump(JE, "take")("83790c00").jump(JE, "take")
+    a("31c0").jump("e9", "return")
+    a.label("take")("ff4108")("ff410c")("48895110")("b8", 1).jump("e9", "return")
+
+
+def _init_section(result: int):
+    """InitializeCriticalSection and kin, as threads.InitializeCriticalSection."""
+    def body(a):
+        _pointer(a, "rcx")
+        a("48c701", 0)("c74108", 0xFFFFFFFF)("c7410c", 0)  # mov qword [rcx], 0; mov dword [rcx+8], -1; ... [rcx+12], 0
+        a("48c74110", 0)("48c74118", 0)("48c74120", 0)  # mov qword [rcx+16], 0; ... [rcx+24]; ... [rcx+32]
+        a("b8", result).jump("e9", "return")
+    return body
+
+
+def _srw(shared: bool, release: bool):
+    """The slim locks, as threads._try_srw and _release_srw: 1 while held alone, twice the number that share it. A lock
+    that isn't free goes on to Python, which waits."""
+    def body(a):
+        _pointer(a, "rcx")
+        a("8b01")  # mov eax, [rcx]
+        if release and not shared:
+            a("c701", 0)  # mov dword [rcx], 0
+        elif release:
+            a("83f802").jump(JB, "python")("832902")  # cmp eax, 2; sub dword [rcx], 2
+        elif shared:
+            a("a801").jump(JNE, "python")("830102")  # test al, 1; add dword [rcx], 2
+        else:
+            a("85c0").jump(JNE, "python")("c701", 1)  # test eax, eax; mov dword [rcx], 1
+        a("31c0").jump("e9", "return")
+    return body
+
+
+def _init_srw(a):
+    _pointer(a, "rcx")
+    a("48c701", 0)("31c0").jump("e9", "return")  # mov qword [rcx], 0
+
+
+# A list's head is 16 bytes (other._slist): its depth in 16 bits and a sequence number in 48, then the first entry.
+
+def _init_slist(a):
+    _pointer(a, "rcx")
+    a("48c701", 0)("48c74108", 0)("31c0").jump("e9", "return")
+
+
+def _push_slist(a):
+    _pointer(a, "rcx")
+    a("4889d0")("48c1e820").jump(JNE, "python")("85d2").jump(JE, "python")  # as _pointer, for RDX
+    a("488b4108")("4883e0f0")("488902")  # mov rax, [rcx+8]; and rax, -16; mov [rdx], rax
+    a("66ff01")("488101", 0x10000)("48895108")  # inc word [rcx]; add qword [rcx], 10000h; mov [rcx+8], rdx
+    a.jump("e9", "return")
+
+
+def _pop_slist(a):
+    _pointer(a, "rcx")
+    a("488b4108")("4883e0f0").jump(JE, "return")  # mov rax, [rcx+8]; and rax, -16: an empty list gives NULL
+    a("4889c2")("48c1ea20").jump(JNE, "python")  # mov rdx, rax; shr rdx, 32
+    a("488b10")("48895108")  # mov rdx, [rax]; mov [rcx+8], rdx
+    a("66ff09")("488101", 0x10000).jump("e9", "return")  # dec word [rcx]; add qword [rcx], 10000h
+
+
+def _depth_slist(a):
+    _pointer(a, "rcx")
+    a("0fb701").jump("e9", "return")  # movzx eax, word [rcx]
+
+
+def _frequency(a):
+    from .clock import PERFORMANCE_FREQUENCY
+
+    _pointer(a, "rcx")
+    a("48c701", PERFORMANCE_FREQUENCY)("b8", 1).jump("e9", "return")  # mov qword [rcx], frequency
+
+
 def _begin_once(a):
     """InitOnceBeginInitialize for a set-up that is done (the INIT_ONCE's low bits are 2): nothing is pending, and the
     context is given. INIT_ONCE_CHECK_ONLY with INIT_ONCE_ASYNC, which fails, goes on to Python."""
@@ -136,8 +214,9 @@ def _char_next(a):
 
 
 def _bad_block(emu):
-    """As winapi._bad_block_routine: a block in the heap's first mapping or the first thread's stack is good."""
-    from .emu import HEAP_BASE, HEAP_SIZE, STACK_SIZE
+    """As winapi._bad_block_routine: a block in the heap's first mapping or the first thread's stack is good, and so is
+    one in a range the handler has found mapped (Emulator.note_good)."""
+    from .emu import GOOD_COUNT, GOOD_RANGES, HEAP_BASE, HEAP_SIZE, STACK_SIZE
 
     def body(a):
         _pointer(a, "rcx", optional=True)
@@ -147,9 +226,74 @@ def _bad_block(emu):
             a("81f9", begin).jump(JB, f"out{k}")("81f9", end).jump(JAE, f"out{k}")  # cmp ecx, begin; cmp ecx, end
             a("b8", end)("29c8")("39c2").jump(JBE, "good")  # mov eax, end; sub eax, ecx; cmp edx, eax: it fits
             a.label(f"out{k}")
+        for at in range(GOOD_RANGES, GOOD_RANGES + 8 * GOOD_COUNT, 8):  # (0, 0) holds no address
+            a("3b0c25", at).jump(JB, f"not{at}")("8b0425", at + 4)  # cmp ecx, [start]; mov eax, [end]
+            a("29c8").jump(JBE, f"not{at}")("39c2").jump(JBE, "good")  # sub eax, ecx: past it; cmp edx, eax: it fits
+            a.label(f"not{at}")
         a.jump("e9", "python")
         a.label("good")("31c0").jump("e9", "return")
     return _leaf(body)
+
+
+# ----- the heap's small blocks (smallblocks.py) ----------------------------------------------------------------------
+# These do what Emulator.alloc and Emulator.free do with the same tables, so a run's blocks are where they would be with
+# Python. The table is above 2 GB, where a 64-bit address's 32-bit displacement can't reach: 67h before an instruction
+# makes its address 32-bit.
+
+def _in_heap(a):
+    """Leave the call to Python unless the address in ECX is in the heap's first mapping."""
+    from .emu import HEAP_BASE, HEAP_SIZE
+
+    a("81f9", HEAP_BASE).jump(JB, "python")("81f9", HEAP_BASE + HEAP_SIZE).jump(JAE, "python")
+
+
+def _entries() -> int:
+    """What to add to an address's quarter for the address of its entry."""
+    from .emu import HEAP_BASE
+
+    return smallblocks.ENTRIES - HEAP_BASE // 4
+
+
+def _heap_alloc(a):
+    """HeapAlloc for up to SMALL bytes: the block of that room freed last, or the next one at the heap's top, with its
+    `size` bytes zeroed."""
+    from .emu import HEAP_BASE, HEAP_SIZE
+
+    table = smallblocks.HEAP_TABLE
+    a("67833c25", table + 4)("00").jump(JNE, "python")  # cmp dword [table+4], 0: the heap may hold code
+    a("4981f8", smallblocks.SMALL).jump(JA, "python")  # cmp r8, SMALL
+    a("4489c2")("85d2").jump(JNE, "size")("ba", 1).label("size")  # mov edx, r8d; test edx, edx; mov edx, 1
+    a("891425", SIZE)("83c20f")("83e2f0")  # mov [SIZE], edx; add edx, 15; and edx, -16: the room
+    a("678b8a", table)("85c9").jump(JE, "top")  # mov ecx, [edx+table]; test ecx, ecx
+    _in_heap(a)
+    a("89c8")("c1e802")("678b80", _entries())  # mov eax, ecx; shr eax, 2; mov eax, [eax+entries]: the one before it
+    a("678982", table).jump("e9", "got")  # mov [edx+table], eax
+    a.label("top")("678b0c25", table)  # mov ecx, [table]
+    _in_heap(a)
+    a("8d0411")("3d", HEAP_BASE + HEAP_SIZE).jump(JA, "python")  # lea eax, [rcx+rdx]; cmp eax, end
+    a("67890425", table)  # mov [table], eax
+    a.label("got")("c1e20c")("0b1425", SIZE)("81ca", smallblocks.LIVE)  # shl edx, 12; or edx, [SIZE]; or edx, LIVE
+    a("89c8")("c1e802")("678990", _entries())  # mov eax, ecx; shr eax, 2; mov [eax+entries], edx
+    a("48893c25", RDI)("890c25", BLOCK)("89cf")  # mov [RDI], rdi; mov [BLOCK], ecx; mov edi, ecx
+    a("8b0c25", SIZE)("89ca")("c1e903")("31c0")("f348ab")  # mov ecx, [SIZE]; mov edx, ecx; shr ecx, 3; xor eax, eax; rep stosq
+    a("89d1")("83e107")("f3aa")  # mov ecx, edx; and ecx, 7; rep stosb
+    a("488b3c25", RDI)("8b0425", BLOCK).jump("e9", "return")  # mov rdi, [RDI]; mov eax, [BLOCK]
+
+
+def _heap_free(a):
+    table = smallblocks.HEAP_TABLE
+    _pointer(a, "r8")
+    a("4489c1")  # mov ecx, r8d
+    _in_heap(a)
+    a("f6c10f").jump(JNE, "python")  # test cl, 15
+    a("89c8")("c1e802")("678b90", _entries())  # mov eax, ecx; shr eax, 2; mov edx, [eax+entries]
+    a("85d2").jump(JNS, "python")  # test edx, edx: no small block in use
+    a("c1ea0c")("81e2", 0x1FF0)  # shr edx, 12; and edx, 1FF0h: its room
+    a("8d0411")("673b0425", table).jump(JNE, "list")  # lea eax, [rcx+rdx]; cmp eax, [table]
+    a("67890c25", table)("31d2").jump("e9", "entry")  # mov [table], ecx: the heap's last block; xor edx, edx
+    a.label("list")("678b82", table)("67898a", table)("89c2")  # mov eax, [edx+table]; mov [edx+table], ecx; mov edx, eax
+    a.label("entry")("89c8")("c1e802")("678990", _entries())  # mov eax, ecx; shr eax, 2; mov [eax+entries], edx
+    a("b8", 1).jump("e9", "return")
 
 
 # ----- the clock (clock.py): whole milliseconds as 64 bits, then the microseconds left over as 32 ---------------------
@@ -224,7 +368,19 @@ def routines(emu) -> Dict[str, Callable[[int, int], bytes]]:
         return constant(emu, "GetCurrentProcessId", processes.process_id(emu))(address, slot)
 
     never = _plain("b800000000c3")  # mov eax, 0; ret
+    from . import codepages
+
     return {
+        "HeapAlloc": _leaf(_heap_alloc), "HeapFree": _leaf(_heap_free),
+        "TryEnterCriticalSection": _leaf(_try_enter), "InitializeCriticalSection": _leaf(_init_section(0)),
+        "InitializeCriticalSectionAndSpinCount": _leaf(_init_section(1)),
+        "InitializeCriticalSectionEx": _leaf(_init_section(1)), "DeleteCriticalSection": never,
+        "QueryPerformanceFrequency": _leaf(_frequency), "GetACP": constant(emu, "GetACP", codepages.ansi(emu)),
+        "InitializeSRWLock": _leaf(_init_srw),
+        "AcquireSRWLockExclusive": _leaf(_srw(False, False)), "ReleaseSRWLockExclusive": _leaf(_srw(False, True)),
+        "AcquireSRWLockShared": _leaf(_srw(True, False)), "ReleaseSRWLockShared": _leaf(_srw(True, True)),
+        "InitializeSListHead": _leaf(_init_slist), "InterlockedPushEntrySList": _leaf(_push_slist),
+        "InterlockedPopEntrySList": _leaf(_pop_slist), "QueryDepthSList": _leaf(_depth_slist),
         "GetCurrentThreadId": _plain("658b042548000000c3"),  # mov eax, gs:[0x48]; ret
         "GetCurrentProcessId": process_id,
         "GetLastError": _plain("658b042568000000c3"),  # mov eax, gs:[0x68]; ret

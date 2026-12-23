@@ -118,6 +118,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `seh` | Windows structured exception handling, so a program's own exception handlers run. |
 | `seh64` | Exception handling on 64-bit Windows, from each module's unwind data. |
 | `shell32` | SHELL32: the shell namespace over the emulated disk, file information, icons, dropped files, and starting documents (which only records what was asked: nothing else runs). |
+| `smallblocks` | Where a 64-bit program's heap keeps its small blocks' sizes and its lists of freed ones: in the machine's memory, for `leaf64`'s HeapAlloc and HeapFree. |
 | `system` | Stand-ins for Windows' kernel objects (events, mutexes, semaphores and the rest) and the security descriptor calls. |
 | `threads` | Threads, run one at a time on the one emulated CPU. |
 | `treeview` | COMCTL32's tree view (SysTreeView32), as comctl32 4.7x behaves. |

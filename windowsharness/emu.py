@@ -64,7 +64,7 @@ from unicorn.x86_const import (
 # pefile stops reading a file's imports after 0x2000 of them, counting each twice, which Office 2016's MSO.DLL passes.
 pefile.MAX_IMPORT_SYMBOLS = 0x10000
 
-from . import arch, binary, native, pages
+from . import arch, binary, native, pages, smallblocks
 from .budget import Budget
 
 PAGE = 0x1000
@@ -113,6 +113,9 @@ CLOCK_WORDS = ROUTINE_SCRATCH + 0x800  # the machine's clock (clock.py), which G
 # they go through, on the routines' own page of data
 JUMPS, JUMP_LIMIT = ROUTINE_SCRATCH - 0x600, 192
 JUMP_POINTERS = ROUTINE_SCRATCH + 0xA00
+# Mapped ranges that IsBadReadPtr has found, (start, end) in 4 bytes each, for a 64-bit machine's routine
+# (leaf64._bad_block). They are forgotten when anything is unmapped.
+GOOD_RANGES, GOOD_COUNT = ROUTINE_SCRATCH + 0x100, 4
 
 RT_STRING = 6
 # Where the block budget counts (Budget): everything but the stub page and the x86 routines. A call runs a stub's `ret`
@@ -838,6 +841,7 @@ class Emulator:
         self._counter = Budget(self.uc, BUDGET_RANGES)
         self.engine_set.budgets.append(self._counter)
         self._calls = 0  # call() and resume() running, outermost first
+        self.good_ranges: List[Tuple[int, int]] = []  # as at GOOD_RANGES (note_good)
         self._map_image()
         self.map_memory(self.stack_base, STACK_SIZE)
         self.map_memory(HEAP_BASE, HEAP_SIZE)
@@ -845,6 +849,19 @@ class Emulator:
         self.map_memory(ROUTINE_BASE, ROUTINE_SIZE)
         self._init_teb()
 
+        # How much of a region a snapshot or checkpoint saves, by the region's start: the end of what it holds
+        # (saved_end). The routines up to their top: a restore puts back which routine is at which address and the
+        # top, and a run after an earlier restore may have built other routines at the same addresses since.
+        self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: self._routine_top}
+        # On a 64-bit machine the small blocks and the heap's top are in the machine's memory (smallblocks.py), and
+        # heap_sizes reads both them and large_sizes; on a 32-bit one large_sizes holds every block.
+        self.small_blocks: Optional[smallblocks.SmallBlocks] = None
+        self.heap_far: Dict[int, int] = {}
+        self.large_sizes: Dict[int, int] = {}
+        self.heap_sizes = self.large_sizes
+        if self.arch.bits == 64:
+            self.small_blocks = smallblocks.SmallBlocks(self, HEAP_BASE, HEAP_SIZE)
+            self.heap_sizes = smallblocks.Sizes(self)
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
         self.heap_segment = HEAP_BASE  # where the segment heap_top is in starts (_new_heap_segment)
@@ -853,7 +870,6 @@ class Emulator:
         self.heap_full: List[Tuple[int, int, int]] = []  # earlier segments: (start, the top they were left at, end)
         # every range the heap has mapped, (start, end), in this run or one a restore undid (which stays mapped)
         self.heap_mappings: List[Tuple[int, int]] = [(HEAP_BASE, HEAP_BASE + HEAP_SIZE)]
-        self.heap_sizes: Dict[int, int] = {}
         self.heap_capacity: Dict[int, int] = {}  # each live block's room, its size rounded up to 16 (alloc)
         self.heap_free: Dict[int, List[int]] = {}  # freed blocks by their room, most recently freed last (free)
         self.strings = dict(strings)
@@ -909,10 +925,6 @@ class Emulator:
         self._routine_top = ROUTINE_BASE
         self._routed: Optional[Dict[int, int]] = None
         self._routed_for: Optional[tuple] = None  # what route_fast last routed for
-        # How much of a region a snapshot or checkpoint saves, by the region's start: the end of what it holds
-        # (saved_end). The routines up to their top: a restore puts back which routine is at which address and the
-        # top, and a run after an earlier restore may have built other routines at the same addresses since.
-        self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: self._routine_top}
 
         self.imports: Dict[int, Tuple[str, str]] = {}
         # Other DLLs mapped beside the program (load_module), by base: the program's own resources and
@@ -1102,6 +1114,14 @@ class Emulator:
         self.engine_set.host[begin] = [size, perms, host, keep]
         self._watch_bad_memory()
 
+    def note_good(self, address: int) -> None:
+        """Let IsBadReadPtr's routine know the mapped region an address is in, in place of the one noted longest ago."""
+        for begin, end, _ in self.uc.mem_regions():
+            if begin <= address <= end:
+                self.good_ranges[:] = [(begin, end + 1), *self.good_ranges[:GOOD_COUNT - 1]]
+                self.uc.mem_write(GOOD_RANGES, b"".join(struct.pack("<2I", *r) for r in self.good_ranges))
+                return
+
     def _split_at(self, at: int) -> None:
         """Make `at` the start of a region, if a region has it inside: the two parts keep the same host memory."""
         host = self.engine_set.host
@@ -1116,6 +1136,8 @@ class Emulator:
 
     def unmap_memory(self, begin: int, size: int) -> None:
         """Unmap [begin, begin + size) on every engine; a region it cuts keeps its other part."""
+        self.good_ranges.clear()
+        self.uc.mem_write(GOOD_RANGES, bytes(8 * GOOD_COUNT))
         self._split_at(begin)
         self._split_at(begin + size)
         host = self.engine_set.host
@@ -1751,6 +1773,27 @@ class Emulator:
             start = (clash + ALLOCATION_GRANULARITY) & ~(ALLOCATION_GRANULARITY - 1)
         return False
 
+    @property
+    def heap_top(self) -> int:
+        """Where the segment the heap is in has been used up to."""
+        small = self.small_blocks
+        return self._heap_top if small is None else small.words[0]
+
+    @heap_top.setter
+    def heap_top(self, value: int) -> None:
+        if self.small_blocks is None:
+            self._heap_top = value
+        else:
+            self.small_blocks.words[0] = value
+
+    def _room(self, addr: int) -> Optional[int]:
+        """The room of a block in use, or None."""
+        if self.small_blocks is not None:
+            found = self.small_blocks.get(self.heap_far, addr)
+            if found is not None:
+                return found[0]
+        return self.heap_capacity.get(addr)
+
     def alloc(self, size: int, zero: bool = True) -> int:
         """A block of at least `size` bytes, 16-aligned. A block freed earlier with the same room (the size rounded
         up to 16) is reused, the most recently freed first, as a Windows heap reuses freed blocks; otherwise the
@@ -1758,10 +1801,13 @@ class Emulator:
         reproducible."""
         size = max(size, 1)
         room = (size + 15) & ~15
-        pool = self.heap_free.get(room)
-        if pool:
-            addr = pool.pop()
+        small = self.small_blocks if room <= smallblocks.SMALL else None
+        if small is None:
+            pool = self.heap_free.get(room)
+            addr = pool.pop() if pool else 0
         else:
+            addr = small.pop(self.heap_far, room)
+        if not addr:
             addr = self.heap_top
             end = addr + room
             if end > self.heap_end:
@@ -1772,8 +1818,11 @@ class Emulator:
                 addr = self.heap_top  # a new segment's start, if the heap couldn't grow where it was
                 end = addr + room
             self.heap_top = end
-        self.heap_capacity[addr] = room
-        self.heap_sizes[addr] = size
+        if small is None:
+            self.heap_capacity[addr] = room
+            self.large_sizes[addr] = size
+        else:
+            small.put(self.heap_far, addr, room, size)
         if zero:
             self.write(addr, bytes(size))
         return addr
@@ -1782,14 +1831,20 @@ class Emulator:
         """Give back a block alloc made, for a later alloc of the same room to reuse (HeapFree, GlobalFree, free,
         IMalloc::Free and the rest). Anything else, such as NULL, a block already freed or an address inside a
         block, is left alone, and False returned."""
-        room = self.heap_capacity.pop(addr, None)
+        found = None if self.small_blocks is None else self.small_blocks.get(self.heap_far, addr)
+        room = self.heap_capacity.pop(addr, None) if found is None else found[0]
         if room is None:
             return False
-        self.heap_sizes.pop(addr, None)
+        if found is None:
+            self.large_sizes.pop(addr, None)
         if addr + room == self.heap_top:
             # The last block of the segment joins the space after it, as a Windows heap merges a freed block with
             # the free space that follows (Wine's HEAP_MakeInUseBlockFree).
             self.heap_top = addr
+            if found is not None:
+                self.small_blocks.clear(self.heap_far, addr)
+        elif found is not None:
+            self.small_blocks.push(self.heap_far, addr, room)
         else:
             self.heap_free.setdefault(room, []).append(addr)
         return True
@@ -1799,7 +1854,7 @@ class Emulator:
         and a larger one when the block is the last of its segment and the space after it can be had, as a Windows
         heap grows a block into the free space that follows it (Wine's HeapReAlloc). The added bytes are zeroed,
         so a run doesn't depend on what an earlier, undone run left there."""
-        room = self.heap_capacity.get(addr)
+        room = self._room(addr)
         if room is None:
             return False
         new_room = (max(size, 1) + 15) & ~15
@@ -1809,7 +1864,12 @@ class Emulator:
                 return False
             self.write(addr + room, bytes(new_room - room))
             self.heap_top = end
-            self.heap_capacity[addr] = new_room
+            if self.small_blocks is not None and room <= smallblocks.SMALL:
+                self.small_blocks.clear(self.heap_far, addr)
+            if self.small_blocks is not None and new_room <= smallblocks.SMALL:
+                self.small_blocks.put(self.heap_far, addr, new_room, size)
+            else:
+                self.heap_capacity[addr] = new_room
         self.heap_sizes[addr] = size
         return True
 
@@ -2283,7 +2343,8 @@ class Emulator:
             py_state = copy.deepcopy(py_state)
         return Snapshot(self.uc.context_save(), regions, py_state, dict(self.reservations))
 
-    _SAVED = ("heap_top", "heap_end", "heap_segment", "heap_full", "heap_sizes", "heap_capacity", "heap_free",
+    _SAVED = ("heap_top", "heap_end", "heap_segment", "heap_full", "large_sizes", "heap_capacity", "heap_free",
+              "heap_far",
               "files", "handles", "state", "_routines", "_routine_top")
 
     def _restore_region(self, begin: int, data: bytes) -> None:
@@ -2337,9 +2398,9 @@ class Emulator:
                 self.map_memory(base, size)
                 self.reservations[base] = size
         saved = dict(snap.regions)
-        for begin, end, _ in list(self.uc.mem_regions()):
-            # what this run keeps of the region (the heap up to its present top), before the snapshot's top is back
-            kept = self.saved_end(begin, end)
+        # what this run keeps of each region (the heap up to its present top), before the snapshot's top is back
+        ends = [(begin, self.saved_end(begin, end)) for begin, end, _ in self.uc.mem_regions()]
+        for begin, kept in ends:
             data = saved.get(begin, b"")
             if data:
                 self._restore_region(begin, data)
@@ -2350,6 +2411,8 @@ class Emulator:
         state = pickle.loads(state) if isinstance(state, bytes) else copy.deepcopy(state)
         for name, value in state.items():
             setattr(self, name, value)
+        if self.small_blocks is None:
+            self.heap_sizes = self.large_sizes
         self.api_log = []
         self.messages = []
         self.events = []

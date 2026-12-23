@@ -66,6 +66,8 @@ def compare(functions, arguments, prepare=lambda emu: None, rounds=400):
         for _ in range(rounds):
             name = rng.choice(functions)
             args = arguments(rng, name, area)
+            if args is None:
+                continue
             flags = 0x202 | rng.choice([0, 0x8D5]) & rng.randrange(1 << 12)  # CF PF AF ZF SF OF, in any mixture
             seen.append((name, args, probe(name, args, flags), emu.read(TEB_BASE, 2 * PAGE), emu.read(area, 0x200),
                          clock.now(emu)))
@@ -103,6 +105,190 @@ def test_the_64_bit_routines_answer_as_the_handlers_do():
 
     quick, slow = compare(ROUTINES, arguments, prepare, 1500)
     assert quick < slow / 5  # nearly every call was answered without Python
+
+
+def test_the_64_bit_routines_for_locks_and_lists_answer_as_the_handlers_do():
+    """Calls in an order that never waits: critical sections one of which another thread holds, slim locks, and a list."""
+    functions = ("InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx",
+                 "DeleteCriticalSection", "TryEnterCriticalSection", "LeaveCriticalSection", "QueryPerformanceFrequency",
+                 "GetACP", "InitializeSRWLock", "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                 "AcquireSRWLockShared", "ReleaseSRWLockShared", "InitializeSListHead", "InterlockedPushEntrySList",
+                 "InterlockedPopEntrySList", "QueryDepthSList")
+    state = {}
+
+    def prepare(emu, area):
+        state.update(lock=0, entries=[])
+        emu.write(area, bytes([0xA5]) * 0x200)
+        for k, (locks, count, owner) in enumerate(((-1, 0, 0), (0, 1, MAIN_THREAD_ID), (0, 1, 0x999))):
+            emu.write(area + 40 * k, struct.pack("<QiIQQQ", 7, locks, count, owner, 8, 9))
+        emu.write(area + 0x80, bytes(8))
+        emu.write(area + 0x90, struct.pack("<2Q", 0xFFFFFFFFFFFF << 16, 5))  # a sequence number about to start again
+
+    def arguments(rng, name, area):
+        if "SRW" in name:
+            lock = state["lock"]
+            allowed = {0: ("InitializeSRWLock", "AcquireSRWLockExclusive", "AcquireSRWLockShared", "ReleaseSRWLockShared"),
+                       1: ("ReleaseSRWLockExclusive",)}.get(lock, ("AcquireSRWLockShared", "ReleaseSRWLockShared"))
+            if name not in allowed:
+                return None
+            state["lock"] = {"InitializeSRWLock": 0, "AcquireSRWLockExclusive": 1, "ReleaseSRWLockExclusive": 0,
+                             "AcquireSRWLockShared": lock + 2, "ReleaseSRWLockShared": max(lock - 2, 0)}[name]
+            return (area + 0x80,)
+        if name == "InitializeSListHead":
+            if rng.random() < 0.9:
+                return None
+            state["entries"] = []
+            return (area + 0x90,)
+        if name == "InterlockedPushEntrySList":
+            free = [k for k in range(8) if k not in state["entries"]]
+            if not free:
+                return None
+            state["entries"].append(rng.choice(free))
+            return area + 0x90, area + 0x100 + 16 * state["entries"][-1]
+        if name == "InterlockedPopEntrySList" and state["entries"]:
+            state["entries"].pop()
+        if name.startswith("Initialize"):
+            return area + 40 * rng.randrange(2), 4000, 0
+        if name in ("InterlockedPopEntrySList", "QueryDepthSList"):
+            return (area + 0x90,)
+        return (area + (0x1C0 if name == "QueryPerformanceFrequency" else 40 * rng.randrange(3)),)
+
+    quick, slow = compare(functions, arguments, prepare, 2500)
+    assert quick < 20 and slow > 1000
+
+
+def test_a_block_in_a_module_is_good_until_it_is_unmapped():
+    functions = ("IsBadReadPtr",)
+    emu = small(functions)
+    emu.log_apis, probe, at = True, Probe(emu, functions), 0x30000000
+    ask = lambda p, size: int.from_bytes(probe("IsBadReadPtr", (p, size), 0x202)[:8], "little")
+    emu.map_memory(at, 0x3000)
+    assert [ask(at + 0x10, 4), ask(at + 0x2FFF, 1), ask(at, 0x3000)] == [0, 0, 0]
+    assert len(emu.api_log) == 1  # Python looked once
+    assert [ask(at + 0x2FFF, 2), ask(at - 1, 1), ask(at, 0x3001), ask(at + 0x3000, 1)] == [1, 1, 1, 1]
+    emu.unmap_memory(at + 0x1000, 0x1000)
+    assert [ask(at + 0xFFF, 1), ask(at + 0x1000, 1), ask(at + 0xFFF, 2), ask(at + 0x2000, 1)] == [0, 1, 1, 0]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_heap_s_routines_give_the_blocks_python_gives(seed):
+    """The same random calls on a 64-bit machine with the routines, on one without, and on a 32-bit machine, whose heap
+    is all in Python: the same addresses and sizes, zeroed as far as asked. Python's own calls come between."""
+    functions = ("HeapAlloc", "HeapFree")
+    machines = []
+    for fast in (True, False):
+        emu = small(functions)
+        emu.fast_routines, emu.log_apis = fast, True
+        machines.append((emu, Probe(emu, functions)))
+    machines.append((Emulator(), None))
+    starts = [emu.heap_top for emu, _ in machines]
+    rng, blocks, heap = random.Random(seed), [], winapi.GetProcessHeap(machines[0][0])
+    sizes = [0, 1, 7, 8, 15, 16, 17, 40, 41, 100, 256, 1000, 4080, 4081, 4096, 4097, 9000]
+
+    def alloc(emu, probe, size, flags):
+        if probe is None:
+            return emu.alloc(size)
+        return int.from_bytes(probe("HeapAlloc", (heap, 8, size), flags)[:8], "little")
+
+    def free(emu, probe, block, flags):
+        if probe is None:
+            emu.free(block)
+        else:
+            assert probe("HeapFree", (heap, 0, block), flags)[:8] == struct.pack("<Q", 1)
+
+    for step in range(700):
+        flags, kind, answers = 0x202 | rng.choice([0, 0x8D5]), rng.random(), []
+        size, k = rng.choice(sizes), rng.randrange(len(blocks)) if blocks else 0
+        for (emu, probe), start in zip(machines, starts):
+            if kind < 0.45 or not blocks:
+                at = (alloc(emu, probe, size, flags) if kind < 0.4 else emu.alloc(size)) - start
+                assert emu.read(at + start, size) == bytes(size)
+                emu.write(at + start, bytes([step % 255 + 1]) * size)
+            else:
+                at = blocks[k]
+                if kind < 0.8:
+                    free(emu, probe, at + start, flags)
+                    if kind < 0.5:
+                        free(emu, probe, at + start, flags)  # again, which does nothing
+                elif kind < 0.85:
+                    emu.free(at + start)
+                elif kind < 0.9:
+                    at = emu.resize(at + start, size) - start
+                else:
+                    emu.heap_sizes[at + start] = at = max(emu.heap_sizes[at + start] // 2, 1)  # shrunk where it is
+            answers.append((at, emu.heap_top - start, emu.read(start, 0x8000)))
+        assert answers[0] == answers[1] == answers[2], (step, kind, size)
+        if kind < 0.45 or not blocks:
+            blocks.append(answers[0][0])
+        elif kind < 0.85:
+            blocks.pop(k)
+        elif kind < 0.9:
+            blocks[k] = answers[0][0]
+        for block in blocks:
+            assert len({emu.heap_sizes.get(block + start) for (emu, _), start in zip(machines, starts)}) == 1
+    quick, slow = (len(emu.api_log) for emu, _ in machines[:2])
+    assert quick < slow / 3
+
+
+def test_blocks_past_the_heap_s_first_mapping_are_reused_in_the_same_order():
+    functions = ("HeapAlloc", "HeapFree")
+    emu = small(functions)
+    probe, heap = Probe(emu, functions), winapi.GetProcessHeap(emu)
+    ask = lambda name, *args: int.from_bytes(probe(name, (heap, 0, *args), 0x202)[:8], "little")
+    near = [ask("HeapAlloc", 48) for _ in range(3)]
+    emu.alloc(HEAP_BASE + HEAP_SIZE - emu.heap_top - 0x20)
+    far = [ask("HeapAlloc", 48) for _ in range(3)]
+    assert all(b + 48 > HEAP_BASE + HEAP_SIZE for b in far)
+    order = [near[0], far[0], near[1], far[1]]
+    for block in order:
+        assert ask("HeapFree", block) == 1
+    assert [ask("HeapAlloc", 48) for _ in order] == order[::-1]
+    assert [emu.heap_sizes[b] for b in order] == [48] * 4
+
+
+def test_a_heap_that_may_hold_code_is_left_to_python():
+    functions = ("HeapCreate", "HeapAlloc")
+    emu = small(functions)
+    emu.log_apis, probe = True, Probe(emu, functions)
+    ask = lambda name, *args: int.from_bytes(probe(name, args, 0x202)[:8], "little")
+    ask("HeapAlloc", ask("HeapCreate", 0, 0, 0), 0, 8)
+    assert [c.name for c in emu.api_log] == ["HeapCreate"]
+    ask("HeapAlloc", ask("HeapCreate", winapi.HEAP_CREATE_ENABLE_EXECUTE, 0, 0), 0, 8)
+    assert [c.name for c in emu.api_log] == ["HeapCreate", "HeapCreate", "HeapAlloc"]
+
+
+@pytest.mark.parametrize("protect, where, python", [(0x40, "heap", True), (0x20, "heap", True), (0x04, "heap", False),
+                                                    (0x40, "image", False)])
+def test_heap_memory_a_program_may_run_is_left_to_python(protect, where, python):
+    functions = ("VirtualProtect", "HeapAlloc")
+    emu = small(functions)
+    emu.log_apis, probe, heap = True, Probe(emu, functions), winapi.GetProcessHeap(emu)
+    block, old = emu.alloc(64), emu.alloc(8)
+    probe("VirtualProtect", (block if where == "heap" else emu.base + DATA, 64, protect, old), 0x202)
+    probe("HeapAlloc", (heap, 0, 8), 0x202)
+    assert ("HeapAlloc" in [c.name for c in emu.api_log]) == python
+
+
+@pytest.mark.parametrize("how", ["snapshot", "checkpoint"])
+def test_a_restored_heap_gives_the_same_blocks_again(how):
+    from windowsharness.checkpoint import Checkpoint
+
+    functions = ("HeapAlloc", "HeapFree")
+    emu = small(functions)
+    probe, heap = Probe(emu, functions), winapi.GetProcessHeap(emu)
+    ask = lambda name, *args: int.from_bytes(probe(name, (heap, 0, *args), 0x202)[:8], "little")
+    first = [ask("HeapAlloc", 32) for _ in range(6)]
+    for block in first[1:4]:
+        ask("HeapFree", block)
+    saved = emu.snapshot() if how == "snapshot" else Checkpoint([emu])
+    top, runs = emu.heap_top, []
+    for _ in range(3):
+        runs.append([ask("HeapAlloc", 32) for _ in range(6)] + [ask("HeapAlloc", 5000)])
+        ask("HeapFree", first[5])
+        emu.restore(saved) if how == "snapshot" else saved.restore()
+        assert emu.heap_top == top and [emu.heap_sizes.get(b) for b in first] == [32, None, None, None, 32, 32]
+        assert runs[-1][-1] not in emu.heap_sizes
+    assert runs[0] == runs[1] == runs[2] and runs[0][:3] == first[3:0:-1]
 
 
 def test_the_routines_of_constant_calls_answer_as_the_handlers_do():

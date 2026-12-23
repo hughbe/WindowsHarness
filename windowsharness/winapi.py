@@ -1763,6 +1763,8 @@ const("VirtualUnlock", 2, 1)
 def VirtualProtect(emu, addr, size, protect, p_old):
     if protect & 0xCC:  # one of the four that allow writing
         emu.writable_stubs(addr, addr + size)
+    if protect & 0xF0 and emu.small_blocks is not None:  # one of the four that allow running code
+        emu.small_blocks.may_hold_code(addr, addr + size)
     region = _region(emu, addr)
     old = region[2].get(addr & ~0xFFF, 0) if region else 0x40
     if region:
@@ -2564,12 +2566,17 @@ const("UnregisterApplicationRestart", 0, 0)
 const("HeapSetInformation", 4, 1)
 
 
+HEAP_CREATE_ENABLE_EXECUTE = 0x40000
+
+
 @api("HeapCreate", 3)
 def HeapCreate(emu, flags, initial, maximum):
     """One heap: every Heap* call uses the emulated heap (process_heap), except Windows 95's shared heap
     (HEAP_SHARED), which is system_heap's."""
     if flags & HEAP_SHARED and is_windows95(emu):
         return system_heap(emu)
+    if flags & HEAP_CREATE_ENABLE_EXECUTE and emu.small_blocks is not None:
+        emu.small_blocks.may_hold_code()
     return process_heap(emu)
 
 
@@ -2917,7 +2924,13 @@ def _readable(emu, p: int, size: int) -> bool:
 
 def _bad_block(emu, p, size):
     """IsBadReadPtr and kin: TRUE when any byte of the block isn't there. An empty block is good."""
-    return 0 if not size else int(not p or not _readable(emu, p, size))
+    if not size:
+        return 0
+    if not p or not _readable(emu, p, size):
+        return 1
+    if emu.arch.bits == 64:
+        emu.note_good(p)
+    return 0
 
 
 for _name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
