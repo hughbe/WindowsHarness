@@ -14,6 +14,7 @@ object that exists (Wine's create_named_object and open_object add a handle with
 from __future__ import annotations
 
 import struct
+from typing import Tuple
 
 from . import clock, winapi
 from .winapi import HANDLERS, api, const
@@ -53,6 +54,9 @@ def add_handle(emu, obj: dict) -> int:
     handle = winapi.new_handle(emu)
     objects(emu)[handle] = obj
     obj["refs"] += 1
+    if obj["kind"] == "mutex":
+        _share_mutex(emu, obj)
+        _point(emu, handle, obj.get("cell", 0))
     return handle
 
 
@@ -64,6 +68,63 @@ def release(emu, obj: dict) -> None:
     named = _named(emu)
     for key in [k for k, v in named.items() if v is obj]:
         del named[key]
+
+
+# A mutex's owner and recursion count are in the memory of the process that made it, in a cell of 8 bytes, while no other
+# process has a handle to it: a mail store takes and releases one on every call, which the x86 routines (_routines,
+# leaf64's) then do without Python. MUTEX_TABLE has a cell's address, or 0, for each handle from FIRST_HANDLE; the first
+# cell holds how many have been given out. A mutex past either table's end, or shared, has its state in its object.
+MUTEX_TABLE, MUTEX_CELLS, MUTEX_END = 0x7F5E0000, 0x7F5F0000, 0x7F600000
+FIRST_HANDLE = 0x5000  # winapi.new_handle's first
+
+
+def map_mutexes(emu) -> None:
+    emu.map_memory(MUTEX_TABLE, MUTEX_END - MUTEX_TABLE)
+    emu.region_ends[MUTEX_TABLE] = lambda: MUTEX_CELLS + 8 * (_word(emu, MUTEX_CELLS) + 1)
+
+
+def _word(emu, address: int) -> int:
+    return int.from_bytes(emu.uc.read_bytes(address, 4), "little")
+
+
+def _point(emu, handle: int, cell: int) -> None:
+    at = MUTEX_TABLE + handle - FIRST_HANDLE
+    if MUTEX_TABLE <= at < MUTEX_CELLS:
+        emu.uc.mem_write(at, struct.pack("<I", cell))
+
+
+def _share_mutex(emu, obj: dict) -> None:
+    """Before this process gets a handle to a mutex: give a new one a cell, or take another process's out of its."""
+    from . import processes
+
+    here = processes.process_id(emu)
+    if "home" not in obj:
+        obj["home"], used = here, _word(emu, MUTEX_CELLS) + 1
+        if MUTEX_CELLS + 8 * used < MUTEX_END:
+            emu.uc.mem_write(MUTEX_CELLS, struct.pack("<I", used))
+            obj["cell"] = MUTEX_CELLS + 8 * used
+            _hold(emu, obj, obj["owner"], obj["recursion"])
+    elif obj["home"] != here and "cell" in obj:
+        home = processes.processes(emu).get(obj["home"])
+        obj["owner"], obj["recursion"] = 0, 0  # a process that has ended holds nothing
+        if home is not None:
+            obj["owner"], obj["recursion"] = _held(home, obj)
+            for handle in [handle for handle, other in objects(home).items() if other is obj]:
+                _point(home, handle, 0)
+        del obj["cell"]
+
+
+def _held(emu, obj: dict) -> Tuple[int, int]:
+    """The mutex's owner (0 for none) and recursion count."""
+    if "cell" in obj:
+        return struct.unpack("<II", emu.uc.read_bytes(obj["cell"], 8))
+    return obj["owner"], obj["recursion"]
+
+
+def _hold(emu, obj: dict, owner: int, recursion: int) -> None:
+    obj["owner"], obj["recursion"] = owner, recursion
+    if "cell" in obj:
+        emu.uc.mem_write(obj["cell"], struct.pack("<II", owner, recursion))
 
 
 def _create(emu, kind: str, name: int, wide: bool = False, **state) -> int:
@@ -106,7 +167,7 @@ def signalled(emu, handle: int) -> bool:
     if obj is None:
         return handle in emu.handles  # a file: signalled when no I/O is pending, which is always
     if obj["kind"] == "mutex":
-        return obj["owner"] in (0, _me(emu))
+        return _held(emu, obj)[0] in (0, _me(emu))
     if obj["kind"] == "semaphore":
         return obj["count"] > 0
     if obj["kind"] == "timer":
@@ -119,7 +180,7 @@ def _take(emu, handle: int) -> None:
     if obj is None:
         return
     if obj["kind"] == "mutex":
-        obj["owner"], obj["recursion"] = _me(emu), obj.get("recursion", 0) + 1
+        _hold(emu, obj, _me(emu), _held(emu, obj)[1] + 1)
     elif obj["kind"] == "semaphore":
         obj["count"] -= 1
     elif obj["kind"] == "event" and not obj["manual"]:
@@ -208,13 +269,38 @@ for _kind, _name in (("mutex", "Mutex"), ("event", "Event"), ("semaphore", "Sema
 @api("ReleaseMutex", 1)
 def ReleaseMutex(emu, handle):
     obj = objects(emu).get(handle)
-    if obj is None or obj["kind"] != "mutex" or obj["owner"] != _me(emu):
+    owner, recursion = _held(emu, obj) if obj is not None and obj["kind"] == "mutex" else (0, 0)
+    if owner != _me(emu):
         emu.last_error = ERROR_NOT_OWNER
         return 0
-    obj["recursion"] -= 1
-    if obj["recursion"] <= 0:
-        obj["owner"], obj["recursion"] = 0, 0
+    _hold(emu, obj, *((owner, recursion - 1) if recursion > 1 else (0, 0)))
     return 1
+
+
+def _routines() -> dict:
+    """x86 routines for WaitForSingleObject on a mutex that is free or the thread's own, and for ReleaseMutex by its
+    owner. Everything else goes on to the handlers."""
+    from .winapi import JE, JNE, _leaf
+
+    def cell(a):  # ecx = where the mutex's state is
+        a("8b442404")("2d", FIRST_HANDLE)  # mov eax, [esp+4]; sub eax, FIRST_HANDLE
+        a("3d", MUTEX_CELLS - MUTEX_TABLE).jump("0f83", "python")("a803").jump(JNE, "python")  # cmp; jae; test al, 3
+        a("8b88", MUTEX_TABLE)("85c9").jump(JE, "python")  # mov ecx, [eax+MUTEX_TABLE]; test ecx, ecx
+
+    def wait(a):
+        cell(a)
+        a("8b01")("85c0").jump(JE, "take")  # mov eax, [ecx]: the owner; none
+        a("643b0524000000").jump(JNE, "python")  # cmp eax, fs:[0x24]: another thread's
+        a.label("take")("64a124000000")("8901")("ff4104")  # mov eax, fs:[0x24]; mov [ecx], eax; inc dword [ecx+4]
+        a("31c0").jump("e9", "return")
+
+    def release_mutex(a):
+        cell(a)
+        a("64a124000000")("3901").jump(JNE, "python")  # mov eax, fs:[0x24]; cmp [ecx], eax: not the owner
+        a("ff4904").jump(JNE, "done")("c701", 0)  # dec dword [ecx+4]: still held; mov dword [ecx], 0
+        a.label("done")("b8", 1).jump("e9", "return")
+
+    return {"WaitForSingleObject": _leaf(8, wait), "ReleaseMutex": _leaf(4, release_mutex)}
 
 
 def _event(fn):
@@ -442,6 +528,8 @@ def close(emu, handle: int) -> bool:
     obj = objects(emu).pop(handle, None)
     if obj is None:
         return False
+    if obj["kind"] == "mutex":
+        _point(emu, handle, 0)
     release(emu, obj)
     return True
 

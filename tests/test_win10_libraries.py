@@ -171,7 +171,8 @@ def test_an_address_is_in_a_security_zone(emu):
     out = emu.alloc(8)
     assert urlmon.CoInternetCreateSecurityManager(emu, 0, out, 0) == 0
     manager = standin.objects(emu)[emu.ptr(out)]
-    for url, zone, policy in (("https://example.com/x", 3, 0x20000), ("http://server/x", 1, 0), ("file:///C:/x", 0, 0)):
+    for url, zone, policy in (("https://example.com/x", 3, 0x20000), ("http://server/x", 1, 0), ("file:///C:/x", 0, 0),
+                              ("C:\\ding.wav", 0, 0)):
         assert manager.MapUrlToZone(emu, text(emu, url), out, 0) == 0 and emu.u32(out) == zone
         assert manager.ProcessUrlAction(emu, text(emu, url), 0x1A00, out, 4, 0, 0, 0, 0) == 0 and emu.u32(out) == policy
 

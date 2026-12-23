@@ -861,6 +861,14 @@ HANDLERS["FindExecutableW"] = (_find_executable(True), 3)
 ABM_GETSTATE, ABM_GETTASKBARPOS = 4, 5
 
 
+@api("SHQueryUserNotificationState", 1)
+def SHQueryUserNotificationState(emu, p_state):
+    """Whether programs may show notifications (Windows Vista and later): QUNS_ACCEPTS_NOTIFICATIONS (5), the state when
+    nothing speaks against it. The machine isn't locked, and nothing here runs full screen or in presentation mode."""
+    emu.put_u32(p_state, 5)
+    return 0
+
+
 @api("SHAppBarMessage", 2)
 def SHAppBarMessage(emu, message, p_data):
     """The taskbar is along the bottom of the 1024 by 768 screen, 28 pixels high, always on top."""

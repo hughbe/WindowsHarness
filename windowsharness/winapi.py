@@ -90,7 +90,7 @@ GMEM_MODIFY = 0x80
 GMEM_DISCARDED = 0x4000
 HANDLE_BASE = 0x00A00000
 HANDLE_TABLE = 0x7F200000
-HANDLE_TABLE_SIZE = 0x400000
+HANDLE_TABLE_SIZE = 0x3E0000  # system.MUTEX_TABLE follows it
 _ENTRY = struct.Struct("<5I")  # ptr, size, flags, locks, live
 
 
@@ -583,9 +583,9 @@ def _intersect_rect(a):
 
 def _bad_block_routine(emu):
     """IsBadReadPtr and kin for a block inside memory that is always there: the heap's first mapping (HEAP_SIZE
-    from HEAP_BASE, mapped as the emulator is made and never unmapped) and the first thread's stack. An empty
-    block is good; any other block goes on to the handler."""
-    from .emu import HEAP_BASE, HEAP_SIZE, STACK_SIZE
+    from HEAP_BASE, mapped as the emulator is made and never unmapped) and the first thread's stack, or inside a range
+    the handler has found mapped (Emulator.note_good). An empty block is good; any other goes on to the handler."""
+    from .emu import GOOD_COUNT, GOOD_RANGES, HEAP_BASE, HEAP_SIZE, STACK_SIZE
 
     def body(a):
         a("8b442408")("85c0").jump(JE, "good")  # mov eax, [esp+8]: the size
@@ -596,6 +596,11 @@ def _bad_block_routine(emu):
             a("81f9", end).jump("0f83", f"out{k}")  # cmp ecx, end; jae
             a("ba", end)("29ca")("39d0").jump(JBE, "good")  # mov edx, end; sub edx, ecx; cmp eax, edx: it fits
             a.label(f"out{k}")
+        for at in range(GOOD_RANGES, GOOD_RANGES + 8 * GOOD_COUNT, 8):  # (0, 0) holds no address
+            a("3b0d", at).jump("0f82", f"not{at}")  # cmp ecx, [start]; jb
+            a("8b15", at + 4)("29ca").jump(JBE, f"not{at}")  # mov edx, [end]; sub edx, ecx: past it
+            a("39d0").jump(JBE, "good")  # cmp eax, edx: it fits
+            a.label(f"not{at}")
         a.jump("e9", "python")
         a.label("good")("31c0").jump("e9", "return")
     return _leaf(8, body)
@@ -673,8 +678,8 @@ def _leaf_routines() -> Dict[str, Callable]:
         "IsDBCSLeadByte": _plain("b800000000c20400"),
         "IsDBCSLeadByteEx": _plain("b800000000c20800"),  # nor has any code page installed on that machine
         "CharNextA": _leaf(4, _char_next),
-        "TlsGetValue": _leaf(4, _tls_get),
-        "TlsSetValue": _leaf(8, _tls_set),
+        "TlsGetValue": _leaf(4, _tls_get), "FlsGetValue": _leaf(4, _tls_get),
+        "TlsSetValue": _leaf(8, _tls_set), "FlsSetValue": _leaf(8, _tls_set),
         "HeapAlloc": _leaf(12, _heap_alloc),
         "HeapFree": _leaf(12, _heap_free),
         "MulDiv": _leaf(12, _mul_div),
@@ -695,9 +700,10 @@ def install(emu) -> None:
     clock.set_now(emu, clock.START_US)
     emu.map_memory(HANDLE_TABLE, HANDLE_TABLE_SIZE)
     emu.region_ends[HANDLE_TABLE] = lambda: HANDLE_TABLE + 32 * (_handle_count(emu) + 1)
-    from . import leaf64, security, threads
+    from . import leaf64, security, system, threads
 
     security.make_pool(emu)
+    system.map_mutexes(emu)
     if emu.arch.bits == 64:
         leaf64.install(emu)
         return
@@ -706,13 +712,21 @@ def install(emu) -> None:
             emu.add_routine(alias, handler, _routine(answer))
     from . import codepages
 
-    for name, build in {**_leaf_routines(), **security._routines(emu), **threads._routines()}.items():
+    for name, build in {**_leaf_routines(), **security._routines(emu), **threads._routines(),
+                        **system._routines()}.items():
         if name in codepages.DBCS_ROUTINES and codepages.ansi(emu) in codepages.LEAD_BYTES:
             continue
         emu.add_routine(name, HANDLERS[name][0], build)
     for name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"):
         emu.add_routine(name, _bad_block, _bad_block_routine(emu))
-    emu.add_routine("GetProcessHeap", GetProcessHeap, _plain("b8" + struct.pack("<I", process_heap(emu)).hex() + _ret(0)))
+    from . import processes
+
+    def constant(value) -> Callable:  # asked for at the first call, when a new process has its ID
+        return lambda address, slot: bytes.fromhex("b8" + struct.pack("<I", value()).hex() + _ret(0))
+
+    for name, value in (("GetProcessHeap", lambda: process_heap(emu)), ("GetACP", lambda: codepages.ansi(emu)),
+                        ("GetCurrentProcessId", lambda: processes.process_id(emu))):
+        emu.add_routine(name, HANDLERS[name][0], constant(value))
     for name, (handler, nargs, value) in CONSTS.items():
         if HANDLERS[name][0] is handler:  # not replaced since by a handler of its own
             emu.add_routine(name, handler, _plain("b8" + struct.pack("<I", value & 0xFFFFFFFF).hex() + _ret(4 * nargs)))
@@ -3017,8 +3031,7 @@ def _bad_block(emu, p, size):
         return 0
     if not p or not _readable(emu, p, size):
         return 1
-    if emu.arch.bits == 64:
-        emu.note_good(p)
+    emu.note_good(p)
     return 0
 
 

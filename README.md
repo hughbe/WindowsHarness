@@ -116,6 +116,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `ruleswiz` | Outlook 97's Rules Wizard (RULESWIZ.DLL, 97.04.30), run headless. |
 | `rwzparity` | Parity fuzzing: the OutlookRulesReader library against Outlook 97's own Rules Wizard. |
 | `rwzversions` | Rules files through the load and save functions of Outlook 2000 to Microsoft 365, to compare with the OutlookRulesReader library. |
+| `outlook2002_run` to `outlook365_run` | Outlook 2002 to Microsoft 365's own functions that run rules on a message, without starting Outlook. `rulemessages` makes the messages, and `mailaccounts` a made-up mail account. |
 | `security` | Windows NT's security calls (ADVAPI32): access tokens, SIDs, security descriptors and ACLs, for one interactive user. |
 | `seh` | Windows structured exception handling, so a program's own exception handlers run. |
 | `seh64` | Exception handling on 64-bit Windows, from each module's unwind data. |

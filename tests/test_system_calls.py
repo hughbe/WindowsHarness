@@ -272,6 +272,39 @@ def test_an_md5_hash_in_a_verify_context(emu):
     assert crypt.CryptReleaseContext(emu, prov, 0) == 0 and emu.last_error == crypt.ERROR_INVALID_HANDLE
 
 
+def test_sha_256_needs_the_aes_provider(emu):
+    from windowsharness import crypt
+
+    out, size, value = emu.alloc(8), emu.alloc(4), emu.alloc(32)
+    silent = crypt.CRYPT_VERIFYCONTEXT | crypt.CRYPT_SILENT
+    assert crypt.CryptAcquireContextW(emu, out, 0, 0, crypt.PROV_RSA_FULL, silent) == 1
+    assert crypt.CryptCreateHash(emu, emu.ptr(out), crypt.CALG_SHA_256, 0, 0, out) == 0
+    assert emu.last_error == crypt.NTE_BAD_ALGID
+    assert crypt.CryptAcquireContextW(emu, out, 0, 0, crypt.PROV_RSA_AES, silent) == 1
+    assert crypt.CryptCreateHash(emu, emu.ptr(out), crypt.CALG_SHA_256, 0, 0, out) == 1
+    hash_ = emu.ptr(out)
+    assert crypt.CryptHashData(emu, hash_, emu.alloc_bytes(b"abc"), 3, 0) == 1
+    emu.put_u32(size, 32)
+    assert crypt.CryptGetHashParam(emu, hash_, crypt.HP_HASHVAL, value, size, 0) == 1
+    assert bytes(emu.read(value, 32)).hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+@pytest.mark.parametrize("flags, text", [
+    (0x40000004, " ".join(["ab"] * 18)),
+    (0x00000004, "ab ab ab ab ab ab ab ab  ab ab ab ab ab ab ab ab\r\nab ab\r\n"),
+    (0x4000000C, "ab" * 18), (0x8000000C, "ab" * 18 + "\n")])
+def test_bytes_as_hexadecimal_text(emu, flags, text):
+    from windowsharness import crypt
+
+    data, count = emu.alloc_bytes(b"\xab" * 18), emu.alloc(4)
+    assert crypt.CryptBinaryToStringW(emu, data, 18, flags, 0, count) == 1 and emu.u32(count) == len(text) + 1
+    out = emu.alloc(2 * len(text) + 2)
+    assert crypt.CryptBinaryToStringW(emu, data, 18, flags, out, count) == 1 and emu.u32(count) == len(text)
+    assert bytes(emu.read(out, 2 * len(text) + 2)).decode("utf-16-le") == text + "\0"
+    assert crypt.CryptBinaryToStringW(emu, data, 18, flags, out, count) == 0
+    assert emu.last_error == crypt.ERROR_MORE_DATA
+
+
 # ----- dates and the time zone ----------------------------------------------------------------------------------------
 
 

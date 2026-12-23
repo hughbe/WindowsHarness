@@ -139,6 +139,40 @@ def test_each_process_has_its_own_handle_table(emu):
     assert not [k for k in system._named(emu) if k[1] == "SHARED EVENT"]  # the last handle went, and the name
 
 
+def test_a_mutex_is_one_mutex_in_every_process(emu):
+    """A mutex that only its maker holds has its state in that process's memory (system.MUTEX_TABLE). Another process that
+    opens it sees who holds it, and can take it once it is free."""
+    wait, release = system.WaitForSingleObject, system.ReleaseMutex
+    mutex = system.CreateMutexA(emu, 0, 1, _text(emu, "One"))
+    assert emu.u32(system.MUTEX_TABLE + mutex - system.FIRST_HANDLE) and wait(emu, mutex, 0) == 0  # held twice
+    _, _, pid, _ = processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    child = processes.processes(emu)[pid]
+    threads._state(child)["current"] = max(threads._state(child)["threads"])  # as its own first thread calls
+    opened = winapi.HANDLERS["OpenMutexA"][0](child, 2, 0, _text(child, "One"))
+    assert opened and not emu.u32(system.MUTEX_TABLE + mutex - system.FIRST_HANDLE)
+    assert not child.u32(system.MUTEX_TABLE + opened - system.FIRST_HANDLE)
+    assert not system.signalled(child, opened) and release(child, opened) == 0
+    assert child.last_error == system.ERROR_NOT_OWNER
+    assert release(emu, mutex) and not system.signalled(child, opened)
+    assert release(emu, mutex) and wait(child, opened, 0) == 0 and not system.signalled(emu, mutex)
+
+
+def test_a_snapshot_lists_the_machine_s_processes(emu):
+    """CreateToolhelp32Snapshot, Process32First and Process32Next: as they were when it was made, then
+    ERROR_NO_MORE_FILES; ERROR_BAD_LENGTH when dwSize is too small."""
+    first, following = (winapi.HANDLERS[f"Process32{name}"][0] for name in ("First", "Next"))
+    processes.create(emu, "C:\\WINDOWS\\CHILD.EXE", "CHILD.EXE")
+    snapshot, entry = processes.CreateToolhelp32Snapshot(emu, processes.TH32CS_SNAPPROCESS, 0), emu.alloc(0x22C)
+    assert first(emu, snapshot, entry) == 0 and emu.last_error == 24
+    emu.put_u32(entry, 0x128)
+    assert first(emu, snapshot, entry) and emu.u32(entry + 8) == 1 and emu.u32(entry) == 0x128
+    assert following(emu, snapshot, entry) and (emu.u32(entry + 8), emu.cstr(entry + 36)) == (2, b"CHILD.EXE")
+    assert following(emu, snapshot, entry) == 0 and emu.last_error == 18
+    emu.put_u32(entry, 0x22C)
+    assert winapi.HANDLERS["Process32FirstW"][0](emu, snapshot, entry) and emu.u32(entry + 8) == 1
+    assert winapi.CloseHandle(emu, snapshot) and first(emu, snapshot, entry) == 0
+
+
 def test_a_process_that_ends_closes_its_handles(emu):
     """ExitProcess: "All of the object handles opened by the process are closed." A named object that only the
     ended process held goes, and its name with it, so opening it by name fails with ERROR_FILE_NOT_FOUND (MAPI's

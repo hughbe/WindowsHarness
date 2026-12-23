@@ -294,6 +294,52 @@ def OpenProcess(emu, access, inherit, pid):
     return _process_handle(emu, pid)
 
 
+TH32CS_SNAPPROCESS, INVALID_HANDLE = 0x2, 0xFFFFFFFF
+
+
+@api("CreateToolhelp32Snapshot", 2)
+def CreateToolhelp32Snapshot(emu, flags, pid):
+    """A snapshot of the machine's processes (TH32CS_SNAPPROCESS), as they are now: each one's id, number of threads and
+    program. The other kinds (heaps, modules, threads) aren't made here."""
+    if flags & 0xFF != TH32CS_SNAPPROCESS:
+        raise EmuError("unsupported", f"CreateToolhelp32Snapshot(0x{flags:X})")
+    found = [(number, len([t for t in threads.all_threads(other) if t.state != "done"]),
+              winapi.module_file_name(other, 0).rsplit(b"\\", 1)[-1]) for number, other in processes(emu).items()]
+    return system.add_handle(emu, dict(kind="snapshot", name=None, refs=0, processes=found, next=0))
+
+
+def _next_process(emu, handle: int, entry: int, first: bool, wide: bool) -> int:
+    """Process32First and Process32Next: a PROCESSENTRY32, whose dwSize the caller has set."""
+    snapshot = system.objects(emu).get(handle)
+    if snapshot is None or snapshot["kind"] != "snapshot":
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    # dwSize, cntUsage, th32ProcessID, th32DefaultHeapID, th32ModuleID, cntThreads, th32ParentProcessID,
+    # pcPriClassBase, dwFlags, szExeFile[MAX_PATH]
+    layout = "<IIIIIIIiI" if emu.pointer_size == 4 else "<III4xQIIIiI"
+    size = struct.calcsize(layout) + 260 * (2 if wide else 1)
+    if emu.u32(entry) < size:
+        emu.last_error = 24  # ERROR_BAD_LENGTH
+        return 0
+    if first:
+        snapshot["next"] = 0
+    if snapshot["next"] >= len(snapshot["processes"]):
+        emu.last_error = 18  # ERROR_NO_MORE_FILES
+        return 0
+    pid, count, name = snapshot["processes"][snapshot["next"]]
+    snapshot["next"] += 1
+    emu.write(entry + 4, struct.pack(layout, 0, 0, pid, 0, 0, count, 0, 8, 0)[4:])
+    text = name[:259] + b"\0"
+    emu.write(entry + struct.calcsize(layout), text.decode("cp1252").encode("utf-16-le") if wide else text)
+    return 1
+
+
+for _name, _first in (("Process32First", True), ("Process32Next", False)):
+    for _suffix, _wide in (("", False), ("W", True)):
+        winapi.HANDLERS[_name + _suffix] = (
+            lambda emu, handle, entry, first=_first, wide=_wide: _next_process(emu, handle, entry, first, wide), 2)
+
+
 def process_of_handle(emu, handle: int):
     """The emulator of the process a process handle names (the pseudo-handle -1: this one), or None."""
     if handle == 0xFFFFFFFF:

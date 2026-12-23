@@ -204,6 +204,8 @@ OUTLOOK2003_FILES: Dict[str, Tuple[str, str, str]] = {
     "OUTLLIB.DLL": (_O2K3_OUTLOOK, "OUTLLIB.DLL", "7b8cbf1a432b213045f724d33ca07a90ab5ecdc3a96ce0612732da9e19c76fe7"),
     "OUTLLIBR.DLL": (_O2K3_OUTLOOK, "OUTLLIBR.DLL_1033",
                      "c0929dd07f9527b85dc45c26983d01d6bc0575073a8b220b7c19aac71ac0ddf3"),
+    # Outlook's remote procedure calls to other programs, which OUTLLIB.DLL delay-loads.
+    "OUTLRPC.DLL": (_O2K3_OUTLOOK, "OUTLRPC.DLL", "3a166225cee3327c328fe201c6a89119b518b85b2167c7c349b8733c22ef80bf"),
 }
 OUTLOOK2007_ISO = os.environ.get("OUTLOOK2007_ISO", os.path.join(binary.CACHE_DIR, "OUTLOOK2007.ISO"))
 # Outlook 2007's files: the name they're installed under, where they are on the DVD, the cabinet member or None for a
@@ -228,6 +230,8 @@ OUTLOOK2007_FILES: Dict[str, Tuple[str, object, str]] = {
     "OUTLOOK.EXE": (_O2K7_OFFICE, "OUTLOOK.EXE", "0ca1c4ac482b9265274023a90afb82df1d1eda6d8c064083e456bde030ce9786"),
     "OUTLLIBR.DLL": (_O2K7_ENGLISH, "OUTLLIBR.DLL_1033",
                      "9d7274ac40ced916d8692ac86eb8f91c480221a41b107530e5e83051d29adf23"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_O2K7_OFFICE, "OUTLRPC.DLL", "1ad73e7e043dd98f5d999290be76c5d0294cb099cb032607a14e3b70287cd850"),
     "MSVCR80.DLL": ("Office.en-us/msvcr80.dll", None, "120cd25f5d6002ffd9069cf9550bc16c682bcd3323053b95146e7cd3ba2215ac"),
 }
 # Office 2007's folder, and the keys its setup writes: App Paths' entry for OUTLOOK.EXE, and the mail client whose
@@ -308,6 +312,8 @@ OUTLOOK2010_FILES: Dict[str, Tuple[str, str, str]] = {
                     "4608beedd8cf9c3fc5ab03716b4ab6f01c7b7d65a7c072af04f514ffb0e02d01"),
     # Outlook's own code and English texts, for outlook2010_rules.py.
     "OUTLOOK.EXE": (_O2K10_OFFICE2, "OUTLOOK.EXE", "2ed8f1d59b4ececd25873aea5d8932e99ad5231f0af4dd53ae4677f8e057d2e8"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_O2K10_OFFICE, "OUTLRPC.DLL", "d43456a2fa3c297686955a127dea2c5b532e4c1b903a4d45ab300ab383203c95"),
     "OUTLLIBR.DLL": (_O2K10_ENGLISH, "OUTLLIBR.DLL_1033",
                      "1e10ca6d6fa9872127529a71c618fe142ff7e3e989447ff7164af010c7d469ea"),
 }
@@ -364,6 +370,11 @@ OUTLOOK2013_FILES: Dict[str, Tuple[str, str, str]] = {
                      "d769fafa2b3232de9fa7153212ba287f68e745257f1c00fafb511e7a02de7adf"),
     # Outlook's own code and English texts, for outlook2013_rules.py.
     "OUTLOOK.EXE": (_O2K13_OFFICE2, "OUTLOOK.EXE", "127e6ecf2866ec6447eb9237b7c106c6fa9756c67759bb7bb62e8a759d673b8e"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_O2K13_OFFICE2, "OUTLRPC.DLL", "5a492a2d061b2661b33a2fd95e4d696c89977f4c42e1802c13198d17830269c4"),
+    # Office's own Rich Edit, whose REExtendedRegisterClass OLMAPI32.DLL calls before it opens the account manager.
+    "RICHED20.DLL": (_O2K13_OFFICE, "RICHED20.DLL_0001",
+                     "b5b8cc9effa1911f84b8a8607e7c9a77b5d2508b4ba3dc936126e2c507e1dc46"),
     "OUTLLIBR.DLL": (_O2K13_ENGLISH, "OUTLLIBR.DLL_1033",
                      "8df392a4189c42731c5eb503d4a26c35cc3b708200f089e90fe54473855168d8"),
 }
@@ -470,6 +481,11 @@ OUTLOOK2016_FILES: Dict[str, Tuple[str, str, str]] = {
     # Outlook's own code and English texts, for outlook2016_rules.py.
     "OUTLOOK.EXE": (_O2K16_OFFICE, "OUTLOOK.EXE",
         "d222716e536097aeff1a3b9d2906b577e2f9a11b90aaf3415a61bf25e4f5f79b"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_O2K16_OFFICE, "OUTLRPC.DLL",
+        "833d4814525a6b3852712dda40acd5086705f9dd542c5149bbe5eb8d2dabf70d"),
+    "RICHED20.DLL": (_O2K16_OFFICE2, "RICHED20.DLL_0001",
+                     "3501bee864146293fc5c7918bde7c9026d5de7440303374a73ddb9f42f17cf12"),
     "OUTLLIBR.DLL": (_O2K16_ENGLISH, "OUTLLIBR.DLL_1033",
         "bdea90bfd29db22e4f7728b4794ff44591650e37d103cfeff8492b3c7ed3a860"),
 }
@@ -600,6 +616,11 @@ OUTLOOK2019_FILES: Dict[str, Tuple[str, str, str]] = {
         "d88e785f4d9909ad42f25bd6909a1af86966bd6802ad2b7408540c49eb9a97f2"),
     "OUTLOOKSERVICING.DLL": (_C2R19, _O2K19_OFFICE + "OutlookServicing.DLL",
         "fd841de9591eff6c285b90f52adbf55bcf89b9940081647f837bc7a1783b72f3"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_C2R19, _O2K19_OFFICE + "OUTLRPC.DLL",
+        "dd2dba7abd92e354d1d27350b921aa587e3db47dfdd62d1869a518c6031aa24a"),
+    "RICHED20.DLL": (_C2R19, _O2K19_COMMON + "RICHED20.DLL",
+                     "cdf6b391dadb9188128a84b6ebc10e240f8803e60c923c86757b7050e9be8481"),
     "OUTLLIBR.DLL": (_C2R19_ENGLISH, _O2K19_OFFICE + "1033\\OUTLLIBR.DLL",
         "26ff96fcf0b8fc51b46370e6ee1ee3bc76d6258c9bdf2d25a57d4fa62176b866"),
 }
@@ -697,6 +718,11 @@ OUTLOOK2021_FILES: Dict[str, Tuple[str, str]] = {
         "0280dbf2799a0cc70fce22fa6637d17660e2cf857bb0d87005f60d8bd95d5769"),
     "OUTLOOKSERVICING.DLL": (_C2R_OFFICE + "OutlookServicing.DLL",
         "eb8a4077fad5af5278db5bff4017d98b353db73bc03bb2621ad2b4dbe0de28ef"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_C2R_OFFICE + "OUTLRPC.DLL",
+        "87ecc1a71cb451e4ba385420cb8ccb8e8d5d93127ea51c1273c2b040eb7c352b"),
+    "RICHED20.DLL": (_C2R_COMMON + "RICHED20.DLL",
+                     "8d9c6b8052af3cb0a49f15565eb00dac376ff949e69c53f0303957e9936dc253"),
     "OUTLLIBR.DLL": (_C2R_OFFICE + "1033/OUTLLIBR.DLL",
         "7fff25d3f97f4b4d458344f4fff658d023103b57671527b37fb35c6dbda366bb"),
 }
@@ -776,6 +802,11 @@ OUTLOOK2024_FILES: Dict[str, Tuple[str, str]] = {
         "8012672ee071b81bee7104b4944686a828e2fc1113f40c5f3f24531dcd416e36"),
     "OUTLOOKSERVICING.DLL": (_C2R_OFFICE + "OutlookServicing.DLL",
         "b746a808a8e2122772fe51b2fad1a19b0b67444538305c2f330d9a9b006c8535"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_C2R_OFFICE + "OUTLRPC.DLL",
+        "acfa4f01390e5e7083d2696ff7b81bcbe958bbe0427aa6c501611c4777da6aa8"),
+    "RICHED20.DLL": (_C2R_COMMON + "RICHED20.DLL",
+                     "3e787231f9d7880fcc0ea5d002f3fca69dfdf3c3b7330900b3bfc2dcd350d64c"),
     "OUTLLIBR.DLL": (_C2R_OFFICE + "1033/OUTLLIBR.DLL",
         "db3695a78508b20c477eb7d379fd7ab4fa3d14d1acf1de20f1b52c5f1d41e4b6"),
 }
@@ -843,6 +874,11 @@ OUTLOOK365_FILES: Dict[str, Tuple[str, str]] = {
         "172f6753509657f954a94d1cd1f09bd003067529353590ccc925bc1e134a5fad"),
     "OUTLOOKSERVICING.DLL": (_C2R_OFFICE + "OutlookServicing.DLL",
         "e80b74bdee46c0f24eb7e8741b7750a0df7c47fac18ea72eb1075e8334c0d8bf"),
+    # Outlook's remote procedure calls to other programs, which OUTLOOK.EXE delay-loads.
+    "OUTLRPC.DLL": (_C2R_OFFICE + "OUTLRPC.DLL",
+        "237989ea3365a5f34fee72f2d554fe0b6751c5be2e6515a9c6dd18231553a257"),
+    "RICHED20.DLL": (_C2R_COMMON + "RICHED20.DLL",
+                     "03c36da2a4766b56fee2130c934259092d28faf2db6c1893405d3f0b32b4d44f"),
     "OUTLLIBR.DLL": (_C2R_OFFICE + "1033/OUTLLIBR.DLL",
         "08d59978bfe661448f1d3650fdb20f11d84b2d415d850677bd2868e0480a6542"),
 }
@@ -1397,6 +1433,22 @@ def path(version: str, name: str) -> str:
 def read(version: str, name: str) -> bytes:
     with open(path(version, name), "rb") as f:
         return f.read()
+
+
+# The component for OUTLRPC.DLL (Global_Outlook_OutlRPC) of the Office packages from 2013 on. MSO.DLL looks it up when
+# Outlook loads the DLL, and starts a repair when the file isn't there.
+OUTLRPC_COMPONENTS = {"2013": "{D199FECB-66C6-4DDB-97BE-07D24DE0056F}", **dict.fromkeys(
+    ("2016", "2019", "2021", "2024", "365"), "{25D8A436-A3C5-437F-A3D0-5A7D7056171E}")}
+
+
+def install_outlrpc(emu, version: str) -> None:
+    """OUTLRPC.DLL in the Office folder, as setup installs it: Outlook's remote procedure calls to other programs."""
+    folder = OUTLOOK2013_FOLDER if version == "2013" else OUTLOOK2016_FOLDER
+    emu.libraries["OUTLRPC.DLL"] = path(version, "OUTLRPC.DLL")
+    emu.files[folder + "\\OUTLRPC.DLL"] = HostFile(path(version, "OUTLRPC.DLL"))
+    products = emu.state["installed_products"]
+    products[OUTLOOK2013_PRODUCT if version == "2013" else OUTLOOK2016_PRODUCT][OUTLRPC_COMPONENTS[version]] = (
+        folder + "\\OUTLRPC.DLL")
 
 
 def install_mapi(emu, version: str = "97") -> None:

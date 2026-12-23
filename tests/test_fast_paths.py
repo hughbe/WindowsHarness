@@ -11,8 +11,9 @@ import weakref
 import pefile
 import pytest
 
+from test_processes import make_program
 from test_win64 import DATA, image
-from windowsharness import clock, forks, leaf64, native, pages, winapi
+from windowsharness import clock, forks, leaf64, native, pages, system, winapi
 from windowsharness import emu as emu_module
 from windowsharness.emu import HEAP_BASE, HEAP_SIZE, PAGE, TEB_BASE, Emulator, EmuError, Files, HostFile, host_file
 from windowsharness.threads import MAIN_THREAD_ID
@@ -155,6 +156,22 @@ def test_the_64_bit_routines_for_locks_and_lists_answer_as_the_handlers_do():
 
     quick, slow = compare(functions, arguments, prepare, 2500)
     assert quick < 20 and slow > 1000
+
+
+def test_the_64_bit_routines_for_mutexes_answer_as_the_handlers_do():
+    """Mutexes taken and released more often than taken, one that another thread holds, one closed, and an event."""
+    functions, handles = ("WaitForSingleObject", "ReleaseMutex"), []
+
+    def prepare(emu, area):
+        handles[:] = [system.CreateMutexA(emu, 0, k == 1, 0) for k in range(4)] + [system.CreateEventA(emu, 0, 1, 1, 0)]
+        system._hold(emu, system.objects(emu)[handles[2]], 0x999, 1)
+        winapi.CloseHandle(emu, handles[3])
+
+    def arguments(rng, name, area):
+        return rng.choice(handles[:2] * 4 + handles[2:] + [0, handles[0] + 1, 0xFFFFFFFF]), 0
+
+    quick, slow = compare(functions, arguments, prepare, 1000)
+    assert quick < slow * 0.7  # each release that fails, and the other handles, are Python's
 
 
 def test_a_block_in_a_module_is_good_until_it_is_unmapped():
@@ -314,9 +331,10 @@ def test_a_routine_leaves_a_pointer_it_can_t_use_to_the_handler():
     assert len(seen) == 1  # a replaced handler is called, whatever its routine would have done
 
 
-def test_a_function_a_program_looks_up_is_answered_by_its_routine():
+@pytest.mark.parametrize("bits", (32, 64))
+def test_a_function_a_program_looks_up_is_answered_by_its_routine(bits):
     functions = ("GetProcAddress", "LoadLibraryA", "GetLastError")
-    emu = small(functions)
+    emu = small(functions) if bits == 64 else Emulator(data=make_program(b"\xc3", functions, b""))
     emu.log_apis = True
     call = lambda name, *args: emu.handlers[name][0](emu, *args)
     text = lambda value: emu.alloc_bytes(value + b"\0")

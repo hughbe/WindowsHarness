@@ -39,6 +39,7 @@ PROFILE = "Rules"
 def emulator():
     """OUTLOOK.EXE, not started, with its MAPI logged on to a new profile with a Personal Folders file."""
     emu = messaging.emulator("2013", "OUTLOOK.EXE")
+    emu.libraries["RICHED20.DLL"] = messaging.path("2013", "RICHED20.DLL")  # OLMAPI32.DLL needs Office's own
     emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     realmapi.initialize(emu)
     if emu.call(*RUNTIME_SETUP, budget=BUDGET):

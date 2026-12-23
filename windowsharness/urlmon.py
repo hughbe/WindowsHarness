@@ -30,13 +30,13 @@ class SecurityManager(StandIn):
     interface = "IInternetSecurityManager"
 
     def MapUrlToZone(self, emu, p_url, p_zone, flags):
-        """A file on this machine is in the local machine zone. A web address is in the intranet zone when its host has no
-        dot in it, and in the Internet zone otherwise."""
+        """A file on this machine, given as a file: address or as a path, is in the local machine zone. A web address is in
+        the intranet zone when its host has no dot in it, and in the Internet zone otherwise."""
         url = _w(emu, p_url)
         if not url or not p_zone:
             return E_INVALIDARG
         parts = urlsplit(url)
-        if parts.scheme.lower() == "file" and not parts.netloc:
+        if parts.scheme.lower() == "file" and not parts.netloc or url[1:3] == ":\\" and url[0].isalpha():
             zone = URLZONE_LOCAL_MACHINE
         elif parts.scheme.lower() in ("http", "https") and parts.hostname:
             zone = URLZONE_INTERNET if "." in parts.hostname else URLZONE_INTRANET

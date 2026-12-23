@@ -43,6 +43,7 @@ import pefile
 from unicorn import (
     UC_ARCH_X86,
     UC_HOOK_CODE,
+    UC_HOOK_INSN,
     UC_HOOK_MEM_INVALID,
     UC_HOOK_MEM_READ,
     UC_HOOK_MEM_WRITE,
@@ -51,8 +52,16 @@ from unicorn import (
     UcError,
 )
 from unicorn.x86_const import (
+    UC_X86_INS_CPUID,
     UC_X86_REG_CS,
+    UC_X86_REG_EAX,
+    UC_X86_REG_EBX,
+    UC_X86_REG_ECX,
     UC_X86_REG_EDX,
+    UC_X86_REG_RAX,
+    UC_X86_REG_RBX,
+    UC_X86_REG_RCX,
+    UC_X86_REG_RDX,
     UC_X86_REG_DS,
     UC_X86_REG_ES,
     UC_X86_REG_FS,
@@ -108,8 +117,8 @@ PATCHED_BY_PROGRAMS = {"SetUnhandledExceptionFilter"}
 HOOKED_BY_PROGRAMS = {"OleLoadFromStream", "SysAllocStringByteLen", "SysFreeString", "VariantChangeType",
                       "VariantClear", "SHParseDisplayName", "GetTempPathW", "OleRun", "OleLoad", "MkParseDisplayName",
                       "MkParseDisplayNameEx"}
-ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
-ROUTINE_SIZE = 0x10000
+ROUTINE_BASE = 0x7F1D0000  # x86 code standing in for a few frequent calls (add_routine)
+ROUTINE_SIZE = 0x30000
 # Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds
 # code makes Unicorn drop that page's translations.
 ROUTINE_SCRATCH = ROUTINE_BASE + ROUTINE_SIZE - 0x1000
@@ -543,7 +552,27 @@ def new_engine(mode: int = arch.X86.mode, code_buffer: Optional[int] = None) -> 
         uc.ctl_set_tcg_buffer_size(code_buffer)
     uc.mem_map(0, PAGE, UC_PROT_ALL)
     uc.mem_unmap(0, PAGE)
+    registers = ((UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX) if mode == arch.X64.mode else
+                 (UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDX))
+    uc.hook_add(UC_HOOK_INSN, _cpuid, registers, 1, 0, UC_X86_INS_CPUID)
     return uc
+
+
+# What Unicorn's processor answers to CPUID's leaf 1 (EAX, EBX, ECX, EDX), without SSE4.2 (bit 20 of ECX).
+CPUID_1 = (0x000306C4, 0x00000800, 0xCED82203 & ~(1 << 20), 0x078BFBFD)
+
+
+def _cpuid(uc: Uc, registers: Tuple[int, ...]) -> int:
+    """CPUID, for a processor without SSE4.2. Returns whether it answered: Unicorn answers the leaves but 1.
+
+    Unicorn 2.1.4's PCMPISTRI and PCMPESTRI find a string only where the whole of it fits in the 16 bytes (case 3 of
+    pcmpxstrx in qemu/target/i386/ops_sse.h; QEMU has since put it right). The C runtime's wcsstr and strstr use them
+    when the processor has SSE4.2, and miss a word that goes on into the next 16 bytes. Without it they use other code."""
+    if uc.reg_read(UC_X86_REG_EAX) != 1:
+        return 0
+    for register, value in zip(registers, CPUID_1):
+        uc.reg_write(register, value)
+    return 1
 
 
 def _fast_unicorn(uc: Uc) -> None:
@@ -1505,11 +1534,11 @@ class Emulator:
         self._routed, self._routed_for = routed, routed_for
 
     def looked_up(self, name: str, slot: int) -> int:
-        """The address GetProcAddress gives a 64-bit program for a function whose stub is `slot`: a jump that leads to
+        """The address GetProcAddress gives a program for a function whose stub is `slot`: a jump that leads to
         the function's routine whenever an import's pointer would (route_fast), or the stub itself for a function with
         no routine and for one whose first bytes programs read or write over."""
-        if (self.arch.bits != 64 or name not in self.fast_routes or name in PATCHED_BY_PROGRAMS
-                or name in HOOKED_BY_PROGRAMS or len(self.jumps) >= JUMP_LIMIT):
+        if (name not in self.fast_routes or name in PATCHED_BY_PROGRAMS or name in HOOKED_BY_PROGRAMS
+                or len(self.jumps) >= JUMP_LIMIT):
             return slot
         at, cell = JUMPS + 8 * len(self.jumps), JUMP_POINTERS + 8 * len(self.jumps)
         self.jumps.append((at, cell, slot))
@@ -1521,7 +1550,8 @@ class Emulator:
 
     def _write_jump(self, at: int, cell: int, slot: int) -> None:
         self.uc.mem_write(cell, self.arch.pack(slot))
-        self.uc.mem_write(at, b"\xFF\x25" + struct.pack("<i", cell - (at + 6)))  # jmp [cell]
+        # jmp [cell]: by its distance in a 64-bit program, by its address in a 32-bit one
+        self.uc.mem_write(at, b"\xFF\x25" + struct.pack("<I", cell - (at + 6) if self.arch.bits == 64 else cell))
         self.drop_code(at, at + 6)
 
     def _build_routine(self, slot: int, build: Callable[[int, int], bytes]) -> int:

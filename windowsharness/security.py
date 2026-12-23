@@ -69,8 +69,8 @@ def _sid_length(emu, p: int) -> int:
 class Token:
     """An access token: the process's (OpenProcessToken). It holds no file position, unlike a file handle."""
 
-    def __init__(self, access: int):
-        self.access = access
+    def __init__(self, access: int, impersonation: bool = False):
+        self.access, self.impersonation = access, impersonation
 
 
 def _new_handle(emu, obj) -> int:
@@ -147,6 +147,18 @@ def OpenThreadToken(emu, thread, access, open_as_self, p_token):
     emu.put_ptr(p_token, 0)
     emu.last_error = ERROR_NO_TOKEN
     return 0
+
+
+@api("DuplicateTokenEx", 6)
+def DuplicateTokenEx(emu, token, access, attributes, level, kind, p_token):
+    """A new handle to a copy of the token: a primary token (kind 1) or an impersonation token (kind 2). `access` 0
+    asks for the same rights as the token's handle has. Windows 2000 and later."""
+    original = emu.handles.get(token)
+    if not isinstance(original, Token):
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    emu.put_ptr(p_token, _new_handle(emu, Token(access or original.access, kind == 2)))
+    return 1
 
 
 def _routines(emu) -> dict:
@@ -769,6 +781,93 @@ def SetSecurityInfo(emu, handle, object_type, information, owner, group, dacl, s
     changes nothing. Returns a Windows error code (ERROR_SUCCESS)."""
     emu.events.append(("SetSecurityInfo", handle, object_type, information))
     return 0
+
+
+SE_FILE_OBJECT = 1
+
+
+@api("GetNamedSecurityInfoW", 8)
+def GetNamedSecurityInfoW(emu, name, object_type, information, p_owner, p_group, p_dacl, p_sacl, p_descriptor):
+    """A file's or folder's security. The machine's drives are FAT, which keeps none, so Windows gives every file the
+    same descriptor: Everyone owns it, and it has no DACL, which allows everyone everything. The caller frees the
+    descriptor with LocalFree. Returns a Windows error code."""
+    from . import filesystem
+
+    if object_type != SE_FILE_OBJECT:
+        from .emu import EmuError
+
+        raise EmuError("unsupported", f"GetNamedSecurityInfoW of object type {object_type}", 0)
+    path = filesystem.full_path(emu, filesystem._text(emu, name, True))
+    if path not in emu.files and not filesystem.is_dir(emu, path):
+        return 2  # ERROR_FILE_NOT_FOUND
+    everyone = sid_bytes(1, (0,))
+    data = struct.pack("<BBH4I", SECURITY_DESCRIPTOR_REVISION, 0, SE_SELF_RELATIVE | SE_DACL_PRESENT,
+                       20, 20 + len(everyone), 0, 0) + everyone * 2
+    memory = HANDLERS["LocalAlloc"][0](emu, 0, len(data))
+    emu.write(memory, data)
+    for pointer, address in ((p_owner, memory + 20), (p_group, memory + 20 + len(everyone)), (p_dacl, 0), (p_sacl, 0),
+                             (p_descriptor, memory)):
+        if pointer:
+            emu.put_ptr(pointer, address)
+    return 0
+
+
+MAXIMUM_ALLOWED, GENERIC = 0x02000000, (0x80000000, 0x40000000, 0x20000000, 0x10000000)  # read, write, execute, all
+READ_CONTROL, WRITE_DAC = 0x00020000, 0x00040000
+
+
+def _mapped(emu, mask: int, p_mapping: int) -> int:
+    """An access mask with its generic rights replaced by what the object's GENERIC_MAPPING says they are."""
+    for k, right in enumerate(GENERIC):
+        if mask & right:
+            mask = mask & ~right | emu.u32(p_mapping + 4 * k)
+    return mask
+
+
+@api("AccessCheck", 8)
+def AccessCheck(emu, p, token, desired, p_mapping, p_privileges, p_size, p_granted, p_status):
+    """Whether the descriptor lets the token's user have the access asked for. The descriptor's owner may always read
+    it and change its DACL. No DACL allows everything; in a DACL the entries count in order, until one denies a right
+    that is still missing or none is missing."""
+    owner, group = _descriptor_field(emu, p, 0), _descriptor_field(emu, p, 1)
+    if not owner or not group:
+        emu.last_error = ERROR_INVALID_SECURITY_DESCR
+        return 0
+    if not isinstance(emu.handles.get(token), Token):
+        emu.last_error = 6  # ERROR_INVALID_HANDLE
+        return 0
+    if not emu.handles[token].impersonation:
+        emu.last_error = 1309  # ERROR_NO_IMPERSONATION_TOKEN
+        return 0
+    if emu.u32(p_size) < 20:  # a PRIVILEGE_SET with one privilege
+        emu.put_u32(p_size, 20)
+        emu.last_error = ERROR_INSUFFICIENT_BUFFER
+        return 0
+    emu.write(p_privileges, bytes(20))
+    who = {USER_SID, *(sid for sid, _ in TOKEN_GROUP_LIST)}
+    dacl = _descriptor_field(emu, p, 3) if struct.unpack("<H", emu.read(p + 2, 2))[0] & SE_DACL_PRESENT else 0
+    every = emu.u32(p_mapping + 12)
+    wanted = _mapped(emu, desired & ~MAXIMUM_ALLOWED, p_mapping)
+    allowed = (READ_CONTROL | WRITE_DAC) if read_sid(emu, owner) in who else 0
+    denied, at = 0, 8
+    if not dacl:
+        allowed = every | wanted
+    for _ in range(struct.unpack("<H", emu.read(dacl + 4, 2))[0] if dacl else 0):
+        kind, flags, size = struct.unpack("<BBH", emu.read(dacl + at, 4))
+        if kind in (0, 1) and not flags & 8 and read_sid(emu, dacl + at + 8) in who:  # 8: INHERIT_ONLY_ACE
+            mask = _mapped(emu, emu.u32(dacl + at + 4), p_mapping)
+            if kind == 0:
+                allowed |= mask & ~denied
+            else:
+                denied |= mask & ~allowed
+        at += size
+    granted = allowed if desired & MAXIMUM_ALLOWED else wanted
+    status = not wanted & ~allowed and bool(granted)
+    emu.put_u32(p_granted, granted if status else 0)
+    emu.put_u32(p_status, int(status))
+    if not status:
+        emu.last_error = 5  # ERROR_ACCESS_DENIED
+    return 1
 
 
 @api("IsValidAcl", 1)

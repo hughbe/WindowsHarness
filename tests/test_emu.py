@@ -290,7 +290,9 @@ LEAF_CALLS = {"GetLastError": 0, "SetLastError": 1, "IsDBCSLeadByte": 1, "TlsGet
               "CloseHandle": 1, "EnterCriticalSection": 1, "LeaveCriticalSection": 1, "GetLengthSid": 1,
               "IsBadReadPtr": 2, "IsBadWritePtr": 2, "GetCurrentThread": 0, "IsDBCSLeadByteEx": 2,
               "GetCurrentThreadId": 0, "GetTickCount": 0, "timeGetTime": 0, "GetTickCount64": 0,
-              "QueryUnbiasedInterruptTime": 1, "QueryPerformanceCounter": 1, "CharNextA": 1}
+              "QueryUnbiasedInterruptTime": 1, "QueryPerformanceCounter": 1, "CharNextA": 1,
+              "WaitForSingleObject": 2, "ReleaseMutex": 1, "FlsGetValue": 1, "FlsSetValue": 2, "GetACP": 0,
+              "GetCurrentProcessId": 0}
 
 
 def _imported(emu, name):
@@ -307,7 +309,7 @@ def test_leaf_routines_answer_as_the_handlers_do(emu):
     memory the Python handlers give, for random arguments: MulDiv's rounding, its zero and overflowing quotients,
     TLS indexes past the 64 slots, rectangles that overlap or don't, a destination that is also a source, and the
     process's token handles opened, read (TokenUser, into buffers too small or not) and closed, more than the pool
-    holds and some twice, and critical sections entered and left, more often than entered."""
+    holds and some twice, and critical sections entered and left, more often than entered, and mutexes likewise."""
     added = [name for name in LEAF_CALLS if name not in emu.iat]
     for name in added:
         _imported(emu, name)
@@ -320,7 +322,7 @@ def test_leaf_routines_answer_as_the_handlers_do(emu):
 
 
 def _compare_leaf_routines(emu):
-    from windowsharness import clock, security
+    from windowsharness import clock, security, system
     from windowsharness.emu import TEB_BASE
 
     rects = emu.alloc(16 * 6)
@@ -328,6 +330,8 @@ def _compare_leaf_routines(emu):
     tokens = emu.alloc(0x40)  # handles written, and TokenUser read
     sections = emu.alloc(24 * 3)
     pool = [security._pool(emu) + 4 * k for k in range(security.TOKEN_POOL)]
+    mutexes = [system.CreateMutexA(emu, 0, k == 1, 0) for k in range(3)] + [system.CreateEventA(emu, 0, 1, 1, 0)]
+    system._hold(emu, system.objects(emu)[mutexes[2]], 0x999, 1)  # another thread's
     start = emu.snapshot()
     edge = [0, 1, 2, 3, 0xFFFFFFFF, 0xFFFFFFFE, 0x7FFFFFFF, 0x80000000, 0x80000001, 0x40000000, 0xC0000000, 65536]
     runs = {}
@@ -349,7 +353,7 @@ def _compare_leaf_routines(emu):
                     if name == "MulDiv":
                         args = tuple(rng.choice(edge) if rng.random() < 0.3 else rng.randrange(-5000, 5000) & 0xFFFFFFFF
                                      for _ in range(3))
-                    elif name.startswith("Tls"):
+                    elif name[:3] in ("Tls", "Fls"):
                         args = (rng.choice([0, 1, 5, 63, 64, 100]), rng.randrange(1 << 32))[:LEAF_CALLS[name]]
                     elif name.endswith("Rect"):
                         pick = [rects + 16 * rng.randrange(6) for _ in range(3)]
@@ -372,10 +376,13 @@ def _compare_leaf_routines(emu):
                     elif name.startswith("IsBad"):
                         from windowsharness.emu import HEAP_BASE, HEAP_SIZE
 
-                        args = (rng.choice([0, rects, HEAP_BASE + HEAP_SIZE - 8, 0x7FF00000, emu.stack_base + 0x100]),
+                        args = (rng.choice([0, rects, HEAP_BASE + HEAP_SIZE - 8, 0x7FF00000, emu.stack_base + 0x100,
+                                            emu.base + 0x10]),
                                 rng.choice([0, 1, 8, 9, 0x10000, 0xFFFFFFFF]))
                     elif name.endswith("CriticalSection"):
                         args = (sections + 24 * rng.randrange(3),)
+                    elif name in ("WaitForSingleObject", "ReleaseMutex"):
+                        args = (rng.choice(mutexes[:2] * 4 + mutexes[2:] + [0, mutexes[0] + 1]), 0)[:LEAF_CALLS[name]]
                     elif name == "CharNextA":
                         args = (rects + rng.randrange(94),)
                     elif name == "CloseHandle":
@@ -387,7 +394,7 @@ def _compare_leaf_routines(emu):
                 runs.setdefault("calls", []).append(calls) if fast else None
             routed = sum(call.name in LEAF_CALLS for call in emu.api_log)
             memory = emu.read(rects, 96) + emu.read(word, 8) + emu.read(times, 16) + emu.read(TEB_BASE, 0x1000) + emu.read(tokens, 0x40) + \
-                emu.read(security.TOKENS_FREE, 4) + emu.read(sections, 24 * 3)
+                emu.read(security.TOKENS_FREE, 4) + emu.read(sections, 24 * 3) + emu.read(system.MUTEX_CELLS, 0x100)
             runs[fast] = (answers, (memory, clock.now(emu)), routed)
         finally:
             emu.fast_routines = True

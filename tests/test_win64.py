@@ -100,6 +100,17 @@ def test_a_program_and_a_dll_that_ask_for_addresses_above_4_gb_are_moved_below(e
         assert emu.ptr(at + DATA + 0xE00) == at + DATA + 0xE00  # the base relocation is 64-bit
 
 
+@pytest.mark.parametrize("bits", (32, 64))
+def test_the_processor_does_not_have_sse4_2(bits):
+    """The C runtime's wcsstr uses PCMPISTRI on a processor with SSE4.2, and Unicorn's misses a word that starts in one
+    16 bytes and ends in the next: "invoice" in "from invoice"."""
+    emu = Emulator(data=image(0x140000000, dll=False)) if bits == 64 else Emulator()
+    code = emu.alloc_bytes(b"\x31\xC9\xB8\x01\0\0\0\x53\x0F\xA2\x89\xC8\x5B\xC3")
+    features = emu.call(code)
+    assert features & (1 << 9) and features & (1 << 19)  # SSSE3 and SSE4.1
+    assert not features & (1 << 20)
+
+
 def test_arguments_go_in_registers_and_then_on_the_stack(emu):
     # rax = rcx + 2 rdx + 4 r8 + 8 r9 + 16 [rsp+28h] + 32 [rsp+30h]
     add = code(emu, "488b442430 48d1e0 4803442428 48d1e0 4c01c8 48d1e0 4c01c0 48d1e0 4801d0 48d1e0 4801c8 c3")

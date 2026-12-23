@@ -361,6 +361,32 @@ CLOCK_ROUTINES = {"GetTickCount": _tick_count, "timeGetTime": _tick_count, "GetT
                   "GetSystemTimeAsFileTime": _file_time, "GetSystemTimePreciseAsFileTime": _file_time}
 
 
+# ----- mutexes (system.MUTEX_TABLE) ----------------------------------------------------------------------------------
+
+def _mutex_cell(a):
+    """ECX = where the state of the mutex with the handle in RCX is; any other object goes on to Python."""
+    from .system import FIRST_HANDLE, MUTEX_CELLS, MUTEX_TABLE
+
+    a("89c8")("2d", FIRST_HANDLE)  # mov eax, ecx; sub eax, FIRST_HANDLE
+    a("3d", MUTEX_CELLS - MUTEX_TABLE).jump(JAE, "python")("a803").jump(JNE, "python")  # cmp eax, ...; test al, 3
+    a("8b88", MUTEX_TABLE)("85c9").jump(JE, "python")  # mov ecx, [rax+MUTEX_TABLE]; test ecx, ecx
+
+
+def _wait_mutex(a):
+    _mutex_cell(a)
+    a("8b01")("85c0").jump(JE, "take")  # mov eax, [rcx]: the owner; none
+    a("653b042548000000").jump(JNE, "python")  # cmp eax, gs:[0x48]: another thread's
+    a.label("take")("658b042548000000")("8901")("ff4104")  # mov eax, gs:[0x48]; mov [rcx], eax; inc dword [rcx+4]
+    a("31c0").jump("e9", "return")
+
+
+def _release_mutex(a):
+    _mutex_cell(a)
+    a("658b042548000000")("3901").jump(JNE, "python")  # mov eax, gs:[0x48]; cmp [rcx], eax: not the owner
+    a("ff4904").jump(JNE, "done")("c701", 0)  # dec dword [rcx+4]: still held; mov dword [rcx], 0
+    a.label("done")("b8", 1).jump("e9", "return")
+
+
 def routines(emu) -> Dict[str, Callable[[int, int], bytes]]:
     from . import processes, winapi
 
@@ -391,6 +417,7 @@ def routines(emu) -> Dict[str, Callable[[int, int], bytes]]:
         "TlsSetValue": _leaf(_tls_set), "FlsSetValue": _leaf(_tls_set),
         "EnterCriticalSection": _leaf(_enter), "LeaveCriticalSection": _leaf(_leave),
         "InitOnceBeginInitialize": _leaf(_begin_once),
+        "WaitForSingleObject": _leaf(_wait_mutex), "ReleaseMutex": _leaf(_release_mutex),
         "GetProcessHeap": constant(emu, "GetProcessHeap", winapi.process_heap(emu)),
         **{name: _bad_block(emu) for name in ("IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr")},
         **{name: _leaf(body) for name, body in CLOCK_ROUTINES.items()},

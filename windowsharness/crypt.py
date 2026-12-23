@@ -1,20 +1,25 @@
-"""CryptoAPI's hashing calls (ADVAPI32.DLL), as the Microsoft Base Cryptographic Provider answers them: a provider
-context without a key container (CRYPT_VERIFYCONTEXT), and MD5 and SHA-1 hashes. Windows NT 4.0 and later, and
-Windows 95 with Internet Explorer 3.02 or later, have them. Provider and hash handles are the provider's own numbers,
-not kernel handles, so they have a table of their own."""
+"""CryptoAPI's hashing calls (ADVAPI32.DLL), as Microsoft's providers answer them: a provider context without a key
+container (CRYPT_VERIFYCONTEXT) and hashes. The Base Cryptographic Provider (PROV_RSA_FULL) has MD5 and SHA-1. Windows NT
+4.0 and later, and Windows 95 with Internet Explorer 3.02 or later, have it. The Enhanced RSA and AES provider
+(PROV_RSA_AES) has the SHA-2 hashes too. Provider and hash handles are the provider's own numbers, not kernel handles,
+so they have a table of their own."""
 
 from __future__ import annotations
 
 import hashlib
 
-from .winapi import api
+from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, api
 
-PROV_RSA_FULL = 1
+PROV_RSA_FULL, PROV_RSA_AES = 1, 24
 CRYPT_VERIFYCONTEXT = 0xF0000000
+CRYPT_SILENT = 0x40  # the provider may not show a window, and none here does
 CALG_MD5 = 0x8003
 CALG_SHA1 = 0x8004
+CALG_SHA_256, CALG_SHA_384, CALG_SHA_512 = 0x800C, 0x800D, 0x800E
 HP_ALGID, HP_HASHVAL, HP_HASHSIZE = 1, 2, 4
-ALGORITHMS = {CALG_MD5: "md5", CALG_SHA1: "sha1"}
+_BASE = {CALG_MD5: "md5", CALG_SHA1: "sha1"}
+ALGORITHMS = {PROV_RSA_FULL: _BASE,
+              PROV_RSA_AES: {**_BASE, CALG_SHA_256: "sha256", CALG_SHA_384: "sha384", CALG_SHA_512: "sha512"}}
 
 ERROR_INVALID_HANDLE = 6
 ERROR_INVALID_PARAMETER = 87
@@ -28,8 +33,14 @@ NTE_PROV_TYPE_NOT_DEF = 0x80090017
 
 
 def _table(emu) -> dict:
-    """Open providers and hashes, by handle: ("provider",) or ["hash", provider, algorithm, hashlib object, value]."""
+    """Open providers and hashes, by handle: ("provider", its type) or ["hash", provider, algorithm, hashlib object, value]."""
     return emu.state.setdefault("crypt_handles", {})
+
+
+def _provider(emu, handle: int):
+    """The type of an open provider, or None."""
+    entry = _table(emu).get(handle)
+    return entry[1] if isinstance(entry, tuple) else None
 
 
 def _new(emu, entry) -> int:
@@ -48,13 +59,13 @@ def _fail(emu, error: int) -> int:
 def _acquire(emu, p_prov, container, provider, prov_type, flags):
     """Only a verify context: Windows answers NTE_BAD_KEYSET for a key container that doesn't exist, and there are
     none here."""
-    if prov_type != PROV_RSA_FULL:
+    if prov_type not in ALGORITHMS:
         return _fail(emu, NTE_PROV_TYPE_NOT_DEF)
-    if flags & ~CRYPT_VERIFYCONTEXT:
+    if flags & ~(CRYPT_VERIFYCONTEXT | CRYPT_SILENT):
         return _fail(emu, NTE_BAD_FLAGS)
     if not flags & CRYPT_VERIFYCONTEXT:
         return _fail(emu, NTE_BAD_KEYSET)
-    emu.put_u32(p_prov, _new(emu, ("provider",)))
+    emu.put_ptr(p_prov, _new(emu, ("provider", prov_type)))
     return 1
 
 
@@ -70,7 +81,7 @@ def CryptAcquireContextW(emu, p_prov, container, provider, prov_type, flags):
 
 @api("CryptReleaseContext", 2)
 def CryptReleaseContext(emu, prov, flags):
-    if _table(emu).get(prov) != ("provider",):
+    if _provider(emu, prov) is None:
         return _fail(emu, ERROR_INVALID_HANDLE)
     if flags:
         return _fail(emu, NTE_BAD_FLAGS)
@@ -80,13 +91,14 @@ def CryptReleaseContext(emu, prov, flags):
 
 @api("CryptCreateHash", 5)
 def CryptCreateHash(emu, prov, algorithm, key, flags, p_hash):
-    if _table(emu).get(prov) != ("provider",):
+    if _provider(emu, prov) is None:
         return _fail(emu, ERROR_INVALID_HANDLE)
-    if algorithm not in ALGORITHMS:
+    names = ALGORITHMS[_provider(emu, prov)]
+    if algorithm not in names:
         return _fail(emu, NTE_BAD_ALGID)
     if key or flags:
         return _fail(emu, NTE_BAD_FLAGS if flags else NTE_BAD_ALGID)
-    emu.put_u32(p_hash, _new(emu, ["hash", prov, algorithm, hashlib.new(ALGORITHMS[algorithm]), None]))
+    emu.put_ptr(p_hash, _new(emu, ["hash", prov, algorithm, hashlib.new(names[algorithm]), None]))
     return 1
 
 
@@ -154,3 +166,45 @@ def SystemFunction036(emu, buf, count):
     emu.state["random_blocks"] = blocks + (count + 31) // 32
     emu.write(buf, data[:count])
     return 1
+
+
+# CRYPT32.DLL. Outlook 2019 and later load it when they first need it.
+CRYPT_STRING_HEX, CRYPT_STRING_HEXRAW = 4, 12
+CRYPT_STRING_NOCRLF, CRYPT_STRING_NOCR = 0x40000000, 0x80000000
+
+
+def _hex_text(data: bytes, form: int, line_end: str) -> str:
+    """CRYPT_STRING_HEXRAW is the digits alone. CRYPT_STRING_HEX has a space between bytes and, where lines are allowed,
+    16 bytes to a line with one space more in the middle."""
+    if form == CRYPT_STRING_HEXRAW:
+        return data.hex() + line_end
+    if not line_end:
+        return data.hex(" ")
+    lines = [data[at:at + 16] for at in range(0, len(data), 16)]
+    return "".join("  ".join(part.hex(" ") for part in (line[:8], line[8:]) if part) + line_end for line in lines)
+
+
+def CryptBinaryToStringW(emu, data, size, flags, out, p_count):
+    """The hexadecimal formats, written as Wine's binary_to_hexW and BinaryToHexRawW write them. *p_count is in
+    characters: with no buffer the size needed with the NUL, and afterwards the length without it."""
+    if not data or not p_count:
+        return _fail(emu, ERROR_INVALID_PARAMETER)
+    form = flags & 0x0FFFFFFF
+    if form not in (CRYPT_STRING_HEX, CRYPT_STRING_HEXRAW):
+        from .emu import EmuError
+
+        raise EmuError("unsupported", f"CryptBinaryToString's format {form} isn't modelled", 0)
+    line_end = "" if flags & CRYPT_STRING_NOCRLF else "\n" if flags & CRYPT_STRING_NOCR else "\r\n"
+    text = _hex_text(bytes(emu.read(data, size)) if size else b"", form, line_end)
+    if not out:
+        emu.put_u32(p_count, len(text) + 1)
+        return 1
+    if emu.u32(p_count) <= len(text):
+        return _fail(emu, ERROR_MORE_DATA)
+    emu.write(out, (text + "\0").encode("utf-16-le"))
+    emu.put_u32(p_count, len(text))
+    return 1
+
+
+FAKE_MODULES["CRYPT32.DLL"] = {"CryptBinaryToStringW": (CryptBinaryToStringW, 5)}
+FAKE_MODULE_FIRST_IN["CRYPT32.DLL"] = (5, 1)  # the function is in Windows XP and later

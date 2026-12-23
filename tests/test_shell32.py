@@ -64,3 +64,9 @@ def test_extract_icon_tells_a_file_with_no_icons_from_one_that_is_not_there():
     assert shell32.extract_icon(emu, "C:\\TWO.ICO", 2) == 0
     # ExtractAssociatedIcon's search: a text file with no program for its type has no icon
     assert shell32.associated_icon(emu, "C:\\NOTES.TXT")[0] == 0
+
+
+def test_programs_may_show_notifications():
+    emu = Emulator()
+    state = emu.alloc(4)
+    assert shell32.SHQueryUserNotificationState(emu, state) == 0 and emu.u32(state) == 5  # QUNS_ACCEPTS_NOTIFICATIONS
