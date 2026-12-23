@@ -10,7 +10,7 @@ takes other arguments, or returns a value that has to be sign-extended, is liste
 
 import re
 import struct
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 from unicorn import UC_MODE_32, UC_MODE_64
 from unicorn import x86_const as x86
@@ -141,13 +141,6 @@ class X64(Arch):
 
     def popped(self, nargs):
         return 0
-
-    def arguments(self, emu, uc, sp: int, count: int) -> List[int]:
-        """A stub's arguments, whole, as its caller passed them."""
-        args = [uc.reg_read(r) for r in self.registers[:count]]
-        if count > 4:
-            args += struct.unpack(f"<{count - 4}Q", emu.read(sp + 0x28, 8 * (count - 4)))
-        return args
 
     def spill(self, emu, uc, sp: int) -> int:
         """Store the register arguments in the 32 bytes their caller left for them, as a variadic function does, and

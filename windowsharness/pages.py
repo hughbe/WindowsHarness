@@ -67,5 +67,7 @@ class CodePages:
         """Whether code may have been translated from [begin, end)."""
         if self.fill is None or end > 1 << 32:
             return True
-        bits = self.bits
+        bits, page = self.bits, begin >> 12
+        if (end - 1) >> 12 == page:
+            return bool(bits[page >> 3] >> (page & 7) & 1)
         return any(bits[page >> 3] >> (page & 7) & 1 for page in range(begin >> 12, ((end - 1) >> 12) + 1))

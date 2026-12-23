@@ -16,7 +16,7 @@ from typing import Dict, List, Optional
 
 from . import cfb, filesystem
 from .mapi import INTERFACE_IIDS, INTERFACES, S_OK, MapiObject, _IUNKNOWN, _wstr, call_method, objects
-from .winapi import HANDLERS, api
+from .winapi import HANDLERS, _moveable, api
 
 S_FALSE = 1
 E_INVALIDARG = 0x80070057
@@ -209,13 +209,14 @@ class HGlobalStream(ByteStream):
         self.shared = [1]  # clones share the block, and it is freed when the last of them goes
 
     def _memory(self) -> int:
-        """Where the block is. The stream locks it and unlocks it again each time, so its lock count stays as it was."""
-        memory = HANDLERS["GlobalLock"][0](self.emu, self.hglobal)
-        HANDLERS["GlobalUnlock"][0](self.emu, self.hglobal)
-        return memory
+        """Where the block is. The stream locks it only while it reads or writes, so its lock count stays as it was."""
+        block = _moveable(self.emu, self.hglobal)
+        return self.hglobal if block is None else block[0]
 
     def _resize(self, size: int) -> bool:
-        if size > HANDLERS["GlobalSize"][0](self.emu, self.hglobal):
+        """Have the block hold `size` bytes, if it holds fewer."""
+        block = _moveable(self.emu, self.hglobal)
+        if size > (HANDLERS["GlobalSize"][0](self.emu, self.hglobal) if block is None else block[1]):
             return bool(HANDLERS["GlobalReAlloc"][0](self.emu, self.hglobal, size, GMEM_MOVEABLE))
         return True
 

@@ -1,6 +1,6 @@
-"""Small C functions that Unicorn calls straight from its generated code, compiled once into `.cache` with the system's C
-compiler (budget.py, pages.py). Each has a way to do without: no compiler makes runs slower, not
-different."""
+"""Small C functions, compiled once into `.cache` with the system's C compiler: hooks that Unicorn calls straight from its
+generated code (budget.py, pages.py), and the moving of images (emu.py). Each has a way to do without: no compiler
+makes runs slower, not different."""
 
 from __future__ import annotations
 
@@ -42,5 +42,5 @@ def function(name: str, source: str, symbol: str) -> Optional[ctypes.c_void_p]:
                 os.replace(built, path)  # whole, even when another process builds it at the same time
         _functions[symbol] = ctypes.cast(getattr(ctypes.CDLL(path), symbol), ctypes.c_void_p)
     except (OSError, subprocess.CalledProcessError) as exc:
-        warnings.warn(f"no C compiler for the emulator's {name} hook, so runs are slower: {exc}")
+        warnings.warn(f"no C compiler for the emulator's {name} function, so runs are slower: {exc}")
     return _functions[symbol]

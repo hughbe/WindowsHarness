@@ -12,7 +12,7 @@ import pefile
 import pytest
 
 from test_win64 import DATA, image
-from windowsharness import clock, leaf64, native, pages, winapi
+from windowsharness import clock, forks, leaf64, native, pages, winapi
 from windowsharness import emu as emu_module
 from windowsharness.emu import HEAP_BASE, HEAP_SIZE, PAGE, TEB_BASE, Emulator, EmuError, Files, HostFile, host_file
 from windowsharness.threads import MAIN_THREAD_ID
@@ -410,3 +410,93 @@ def test_a_forked_child_goes_on_from_the_started_emulator_and_changes_nothing_in
             os._exit(2)
     assert os.waitpid(pid, 0)[1] == 0
     assert emu.read(page, 16) == before
+
+
+def test_each_piece_of_work_has_a_child_of_its_own():
+    emu = small()
+    add, count = room(emu, "8b0101d0890189c0c3"), room(emu, "")  # [rcx] += edx, and the sum in eax
+
+    def work(n):
+        if n == 3:
+            raise ValueError("three")
+        if n == 4:
+            os._exit(7)
+        return emu.call(add, count, n)
+
+    for workers in (1, 3):
+        found = dict(forks.each(range(1, 8), work, workers))
+        assert {n: value for n, value in found.items() if n not in (3, 4)} == {n: n for n in (1, 2, 5, 6, 7)}
+        assert isinstance(found[3], forks.ChildError) and str(found[3]) == "ValueError: three"
+        assert isinstance(found[4], forks.ChildError)
+    assert emu.u32(count) == 0
+
+
+def test_work_that_is_not_ready_for_more_children_goes_on_one_at_a_time():
+    assert sorted(forks.each([1, 2, 3], lambda n: n * n, 4, ready=lambda: False)) == [(1, 1), (2, 4), (3, 9)]
+    other = os.fork()
+    if not other:
+        os._exit(5)
+    assert list(forks.each([1], lambda n: n, 2)) == [(1, 1)] and list(forks.each([], lambda n: n)) == []
+    assert os.waitpid(other, 0)[1] == 5 << 8  # a child of the caller's own is left for the caller
+    pieces = forks.each(range(50), lambda n: n, 2)
+    next(pieces)
+    pieces.close()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)  # none left behind
+
+
+def _imports(pe):
+    return [(dll.dll, [(i.name, i.ordinal, i.address) for i in dll.imports])
+            for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])]
+
+
+def test_the_import_reader_gives_what_pefile_gives(tmp_path):
+    data = image(functions=("GetLastError", "TlsGetValue", "Sleep"))
+    whole = pefile.PE(data=bytes(data), fast_load=True)
+    whole.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    pe = emu_module._parse_pe(bytes(data))
+    assert emu_module._read_imports(pe) is not None and _imports(pe) == _imports(whole) != []
+    path = _written(tmp_path / "A.DLL", bytes(data))
+    assert emu_module.imported_dlls(str(path)) == [dll.dll.decode() for dll in whole.DIRECTORY_ENTRY_IMPORT]
+
+
+def test_imports_a_linker_would_not_write_are_left_to_pefile():
+    data = bytearray(image(functions=("GetLastError", "Sleep")))
+    at = data.index(b"GetLastError")
+    data[at + 3] = 0xE9
+    pe = emu_module._parse_pe(bytes(data))
+    assert emu_module._read_imports(pe) is None
+
+
+def test_the_compiled_relocation_moves_an_image_as_the_python_loop_does():
+    rng = random.Random(4)
+    for _ in range(20):
+        size, delta = 0x9000, rng.randrange(-1 << 40, 1 << 40) & ~0xFFFF
+        table = b""
+        for page in (0x1000, 0x2000, 0x3000):
+            entries = [rng.choice((0, 3, 10)) << 12 | rng.randrange(0xFF8) for _ in range(2 * rng.randrange(1, 40))]
+            table += struct.pack(f"<II{len(entries)}H", page, 8 + 2 * len(entries), *entries)
+        quick = bytearray(rng.randbytes(size) if hasattr(rng, "randbytes") else os.urandom(size))
+        quick[0x8000:0x8000 + len(table)] = table
+        slow = bytearray(quick)
+        emu_module._relocate(quick, 0x8000, 0x8000 + len(table), delta)
+        emu_module._relocate_in_python(slow, 0x8000, 0x8000 + len(table), delta)
+        assert quick == slow
+    for entry, error in ((5 << 12, NotImplementedError), (10 << 12 | 0xFFF, struct.error)):
+        block = bytearray(struct.pack("<IIHH", 0x8000, 12, entry, 0) + bytes(0x100))
+        for relocate in (emu_module._relocate, emu_module._relocate_in_python):
+            with pytest.raises(error):
+                relocate(bytearray(block), 0, 12, 0x1000)
+
+
+def test_an_engine_that_fills_its_code_buffer_goes_on_with_an_empty_one(monkeypatch):
+    # 6,000 pieces of code, each `add eax, n; jmp next`: several times what 1 MB holds once translated
+    pieces = b"".join(b"\x05" + struct.pack("<I", n) + b"\xeb\x00" for n in range(6000)) + b"\xc3"
+    code = b"\x31\xc0" + pieces
+    results = []
+    for size in (None, 1 << 20):
+        monkeypatch.setattr(emu_module, "CODE_BUFFER", size)
+        emu = small()
+        at = emu.alloc_bytes(code)
+        results.append([emu.call(at) for _ in range(3)])
+    assert results == [[sum(range(6000))] * 3] * 2

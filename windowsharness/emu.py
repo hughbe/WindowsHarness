@@ -29,13 +29,15 @@ import itertools
 import mmap
 import os
 import pickle
+import re
 import struct
 import threading
 import time
-from types import SimpleNamespace
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple
 
+import ordlookup
 import pefile
 from unicorn import (
     UC_ARCH_X86,
@@ -62,9 +64,8 @@ from unicorn.x86_const import (
 # pefile stops reading a file's imports after 0x2000 of them, counting each twice, which Office 2016's MSO.DLL passes.
 pefile.MAX_IMPORT_SYMBOLS = 0x10000
 
-from . import arch, binary
+from . import arch, binary, native, pages
 from .budget import Budget
-from . import pages
 
 PAGE = 0x1000
 STACK_BASE = 0x10000000
@@ -126,31 +127,114 @@ STALE_CODE_LIMIT = 4096  # pages kept for an engine that isn't running before it
 
 
 _BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
+_IMPORT = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]
 _RESOURCE = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]
 _EXCEPTION = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"]
 
 
 class _PE(pefile.PE):
-    """A PE whose resources are parsed when something first asks for them: Office's libraries of icons have tens of
-    thousands, and most runs look at none."""
+    """A PE whose directories are each parsed when something first asks for them. Office's libraries of icons have tens
+    of thousands of resources, and its larger DLLs thousands of imports, exports and delayed imports, most of which a
+    run never looks at. The base relocations and the exception directory are read by those that use them
+    (_relocated_image, seh64), and stay unparsed."""
 
     def __getattr__(self, name):
-        if name == "DIRECTORY_ENTRY_RESOURCE" and not self.__dict__.get("_resources_parsed"):
-            self._resources_parsed = True
-            self.parse_data_directories(directories=[_RESOURCE])
+        parsed = self.__dict__.setdefault("_parsed", set())
+        directory = pefile.DIRECTORY_ENTRY.get("IMAGE_" + name) if name.startswith("DIRECTORY_ENTRY_") else None
+        if directory not in (None, _BASERELOC, _EXCEPTION) and name not in parsed:
+            parsed.add(name)
+            imports = _read_imports(self) if directory == _IMPORT else None
+            if imports is not None:
+                self.__dict__[name] = imports
+            elif directory < len(self.OPTIONAL_HEADER.DATA_DIRECTORY):
+                self.parse_data_directories(directories=[directory])
             if name in self.__dict__:
                 return self.__dict__[name]
         raise AttributeError(name)
 
 
 def _parse_pe(data: bytes) -> pefile.PE:
-    """Parse a PE without its base relocation table, which is only needed to move the image and is most of what
-    pefile's full parse spends its time on. `_relocated_image` reads it when the image is moved. Its resources wait
-    until they are asked for (_PE)."""
-    pe = _PE(data=data, fast_load=True)
-    pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY))
-                                           if i not in (_BASERELOC, _EXCEPTION, _RESOURCE)])
-    return pe
+    """A PE with its headers and sections parsed, and its directories when they are asked for."""
+    return _PE(data=data, fast_load=True)
+
+
+def _read_imports(pe: pefile.PE) -> Optional[List[SimpleNamespace]]:
+    """The import directory as pefile gives it, one entry for each DLL (`dll`, and `imports`, each with `name`,
+    `ordinal` and `address`), read straight from the tables: pefile makes several objects for each function, which
+    was a third of the time Outlook took to start. None when there is no directory or something in it isn't as a
+    linker writes it, which is left to pefile."""
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    if len(directories) <= _IMPORT or not directories[_IMPORT].VirtualAddress:
+        return None
+    data, base = pe.__data__, pe.OPTIONAL_HEADER.ImageBase
+    wide = pe.OPTIONAL_HEADER.Magic == 0x20B
+    step, thunk, by_ordinal = (8, "Q", 1 << 63) if wide else (4, "I", 1 << 31)
+    sections = [(s.VirtualAddress, s.VirtualAddress + s.SizeOfRawData, s.PointerToRawData) for s in pe.sections
+                if not (s.VirtualAddress & 0xFFF or s.PointerToRawData & 0x1FF)]
+    if len(sections) != len(pe.sections):
+        return None
+
+    def place(rva: int) -> Tuple[int, int]:
+        """Where an RVA is in the file, and where its section's bytes end there."""
+        for begin, end, raw in sections:
+            if begin <= rva < end:
+                return raw + rva - begin, raw + end - begin
+        raise ValueError(rva)
+
+    def text(rva: int) -> bytes:
+        at, end = place(rva)
+        stop = data.find(b"\0", at, end)
+        value = data[at:stop]
+        if stop <= at or not _IMPORT_NAME.fullmatch(value):
+            raise ValueError(rva)
+        return value
+
+    found = []
+    try:
+        at, _ = place(directories[_IMPORT].VirtualAddress)
+        while True:
+            lookup, _, _, name, table = struct.unpack_from("<5I", data, at)
+            if not (lookup or name or table):
+                return found
+            at += 20
+            start, end = place(lookup or table)
+            functions = []
+            for k, (value,) in enumerate(struct.iter_unpack("<" + thunk, data[start:end - (end - start) % step])):
+                if not value:
+                    break
+                if value & by_ordinal:
+                    ordinal, function = value & 0xFFFF, None
+                    if value & ~(by_ordinal | 0xFFFF):
+                        return None
+                else:
+                    ordinal, function = None, text(value + 2)
+                functions.append(SimpleNamespace(name=function, ordinal=ordinal, address=base + table + step * k))
+            else:
+                return None  # a table with no end
+            dll = text(name)
+            for function in functions:
+                if function.name is None:  # OLEAUT32's and WS2_32's ordinals have names that pefile knows
+                    function.name = ordlookup.ordLookup(dll.lower(), function.ordinal)
+            if functions:
+                found.append(SimpleNamespace(dll=dll, imports=functions))
+    except (ValueError, struct.error):
+        return None
+
+
+def imported_dlls(path: str) -> List[str]:
+    """The names of the DLLs a file on this computer imports from."""
+    data = host_file(path)
+    key = getattr(data, "identity", None)
+    found = _IMPORTED.get(key) if key is not None else None
+    if found is None:
+        found = [dll.dll.decode() for dll in getattr(_parse_pe(data), "DIRECTORY_ENTRY_IMPORT", [])]
+        if key is not None:
+            _IMPORTED[key] = found
+    return found
+
+
+_IMPORTED: Dict[tuple, List[str]] = {}
+_IMPORT_NAME = re.compile(rb"[A-Za-z0-9_?@$()<>.\-]+")
 
 
 def resource_type(pe: pefile.PE, kind: int) -> List[SimpleNamespace]:
@@ -197,6 +281,67 @@ def _relocated_image(pe: pefile.PE, base: int) -> bytes:
     if len(directories) > _BASERELOC:
         at = directories[_BASERELOC].VirtualAddress
         end = at + directories[_BASERELOC].Size
+    _relocate(image, at, end, delta)
+    pe.OPTIONAL_HEADER.ImageBase = base
+    for dll in pe.__dict__.get("DIRECTORY_ENTRY_IMPORT", []):  # read later, they have the new base
+        for symbol in dll.imports:
+            symbol.address += delta
+    return bytes(image)
+
+
+RELOCATE = """
+#include <stdint.h>
+#include <string.h>
+/* 0, or the first relocation type that isn't handled; -1 for an address outside the image */
+int relocate(uint8_t *image, uint64_t length, uint64_t at, uint64_t end, uint64_t delta) {
+    while (at + 8 <= end) {
+        uint32_t page, size;
+        if (end > length) return -1;
+        memcpy(&page, image + at, 4);
+        memcpy(&size, image + at + 4, 4);
+        if (size < 8) break;
+        if (at + size > length) return -1;
+        for (uint64_t k = at + 8; k + 2 <= at + size; k += 2) {
+            uint16_t entry;
+            memcpy(&entry, image + k, 2);
+            int kind = entry >> 12;
+            uint64_t where = (uint64_t)page + (entry & 0xFFF), quad;
+            uint32_t word;
+            if (!kind) continue;
+            if (kind != 3 && kind != 10) return kind;
+            if (where + (kind == 3 ? 4 : 8) > length) return -1;
+            if (kind == 3) {
+                memcpy(&word, image + where, 4);
+                word += (uint32_t)delta;
+                memcpy(image + where, &word, 4);
+            } else {
+                memcpy(&quad, image + where, 8);
+                quad += delta;
+                memcpy(image + where, &quad, 8);
+            }
+        }
+        at += size;
+    }
+    return 0;
+}
+"""
+
+
+def _relocate(image: bytearray, at: int, end: int, delta: int) -> None:
+    """Add `delta` to each address the base relocation table in [at, end) lists."""
+    found = native.function("relocate", RELOCATE, "relocate")
+    if found is None:
+        return _relocate_in_python(image, at, end, delta)
+    u64 = ctypes.c_uint64
+    call = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, u64, u64, u64, u64)(found.value)
+    kind = call(ctypes.addressof(ctypes.c_uint8.from_buffer(image)), len(image), at, end, delta & 0xFFFFFFFFFFFFFFFF)
+    if kind > 0:
+        raise NotImplementedError(f"base relocation type {kind}")
+    if kind:
+        raise struct.error("a base relocation outside the image")
+
+
+def _relocate_in_python(image: bytearray, at: int, end: int, delta: int) -> None:
     while at + 8 <= end:
         page, size = struct.unpack_from("<II", image, at)
         if size < 8:
@@ -210,11 +355,6 @@ def _relocated_image(pe: pefile.PE, base: int) -> bytes:
             elif kind:
                 raise NotImplementedError(f"base relocation type {kind}")
         at += size
-    pe.OPTIONAL_HEADER.ImageBase = base
-    for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
-        for symbol in dll.imports:
-            symbol.address += delta
-    return bytes(image)
 
 
 _DWORD, _QWORD = struct.Struct("<I"), struct.Struct("<Q")
@@ -347,6 +487,11 @@ def _image(data: bytes, base: Optional[int] = None):
     return found
 
 
+# The memory each engine keeps for translated code, or None for Unicorn's own 1 GB. An engine that fills it translates
+# again from nothing, so a smaller one changes no result.
+CODE_BUFFER: Optional[int] = None
+
+
 def new_engine(mode: int = arch.X86.mode) -> Uc:
     """A 32-bit x86 Unicorn engine whose memory regions each get RAM of their own.
 
@@ -358,6 +503,8 @@ def new_engine(mode: int = arch.X86.mode) -> Uc:
     unmapped, Unicorn looks for a free range instead (find_ram_offset in qemu/exec.c), so a page is mapped and unmapped
     before anything else."""
     uc = Uc(UC_ARCH_X86, mode)
+    if CODE_BUFFER:
+        uc.ctl_set_tcg_buffer_size(CODE_BUFFER)
     uc.mem_map(0, PAGE, UC_PROT_ALL)
     uc.mem_unmap(0, PAGE)
     return uc
@@ -371,7 +518,7 @@ def _fast_unicorn(uc: Uc) -> None:
     still goes through the binding."""
     import ctypes
 
-    from unicorn import unicorn_const
+    from unicorn import unicorn_const, x86_const
     from unicorn.unicorn_py3.arch.intel import UcIntel
     from unicorn.unicorn_py3.unicorn import uclib
 
@@ -425,7 +572,22 @@ def _fast_unicorn(uc: Uc) -> None:
         if status:
             raise UcError(status)
 
+    def reader(registers: Tuple[int, ...]) -> Callable[[], List[int]]:
+        """A function that reads these 64-bit registers in one call to Unicorn."""
+        count = len(registers)
+        ids, values = (ctypes.c_int * count)(*registers), (c_u64 * count)()
+        at = (ctypes.c_void_p * count)(*[ctypes.addressof(values) + 8 * k for k in range(count)])
+        read_batch = uclib.uc_reg_read_batch
+
+        def read() -> List[int]:
+            status = read_batch(handle, ids, at, count)
+            if status:
+                raise UcError(status)
+            return values[:]
+        return read
+
     uc.reg_read, uc.reg_write, uc.mem_read, uc.mem_write = reg_read, reg_write, mem_read, mem_write
+    uc.frames = [reader((x86_const.UC_X86_REG_RSP, *arch.X64.registers[:count])) for count in range(5)]
     uc.ctl_remove_cache, uc.read_bytes = ctl_remove_cache, read_bytes
 
 
@@ -1716,17 +1878,19 @@ class Emulator:
         if not self.stub_calls % DEADLINE_CHECK_CALLS and self._past_deadline(dll, name, address):
             return
         wide = self.arch.bits == 64
-        esp = uc.reg_read(self.arch.sp)
         handler = self.handlers.get(name)
         if wide:
-            frame = None
+            # The stack pointer and the arguments in registers, in one read
+            frame = uc.frames[min(handler[1] or 0, 4) if handler is not None else 0]()
+            esp = frame[0]
             caller = self.ptr(esp)
         elif handler is not None and handler[1] in _FRAMES and not (self.stub_readers and self.in_stub is not None):
             # The return address and the arguments in one read, when no stub_readers would see the reads.
+            esp = uc.reg_read(self.arch.sp)
             frame = _FRAMES[handler[1]].unpack(uc.read_bytes(esp, 4 + 4 * handler[1]))
             caller = frame[0]
         else:
-            frame = None
+            esp, frame = uc.reg_read(self.arch.sp), None
             caller = self.u32(esp)
         if handler is None and self.lenient_cdecl and dll.upper().startswith("MSVCRT"):
             # Probing only: an unknown C runtime call (cdecl, so its caller pops the arguments) returns 0.
@@ -1742,7 +1906,9 @@ class Emulator:
             args: Tuple[int, ...] = (self.arch.spill(self, uc, esp) if wide else esp + 4,)
             pop = 0
         elif wide:
-            args = self.arch.arguments(self, uc, esp, nargs)
+            args = frame[1:]
+            if nargs > 4:
+                args += struct.unpack(f"<{nargs - 4}Q", self.read(esp + 0x28, 8 * (nargs - 4)))
             whole = getattr(fn, "whole_arguments", False) or self.win64_handlers.get(name) is handler
             if not whole:
                 args = [a & 0xFFFFFFFF for a in args]

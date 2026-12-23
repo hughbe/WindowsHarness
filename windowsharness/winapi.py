@@ -95,19 +95,13 @@ def _handle_count(emu) -> int:
     return struct.unpack("<I", emu.uc.read_bytes(HANDLE_TABLE, 4))[0]
 
 
-def _entry(emu, handle):
-    """The table entry's address when handle is a live moveable block's, else None."""
+def _moveable(emu, handle):
+    """[ptr, size, flags, locks] of a live moveable block, else None."""
     k, rest = divmod(handle - HANDLE_BASE, 8)
     if rest or not 1 <= k <= _handle_count(emu):
         return None
-    address = HANDLE_TABLE + 32 * k
-    return address if _ENTRY.unpack(emu.uc.read_bytes(address, _ENTRY.size))[4] else None
-
-
-def _moveable(emu, handle):
-    """[ptr, size, flags, locks] of a live moveable block, else None."""
-    address = _entry(emu, handle)
-    return None if address is None else list(_ENTRY.unpack(emu.uc.read_bytes(address, _ENTRY.size))[:4])
+    *block, live = _ENTRY.unpack(emu.uc.read_bytes(HANDLE_TABLE + 32 * k, _ENTRY.size))
+    return block if live else None
 
 
 def _put(emu, handle, ptr, size, flags, locks, live=1):
@@ -205,7 +199,7 @@ def GlobalReAlloc(emu, handle, size, flags):
 def _freed(emu, handle) -> bool:
     """Whether handle was a moveable block's and has been freed."""
     k, rest = divmod(handle - HANDLE_BASE, 8)
-    return not rest and 1 <= k <= _handle_count(emu) and _entry(emu, handle) is None
+    return not rest and 1 <= k <= _handle_count(emu) and _moveable(emu, handle) is None
 
 
 ERROR_INVALID_HANDLE = 6
@@ -2324,13 +2318,11 @@ def load_library_now(emu, name: str, path: str) -> int:
     and run) and run its DllMain, as LoadLibrary does the first time. 0 when DllMain fails. As Windows' loader
     does, the DLLs it imports from that are among emu.libraries are loaded first, so its imports link to them
     and their DllMain runs before its own."""
-    import pefile
+    from .emu import imported_dlls
 
-    pe = pefile.PE(path, fast_load=True)
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
     libraries = getattr(emu, "libraries", {})
-    for dll in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
-        dependency = api_set_host(dll.dll.decode().upper())
+    for dll in imported_dlls(path):
+        dependency = api_set_host(dll.upper())
         if dependency in libraries and not emu.module_named(dependency):
             if not load_library_now(emu, dependency, libraries[dependency]):
                 return 0
