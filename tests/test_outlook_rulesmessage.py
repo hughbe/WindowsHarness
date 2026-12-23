@@ -74,6 +74,29 @@ def test_the_rules_of_an_older_version_go_into_a_new_message(storage):
         assert (error, count, stamps, again) == (0, 2, [STAMPS[storage.version]], 2)
 
 
+@pytest.mark.parametrize("cut, elements", [
+    (0, [0x190, 0x64, 0xC9, 0x14C, 0x1F5]), (10, [0x190, 0x64, 0xC9, 0x14C]), (20, [0x190, 0x64, 0xC9])])
+def test_an_older_file_that_ends_early(storage, cut, elements):
+    """The rule keeps what was read of it: without its exception, it still has its action."""
+    only(storage, "2002", "2003", "2007")
+    end = OLD.index(b"\x01\x80\xc9\x00") + 10
+    first = OLD.rindex(b"\x01\x80\x90\x01")
+    more = b"".join(b"\x01\x80" + struct.pack("<II", element, 0) for element in (0x14C, 0x1F5))
+    old = OLD[:first - 2] + struct.pack("<H", 5) + OLD[first:end] + more
+    old = old[:len(old) - cut] if cut else old + OLD[end:]
+
+    def work():
+        storage.put_old_file(old)
+        error, rules = storage.load()
+        saved = rules.save(STAMPS[storage.version], 4)[1]
+        rule = saved[saved.rindex(b"\x01\x80\x90\x01"):]
+        found = [element for element in (0x190, 0x64, 0xC9, 0x14C, 0x1F5)
+                 if b"\x01\x80" + struct.pack("<I", element) in rule]
+        return error, rules.count, len(storage.streams()), found
+    written = not cut or storage.version == "2007"
+    assert alone(work) == (0 if written else 1, 2, 1 if written else 0, elements)
+
+
 def test_which_of_two_messages_is_used(storage):
     """Outlook 2002 takes the first, and later versions the one changed last."""
     only(storage, "2002", "2003")
