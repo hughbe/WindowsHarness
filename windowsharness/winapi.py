@@ -748,7 +748,27 @@ def lstrlenA(emu, s):
         return 0
 
 
+def catches_faults(error: int = 0):
+    """For a function that catches an access violation itself and returns 0: `error` is the last error it then sets, if
+    it sets one."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def guarded(emu, *args):
+            try:
+                return fn(emu, *args)
+            except UcError:
+                if error:
+                    emu.last_error = error
+                return 0
+        return guarded
+    return wrap
+
+
+# "This function uses structured exception handling (SEH) to catch access violations and other errors. When this function
+# catches SEH errors, it returns NULL without null-terminating the string and without notifying the caller of the error"
+# (Microsoft Learn, lstrcpyA; lstrcatA and lstrcpynA say the same). lstrcmpA and lstrcmpiA have no such guard.
 @api("lstrcpyA", 2)
+@catches_faults()
 def lstrcpyA(emu, dst, src):
     emu.copy(src, dst, len(emu.cstr(src)) + 1)
     return dst
@@ -766,6 +786,7 @@ def CompareStringOrdinal(emu, a, a_length, b, b_length, ignore_case):
 
 
 @api("lstrcatA", 2)
+@catches_faults()
 def lstrcatA(emu, dst, src):
     emu.copy(src, dst + len(emu.cstr(dst)), len(emu.cstr(src)) + 1)
     return dst
@@ -1001,6 +1022,8 @@ def ReadFile(emu, handle, buf, count, p_read, overlapped):
             emu.put_u32(p_read, 0)
         emu.last_error = ERROR_HANDLE_EOF
         return 0
+    if _bad_buffer(emu, buf, count, p_read, ERROR_NOACCESS):
+        return 0
     n = _read(emu, handle, buf, count)
     if p_read:
         emu.put_u32(p_read, n)
@@ -1008,10 +1031,24 @@ def ReadFile(emu, handle, buf, count, p_read, overlapped):
     return 1
 
 
+ERROR_NOACCESS, ERROR_INVALID_USER_BUFFER = 998, 1784
+
+
+def _bad_buffer(emu, buf, count, p_moved, error) -> bool:
+    """Whether a file's read or write fails because its buffer isn't all there: the system checks the whole buffer first,
+    moves nothing and gives `error`, or ERROR_INVALID_PARAMETER on Windows 95 (Wine's test_read_write, kernel32)."""
+    if not count or _readable(emu, buf, count):
+        return False
+    emu.last_error = 87 if is_windows95(emu) else error
+    if p_moved:
+        emu.put_u32(p_moved, 0)
+    return True
+
+
 @api("WriteFile", 5)
 def WriteFile(emu, handle, buf, count, p_written, overlapped):
     """Writes at the file pointer, or with an OVERLAPPED at its offset (_start_overlapped)."""
-    if handle not in emu.handles:
+    if handle not in emu.handles or _bad_buffer(emu, buf, count, p_written, ERROR_INVALID_USER_BUFFER):
         return 0
     _start_overlapped(emu, handle, overlapped)
     n = None if locked_against(emu, handle, count) else _write(emu, handle, buf, count)
@@ -3086,6 +3123,7 @@ def MulDiv(emu, a, b, c):
 
 
 @api("lstrcpynA", 3)
+@catches_faults()
 def lstrcpynA(emu, dst, src, n):
     if n == 0:
         return dst

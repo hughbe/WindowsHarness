@@ -21,7 +21,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .emu import EmuError
 from .win64 import api64
-from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, const, _signed, wide_versions
+from .winapi import (FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api, catches_faults, const, _signed,
+                     wide_versions)
 
 WM_CREATE = 0x0001
 WM_DESTROY = 0x0002
@@ -4296,12 +4297,15 @@ def _case(emu, p, upper: bool):
     return p
 
 
+# These catch an access violation and return NULL with ERROR_INVALID_PARAMETER (Wine's CharLowerA, kernelbase/string.c).
 @api("CharUpperA", 1)
+@catches_faults(87)
 def CharUpperA(emu, p):
     return _case(emu, p, True)
 
 
 @api("CharLowerA", 1)
+@catches_faults(87)
 def CharLowerA(emu, p):
     return _case(emu, p, False)
 
@@ -5026,6 +5030,7 @@ HANDLERS["CharLowerBuffW"] = (_case_buffer(False, True), 2)
 
 
 def _case_string(upper: bool):
+    @catches_faults(87)
     def fn(emu, p):
         if p < 0x10000:  # a single character
             return ord(_case_char(chr(p), upper))

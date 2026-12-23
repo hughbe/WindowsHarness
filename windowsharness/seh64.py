@@ -308,7 +308,8 @@ def _next_handler(emu, area: int) -> Redirect:
         step = _step(emu, context, EHANDLER)
         if step is None:
             record = emu.ptr(area + _RECORD)
-            raise EmuError("exception", f"unhandled exception {_describe(emu, record)}", emu.ptr(record + 0x10))
+            at = emu.ptr(record + 0x10)
+            raise EmuError("exception", f"unhandled exception {_describe(emu, record)}{emu.in_call(at)}", at)
         pc, function, handler, data, frame = step
         if handler:
             write_context(emu, area + _WALK, context)

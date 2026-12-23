@@ -217,3 +217,96 @@ def test_a_vectored_handler_is_called_before_the_frames_and_can_continue(emu):
     assert (emu.call(remove, handle), emu.call(remove, handle)) == (1, 0)
     assert _debug_break(emu, "inner") == 42
     assert [c[0] for c in CALLS] == ["inner"]
+
+
+def _call_with(emu, name, *args, dll="KERNEL32.DLL"):
+    """Push the arguments, then call the function through its stub."""
+    pushes = b"".join(b"\x68" + struct.pack("<I", a) for a in reversed(args))
+    return pushes + b"\xb8" + struct.pack("<I", emu.import_slot(dll, name)) + b"\xff\xd0"
+
+
+def _run_call(emu, body, *handlers):
+    """Run the code with a frame for each handler on the chain, taking the frames off again."""
+    code = b"\x55\x89\xe5" + b"".join(_push_frame(emu._seh_handlers[h]) for h in handlers) + body + b"\xc9\xc3"
+    emu.put_u32(TEB_BASE, seh.END_OF_CHAIN)
+    emu.hardware_exceptions = True
+    try:
+        return emu.call(emu.alloc_bytes(code))
+    finally:
+        emu.hardware_exceptions = False
+
+
+BAD = 0x00001000
+
+
+def test_a_bad_pointer_in_a_call_reaches_the_program_s_handler_as_an_access_violation(emu):
+    text = emu.alloc_bytes(b"text\0")
+    BEHAVIOUR["inner"] = "stop"
+    with pytest.raises(EmuError, match="the test's handler stopped the run"):
+        _run_call(emu, _call_with(emu, "lstrcmpiA", text, BAD), "inner")
+    assert [call[:3] for call in CALLS] == [("inner", 0xC0000005, 0)]
+    (_, stub, address, write), = [e for e in emu.events if e[0] == "AccessViolation"]
+    assert (emu.imports[stub], address, write) == (("KERNEL32.DLL", "lstrcmpiA"), BAD, 0)
+    assert [e[1] for e in emu.events if e[0] == "FaultInCall"] == ["KERNEL32.DLL!lstrcmpiA"]
+
+
+def test_a_handler_that_continues_runs_the_call_again(emu):
+    text = emu.alloc_bytes(b"text\0")
+
+    def mend(_code, _flags):
+        emu.map_memory(BAD, 0x1000)
+        emu.write(BAD, b"TEXT\0")
+        return "continue"
+
+    BEHAVIOUR["inner"] = mend
+    try:
+        assert _run_call(emu, _call_with(emu, "lstrcmpiA", text, BAD), "inner") == 0
+    finally:
+        emu.unmap_memory(BAD, 0x1000)
+    assert len(CALLS) == 1
+
+
+def test_a_bad_pointer_no_handler_takes_ends_the_process_and_names_the_call(emu):
+    with pytest.raises(EmuError, match=r"unhandled exception 0xC0000005 in KERNEL32.DLL!lstrcmpiA") as info:
+        _run_call(emu, _call_with(emu, "lstrcmpiA", BAD, BAD))
+    assert info.value.kind == "exception"
+
+
+def test_the_fault_is_at_the_first_byte_that_is_not_there(emu):
+    from windowsharness.emu import STACK_SIZE
+
+    end = emu.stack_base + STACK_SIZE  # nothing is mapped after the stack
+    BEHAVIOUR["inner"] = "stop"
+    slot = emu.add_stub("KERNEL32.DLL", "TestRead", lambda emu, p, n: len(emu.read(p, n)), 2)
+    body = b"\x68" + struct.pack("<I", 0x2800) + b"\x68" + struct.pack("<I", end - 0x1010)
+    with pytest.raises(EmuError, match="stopped the run"):
+        _run_call(emu, body + b"\xb8" + struct.pack("<I", slot) + b"\xff\xd0", "inner")
+    assert ("AccessViolation", slot, end, 0) in emu.events
+
+
+def test_a_call_whose_pointers_the_system_checks_is_still_the_harness_s_error(emu):
+    with pytest.raises(EmuError) as info:
+        _run_call(emu, _call_with(emu, "GetCursorPos", BAD, dll="USER32.DLL"))
+    assert info.value.kind == "stub-error"
+
+
+@pytest.mark.parametrize("name, args", [("lstrcpyA", 2), ("lstrcatA", 2), ("lstrcpynA", 3), ("lstrlenA", 1),
+                                        ("lstrcpyW", 2), ("lstrcatW", 2)])
+def test_the_lstr_functions_catch_the_fault_themselves(emu, name, args):
+    good = emu.alloc_bytes(bytes(16))
+    assert _run_call(emu, _call_with(emu, name, *([BAD] if args == 1 else [good, BAD, 8][:args])), "inner") == 0
+    assert CALLS == []
+
+
+def test_a_file_s_read_and_write_fail_for_a_buffer_that_is_not_there(emu):
+    from windowsharness import winapi
+
+    emu.files["C:\\BUFFER.BIN"] = bytearray(b"contents")
+    path, moved = emu.alloc_bytes(b"C:\\BUFFER.BIN\0"), emu.alloc(4)
+    handle = winapi.HANDLERS["CreateFileA"][0](emu, path, 0xC0000000, 0, 0, 3, 0, 0)
+    for name, error in (("ReadFile", winapi.ERROR_NOACCESS), ("WriteFile", winapi.ERROR_INVALID_USER_BUFFER)):
+        emu.put_u32(moved, 7)
+        assert _run_call(emu, _call_with(emu, name, handle, BAD, 4, moved, 0), "inner") == 0
+        assert (emu.last_error, emu.u32(moved)) == (error, 0)
+        assert _run_call(emu, _call_with(emu, name, handle, BAD, 0, moved, 0), "inner") == 1  # no bytes, no buffer
+    assert bytes(emu.files["C:\\BUFFER.BIN"]) == b"contents" and CALLS == []

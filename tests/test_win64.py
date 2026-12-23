@@ -7,7 +7,7 @@ import pytest
 
 from windowsharness import directx, shell32, threads, user32, winapi
 from windowsharness.arch import X64
-from windowsharness.emu import MODULES_64, PEB_BASE, PROGRAM_64, TEB_BASE, Emulator
+from windowsharness.emu import MODULES_64, PEB_BASE, PROGRAM_64, TEB_BASE, Emulator, EmuError
 
 CODE, DATA, RELOCS, TLS_INDEX, PDATA, UNWIND = 0x1000, 0x2000, 0x3000, 0x2F00, 0x2A00, 0x2B00
 FUNCTIONS = ("GetLastError", "SetLastError", "TlsAlloc", "TlsSetValue", "TlsGetValue", "CreateFileW", "Take6",
@@ -322,6 +322,30 @@ def test_a_breakpoint_is_an_exception_that_a_handler_can_take():
          emu.base + handler)
     assert emu.call(emu.base + function) == 0x77
     assert emu.u32(seen) == 0x80000003  # STATUS_BREAKPOINT
+
+
+@pytest.mark.parametrize("pointer", [0x1000, 0x3030303030001000])
+def test_a_bad_pointer_in_a_call_is_an_access_violation_that_a_handler_can_take(pointer):
+    """lstrcmpiA reads memory that isn't there: the exception reaches the frame of the function that called it, with the
+    whole of the pointer, though a stand-in gets its low half. Without the handler it ends the process."""
+    function, handler = CODE, CODE + 0x40
+    unwind = bytes.fromhex("19040100 04420000") + struct.pack("<I", handler) + bytes.fromhex("010A0100 0A620000")
+    emu = program([(function, handler, UNWIND), (handler, handler + 0x40, UNWIND + 12)], unwind)
+    emu.hardware_exceptions = True
+    compare = emu.add_stub("KERNEL32.dll", "lstrcmpiA", *emu.handlers["lstrcmpiA"])
+    # sub rsp, 28h; mov rcx, pointer; mov rdx, rcx; call [lstrcmpiA]; mov eax, 5; add rsp, 28h; ret
+    code(emu, "4883ec28 48b9" + struct.pack("<Q", pointer).hex() + "4889ca ff1425"
+         + number(emu.alloc_bytes(struct.pack("<Q", compare))) + "b805000000 4883c428 c3", emu.base + function)
+    target, seen = emu.base + function + 0x1D, emu.alloc(8)
+    # as the breakpoint's handler above
+    code(emu, "f6410406 7538 8b01 890425" + number(seen) + "4883ec38 4989c8 4889d1 ba" + number(target)
+         + "41b977000000 48c7442420" + number(emu.alloc(1232)) + "48c744242800000000 ff1425{RtlUnwindEx} cc b801000000 c3",
+         emu.base + handler)
+    assert emu.call(emu.base + function) == 0x77
+    assert emu.u32(seen) == 0xC0000005 and ("AccessViolation", compare, pointer) in emu.events
+    emu.write(emu.base + UNWIND, FRAME_28)  # the function has no handler now
+    with pytest.raises(EmuError, match="unhandled exception 0xC0000005 .*in KERNEL32.dll!lstrcmpiA"):
+        emu.call(emu.base + function)
 
 
 def test_a_singly_linked_list_has_a_16_byte_header(emu):

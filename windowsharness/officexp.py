@@ -5,16 +5,18 @@ from __future__ import annotations
 
 import struct
 
-from .winapi import HANDLERS, api, lstrlenW
+from .winapi import HANDLERS, api, catches_faults, lstrlenW
 
 
 @api("lstrcpyW", 2)
+@catches_faults()
 def lstrcpyW(emu, dst, src):
     emu.copy(src, dst, 2 * (lstrlenW(emu, src) + 1))
     return dst
 
 
 @api("lstrcatW", 2)
+@catches_faults()
 def lstrcatW(emu, dst, src):
     emu.copy(src, dst + 2 * lstrlenW(emu, dst), 2 * (lstrlenW(emu, src) + 1))
     return dst

@@ -390,12 +390,12 @@ def _thread_start_frame(emu, state):
     _dispatches(emu).remove(state)
     if verdict != EXCEPTION_EXECUTE_HANDLER:
         # The search goes past the last frame: with no debugger, Windows ends the process.
-        raise EmuError("exception", f"unhandled exception 0x{code:08X}", state["caller"])
+        raise EmuError("exception", f"unhandled exception 0x{code:08X}{emu.in_call(state['caller'])}", state["caller"])
     # The handler runs: every frame above it is unwound, then ExitProcess(code).
     global_unwind(emu, END_OF_CHAIN, record, exit_unwind=False)
     emu.exit_code = code
-    raise EmuError("exception", f"unhandled exception 0x{code:08X}: Windows ended the process "
-                   f"(ExitProcess(0x{code:08X}))", state["caller"])
+    raise EmuError("exception", f"unhandled exception 0x{code:08X}{emu.in_call(state['caller'])}: "
+                   f"Windows ended the process (ExitProcess(0x{code:08X}))", state["caller"])
 
 
 @api("RtlUnwind", 4)

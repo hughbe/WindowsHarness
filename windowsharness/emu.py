@@ -2147,16 +2147,12 @@ class Emulator:
             uc.emu_stop()
             return
         except Exception as exc:  # a stub that can't handle what the program passed it
-            import traceback
-
-            self.stub_traceback = traceback.format_exc()  # where in the stub, for whoever looks into it
-            # The innermost Python frame goes in the message too, so a report shows where the stub failed even when
-            # the emulator that ran it (another thread's or process's) isn't the one the caller holds.
-            frame = traceback.extract_tb(exc.__traceback__)[-1]
-            where = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno} in {frame.name}"
-            self._error = EmuError("stub-error", f"{dll}!{name}: {type(exc).__name__}: {exc} ({where})", caller)
-            uc.emu_stop()
-            return
+            try:
+                ret = self._fault_in_stub(exc, address, dll, name, caller, frame[1:5] if wide else ())
+            except EmuError as error:
+                self._error = error
+                uc.emu_stop()
+                return
         finally:
             self.in_stub = outer
             self.in_handler -= 1
@@ -2192,6 +2188,55 @@ class Emulator:
         if dead:
             self.stop_leaked = True  # _run starts the engine again where the stub returns to
             uc.emu_stop()
+
+    def _fault_in_stub(self, exc: Exception, stub: int, dll: str, name: str, caller: int, registers) -> Redirect:
+        """What becomes of an exception a stub's Python raised. A read or write of memory that isn't there, in a call
+        that Windows makes in the program's own process, is an access violation inside the call, and goes to the
+        program's exception handlers (seh.raise_fault): the exception's address is the stub's, and a handler that
+        continues runs the call again. What the stub had already done stays done, as Windows leaves a call's work half
+        finished. Anything else ends the run with EmuError "stub-error", and so does a call that passes its pointers on
+        to the system, which returns an error that isn't modelled here (user_mode.checks_pointers)."""
+        import traceback
+
+        from unicorn import UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED, UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED
+
+        from . import seh, seh64, user_mode
+
+        self.stub_traceback = traceback.format_exc()  # where in the stub, for whoever looks into it
+        # The innermost Python frame goes in the message too, so a report shows where the stub failed even when
+        # the emulator that ran it (another thread's or process's) isn't the one the caller holds.
+        frames = traceback.extract_tb(exc.__traceback__)
+        where = f"{frames[-1].filename.rsplit('/', 1)[-1]}:{frames[-1].lineno} in {frames[-1].name}"
+        kind = {UC_ERR_READ_UNMAPPED: UC_MEM_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED: UC_MEM_WRITE_UNMAPPED}.get(
+            exc.errno) if isinstance(exc, UcError) and len(exc.args) == 2 else None
+        failed = EmuError("stub-error", f"{dll}!{name}: {type(exc).__name__}: {exc} ({where})", caller)
+        if kind is None or not self.hardware_exceptions or user_mode.checks_pointers(dll, name):
+            raise failed
+        at, size = exc.args
+        while size > 1 and self._mapped(at):  # the first byte that isn't there
+            step = min(PAGE - (at & (PAGE - 1)), size - 1)
+            at, size = at + step, size - step
+        # Stubs get the low halves of a 64-bit program's arguments; the program's pointer was the whole of one.
+        at += next((a & ~0xFFFFFFFF for a in registers if a >> 32 and 0 <= at - (a & 0xFFFFFFFF) < 0x10000), 0)
+        self.events.append(("FaultInCall", f"{dll}!{name}", caller, where))
+        try:
+            return (seh64 if self.arch.bits == 64 else seh).raise_fault(self, stub, at, kind)
+        except UcError:
+            esp = self.uc.reg_read(self.arch.sp)
+            raise EmuError("exception", f"access violation (0xC0000005) in {dll}!{name} with no stack for its handlers "
+                           f"(ESP 0x{esp:08X})", caller) from None
+
+    def _mapped(self, address: int) -> bool:
+        try:
+            self.uc.read_bytes(address, 1)
+        except UcError:
+            return False
+        return True
+
+    def in_call(self, address: int) -> str:
+        """" in DLL!Function" if an exception's address is a stub's, for the message when no handler takes it."""
+        dll, name = self.imports.get(address, (None, None))
+        return "" if name is None else f" in {dll}!{name}"
 
     def _on_bad_memory(self, uc: Uc, access: int, address: int, size: int, value: int, _user) -> bool:
         eip = uc.reg_read(self.arch.ip)
