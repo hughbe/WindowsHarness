@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from . import ole32, outlook2002, realmapi
+from . import forks, ole32, outlook2002, realmapi
 from .winapi import HANDLERS, load_library_now
 
 OWN, IMPORT, EXPORT = 0, 2, 4
@@ -44,6 +44,7 @@ def emulator(session: bool = True):
     if session:
         realmapi.create_profile(emu, PROFILE, "C:\\RULES.PST")
         emu.put_u32(SESSION, realmapi.logon(emu, PROFILE))
+    emu.renew_engines(forks.WORK_CODE_BUFFER)  # the start-up's translated code won't run again
     return emu
 
 

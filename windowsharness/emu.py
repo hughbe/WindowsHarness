@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import gc
 import itertools
 import mmap
 import os
@@ -512,7 +513,7 @@ def _image(data: bytes, base: Optional[int] = None):
 CODE_BUFFER: Optional[int] = None
 
 
-def new_engine(mode: int = arch.X86.mode) -> Uc:
+def new_engine(mode: int = arch.X86.mode, code_buffer: Optional[int] = None) -> Uc:
     """A 32-bit x86 Unicorn engine whose memory regions each get RAM of their own.
 
     Unicorn 2.1.4 numbers each region's RAM after the block it calls last_block, which it keeps sorted from the
@@ -523,8 +524,9 @@ def new_engine(mode: int = arch.X86.mode) -> Uc:
     unmapped, Unicorn looks for a free range instead (find_ram_offset in qemu/exec.c), so a page is mapped and unmapped
     before anything else."""
     uc = Uc(UC_ARCH_X86, mode)
-    if CODE_BUFFER:
-        uc.ctl_set_tcg_buffer_size(CODE_BUFFER)
+    code_buffer = code_buffer or CODE_BUFFER
+    if code_buffer:
+        uc.ctl_set_tcg_buffer_size(code_buffer)
     uc.mem_map(0, PAGE, UC_PROT_ALL)
     uc.mem_unmap(0, PAGE)
     return uc
@@ -1242,10 +1244,10 @@ class Emulator:
                     uc.ctl_remove_cache(page * PAGE, page * PAGE + PAGE)
             stale.clear()
 
-    def worker_engine(self) -> Tuple[Uc, "Budget"]:
+    def worker_engine(self, code_buffer: Optional[int] = None) -> Tuple[Uc, "Budget"]:
         """A new engine for a worker (threads.Worker): the process's memory and hooks, the first engine's registers
         (its segments and FPU settings), and a block budget of its own."""
-        uc = new_engine(self.arch.mode)
+        uc = new_engine(self.arch.mode, code_buffer)
         _fast_unicorn(uc)
         _engine_memory(uc)
         self.engine_set.code_pages.install(uc)
@@ -1257,6 +1259,27 @@ class Emulator:
         uc.context_restore(self.engine_set.engines[0].context_save())
         self.engine_set.engines.append(uc)
         return uc, counter
+
+    def renew_engines(self, code_buffer: Optional[int] = None) -> bool:
+        """Between calls, put one new engine in place of the process's engines, and end its idle workers. An engine
+        keeps the code it has translated until its buffer is full, and a program's start-up leaves tens of megabytes
+        of it on each engine, most of it for code that never runs again and all of it copied by every fork
+        (forks.py). The new engine translates what runs from here on, in a buffer of `code_buffer` bytes, or CODE_BUFFER.
+        A checkpoint made before this can't be restored, since it holds the old engine's hooks. Returns False, with
+        nothing changed, while a run is going on, a thread is parked inside a callback, or something has added a hook of
+        its own."""
+        from . import threads
+
+        engines = self.engine_set
+        if self.depth or self._calls or engines.hooks or threads.parked(self) or (
+                len(engines.workers) != len(engines.engines) - 1):
+            return False
+        self.uc, self._counter = self.worker_engine(code_buffer)
+        engines.workers.clear()
+        engines.engines[:], engines.budgets[:] = [self.uc], [self._counter]
+        engines.code_pages.clear()
+        gc.collect()  # an engine and its hooks refer to each other
+        return True
 
     def _count_blocks(self, wanted: bool) -> bool:
         """For an outermost call that is about to run: take the block hooks off for an uncounted run, or put them back

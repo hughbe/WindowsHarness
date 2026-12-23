@@ -6,10 +6,15 @@ until either of them writes to it, does one piece, and ends. A result then depen
 order and however many run at once.
 
 macOS copies an engine's memory for translated code at every fork, in a time that grows with the size reserved for it.
-Setting emu.CODE_BUFFER to CODE_BUFFER before the emulator is made has a fork take about a third of the time."""
+Setting emu.CODE_BUFFER to CODE_BUFFER before the emulator is made has a fork take about a third of the time. The code
+translated so far is copied too, so a started emulator that gets new engines (Emulator.renew_engines) before its first
+piece of work, with the smaller buffer that such a piece needs, forks in about a quarter of the time that is left. The
+outlook*_rules modules, from Outlook 2002 on, give theirs new engines with WORK_CODE_BUFFER once Outlook's DLLs have
+started."""
 
 from __future__ import annotations
 
+import gc
 import os
 import pickle
 import select
@@ -19,6 +24,9 @@ from typing import Callable, Iterable, Iterator, Tuple
 
 
 CODE_BUFFER = 128 << 20
+# For work that runs little of a program: loading and saving rules translates 3 MB of code. See emu.CODE_BUFFER for what
+# goes wrong when a run needs more than its buffer.
+WORK_CODE_BUFFER = 32 << 20
 
 
 class ChildError(Exception):
@@ -60,6 +68,7 @@ def each(items: Iterable, work: Callable, workers: int = 1, ready: Callable[[], 
 def _child(work: Callable, item, path: str) -> None:
     status = 1
     try:
+        gc.freeze()  # a collection would write to every object that came from the parent, and so copy its memory
         try:
             found = True, work(item)
         except BaseException as exc:

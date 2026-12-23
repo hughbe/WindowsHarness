@@ -63,6 +63,10 @@ class CodePages:
         if status:
             raise UcError(status)
 
+    def clear(self) -> None:
+        """Forget every page, for engines that have run nothing (Emulator.renew_engines)."""
+        ctypes.memset(self.bits, 0, len(self.bits))
+
     def any(self, begin: int, end: int) -> bool:
         """Whether code may have been translated from [begin, end)."""
         if self.fill is None or end > 1 << 32:

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from . import messaging, outlook2007_rules, realmapi
+from . import forks, messaging, outlook2007_rules, realmapi
 from .outlook2003_rules import BUDGET, EXPORT, IMPORT, OWN, _stream  # noqa: F401 - the modes, for callers
 from .winapi import HANDLERS
 
@@ -53,6 +53,7 @@ def emulator():
             raise RuntimeError(f"Outlook's start-up step at 0x{step:08X} failed")
     realmapi.create_profile(emu, PROFILE, "C:\\RULES.PST")
     emu.put_u32(SESSION, realmapi.logon(emu, PROFILE))
+    emu.renew_engines(forks.WORK_CODE_BUFFER)  # the start-up's translated code won't run again
     return emu
 
 
