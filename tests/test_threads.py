@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from windowsharness import processes, system, threads, user32
+from windowsharness import clock, processes, system, threads, user32
 from windowsharness.emu import MAIN_THREAD_ID, Emulator
 
 
@@ -542,3 +542,44 @@ def test_a_task_that_queues_itself_again_lets_the_other_threads_run():
     threads.create(emu, Code(emu).push(2).call("Mark").raw(b"\xC2\x04\x00").place(), 0, 0)  # ret 4
     assert threads.wait(emu, lambda: 2 in marks, 1000, "the second thread")
     assert marks == [1, 2]
+
+
+def _a_thread_that_loses_the_only_packet(emu, marks):
+    """Two threads ask one completion port, which holds one packet, for a packet within 6 seconds. Each sees it and
+    lets the others have a turn first, and the first one back takes it. Each marks what the call answered."""
+    emu.handlers["Mark"] = (lambda e, n: marks.append((n, threads.current_id(e), clock.now(e))) or 0, 1)
+    port, out = system.CreateIoCompletionPort(emu, 0xFFFFFFFF, 0, 0, 0), emu.alloc(12)
+    system.PostQueuedCompletionStatus(emu, port, 0, 7, 0)
+    code = (Code(emu).push(6000).push(out).push(out + 4).push(out + 8).push(port).call("GetQueuedCompletionStatus")
+            .raw(b"\x50").call("Mark").raw(b"\xC2\x04\x00"))  # push eax; Mark; ret 4
+    start = code.place()
+    return port, [threads.create(emu, start, 0, 0) for _ in range(2)]
+
+
+def test_a_thread_whose_packet_another_took_runs_again_only_when_its_wait_ends(monkeypatch):
+    emu, marks, turns = machine(), [], []
+    real = threads.run_thread
+    monkeypatch.setattr(threads, "run_thread", lambda e, t, *a, **k: turns.append(t.id) or real(e, t, *a, **k))
+    port, _ = _a_thread_that_loses_the_only_packet(emu, marks)
+    threads.Sleep(emu, 1000)
+    assert [m[0] for m in marks] == [1]
+    loser = next(t.id for t in threads.all_threads(emu) if t.id not in (threads.MAIN_THREAD_ID, marks[0][1])
+                 and t.state != "ended")
+    assert turns.count(loser) <= 3, "it ran although nothing had come for it"
+    before = len(turns)
+    threads.Sleep(emu, 1000)
+    assert len(turns) == before
+    system.PostQueuedCompletionStatus(emu, port, 0, 8, 0)
+    threads.Sleep(emu, 1)
+    assert [m[:2] for m in marks][1:] == [(1, loser)]
+
+
+def test_a_thread_whose_packet_another_took_times_out():
+    emu, marks = machine(), []
+    begun = clock.now(emu)
+    _a_thread_that_loses_the_only_packet(emu, marks)
+    threads.Sleep(emu, 5990)
+    assert [m[0] for m in marks] == [1]
+    threads.Sleep(emu, 1000)
+    assert [m[0] for m in marks] == [1, 0]
+    assert 6_000_000 <= marks[1][2] - begun < 6_100_000
