@@ -1,5 +1,7 @@
 """Outlook 2000's own functions that run rules on a message, find junk mail and write rules to an Exchange server, called
 without starting Outlook (outlook2000_run.py)."""
+import struct
+
 import pytest
 
 from windowsharness import forks, outlook2000_run, realmapi, rulemessages
@@ -82,3 +84,31 @@ def test_a_rule_is_uploaded_and_read_back(outlook):
     found = dict(forks.each([DELETE, SUBJECT], upload, workers=2))
     assert found[DELETE] == (["OP_MOVE"], 1, 1)
     assert found[SUBJECT][1:] == (1, 1)
+
+
+ALPHA = ("CONTENT", 0x10001, PR_SUBJECT, (PR_SUBJECT, "alpha"))
+EVERY_MESSAGE = ("EXIST", 0x001A001E)  # PR_MESSAGE_CLASS
+
+
+@pytest.mark.parametrize("test", [
+    ("COMPAREPROPS", 4, 0x0C1A001E, 0x0042001E), ("SIZE", 2, PR_SUBJECT, 10), ("EXIST", PR_SUBJECT)], ids=lambda t: t[0])
+def test_some_inbox_assistant_conditions_are_left_out(outlook, test):
+    """A rule with nothing else, even inside a RES_NOT, is converted to one for every message. Its form on the server shows
+    what the converted rule has."""
+    emu, box = outlook
+
+    def convert(condition):
+        server, rules = outlook2000_run.Server(box), outlook2000_run.Rules(emu)
+        server.table.rows = [{
+            0x66740014: n, 0x66760003: n, 0x66770003: 1, 0x667900FD: c, 0x6681001E: "MSFT:TDX Rules", 0x6682001E: name,
+            0x668000FE: (1, [{"type": "OP_DELETE", "flavor": 0, "flags": 0}]), 0x66830003: 0,
+            0x66840102: struct.pack("<II", 1, 7)} for n, name, c in ((1, "Tested", condition), (2, "Next", ALPHA))]
+        result, shown = (server.convert(rules), rules.count), len(box.windows)
+        assert server.upload(rules) == 0
+        made = [dict(row) for _, change in server.table.changes for kind, row in change if kind == "add"]
+        return result, shown, [(row[0x6682001E], row[0x66770003] & 1, row[0x667900FD]) for row in made]
+
+    conditions = {"alone": test, "with another": ("AND", [ALPHA, test]), "not": ("NOT", test)}
+    found = {how: dict(forks.each([how], lambda how: convert(conditions[how]), workers=1))[how] for how in conditions}
+    every, alpha = [((2, 2), 0, [("Tested", 1, c), ("Next", 1, ALPHA)]) for c in (EVERY_MESSAGE, ALPHA)]
+    assert found == {"alone": every, "with another": alpha, "not": every}
