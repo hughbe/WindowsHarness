@@ -118,3 +118,23 @@ def test_a_save_writes_nothing_when_the_profile_section_is_read_only(session, ow
         emu.state["registry_read_only"].pop()
     assert rules.save() == 0
     assert RULES_FILE in emu.files
+
+
+# Outlook 97's own file at version 970101, before document properties had their MatchIfMissing field
+FILE_970101 = bytes.fromhex(
+    "75cd0e00000000000000000000000000000000000000000002000000010000000100000001001356616c7565094275696c64"
+    "206173204920676f0100000000000000010000000400ffff00000c004352756c65456c656d656e7490010000010000000000"
+    "0000010000000180640000000100000000000000010000000180df000000010000000000000000020006417574686f721e00"
+    "0f8001000000034b696d00000000000000000000000000000000010000000000000000000000c9451800201fe14006417574"
+    "686f721e000f8001000000034b696d00000000000000000000000000000000010000000000000000000000c9451800201fe1"
+    "400000000001802d010000000000000000000000000000c9451800201fe14000000000")
+
+
+def test_document_properties_without_match_if_missing_are_saved_with_it(session, own):
+    result, rules = own(FILE_970101)
+    assert (result, rules.count) == (1, 1)
+    assert rules.save() == 0
+    saved = bytes(session[0].files[RULES_FILE])
+    assert struct.unpack_from("<I", saved)[0] == 970812
+    result, rules = own(saved)
+    assert (result, rules.count) == (1, 1)

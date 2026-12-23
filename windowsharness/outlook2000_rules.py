@@ -24,6 +24,7 @@ from . import filesystem, outlook97, outlook2000, realmapi
 from .outlook2002_rules import BUDGET, _stream
 
 START_MAPI = 0x3A42A3D9  # (MAPIINIT *): fills the table of MAPI functions, then MAPIInitialize
+SESSION = 0x3A8E2ED4  # Outlook's IMAPISession *, which looks up the names of document properties in the default store
 COLLECTION = 0x3A56BA3D  # (): the rules collection, made if there isn't one
 NEW_LIST, LIST_FUNCTIONS, LIST_SIZE = 0x3A8862FF, 0x3A497610, 0x24  # thiscall (how many rules to grow by)
 LOAD = 0x3A498E27  # thiscall (IStream *, the newer version found *, list)
@@ -133,6 +134,7 @@ def session():
     emu = emulator("Outlook")
     filesystem._dirs(emu).add(filesystem.parent(RULES_FILE))  # which stays when a caller takes the file away
     mapi = realmapi.logon(emu, "Outlook")
+    emu.put_u32(SESSION, mapi)
     # The first text Outlook asks for loads OUTLLIBR.DLL, and is an error itself, because a running Outlook has loaded
     # it by then. A file that can't be read asks for one.
     emu.files[RULES_FILE] = bytearray()
