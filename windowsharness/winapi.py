@@ -900,7 +900,7 @@ def ReadFile(emu, handle, buf, count, p_read, overlapped):
     if handle not in emu.handles:
         return 0
     _start_overlapped(emu, handle, overlapped)
-    if locked_against(emu, handle, count):
+    if locked_against(emu, handle, count, reading=True):
         if p_read:
             emu.put_u32(p_read, 0)
         return 0
@@ -1003,7 +1003,7 @@ def CloseHandle(emu, handle):
 
 @api("_lread", 3)
 def _lread(emu, handle, buf, count):
-    if handle not in emu.handles or locked_against(emu, handle, count):
+    if handle not in emu.handles or locked_against(emu, handle, count, reading=True):
         return HFILE_ERROR
     return _read(emu, handle, buf, count)
 
@@ -1074,6 +1074,7 @@ WINDOWS_9X = (WIN95,)
 # The functions Windows NT 4.0 doesn't have, and the Windows each first came in: GetProcAddress gives them only on a
 # machine that reports that Windows or a later one.
 FIRST_IN = {"ProcessIdToSessionId": (5, 0), "CompareStringOrdinal": (6, 0), "SHParseDisplayName": (5, 1),
+            "SystemFunction036": (5, 1), "SetProcessDPIAware": (6, 0), "IsProcessDPIAware": (6, 0),
             "AddClipboardFormatListener": (6, 0), "RemoveClipboardFormatListener": (6, 0),
             "RegisterApplicationRecoveryCallback": (6, 0), "UnregisterApplicationRecoveryCallback": (6, 0),
             "RegisterApplicationRestart": (6, 0), "UnregisterApplicationRestart": (6, 0),
@@ -3385,7 +3386,9 @@ def GetFileSizeEx(emu, handle, p_size):
 # handle's: no other lock may overlap it, even through the same handle, and it goes when the handle is closed or its
 # process ends. Only the locking process, through the open file it locked with, may read or write the range: a read
 # or write that overlaps it through any other open, of this process or another, fails with ERROR_LOCK_VIOLATION
-# (Microsoft's documentation of LockFile, ReadFile and WriteFile).
+# (Microsoft's documentation of LockFile, ReadFile and WriteFile). A shared lock, which only LockFileEx makes, has True
+# after those four: shared locks may overlap each other, everyone may read the range, and no one may write it, its
+# owner included.
 ERROR_LOCK_VIOLATION, ERROR_NOT_LOCKED = 33, 158
 
 
@@ -3393,15 +3396,15 @@ def file_locks(emu) -> dict:
     return emu.state.setdefault("file_locks", {})
 
 
-def locked_against(emu, handle: int, count: int) -> bool:
-    """Whether `count` bytes at the handle's position overlap a range locked other than by this process through this
-    open file (a handle DuplicateHandle made shares the open file); if so, emu.last_error is ERROR_LOCK_VIOLATION."""
+def locked_against(emu, handle: int, count: int, reading: bool = False) -> bool:
+    """Whether a lock stops this process reading or writing `count` bytes at the handle's position through this open file
+    (a handle DuplicateHandle made shares the open file); if so, emu.last_error is ERROR_LOCK_VIOLATION."""
     from .processes import process_id
 
     path, pos = emu.handles[handle]
-    for pid, held, start, end in file_locks(emu).get(path.upper(), []):
-        if count and start < pos + count and pos < end and not (
-                pid == process_id(emu) and emu.handles.get(held) is emu.handles[handle]):
+    for pid, held, start, end, *shared in file_locks(emu).get(path.upper(), []):
+        allowed = reading if shared else pid == process_id(emu) and emu.handles.get(held) is emu.handles[handle]
+        if count and start < pos + count and pos < end and not allowed:
             emu.last_error = ERROR_LOCK_VIOLATION
             return True
     return False
@@ -3421,11 +3424,42 @@ def LockFile(emu, handle, low, high, count_low, count_high):
         return 0
     path, lock = _lock_range(emu, handle, low, high, count_low, count_high)
     held = file_locks(emu).setdefault(path, [])
-    if any(lock[2] < end and start < lock[3] for _, _, start, end in held):
+    if _overlaps(held, lock):
         emu.last_error = ERROR_LOCK_VIOLATION
         return 0
     held.append(lock)
     return 1
+
+
+def _overlaps(held, lock) -> bool:
+    """Whether a lock overlaps one of those held, two shared ones aside."""
+    return any(lock[2] < end and start < lock[3] and not (shared and lock[4:]) for _, _, start, end, *shared in held)
+
+
+@api("LockFileEx", 6)
+def LockFileEx(emu, handle, flags, reserved, count_low, count_high, overlapped):
+    """LockFile at the OVERLAPPED's offset, shared without LOCKFILE_EXCLUSIVE_LOCK (2). Waiting for the range, without
+    LOCKFILE_FAIL_IMMEDIATELY (1), isn't modelled."""
+    if handle not in emu.handles:
+        emu.last_error = 6
+        return 0
+    _, _, low, high, _ = emu.unpack(OVERLAPPED, overlapped)
+    path, lock = _lock_range(emu, handle, low, high, count_low, count_high)
+    lock += () if flags & 2 else (True,)
+    held = file_locks(emu).setdefault(path, [])
+    if _overlaps(held, lock):
+        if not flags & 1:
+            raise NotImplementedError("LockFileEx waiting for a locked range")
+        emu.last_error = ERROR_LOCK_VIOLATION
+        return 0
+    held.append(lock)
+    return 1
+
+
+@api("UnlockFileEx", 5)
+def UnlockFileEx(emu, handle, reserved, count_low, count_high, overlapped):
+    _, _, low, high, _ = emu.unpack(OVERLAPPED, overlapped)
+    return UnlockFile(emu, handle, low, high, count_low, count_high)
 
 
 @api("UnlockFile", 5)
@@ -3435,6 +3469,8 @@ def UnlockFile(emu, handle, low, high, count_low, count_high):
         return 0
     path, lock = _lock_range(emu, handle, low, high, count_low, count_high)
     held = file_locks(emu).get(path, [])
+    if lock not in held:
+        lock += (True,)  # an exclusive lock of the range goes before a shared one
     if lock not in held:
         emu.last_error = ERROR_NOT_LOCKED
         return 0

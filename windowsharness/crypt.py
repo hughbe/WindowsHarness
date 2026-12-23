@@ -142,3 +142,15 @@ def CryptDestroyHash(emu, handle):
         return _fail(emu, ERROR_INVALID_HANDLE)
     del _table(emu)[handle]
     return 1
+
+
+@api("SystemFunction036", 2)
+def SystemFunction036(emu, buf, count):
+    """RtlGenRandom, which the C library's rand_s calls: bytes that look random and are the same in every run, as
+    CoCreateGuid's GUIDs are. Windows XP and later."""
+    count &= 0xFFFFFFFF
+    blocks = emu.state.get("random_blocks", 0)
+    data = b"".join(hashlib.sha256(b"HARNESS%d" % n).digest() for n in range(blocks, blocks + (count + 31) // 32))
+    emu.state["random_blocks"] = blocks + (count + 31) // 32
+    emu.write(buf, data[:count])
+    return 1

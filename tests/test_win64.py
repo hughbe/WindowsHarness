@@ -436,6 +436,18 @@ def test_a_program_s_jump_over_a_function_runs_whole(emu):
     assert emu.call(after) == 5 and calls == [1]
 
 
+@pytest.mark.parametrize("name", ["GetTempPathW", "OleLoadFromStream"])
+def test_a_function_a_program_asks_for_by_name_has_room_for_its_code(emu, name):
+    """With or without a handler: Office 2019's MSO.DLL stops the program if one of these can't be patched."""
+    from windowsharness import emu as machine
+
+    assert name in machine.HOOKED_BY_PROGRAMS
+    address = emu.import_slot("A.DLL", name)
+    assert emu.read(address, len(X64.entry)) == X64.entry
+    assert emu.imports[address + len(X64.entry)] == ("A.DLL", name)
+    assert emu.import_slot("A.DLL", name) == address
+
+
 MINUS_ONE = (1 << 64) - 1
 
 

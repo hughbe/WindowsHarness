@@ -24,6 +24,7 @@ WHOLE_ARGUMENTS = {
     "CreateThread": (4,), "QueueUserWorkItem": (2,), "QueueUserAPC": (3,),
     "CreateThreadpoolWait": (2,), "CreateThreadpoolTimer": (2,),
     "EnumWindows": (2,), "EnumChildWindows": (3,), "EnumThreadWindows": (3,),
+    "InternetConnectA": (8,), "HttpOpenRequestA": (8,),
     "HeapAlloc": (3,), "HeapReAlloc": (4,), "VirtualAlloc": (2,),
 }
 

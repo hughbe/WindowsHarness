@@ -68,6 +68,7 @@ class Thread:
     parked: bool = False  # waiting inside a callback, its run open on its worker
     ending: bool = False  # to be ended where it is parked (end_parked)
     failure: object = None  # what ended its last run, for run_thread
+    asleep: Optional[dict] = None  # its sleep on a condition variable (_sleep_on)
     apcs: List[tuple] = field(default_factory=list)  # (routine, argument) queued by QueueUserAPC, in order
     obj: Optional[dict] = None  # its kernel object (system.objects), which every handle to it refers to
 
@@ -1174,15 +1175,22 @@ def _sleepers(emu, p) -> list:
 
 def _sleep_on(emu, p, timeout_ms: int, release: Callable[[], None], reacquire: Callable[[], None]) -> int:
     """Releases the lock, waits until a Wake call wakes this thread or the time runs out, and takes the lock again.
-    TRUE, or FALSE with ERROR_TIMEOUT."""
-    ticket = {"woken": False}
-    _sleepers(emu, p).append(ticket)
-    release()
-    woken = wait(emu, lambda: ticket["woken"], timeout_ms, f"the condition variable at 0x{p:X}")
-    if not woken:
-        _sleepers(emu, p).remove(ticket)
+    TRUE, or FALSE with ERROR_TIMEOUT. The stub runs again when a suspended thread is resumed, and goes on with the sleep
+    it had: first until it ends, then until the lock is free."""
+    me = current(emu)
+    if not me.retried:
+        me.asleep = {"woken": False, "over": False}
+        _sleepers(emu, p).append(me.asleep)
+        release()
+    ticket = me.asleep
+    if not ticket["over"]:
+        woken = wait(emu, lambda: ticket["woken"], timeout_ms, f"the condition variable at 0x{p:X}")
+        if not woken:
+            _sleepers(emu, p).remove(ticket)
+        ticket["over"] = True
+        me.retried = False  # the wait for the lock starts now
     reacquire()
-    if woken:
+    if ticket["woken"]:
         return 1
     emu.last_error = ERROR_TIMEOUT
     return 0

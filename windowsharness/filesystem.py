@@ -13,6 +13,7 @@ import struct
 from typing import List, Optional
 
 from .winapi import HANDLERS, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND, _open, api, const, _copy_out
+from .win64 import api64
 
 ERROR_PATH_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS = 3, 5, 80, 183
 ERROR_NO_MORE_FILES, ERROR_DIR_NOT_EMPTY, ERROR_INVALID_NAME = 18, 145, 123
@@ -913,3 +914,35 @@ def FindCloseChangeNotification(emu, handle):
     from . import system
 
     return 1 if system.close(emu, handle) else 0
+
+
+# ----- the file pointer, as a 64-bit number ----------------------------------------------------------------------
+
+
+def _set_file_pointer(emu, handle, distance, p_new, origin):
+    """Moves the file pointer by a signed 64-bit distance; before the start is ERROR_NEGATIVE_SEEK, and moves nothing."""
+    if handle not in emu.handles:
+        emu.last_error = 6
+        return 0
+    if origin not in (0, 1, 2):
+        emu.last_error = 87
+        return 0
+    path, pos = emu.handles[handle]
+    new = (0, pos, len(emu.files[path]))[origin] + distance - ((distance & 1 << 63) << 1)
+    if new < 0:
+        emu.last_error = 131
+        return 0
+    emu.handles[handle][1] = new
+    if p_new:
+        emu.write(p_new, struct.pack("<Q", new))
+    return 1
+
+
+@api("SetFilePointerEx", 5)
+def SetFilePointerEx(emu, handle, low, high, p_new, origin):
+    return _set_file_pointer(emu, handle, low | high << 32, p_new, origin)
+
+
+@api64("SetFilePointerEx", 4)
+def _set_file_pointer_ex64(emu, handle, distance, p_new, origin):
+    return _set_file_pointer(emu, handle, distance, p_new, origin)

@@ -574,6 +574,12 @@ OUTLOOK2019_FILES: Dict[str, Tuple[str, str, str]] = {
         "77df2328893c8463e930e7d83b6703add9e4694d5680749cd85ab4e5bd1f1e4a"),
     "CONCRT140.DLL": (_C2R19, _O2K19_OFFICE + "concrt140.dll",
         "044f691399ebeedd4dd76e3d381c6e444757e7bdff1c6216dfa2d508ef91ef18"),
+    # Office's telemetry and its sign-in library, which its shared code looks for as the Inbox Repair Tool starts, and
+    # stops the program without.
+    "MSOARIA.DLL": (_C2R19, _O2K19_OFFICE + "MSOARIA.DLL",
+        "5e3990efa0045c56199697ff252af1c4f65ba4035f656b985cfd850c34f70c5e"),
+    "ADAL.DLL": (_C2R19, _O2K19_COMMON + "ADAL.DLL",
+        "7bb4a3c9e8d54f88a3d777f0aee4cc16289d58a85d994548ac86dbf95ac9caf5"),
     # The Inbox Repair Tool.
     "SCANPST.EXE": (_C2R19, _O2K19_OFFICE + "SCANPST.EXE",
         "4b3391158e43892b3875356afd99ca884e24f6aa9f99b8d359c60af8a4ce2c6d"),
@@ -607,6 +613,8 @@ OUTLOOK2019_ON_DEMAND = tuple(row for row in OUTLOOK2016_ON_DEMAND if "mso99lwin
     for name in ("MSO50WIN32CLIENT.DLL", "MSO98WIN32CLIENT.DLL"))
 OUTLOOK2019_PRODUCT_COMPONENTS = {component: where for component, where in OUTLOOK2016_PRODUCT_COMPONENTS.items()
                                   if "MSO99LWIN32CLIENT" not in where}
+# Office_ADAL, whose number is the same in Office 2016's package.
+OUTLOOK2019_PRODUCT_COMPONENTS["{DB527422-E4FA-4060-A5D6-D9334BE4C6F6}"] = _O2K16_SHARED + "\\ADAL.DLL"
 
 # Outlook 2021 (Office LTSC 2021) comes from Microsoft's Click-to-Run server, officecdn.microsoft.com, in the same two
 # streams. OUTLOOK2021_DIR is a folder with the files taken out of them, each at its path in the streams' lists.
@@ -711,10 +719,15 @@ OFFICE_PACKAGES["2019"] = OfficePackage(
     OUTLOOK2016_LANGUAGE_PRODUCT, OUTLOOK2016_LANGUAGE_COMPONENTS, OUTLOOK2013_LANGUAGE_FEATURES,
     OFFICE_PACKAGES["2016"].keys.replace("16.0.4266.1001", "16.0.12026.20320"), {
         **{name: _O2K16_SHARED + "\\" + name for name in OUTLOOK2019_SHARED},
-        **{name: OFFICE_PACKAGES["2016"].shared[name] for name in ("MSOINTL.DLL", "MSOINTL30.DLL", "OFFICE.ODF")}})
-# Office 2021 has the same shared DLLs as Office 2019.
+        **{name: OFFICE_PACKAGES["2016"].shared[name] for name in ("MSOINTL.DLL", "MSOINTL30.DLL", "OFFICE.ODF")},
+        "MSOARIA.DLL": OUTLOOK2016_FOLDER + "\\MSOARIA.DLL", "ADAL.DLL": _O2K16_SHARED + "\\ADAL.DLL"})
+# Office 2021 has the same shared DLLs as Office 2019. Its MSOARIA.DLL and ADAL.DLL aren't in OUTLOOK2021_FILES.
 OFFICE_PACKAGES["2021"] = replace(
-    OFFICE_PACKAGES["2019"], keys=OFFICE_PACKAGES["2019"].keys.replace("16.0.12026.20320", "16.0.14334.21048"))
+    OFFICE_PACKAGES["2019"], shared={name: where for name, where in OFFICE_PACKAGES["2019"].shared.items()
+                                     if name not in ("MSOARIA.DLL", "ADAL.DLL")},
+    components={component: where for component, where in OUTLOOK2019_PRODUCT_COMPONENTS.items()
+                if not where.endswith("ADAL.DLL")},
+    keys=OFFICE_PACKAGES["2019"].keys.replace("16.0.12026.20320", "16.0.14334.21048"))
 
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
 # which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet

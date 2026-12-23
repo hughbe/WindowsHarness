@@ -90,6 +90,62 @@ def test_a_request_fails_because_no_name_can_be_looked_up(emu):
     assert winhttp.WinHttpCloseHandle(emu, request) == 0 and emu.last_error == 6
 
 
+def test_internet_explorer_s_requests_fail_too(emu):
+    flags = emu.alloc_bytes(b"\xff" * 4)
+    assert winhttp.InternetGetConnectedState(emu, flags, 0) == 0 and emu.u32(flags) == 0
+    session = winhttp.InternetOpenW(emu, 0, 0, 0, 0, 0)
+    told = []
+    closing = emu.add_stub("TEST.DLL", "Closing", lambda emu, *args: told.append(args[:3]) or 0, 5)
+    assert winhttp.InternetSetStatusCallbackW(emu, session, closing) == 0
+    host, path = emu.alloc_bytes(b"example.com\0"), emu.alloc_bytes(b"/collect\0")
+    connection = winhttp.InternetConnectA(emu, session, host, 443, 0, 0, 3, 0, 0)
+    request = winhttp.HttpOpenRequestA(emu, connection, 0, path, 0, 0, 0, 0, 7)
+    assert winhttp.HttpSendRequestW(emu, request, 0, 0, 0, 0) == 0 and emu.last_error == 12007
+    assert ("HttpSendRequest", "example.com", 443, "/collect") in emu.events
+    assert winhttp.InternetCloseHandle(emu, connection) == 1 and told == []  # it has no context
+    assert winhttp.InternetCloseHandle(emu, request) == 1 and told == [(request, 7, 70)]
+    assert winhttp.InternetCloseHandle(emu, request) == 0 and emu.last_error == 6
+
+
+def test_an_asynchronous_request_fails_through_its_callback(emu):
+    """In a session opened with INTERNET_FLAG_ASYNC, as Office's telemetry opens its own, on another thread."""
+    told, me = [], threads.current_id(emu)
+    callback = emu.add_stub("TEST.DLL", "Status", lambda emu, handle, context, status, info, size: told.append(
+        (handle, context, status, emu.unpack("PI", info) if status == 100 else 0, threads.current_id(emu) == me)) or 0, 5)
+    session = winhttp.InternetOpenW(emu, 0, 0, 0, 0, winhttp.INTERNET_FLAG_ASYNC)
+    host, path = emu.alloc_bytes(b"example.com\0"), emu.alloc_bytes(b"/collect\0")
+    connection = winhttp.InternetConnectA(emu, session, host, 443, 0, 0, 3, 0, 5)
+    first, second = (winhttp.HttpOpenRequestA(emu, connection, 0, path, 0, 0, 0, 0, context) for context in (7, 8))
+    for request in (first, second):
+        winhttp.InternetSetStatusCallbackW(emu, request, callback)
+        assert winhttp.HttpSendRequestW(emu, request, 0, 0, 0, 0) == 0 and emu.last_error == 997  # ERROR_IO_PENDING
+    assert winhttp.InternetCloseHandle(emu, second) == 1 and told == [(second, 8, 70, 0, True)]
+    threads.Sleep(emu, 1)
+    assert told[1:] == [(first, 7, 100, (0, 12007), False), (second, 8, 100, (0, 12017), False)]
+
+
+@pytest.mark.parametrize("url, parts", [
+    (b"https://example.com/a/b?c=1", (4, b"example.com", 443, b"/a/b", b"?c=1")),
+    (b"HTTP://user:pass@example.com:8080", (3, b"example.com", 8080, b"", b"")),
+])
+def test_an_address_comes_apart(emu, url, parts):
+    text_at, room = emu.alloc_bytes(url + b"\0"), 64
+    host, path, query = (emu.alloc(room) for _ in range(3))
+    fields = emu.alloc(104)
+    size = emu.put(winhttp.URL_COMPONENTS, fields, 104, 0, 0, 0, host, room, 0, 0, 0, 0, 0, path, room, query, room)
+    assert size == (104 if emu.pointer_size == 8 else 60) and winhttp.InternetCrackUrlA(emu, text_at, 0, 0, fields) == 1
+    found = emu.unpack(winhttp.URL_COMPONENTS, fields)
+    assert (found[3], emu.cstr(host), found[6], emu.cstr(path), emu.cstr(query)) == parts
+    assert (found[5], found[12], found[14]) == tuple(len(parts[i]) for i in (1, 3, 4))
+    # Only lengths: pointers into the address, and the query with the path when it isn't asked for
+    emu.put(winhttp.URL_COMPONENTS, fields, 104, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0)
+    assert winhttp.InternetCrackUrlA(emu, text_at, len(url), 0, fields) == 1
+    found = emu.unpack(winhttp.URL_COMPONENTS, fields)
+    assert emu.read(found[4], found[5]) == parts[1] and emu.read(found[11], found[12]) == parts[3] + parts[4]
+    emu.put(winhttp.URL_COMPONENTS, fields, 104, 0, 0, 0, host, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    assert winhttp.InternetCrackUrlA(emu, text_at, 0, 0, fields) == 0 and emu.last_error == 122
+
+
 def test_an_option_that_was_set_can_be_read(emu):
     session, size, out = winhttp.WinHttpOpen(emu, 0, 0, 0, 0, 0), emu.alloc_bytes(struct.pack("<I", 2)), emu.alloc(8)
     assert winhttp.WinHttpSetOption(emu, session, 45, emu.alloc_bytes(b"\7\0\0\0"), 4) == 1
@@ -255,3 +311,23 @@ def test_spaces_around_a_path_go(emu):
     path = text(emu, "  C:\\My File  ")
     shlwapi.FAKE_MODULES["SHLWAPI.DLL"]["PathRemoveBlanksW"][0](emu, path)
     assert wide(emu, path, 11) == "C:\\My File\0"
+
+
+def test_random_bytes_are_the_same_in_every_run(emu):
+    fill, buf = emu.handlers["SystemFunction036"][0], emu.alloc(80)
+    assert fill(emu, buf, 40) == 1
+    first = emu.read(buf, 80)
+    assert first[40:] == bytes(40) and len(set(first[:40])) > 20
+    assert fill(emu, buf, 40) == 1 and emu.read(buf, 40) != first[:40]
+    emu.state.pop("random_blocks")
+    assert fill(emu, buf, 40) == 1 and emu.read(buf, 40) == first[:40]
+
+
+def test_a_process_becomes_dpi_aware(emu):
+    aware, become = (emu.handlers[name][0] for name in ("IsProcessDPIAware", "SetProcessDPIAware"))
+    assert aware(emu) == 0
+    assert become(emu) == 1 and aware(emu) == 1
+
+
+def test_there_is_no_network_adapter(emu):
+    assert emu.handlers["GetAdaptersInfo"][0](emu, 0, emu.alloc(4)) == 232  # ERROR_NO_DATA

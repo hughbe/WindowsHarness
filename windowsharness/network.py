@@ -274,6 +274,12 @@ HANDLERS["GetComputerNameA"] = (_get_computer_name(False), 2)
 HANDLERS["GetComputerNameW"] = (_get_computer_name(True), 2)
 
 
+@api("GetAdaptersInfo", 2)
+def GetAdaptersInfo(emu, p_info, p_size):
+    """No network adapter, as WINHTTP.DLL has no network here (winhttp.py): ERROR_NO_DATA."""
+    return 232
+
+
 @api("gethostname", 2)
 def gethostname(emu, buf, size):
     if not _started(emu):

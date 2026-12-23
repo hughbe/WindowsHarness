@@ -120,3 +120,41 @@ def test_an_empty_name_has_no_full_path(emu):
     buf = emu.alloc(520)
     assert HANDLERS["GetFullPathNameA"][0](emu, _str(emu, ""), 260, buf, 0) == 0
     assert HANDLERS["GetFullPathNameW"][0](emu, emu.alloc_bytes(b"\0\0"), 260, buf, 0) == 0
+
+
+def test_a_shared_lock_lets_everyone_read_and_no_one_write(emu):
+    """LockFileEx without LOCKFILE_EXCLUSIVE_LOCK, as SQLite locks its files."""
+    import struct
+
+    emu.files["C:\\SHARED.DAT"] = bytearray(b"0123456789")
+    name = _str(emu, "C:\\SHARED.DAT")
+    one, two = (HANDLERS["CreateFileA"][0](emu, name, 0xC0000000, 3, 0, 3, 0x80, 0) for _ in range(2))
+    at_4 = emu.alloc_bytes(struct.pack("<5I", 0, 0, 4, 0, 0))
+    lock, unlock = HANDLERS["LockFileEx"][0], HANDLERS["UnlockFileEx"][0]
+    buf, done = emu.alloc(16), emu.alloc(4)
+    assert lock(emu, one, 1, 0, 2, 0, at_4) == 1 and lock(emu, two, 1, 0, 2, 0, at_4) == 1
+    assert lock(emu, two, 3, 0, 2, 0, at_4) == 0 and emu.last_error == winapi.ERROR_LOCK_VIOLATION
+    for handle in (one, two):
+        winapi.SetFilePointer(emu, handle, 4, 0, 0)
+        assert winapi.ReadFile(emu, handle, buf, 2, done, 0) == 1 and emu.u32(done) == 2
+        winapi.SetFilePointer(emu, handle, 4, 0, 0)
+        assert winapi.WriteFile(emu, handle, buf, 1, done, 0) == 0 and emu.last_error == winapi.ERROR_LOCK_VIOLATION
+    assert unlock(emu, one, 0, 2, 0, at_4) == 1
+    assert unlock(emu, one, 0, 2, 0, at_4) == 0 and emu.last_error == winapi.ERROR_NOT_LOCKED
+    assert unlock(emu, two, 0, 2, 0, at_4) == 1
+    assert lock(emu, two, 3, 0, 2, 0, at_4) == 1 and lock(emu, one, 1, 0, 2, 0, at_4) == 0
+    winapi.SetFilePointer(emu, one, 4, 0, 0)
+    assert winapi.ReadFile(emu, one, buf, 1, done, 0) == 0
+
+
+def test_the_file_pointer_moves_by_a_64_bit_distance(emu):
+    import struct
+
+    emu.files["C:\\LONG.DAT"] = bytearray(10)
+    handle = HANDLERS["CreateFileA"][0](emu, _str(emu, "C:\\LONG.DAT"), 0xC0000000, 3, 0, 3, 0x80, 0)
+    move, new = HANDLERS["SetFilePointerEx"][0], emu.alloc_bytes(b"\xff" * 8)
+    assert move(emu, handle, 1, 1, new, 0) == 1 and struct.unpack("<Q", emu.read(new, 8)) == (0x100000001,)
+    assert move(emu, handle, 0xFFFFFFFD, 0xFFFFFFFF, new, 2) == 1 and emu.u32(new) == 7
+    assert move(emu, handle, 0xFFFFFFF8, 0xFFFFFFFF, new, 1) == 0 and emu.last_error == 131  # ERROR_NEGATIVE_SEEK
+    assert emu.u32(new) == 7 and emu.handles[handle][1] == 7
+    assert move(emu, 0x9999, 0, 0, new, 0) == 0 and emu.last_error == 6

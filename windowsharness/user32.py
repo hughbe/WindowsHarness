@@ -3225,6 +3225,19 @@ def _size_lparam(win) -> int:
     return (ch & 0xFFFF) << 16 | (cw & 0xFFFF)
 
 
+@api("SetProcessDPIAware", 0)
+def SetProcessDPIAware(emu):
+    """The program draws for the screen's own resolution, so Windows doesn't scale its windows."""
+    emu.state["dpi_aware"] = True
+    return 1
+
+
+@api("IsProcessDPIAware", 0)
+def IsProcessDPIAware(emu):
+    """Whether the program has called SetProcessDPIAware. A manifest that asks for the same isn't read."""
+    return int(emu.state.get("dpi_aware", False))
+
+
 @api("GetSystemMetrics", 1)
 def GetSystemMetrics(emu, index):
     return SYSTEM_METRICS.get(index, 0)

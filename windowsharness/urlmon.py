@@ -77,5 +77,5 @@ def InternetGetCookieExW(emu, url, name, p_data, p_size, flags, reserved):
     return 0
 
 
-FAKE_MODULES["WININET.DLL"] = {"InternetGetCookieExW": (InternetGetCookieExW, 6)}
+FAKE_MODULES.setdefault("WININET.DLL", {}).update({"InternetGetCookieExW": (InternetGetCookieExW, 6)})
 FAKE_MODULE_FIRST_IN["WININET.DLL"] = (5, 0)

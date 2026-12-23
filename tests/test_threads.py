@@ -583,3 +583,31 @@ def test_a_thread_whose_packet_another_took_times_out():
     threads.Sleep(emu, 1000)
     assert [m[0] for m in marks] == [1, 0]
     assert 6_000_000 <= marks[1][2] - begun < 6_100_000
+
+
+@pytest.mark.parametrize("timeout_ms, woken", [(0xFFFFFFFF, True), (50, False)])
+def test_a_thread_asleep_on_a_condition_variable_goes_on_with_its_sleep(timeout_ms, woken):
+    """The first thread wakes it, or its time runs out, while the first thread holds the lock. It sleeps once, frees the
+    lock once, and has the lock when it goes on."""
+    emu = machine()
+    marks = []
+    marking(emu, marks)
+    lock, variable = emu.alloc_bytes(bytes(4)), emu.alloc_bytes(bytes(4))
+    call = {name: emu.handlers[name][0] for name in ("AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                                                     "WakeConditionVariable")}
+    code = Code(emu).push(lock).call("AcquireSRWLockExclusive")
+    code.push(0).push(timeout_ms).push(lock).push(variable).call("SleepConditionVariableSRW")
+    code.raw(b"\x50").call("Mark")  # push eax
+    code.push(lock).call("ReleaseSRWLockExclusive").raw(b"\x31\xC0\xC2\x04\x00")  # xor eax, eax; ret 4
+    thread = threads.CreateThread(emu, 0, 0, code.place(), 0, 0, 0)
+    threads.Sleep(emu, 1)
+    call["AcquireSRWLockExclusive"](emu, lock)
+    assert len(threads._sleepers(emu, variable)) == 1
+    if woken:
+        call["WakeConditionVariable"](emu, variable)
+    threads.Sleep(emu, 100)
+    assert marks == [] and emu.u32(lock) == threads.SRW_EXCLUSIVE  # it waits for the lock
+    call["ReleaseSRWLockExclusive"](emu, lock)
+    assert system.WaitForSingleObject(emu, thread, 1000) == 0
+    assert [n for n, _ in marks] == [int(woken)] and emu.u32(lock) == 0
+    assert threads._sleepers(emu, variable) == []
