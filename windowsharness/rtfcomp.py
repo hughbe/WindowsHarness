@@ -87,27 +87,45 @@ def _longest_match(window: bytearray, filled: int, write: int, data: bytes, pos:
     has just written). Returns (offset, length)."""
     best_offset, best_length = 0, 0
     limit = min(MAX_MATCH, len(data) - pos)
-    first = data[pos]
-    offset = window.find(first, 0, filled)  # each offset holding the run's first byte, lowest first
-    while offset != -1:
-        if offset == write:
-            offset = window.find(first, offset + 1, filled)
-            continue
-        length = 0
-        while length < limit:
-            src = (offset + length) % DICT_SIZE
-            # A byte this run has already written replaces what the window held there.
-            ahead = (src - write) % DICT_SIZE
-            b = data[pos + ahead] if ahead < length else window[src]
-            if b != data[pos + length]:
-                break
-            length += 1
-        if length > best_length:
-            best_offset, best_length = offset, length
-            if length == limit:
-                break
-        offset = window.find(first, offset + 1, filled)
+    run = bytes(data[pos:pos + limit])
+    # Only runs longer than the best so far matter. Where a run neither wraps nor reaches the bytes being written, the
+    # dictionary holds it as it is, and one search finds the next longer one; the few offsets left are tried in turn.
+    plain = ((0, write - limit + 1, True), (max(0, write - limit + 1), write, False),
+             (write + 1, DICT_SIZE - limit + 1, True), (max(write + 1, DICT_SIZE - limit + 1), DICT_SIZE, False))
+    for begin, end, whole in plain:
+        end = min(end, filled)
+        offset = begin - 1
+        while best_length < limit:
+            if whole:
+                offset = window.find(run[:best_length + 1], offset + 1, max(0, end + best_length))
+                if offset == -1:
+                    break
+                length = best_length + 1
+                while length < limit and window[offset + length] == run[length]:
+                    length += 1
+                best_offset, best_length = offset, length
+            else:
+                offset = window.find(run[0], offset + 1, max(0, end))
+                if offset == -1:
+                    break
+                length = _run_length(window, write, data, pos, offset, limit)
+                if length > best_length:
+                    best_offset, best_length = offset, length
     return best_offset, best_length
+
+
+def _run_length(window: bytearray, write: int, data: bytes, pos: int, offset: int, limit: int) -> int:
+    """How much of the data at `pos` a copy from `offset` gives, up to `limit` bytes."""
+    length = 0
+    while length < limit:
+        src = (offset + length) % DICT_SIZE
+        # A byte this run has already written replaces what the window held there.
+        ahead = (src - write) % DICT_SIZE
+        b = data[pos + ahead] if ahead < length else window[src]
+        if b != data[pos + length]:
+            break
+        length += 1
+    return length
 
 
 def compress(rtf: bytes) -> bytes:

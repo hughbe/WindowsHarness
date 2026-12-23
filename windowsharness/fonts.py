@@ -20,7 +20,7 @@ in device pixels, which can differ by a unit.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
@@ -157,6 +157,7 @@ class Metrics:
     ave_width: int
     max_width: int
     em: float  # the em size in logical units
+    advances: Optional[List[int]] = field(default=None, repr=False, compare=False)  # each byte's width (text_width)
 
 
 MAX_HEIGHT = 16384  # GDI's largest font height
@@ -184,7 +185,9 @@ def char_width(f: Face, m: Metrics, byte: int) -> int:
 
 
 def text_width(f: Face, m: Metrics, text: bytes, extra: int = 0) -> int:
-    return sum(char_width(f, m, b) + extra for b in text)
+    if m.advances is None:
+        m.advances = [char_width(f, m, b) for b in range(256)]
+    return sum(map(m.advances.__getitem__, text)) + extra * len(text)
 
 
 def families() -> List[str]:

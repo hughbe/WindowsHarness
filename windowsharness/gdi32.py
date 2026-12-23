@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 from .winapi import HANDLERS, api, const, _signed, wide_versions
@@ -846,11 +847,16 @@ def _font(emu, hdc) -> dict:
 
 
 def _face_metrics(font: dict):
+    return _sized_face(font.get("face", b""), font.get("weight", 400) >= 600, bool(font.get("italic")),
+                       font.get("height", 0))
+
+
+@lru_cache(maxsize=1024)
+def _sized_face(name: bytes, bold: bool, italic: bool, height: int):
     from . import fonts
 
-    f = fonts.face(font.get("face", b"").decode("cp1252", "replace"), font.get("weight", 400) >= 600,
-                   bool(font.get("italic")))
-    return f, fonts.metrics(f, font.get("height", 0))
+    f = fonts.face(name.decode("cp1252", "replace"), bold, italic)
+    return f, fonts.metrics(f, height)
 
 
 @api("GetTextMetricsA", 2)

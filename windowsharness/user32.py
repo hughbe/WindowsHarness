@@ -13,6 +13,7 @@ handled in Python.
 
 from __future__ import annotations
 
+import operator
 import re
 import struct
 from dataclasses import dataclass, field
@@ -592,8 +593,6 @@ def _mdi_client_proc(emu, win: Window, msg, wparam, lparam):
 
 def _standard_control_proc(emu, win: Window, msg, wparam, lparam):
     """Windows' buttons, edit boxes, statics, list boxes and combo boxes, as dialogs.py models them."""
-    from . import dialogs
-
     return dialogs.control_proc(emu, win, msg, wparam, lparam)
 
 
@@ -954,15 +953,11 @@ def PostQuitMessage(emu, code):
 
 
 def _thread_now(emu) -> int:
-    from . import threads
-
     return threads.current_id(emu)
 
 
 def _window_thread(emu, hwnd: int) -> int:
-    from . import threads
-
-    win = windows(emu).get(hwnd)
+    win = _state(emu)["windows"].get(hwnd)
     return (win.thread if win is not None and win.thread else threads.MAIN_THREAD_ID)
 
 
@@ -1025,9 +1020,12 @@ def _take_message(emu, p, remove=True, hwnd=0, low=0, high=0, looks_at=None) -> 
                     return True
             post_due_timers(emu)
             _look_at_queue(emu, looks_at & QS_TIMER)  # timers that were due before the thread looked
+        me = _thread_now(emu)
         for i, entry in enumerate(queue):
+            if (entry[1] == WM_TIMER) != timers or _queue_thread(emu, entry) != me:
+                continue
             target, msg, wparam, lparam = entry[:4]
-            if (msg == WM_TIMER) == timers and _mine(emu, entry) and _wanted(emu, target, msg, hwnd, low, high):
+            if _wanted(emu, target, msg, hwnd, low, high):
                 if remove:
                     queue.pop(i)
                     if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):  # the thread's key state follows the messages it takes
@@ -1072,7 +1070,8 @@ def _input_ready(emu, hwnd=0, low=0, high=0) -> bool:
 def has_message(emu, hwnd=0, low=0, high=0) -> bool:
     """Whether GetMessage, with this filter, would return now: a message in the queue, a window to paint or a timer
     due."""
-    if any(_mine(emu, e) and _wanted(emu, e[0], e[1], hwnd, low, high) for e in _state(emu)["queue"]):
+    me = _thread_now(emu)
+    if any(_queue_thread(emu, e) == me and _wanted(emu, e[0], e[1], hwnd, low, high) for e in _state(emu)["queue"]):
         return True
     if (not (low or high) or low <= WM_PAINT <= high) and _needs_paint(
             emu, lambda h: _wanted(emu, h, WM_PAINT, hwnd, low, high)):
@@ -1677,9 +1676,10 @@ def validate(emu, hwnd: int, rect=None) -> None:
 def _shown(emu, win) -> bool:
     ws = windows(emu)
     while win is not None:
-        if not win.visible:
+        style = win.style
+        if not style & WS_VISIBLE:
             return False
-        win = ws.get(win.parent) if win.style & WS_CHILD else None
+        win = ws.get(win.parent) if style & WS_CHILD else None
     return True
 
 
@@ -1687,20 +1687,17 @@ def _draws_nothing(emu, win) -> bool:
     """A window of one of the emulator's own classes that paints nothing: not owner-drawn, its class doesn't
     paint itself, and it isn't a dialog with the program's own dialog procedure (which gets WM_PAINT through
     DefDlgProc). Its update region is simply dropped."""
-    from . import dialogs
-
+    if win.cls.python_proc is None or win.wndproc not in (0, emu.__dict__.get("_python_wndproc")):
+        return False
     proc = getattr(win, "dlgproc", 0)
     programs_dialog = isinstance(proc, int) and proc != 0
-    return (win.cls.python_proc is not None and win.wndproc in (0, emu.__dict__.get("_python_wndproc"))
-            and not dialogs.owner_drawn(win) and not win.cls.paints and not programs_dialog)
+    return not dialogs.owner_drawn(win) and not win.cls.paints and not programs_dialog
 
 
 def _needs_paint(emu, wanted=None) -> int:
     """A window of the calling thread's that has something to paint (and that `wanted` accepts), or 0. Windows of the
     emulator's own classes draw nothing, so theirs is simply dropped, except owner-drawn controls, whose owner
     draws them."""
-    from . import dialogs
-
     me = _thread_now(emu)
     for hwnd, win in list(windows(emu).items()):
         if win.update is None or (wanted is not None and not wanted(hwnd)):
@@ -5463,15 +5460,17 @@ def _paint_pending(emu) -> set:
     """The running thread's windows that have something to paint."""
     me = _thread_now(emu)
     return {h for h, w in list(windows(emu).items())
-            if w.update is not None and _window_thread(emu, h) == me and not _draws_nothing(emu, w) and _shown(emu, w)}
+            if w.update is not None and (w.thread or threads.MAIN_THREAD_ID) == me and _shown(emu, w)
+            and not _draws_nothing(emu, w)}
 
 
 def _timers_pending(emu) -> set:
     """The running thread's timers that are due, each with the time it fell due."""
-    from . import clock
-
+    due = _timer_due(emu)
+    if not due:
+        return set()
     now, me = clock.now(emu), _thread_now(emu)
-    return {(key, entry[0]) for key, entry in _timer_due(emu).items()
+    return {(key, entry[0]) for key, entry in due.items()
             if entry[0] <= now and _timer_thread(emu, key, entry) == me}
 
 
@@ -5485,10 +5484,14 @@ def _look_at_queue(emu, bits: int) -> None:
     """The running thread looks at its queue (PeekMessage, GetMessage, GetQueueStatus): what is in it of the kinds
     `bits` is no longer new, so MsgWaitForMultipleObjects and WaitMessage don't wake for it (Windows' "changed"
     queue bits, which Wine's get_message and get_queue_status clear)."""
-    seen = _seen(emu)
-    old = {id(e) for e in seen["entries"]}
-    seen["entries"] = [e for e in _state(emu)["queue"]
-                       if _mine(emu, e) and (id(e) in old or _entry_bit(e[1]) & bits)]
+    # The entries kept include other threads' messages, which _queue_bits leaves out: telling whose each one is takes
+    # most of the time when much is queued (a long text typed), and this runs for every message taken.
+    seen, queue = _seen(emu), _state(emu)["queue"]
+    if bits & _QS_ALL == _QS_ALL:
+        seen["entries"] = queue[:]
+    elif len(seen["entries"]) != len(queue) or not all(map(operator.is_, seen["entries"], queue)):
+        old = set(map(id, seen["entries"]))
+        seen["entries"] = [e for e in queue if id(e) in old or _entry_bit(e[1]) & bits]
     paint, timers = _paint_pending(emu), _timers_pending(emu)
     seen["paint"] = paint if bits & QS_PAINT else seen["paint"] & paint
     seen["timers"] = timers if bits & QS_TIMER else seen["timers"] & timers
@@ -5499,10 +5502,10 @@ def _queue_bits(emu, changed: bool = False) -> int:
     thread last looked at its queue (_look_at_queue). A message another thread sent, not yet run, is always new
     (QS_SENDMESSAGE): the next message retrieval runs it."""
     seen = _seen(emu) if changed else None
-    old = {id(e) for e in seen["entries"]} if changed else ()
-    bits = QS_SENDMESSAGE if sent_pending(emu) else 0
+    old = set(map(id, seen["entries"])) if changed else ()
+    bits, me = QS_SENDMESSAGE if sent_pending(emu) else 0, _thread_now(emu)
     for entry in _state(emu)["queue"]:
-        if _mine(emu, entry) and id(entry) not in old:
+        if id(entry) not in old and _queue_thread(emu, entry) == me:
             bits |= _entry_bit(entry[1])
     if changed:
         if _paint_pending(emu) - seen["paint"]:
@@ -6337,3 +6340,8 @@ def SetUserObjectInformationW(emu, handle, index, p_info, size):
     if index == UOI_TIMERPROC_EXCEPTION_SUPPRESSION and size == 4 and not emu.u32(p_info):
         return 1
     raise EmuError("user32", f"SetUserObjectInformationW({handle:#x}, {index}, {size} bytes) isn't modelled", 0)
+
+
+# Used by the functions that run for every message. These modules import this one, so they can only be imported once
+# everything above is there, and an import inside such a function takes longer than the rest of it.
+from . import clock, dialogs, threads  # noqa: E402
