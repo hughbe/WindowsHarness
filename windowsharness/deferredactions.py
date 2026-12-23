@@ -38,6 +38,9 @@ FUNCTIONS = {
 # one with the original message and the one to open other folders from, and the function's own object.
 HAND_OVER = {"2003": 0x30600C77}
 MAIN_STORE, OTHER_STORE, OWN = 0x4, 0x8, 0x20
+# For Cached Exchange Mode, Outlook 2003 goes through the rows of the folder's table with this function, which is given the
+# watched folder's object (with the table), the mode's bit and where to say that a message was left.
+WAITING_2003, WAITING_TABLE = 0x30601D30, 0x14
 # Outlook 2007 does the same, but its function for a row first asks for the session that a started Outlook keeps for each
 # thread. There is none here, so its steps are called one at a time: a new message object, reading the row into it, and
 # running its actions, which says whether the message is then to be deleted.
@@ -101,35 +104,60 @@ class DeferredActions:
             direct = self.emu.native("deferredactions.hand_over", bytes.fromhex("ff742408ff54240833c0c20800"))
             self.emu.watch(box._at(HAND_OVER[version]), lambda emu: emu.uc.reg_write(x86_const.UC_X86_REG_EIP, direct))
 
-    def run(self, row, message: int, data: Optional[bytes] = None, provider: Optional[str] = None) -> int:
-        """Handle the deferred action message that a server rule, `row`, leaves for a message in the Mailbox's folder. `data`
-        and `provider` replace the action's data and the rule's provider. Returns the function's result; mapi.actions says
-        whether it deleted the deferred action message, except in Outlook 2007 (see `delete`)."""
+    def _properties(self, row, message: int, data: Optional[bytes], provider: Optional[str], entry_id: bytes) -> dict:
+        """The deferred action message that a server rule, `row`, leaves for a message, and its row in the folder's table."""
         emu, box = self.emu, self.box
         actions = [dict(action) for action in row[0x668000FE][1]]
         if data is not None:
             actions[0]["data"] = data
         original = realmapi.get_prop(emu, message, PR_ENTRYID)
-        deferred = Message(emu, {PR_ENTRYID: ENTRY_ID})
+        deferred = Message(emu, {PR_ENTRYID: entry_id})
         deferred.actions, deferred.original = actions, original
-        mapi.messages(emu)[ENTRY_ID] = deferred
-        folder = mapi.Folder(emu, {PR_DISPLAY_NAME: "Deferred Action"})
-        values = (DEFERRED_ACTION, original, ENTRY_ID, realmapi.get_prop(emu, box.folder, PR_ENTRYID), CREATED, 1,
-                  provider or row[PR_RULE_PROVIDER], 0, "", struct.pack("<Q", 1) * len(actions), 0)
-        table_row = serverrules.write_props(emu, zip(COLUMNS, values))
+        mapi.messages(emu)[entry_id] = deferred
+        return dict(zip(COLUMNS, (
+            DEFERRED_ACTION, original, entry_id, realmapi.get_prop(emu, box.folder, PR_ENTRYID), CREATED, 1,
+            provider or row[PR_RULE_PROVIDER], 0, "", struct.pack("<Q", 1) * len(actions), 0)))
 
-        if self.version == "2007":
-            return self._run_2007(table_row, folder.address)
-        function, two, store, at_folder, at_session, at_watched = FUNCTIONS[self.version]
+    def _objects(self, folder: int):
+        """The watched folder's object and the function's own object, for the versions that take them."""
+        emu, box = self.emu, self.box
+        _, _, store, at_folder, at_session, at_watched = FUNCTIONS[self.version]
         watched, own = emu.alloc_bytes(bytes(0x200)), emu.alloc_bytes(bytes(0x200))
         emu.put_ptr(watched + store, box.store)
-        emu.put_ptr(watched + at_folder, folder.address)
+        emu.put_ptr(watched + at_folder, folder)
         emu.put_ptr(own + at_session, box.session)
         if self.version in HAND_OVER:
             for at, value in ((MAIN_STORE, box.store), (OTHER_STORE, box.store), (OWN, own)):
                 emu.put_ptr(watched + at, value)
         if at_watched:
             emu.put_ptr(own + at_watched, watched)
+        return watched, own
+
+    def run_waiting(self, waiting) -> int:
+        """Outlook 2003: go through every message waiting in the folder, as it does for Cached Exchange Mode. `waiting` is
+        pairs of a server rule and the message it left a deferred action message for."""
+        emu = self.emu
+        rows = [self._properties(row, message, None, None, ENTRY_ID + b"-%d" % i)
+                for i, (row, message) in enumerate(waiting)]
+        table = mapi.Table(emu, rows)
+        table.columns = list(COLUMNS[:-1])  # without the stale flags, as Outlook 2003 asks for them
+        watched, own = self._objects(mapi.Folder(emu, {PR_DISPLAY_NAME: "Deferred Action"}).address)
+        emu.put_ptr(watched + WAITING_TABLE, table.address)
+        return self.box._call(WAITING_2003, own, watched, 0, 0)
+
+    def run(self, row, message: int, data: Optional[bytes] = None, provider: Optional[str] = None) -> int:
+        """Handle the deferred action message that a server rule, `row`, leaves for a message in the Mailbox's folder. `data`
+        and `provider` replace the action's data and the rule's provider. Returns the function's result; mapi.actions says
+        whether it deleted the deferred action message, except in Outlook 2007 (see `delete`)."""
+        emu, box = self.emu, self.box
+        values = self._properties(row, message, data, provider, ENTRY_ID)
+        folder = mapi.Folder(emu, {PR_DISPLAY_NAME: "Deferred Action"})
+        table_row = serverrules.write_props(emu, values.items())
+
+        if self.version == "2007":
+            return self._run_2007(table_row, folder.address)
+        function, two = FUNCTIONS[self.version][:2]
+        watched, own = self._objects(folder.address)
         arguments = (watched, table_row, 0) if two else (table_row,)
         return box._call(function, own, *arguments, *((0,) if self.version == "2003" else ()))
 

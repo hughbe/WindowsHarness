@@ -32,6 +32,10 @@ ARRIVED, SENT, IN_FOLDER = 0, 2, 4
 
 SETTINGS, OUTLOOK_SETTINGS = 1608, (0x34656F00, 0x34659328, 0x303, 0x12D)  # what Outlook's start gives it at 0x345F489D
 PROFILE_NAME, COPY_STRING = 0x34B853A4, 0x3460285E
+# For the junk filter, which finds OUTLAS.DLL in Outlook's list of its installed files: MSO.DLL's _MsoInitGimme, the list,
+# and where Outlook notes that it has given it. Then MSO.DLL's settings that three of the registry's keys are.
+INSTALLED_FILES, OUTLOOK_FILES, FILES_GIVEN = 1813, (0x30007, 0x34B80970, 0x34B85504), 0x34B85528
+SET_KEY, KEYS = 0x34B7D4D0, ((0xC4, 0x80000000, b"HKCR app"), (0xC6, 0x80000002, b"HKLM app"), (0xC5, 0x80000001, b"HKCU app"))
 
 
 def emulator():
@@ -45,6 +49,15 @@ def emulator():
     # "reply using a specific template" asks COM for Outlook.Application, which would start Outlook as a server.
     emu.programs.discard("OUTLOOK.EXE")
     return emu
+
+
+def start_junk_filter(emu) -> None:
+    """Make ready what the junk filter needs besides: where OUTLAS.DLL is, and the registry keys its Disable value is read
+    from. Outlook's start does both. Call it before a Mailbox is made."""
+    emu.call(emu.module_named("MSO.DLL").exports[INSTALLED_FILES], *OUTLOOK_FILES, budget=BUDGET)
+    emu.put_u32(FILES_GIVEN, 1)
+    for setting, root, name in KEYS:
+        emu.call(emu.u32(SET_KEY), setting, 0xB, root, 0, 0, emu.alloc_bytes(name + b"\0"), budget=BUDGET)
 
 
 def _text(emu, address: int) -> str:
