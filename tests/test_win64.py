@@ -434,3 +434,69 @@ def test_a_program_s_jump_over_a_function_runs_whole(emu):
     emu.write(function, b"\x48\xB8" + struct.pack("<Q", mine) + b"\xFF\xE0")
     assert emu.call(function, 0) == 42
     assert emu.call(after) == 5 and calls == [1]
+
+
+MINUS_ONE = (1 << 64) - 1
+
+
+def ask(emu, name: str, *args: int) -> int:
+    """What a stand-in answers a call by the program."""
+    fn, nargs = emu.handlers[name]
+    return emu.call(emu.add_stub("KERNEL32.dll", name, fn, nargs), *args)
+
+
+@pytest.mark.parametrize("value", [MINUS_ONE, 0x8000000000000001, 0x1234, 0])
+def test_a_value_the_program_gets_back_is_whole(emu, value):
+    """A completion key and a thread's, a callback's and an enumeration's parameter come back as they were given."""
+    port, out = ask(emu, "CreateIoCompletionPort", MINUS_ONE, 0, 0, 0), emu.alloc(32)
+    assert ask(emu, "PostQueuedCompletionStatus", port, 5, value, 0) == 1
+    assert ask(emu, "GetQueuedCompletionStatus", port, out, out + 8, out + 16, 0) == 1
+    assert emu.read(out, 16) == struct.pack("<IIQ", 5, 0, value)
+
+    seen = []
+    emu.handlers["Seen"] = (lambda e, a, b: seen.append((a, b)) or 1, 2)
+    emu.handlers["Seen"][0].whole_arguments = True
+    callback = emu.add_stub("TEST", "Seen", *emu.handlers["Seen"])
+    ask(emu, "CreateThread", 0, 0, callback, value, 0, 0)
+    ask(emu, "QueueUserWorkItem", callback, value, 0)
+    threads.Sleep(emu, 1)
+    assert [a for a, _ in seen] == [value, value]
+    del seen[:]
+    user32.CreateWindowExA(emu, 0, emu.alloc_bytes(b"STATIC\0"), 0, 0, 0, 0, 1, 1, 0, 0, 0, 0)
+    ask(emu, "EnumWindows", callback, value)
+    assert [b for _, b in seen] == [value]
+
+
+@pytest.mark.parametrize("value", [MINUS_ONE, 0x8000000000000001, 0x140001234, 0])
+def test_an_encoded_pointer_decodes_to_the_whole_of_it(emu, value):
+    out = emu.alloc(8)
+    encode, decode = (emu.add_stub("KERNEL32.dll", n, *emu.handlers[n]) for n in ("EncodePointer", "DecodePointer"))
+    # sub rsp, 28h; mov rcx, value; mov eax, encode; call rax; mov rcx, rax; mov eax, decode; call rax; mov ecx, out;
+    # mov [rcx], rax; add rsp, 28h; ret
+    emu.call(code(emu, f"4883ec28 48b9{struct.pack('<Q', value).hex()} b8{number(encode)} ffd0 4889c1 b8{number(decode)}"
+                       f"ffd0 b9{number(out)} 488901 4883c428 c3"))
+    assert emu.read(out, 8) == struct.pack("<Q", value)
+
+
+def test_a_block_larger_than_4_gb_is_refused(emu):
+    """Its size isn't cut to its low half, which would give the program a block far smaller than it asked for."""
+    heap, small = winapi.GetProcessHeap(emu), ask(emu, "HeapAlloc", 0, 0, 8)
+    for name, args in (("HeapAlloc", (heap, 0, 0x100000010)), ("HeapReAlloc", (heap, 0, small, 0x100000010)),
+                       ("VirtualAlloc", (0, 0x100000010, 0x3000, 4))):
+        assert ask(emu, name, *args) == 0, name
+    assert ask(emu, "HeapSize", heap, 0, small) == 8
+
+
+def test_what_is_above_a_32_bit_parameter_is_ignored(emu):
+    """The caller leaves anything in the high half of its register or stack slot. The calls and the values are Outlook
+    2019's: a count of -1, a BOOL and a flag. emu.cut_arguments counts such arguments."""
+    from collections import Counter
+
+    a, b = emu.alloc_bytes("Ab\0".encode("utf-16-le")), emu.alloc_bytes("aB\0".encode("utf-16-le"))
+    emu.cut_arguments = Counter()
+    assert ask(emu, "CompareStringOrdinal", a, 0x30343030FFFFFFFF, b, MINUS_ONE, 0x8C8E00000001) == 2  # CSTR_EQUAL
+    assert ask(emu, "CompareStringOrdinal", a, 0x30343030FFFFFFFF, b, MINUS_ONE, 0x8C8E00000000) != 2
+    assert emu.cut_arguments[("CompareStringOrdinal", 2, 0x30343030FFFFFFFF)] == 2
+    event = ask(emu, "CreateEventW", 0, 1, 1, 0)
+    assert ask(emu, "WaitForMultipleObjectsEx", 1, emu.alloc_bytes(struct.pack("<Q", event)), 0, 0,
+               0x3A3A3A3A00000000) == 0

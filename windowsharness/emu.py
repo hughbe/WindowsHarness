@@ -784,6 +784,9 @@ class Suspend(Exception):
     """Raised by a stub to suspend the thread calling it until the scheduler resumes it (threads.py)."""
 
 
+_NO_HANDLER = (None, None)
+
+
 class Emulator:
     def __init__(self, exe_path: Optional[str] = None, data: Optional[bytes] = None):
         # Imported here because these modules import this one. Each registers its own handlers, and no two register the
@@ -881,6 +884,10 @@ class Emulator:
         if self.arch.bits == 64:
             self.handlers.update(win64.HANDLERS)
         self.win64_handlers, self.signed_results = win64.HANDLERS, win64.SIGNED_RESULTS
+        self.whole_arguments = win64.WHOLE_ARGUMENTS
+        # A collections.Counter here counts the arguments whose high half a stand-in isn't given: {(name, number of the
+        # argument from 1, its value): calls}. One that is a 64-bit parameter belongs in win64.WHOLE_ARGUMENTS.
+        self.cut_arguments = None
         # {DLL name: the imports (names or ordinals) that may link to the real DLL once it is loaded}: a DLL named here
         # supplies only those, and the program's other imports from it keep their stand-ins (_may_link).
         self.link_only: Dict[str, set] = {}
@@ -1909,9 +1916,13 @@ class Emulator:
             args = frame[1:]
             if nargs > 4:
                 args += struct.unpack(f"<{nargs - 4}Q", self.read(esp + 0x28, 8 * (nargs - 4)))
-            whole = getattr(fn, "whole_arguments", False) or self.win64_handlers.get(name) is handler
+            whole = getattr(fn, "whole_arguments", False) or self.win64_handlers.get(name, _NO_HANDLER)[0] is fn
             if not whole:
-                args = [a & 0xFFFFFFFF for a in args]
+                keep = self.whole_arguments.get(name, ())
+                if self.cut_arguments is not None:
+                    self.cut_arguments.update((name, k, a) for k, a in enumerate(args, 1) if a >> 32 and k not in keep)
+                args = [a if k in keep else a & 0xFFFFFFFF for k, a in enumerate(args, 1)] if keep else [
+                    a & 0xFFFFFFFF for a in args]
             args, pop = tuple(args), 0
         else:
             if frame is not None:

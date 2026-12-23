@@ -1678,7 +1678,10 @@ def _reserve_at(emu, addr, size, protect):
 def VirtualAlloc(emu, addr, size, kind, protect):
     """Reserves on 64 KB boundaries and commits whole pages, as Windows does. Committed pages read as zeros the
     first time. A reservation at an address asked for starts at the 64 KB boundary below it, and fails if anything in
-    its range is taken."""
+    its range is taken. A size larger than the address space left fails with ERROR_NOT_ENOUGH_MEMORY."""
+    if size >= USER_SPACE_END:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+        return 0
     if addr:
         region = _region(emu, addr)
         if region is None and kind & MEM_RESERVE:
@@ -1694,7 +1697,11 @@ def VirtualAlloc(emu, addr, size, kind, protect):
                 region[2][page] = protect
         return start
     size = (size + 0xFFF) & ~0xFFF
-    block = emu.alloc(size + 0xFFFF, zero=False)
+    try:
+        block = emu.alloc(size + 0xFFFF, zero=False)
+    except MemoryError:
+        emu.last_error = ERROR_NOT_ENOUGH_MEMORY
+        return 0
     base = (block + 0xFFFF) & ~0xFFFF
     committed = {}
     if kind & MEM_COMMIT:
