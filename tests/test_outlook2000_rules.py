@@ -3,7 +3,8 @@ import struct
 
 import pytest
 
-from windowsharness import filesystem, outlook2000_rules
+from windowsharness import filesystem, outlook2000_rules, registry
+from windowsharness.mapisys import HKCU, PROFILES_KEY
 from windowsharness.outlook2000_rules import NO, RULES_FILE, YES, OwnRules
 
 # A rules file with one rule, whose condition is "where my name is in the To box" (0xC8)
@@ -103,3 +104,17 @@ def test_a_save_to_a_read_only_file_fails_and_leaves_it(session, own):
     _, rules = own(FILE, read_only=True)
     assert rules.save() & 0x800FFFFF == 0x80040102  # MAPI_E_NO_SUPPORT
     assert session[0].files[RULES_FILE] == FILE
+
+
+def test_a_save_writes_nothing_when_the_profile_section_is_read_only(session, own):
+    emu = session[0]
+    _, rules = own(FILE)
+    del emu.files[RULES_FILE]
+    registry.read_only(emu, HKCU, PROFILES_KEY + "\\Outlook\\f86ed2903a4a11cfb57e524153480001")
+    try:
+        assert rules.save() == 0  # and no message
+        assert RULES_FILE not in emu.files
+    finally:
+        emu.state["registry_read_only"].pop()
+    assert rules.save() == 0
+    assert RULES_FILE in emu.files
