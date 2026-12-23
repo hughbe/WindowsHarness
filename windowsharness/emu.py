@@ -888,15 +888,12 @@ class Emulator:
         # (saved_end). The routines up to their top: a restore puts back which routine is at which address and the
         # top, and a run after an earlier restore may have built other routines at the same addresses since.
         self.region_ends: Dict[int, Callable[[], int]] = {ROUTINE_BASE: lambda: self._routine_top}
-        # On a 64-bit machine the small blocks and the heap's top are in the machine's memory (smallblocks.py), and
-        # heap_sizes reads both them and large_sizes; on a 32-bit one large_sizes holds every block.
-        self.small_blocks: Optional[smallblocks.SmallBlocks] = None
+        # The small blocks and the heap's top are in the machine's memory (smallblocks.py), and heap_sizes reads both
+        # them and large_sizes.
         self.heap_far: Dict[int, int] = {}
         self.large_sizes: Dict[int, int] = {}
-        self.heap_sizes = self.large_sizes
-        if self.arch.bits == 64:
-            self.small_blocks = smallblocks.SmallBlocks(self, HEAP_BASE, HEAP_SIZE)
-            self.heap_sizes = smallblocks.Sizes(self)
+        self.small_blocks = smallblocks.SmallBlocks(self, HEAP_BASE, HEAP_SIZE)
+        self.heap_sizes = smallblocks.Sizes(self)
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
         self.heap_segment = HEAP_BASE  # where the segment heap_top is in starts (_new_heap_segment)
@@ -1856,23 +1853,16 @@ class Emulator:
     @property
     def heap_top(self) -> int:
         """Where the segment the heap is in has been used up to."""
-        small = self.small_blocks
-        return self._heap_top if small is None else small.words[0]
+        return self.small_blocks.words[0]
 
     @heap_top.setter
     def heap_top(self, value: int) -> None:
-        if self.small_blocks is None:
-            self._heap_top = value
-        else:
-            self.small_blocks.words[0] = value
+        self.small_blocks.words[0] = value
 
     def _room(self, addr: int) -> Optional[int]:
         """The room of a block in use, or None."""
-        if self.small_blocks is not None:
-            found = self.small_blocks.get(self.heap_far, addr)
-            if found is not None:
-                return found[0]
-        return self.heap_capacity.get(addr)
+        found = self.small_blocks.get(self.heap_far, addr)
+        return self.heap_capacity.get(addr) if found is None else found[0]
 
     def alloc(self, size: int, zero: bool = True) -> int:
         """A block of at least `size` bytes, 16-aligned. A block freed earlier with the same room (the size rounded
@@ -1911,7 +1901,7 @@ class Emulator:
         """Give back a block alloc made, for a later alloc of the same room to reuse (HeapFree, GlobalFree, free,
         IMalloc::Free and the rest). Anything else, such as NULL, a block already freed or an address inside a
         block, is left alone, and False returned."""
-        found = None if self.small_blocks is None else self.small_blocks.get(self.heap_far, addr)
+        found = self.small_blocks.get(self.heap_far, addr)
         room = self.heap_capacity.pop(addr, None) if found is None else found[0]
         if room is None:
             return False
@@ -1944,9 +1934,9 @@ class Emulator:
                 return False
             self.write(addr + room, bytes(new_room - room))
             self.heap_top = end
-            if self.small_blocks is not None and room <= smallblocks.SMALL:
+            if room <= smallblocks.SMALL:
                 self.small_blocks.clear(self.heap_far, addr)
-            if self.small_blocks is not None and new_room <= smallblocks.SMALL:
+            if new_room <= smallblocks.SMALL:
                 self.small_blocks.put(self.heap_far, addr, new_room, size)
             else:
                 self.heap_capacity[addr] = new_room
@@ -2503,8 +2493,6 @@ class Emulator:
         state = pickle.loads(state) if isinstance(state, bytes) else copy.deepcopy(state)
         for name, value in state.items():
             setattr(self, name, value)
-        if self.small_blocks is None:
-            self.heap_sizes = self.large_sizes
         self.api_log = []
         self.messages = []
         self.events = []

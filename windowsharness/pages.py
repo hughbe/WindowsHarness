@@ -13,6 +13,7 @@ when an entry is first used."""
 from __future__ import annotations
 
 import ctypes
+import mmap
 from typing import Optional
 
 from unicorn import UcError
@@ -50,7 +51,10 @@ class CodePages:
 
     def __init__(self) -> None:
         self.fill: Optional[ctypes.c_void_p] = native.function("pages", SOURCE, "fill_page")
-        self.bits = (ctypes.c_uint8 * (1 << 17))()
+        # in whole pages of its own, so that a 32-bit program's HeapAlloc can read it (smallblocks.CODE_BITS); private, so
+        # that a forked child has its own
+        self.memory = mmap.mmap(-1, 1 << 17, flags=mmap.MAP_PRIVATE)
+        self.bits = (ctypes.c_uint8 * (1 << 17)).from_buffer(self.memory)
 
     def install(self, uc) -> None:
         """Have the engine ask for each page. Without a C compiler it keeps its own TLB, with every store slow."""

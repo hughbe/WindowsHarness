@@ -172,8 +172,8 @@ def test_a_block_in_a_module_is_good_until_it_is_unmapped():
 
 @pytest.mark.parametrize("seed", range(4))
 def test_the_heap_s_routines_give_the_blocks_python_gives(seed):
-    """The same random calls on a 64-bit machine with the routines, on one without, and on a 32-bit machine, whose heap
-    is all in Python: the same addresses and sizes, zeroed as far as asked. Python's own calls come between."""
+    """The same random calls on a 64-bit machine with the routines, on one without, and to a 32-bit machine's allocator:
+    the same addresses and sizes, zeroed as far as asked. Python's own calls come between."""
     functions = ("HeapAlloc", "HeapFree")
     machines = []
     for fast in (True, False):

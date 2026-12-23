@@ -19,6 +19,9 @@ from typing import Callable, Dict, Optional, Tuple
 
 from unicorn import UcError
 
+from . import smallblocks
+
+
 class _Handlers(dict):
     """The handlers, by imported name. A name is registered once: a second registration raises, as which of two
     would win depends on the order the modules are imported in. An emulator copies these into its own table
@@ -450,6 +453,70 @@ def _char_next(a):
     a("40").jump("e9", "return")  # inc eax
 
 
+# ----- the heap's small blocks (smallblocks.py), as leaf64's routines serve a 64-bit program's -----
+H_SIZE, H_BLOCK, H_EDI = (smallblocks.SCRATCH + 4 * k for k in range(3))
+
+
+def _in_heap(a):
+    """Leave the call to Python unless the address in ECX is in the heap's first mapping."""
+    from .emu import HEAP_BASE, HEAP_SIZE
+
+    a("81f9", HEAP_BASE).jump("0f82", "python")("81f9", HEAP_BASE + HEAP_SIZE).jump("0f83", "python")
+
+
+def _no_code(a):
+    """Leave the call to Python if code has run in a page of the block at ECX, with its room in EDX."""
+    a("89c8")("c1e80c")("0fa305", smallblocks.CODE_BITS).jump("0f82", "python")  # mov eax, ecx; shr eax, 12; bt; jc
+    a("8d4411ff")("c1e80c")("0fa305", smallblocks.CODE_BITS).jump("0f82", "python")  # lea eax, [ecx+edx-1]; ...
+
+
+def _heap_alloc(a):
+    """HeapAlloc for up to SMALL bytes: the block of that room freed last, or the next one at the heap's top, with its
+    `size` bytes zeroed."""
+    from .emu import HEAP_BASE, HEAP_SIZE
+
+    table, entries = smallblocks.HEAP_TABLE, smallblocks.ENTRIES - HEAP_BASE // 4
+    a("833d", table + 4)("00").jump(JNE, "python")  # cmp dword [table+4], 0
+    a("817c2404", SYSTEM_HEAP).jump(JE, "python")  # cmp dword [esp+4], SYSTEM_HEAP
+    a("8b54240c")("81fa", smallblocks.SMALL).jump(JA, "python")  # mov edx, [esp+12]; cmp edx, SMALL
+    a("85d2").jump(JNE, "size")("ba", 1).label("size")  # test edx, edx; mov edx, 1
+    a("8915", H_SIZE)("83c20f")("83e2f0")  # mov [H_SIZE], edx; add edx, 15; and edx, -16: the room
+    a("8b8a", table)("85c9").jump(JE, "top")  # mov ecx, [edx+table]; test ecx, ecx
+    _in_heap(a)
+    _no_code(a)
+    a("89c8")("c1e802")("8b80", entries)  # mov eax, ecx; shr eax, 2; mov eax, [eax+entries]: the one freed before it
+    a("8982", table).jump("e9", "got")  # mov [edx+table], eax
+    a.label("top")("8b0d", table)  # mov ecx, [table]
+    _in_heap(a)
+    a("8d0411")("3d", HEAP_BASE + HEAP_SIZE).jump(JA, "python")  # lea eax, [ecx+edx]; cmp eax, end
+    _no_code(a)
+    a("8d0411")("a3", table)  # lea eax, [ecx+edx]; mov [table], eax
+    a.label("got")("c1e20c")("0b15", H_SIZE)("81ca", smallblocks.LIVE)  # shl edx, 12; or edx, [H_SIZE]; or edx, LIVE
+    a("89c8")("c1e802")("8990", entries)  # mov eax, ecx; shr eax, 2; mov [eax+entries], edx
+    a("893d", H_EDI)("890d", H_BLOCK)("89cf")  # mov [H_EDI], edi; mov [H_BLOCK], ecx; mov edi, ecx
+    a("8b0d", H_SIZE)("89ca")("c1e902")("31c0")("f3ab")  # mov ecx, [H_SIZE]; mov edx, ecx; shr ecx, 2; xor eax, eax; rep stosd
+    a("89d1")("83e103")("f3aa")  # mov ecx, edx; and ecx, 3; rep stosb
+    a("8b3d", H_EDI)("a1", H_BLOCK).jump("e9", "return")  # mov edi, [H_EDI]; mov eax, [H_BLOCK]
+
+
+def _heap_free(a):
+    from .emu import HEAP_BASE
+
+    table, entries = smallblocks.HEAP_TABLE, smallblocks.ENTRIES - HEAP_BASE // 4
+    a("817c2404", SYSTEM_HEAP).jump(JE, "python")  # cmp dword [esp+4], SYSTEM_HEAP
+    a("8b4c240c")  # mov ecx, [esp+12]
+    _in_heap(a)
+    a("f6c10f").jump(JNE, "python")  # test cl, 15
+    a("89c8")("c1e802")("8b90", entries)  # mov eax, ecx; shr eax, 2; mov edx, [eax+entries]
+    a("85d2").jump("0f89", "python")  # test edx, edx; jns: no small block in use
+    a("c1ea0c")("81e2", 0x1FF0)  # shr edx, 12; and edx, 1FF0h: its room
+    a("8d0411")("3b05", table).jump(JNE, "list")  # lea eax, [ecx+edx]; cmp eax, [table]
+    a("890d", table)("31d2").jump("e9", "entry")  # mov [table], ecx: the heap's last block; xor edx, edx
+    a.label("list")("8b82", table)("898a", table)("89c2")  # mov eax, [edx+table]; mov [edx+table], ecx; mov edx, eax
+    a.label("entry")("89c8")("c1e802")("8990", entries)  # mov eax, ecx; shr eax, 2; mov [eax+entries], edx
+    a("b8", 1).jump("e9", "return")
+
+
 def _tls_get(a):
     a("8b442404")("3d", 64).jump("0f83", "python")  # mov eax, [esp+4]; cmp eax, 64; jae
     a("64c70534000000", 0)  # mov dword fs:[0x34], 0: the last error cleared
@@ -608,6 +675,8 @@ def _leaf_routines() -> Dict[str, Callable]:
         "CharNextA": _leaf(4, _char_next),
         "TlsGetValue": _leaf(4, _tls_get),
         "TlsSetValue": _leaf(8, _tls_set),
+        "HeapAlloc": _leaf(12, _heap_alloc),
+        "HeapFree": _leaf(12, _heap_free),
         "MulDiv": _leaf(12, _mul_div),
         "SetRect": _leaf(20, _set_rect),
         "OffsetRect": _leaf(12, _offset_rect),
@@ -1774,7 +1843,7 @@ const("VirtualUnlock", 2, 1)
 def VirtualProtect(emu, addr, size, protect, p_old):
     if protect & 0xCC:  # one of the four that allow writing
         emu.writable_stubs(addr, addr + size)
-    if protect & 0xF0 and emu.small_blocks is not None:  # one of the four that allow running code
+    if protect & 0xF0:  # one of the four that allow running code
         emu.small_blocks.may_hold_code(addr, addr + size)
     region = _region(emu, addr)
     old = region[2].get(addr & ~0xFFF, 0) if region else 0x40
@@ -2595,7 +2664,7 @@ def HeapCreate(emu, flags, initial, maximum):
     (HEAP_SHARED), which is system_heap's."""
     if flags & HEAP_SHARED and is_windows95(emu):
         return system_heap(emu)
-    if flags & HEAP_CREATE_ENABLE_EXECUTE and emu.small_blocks is not None:
+    if flags & HEAP_CREATE_ENABLE_EXECUTE:
         emu.small_blocks.may_hold_code()
     return process_heap(emu)
 

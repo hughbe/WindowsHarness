@@ -397,6 +397,80 @@ def _compare_leaf_routines(emu):
     assert runs[False][2] > 0 and runs[True][2] < runs[False][2] / 4  # the routines answered most calls
 
 
+def test_the_heap_s_routines_give_the_blocks_python_gives(emu):
+    """Random HeapAlloc and HeapFree calls, answered in x86 and in Python: the same blocks, zeroed as far as asked, the
+    same sizes and registers, and the same heap afterwards. Blocks are freed twice, too large for the routine, or from
+    Python's own allocator."""
+    from windowsharness import winapi
+
+    names = [name for name in ("HeapAlloc", "HeapFree") if name not in emu.iat]
+    for name in ("HeapAlloc", "HeapFree"):
+        _imported(emu, name)
+    start, heap, runs = emu.snapshot(), winapi.GetProcessHeap(emu), []
+    try:
+        for fast in (True, False):
+            emu.restore(start)
+            emu.fast_routines, rng, blocks, seen = fast, random.Random(3), [], []
+            for step in range(250):
+                calls = []
+                for _ in range(rng.randrange(1, 8)):
+                    if rng.random() < 0.55 or not blocks:
+                        size = rng.choice([0, 1, 3, 4, 7, 15, 16, 17, 40, 100, 1000, 4080, 4095, 4096, 4097, 9000])
+                        calls.append(("HeapAlloc", (heap, rng.choice([0, 8]), size)))
+                    else:
+                        block = rng.choice(blocks) if rng.random() < 0.2 else blocks.pop(rng.randrange(len(blocks)))
+                        calls.append(("HeapFree", (heap, 0, rng.choice([block, block, block, block + 4, 0]))))
+                before = emu.heap_top
+                got = _program_calls(emu, calls)
+                for (name, args), (eax, _, _) in zip(calls, got):
+                    if name == "HeapAlloc" and emu.heap_sizes.get(eax) == max(args[2], 1):  # not freed again since
+                        seen.append(emu.read(eax, args[2]))
+                        emu.write(eax, bytes([step % 255 + 1]) * args[2])
+                        blocks.append(eax)
+                blocks.append(emu.alloc(rng.choice([24, 4096])))
+                seen.append((got, emu.heap_top - before, [emu.heap_sizes.get(b) for b in blocks]))
+            for name in ("HeapAlloc", "HeapFree"):
+                emu.write(emu.iat[name][0][0], bytes(4))  # where the import leads, which is what differs
+            runs.append((seen, emu.read(HEAP_BASE, emu.heap_top - HEAP_BASE),
+                         sum(call.name in ("HeapAlloc", "HeapFree") for call in emu.api_log)))
+        assert runs[0][0] == runs[1][0] and runs[0][1] == runs[1][1]
+        # Python still gives the blocks in the pages where _program_calls has put code, and the large ones
+        assert 0 < runs[0][2] < runs[1][2] * 0.75
+    finally:  # the emulator is shared with other tests
+        emu.fast_routines, emu._routed = True, None
+        emu.restore(start)
+        for name in names:
+            del emu.iat[name]
+
+
+def test_a_block_where_code_has_run_is_python_s_to_give(emu):
+    """Emulator.alloc drops the translations of what was there, on every engine of the process; the routine can't."""
+    from windowsharness import winapi
+
+    added = "HeapAlloc" not in emu.iat
+    _imported(emu, "HeapAlloc")
+    start, heap = emu.snapshot(), winapi.GetProcessHeap(emu)
+    try:
+        ask = lambda size: _program_calls(emu, [("HeapAlloc", (heap, 0, size))])[0][0]
+        python = lambda: sum(call.name == "HeapAlloc" for call in emu.api_log)
+        emu.alloc(-emu.heap_top % 0x1000 + 0x3000)  # past the pages where _program_calls puts its code
+        page = emu.alloc(0x1000 - 16) & ~0xFFF
+        code = emu.alloc_bytes(b"\xb8\x07\x00\x00\x00\xc3" + bytes(294))  # mov eax, 7; ret: a size no other block has
+        emu.alloc(16)  # so that the freed block isn't the heap's last, which would join the space after it
+        assert emu.call(code) == 7
+        emu.free(code)
+        before = python()
+        assert ask(300) == code and python() == before + 1
+        assert emu.read(code, 6) == bytes(6)
+        emu.write(code, b"\xb8\x09\x00\x00\x00\xc3")
+        assert emu.call(code) == 9 and page <= code
+    finally:
+        emu.restore(start)
+        emu._routed = None
+        if added:
+            del emu.iat["HeapAlloc"]
+
+
 def test_the_character_routines_answer_as_the_handlers_do_for_every_byte(emu):
     """CharNextA with each byte value at the pointer and each of a few after it, and the lead-byte calls with each byte
     in each code page, in x86 and in Python: the same result for each."""

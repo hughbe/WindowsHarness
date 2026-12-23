@@ -1,23 +1,31 @@
-"""Where a 64-bit machine's heap keeps its small blocks' sizes and its lists of freed ones: in the machine's memory, so
-that leaf64's machine code for HeapAlloc and HeapFree works on them as Emulator.alloc and Emulator.free do. Which block
-an allocation gets doesn't depend on which of the two serves it.
+"""Where a machine's heap keeps its small blocks' sizes and its lists of freed ones: in the machine's memory, so that the
+machine code for HeapAlloc and HeapFree (leaf64's, and winapi's for a 32-bit program) works on them as Emulator.alloc and
+Emulator.free do. Which block an allocation gets doesn't depend on which of the two serves it.
 
-The table starts with the heap's top. The next word isn't 0 once the program has made a heap whose blocks may hold code,
-or let code run in the heap's memory (VirtualProtect): code that has run where a block goes has to be dropped from every
-thread's engine, which Emulator.alloc does and the machine code can't. After them, at HEAP_TABLE + room, is the address
-of the block with that room freed last, or 0. From ENTRIES on, each 16 bytes of the heap's first mapping have an entry
-of 4 bytes: for a block in use, LIVE with its room and its size (entry()), and for a freed one the block with the same
-room freed before it, or 0. The entries of blocks elsewhere (the heap grew) are in the dict `far`, and are left to
-Python."""
+The table starts with the heap's top. While the next word isn't 0, Python serves every HeapAlloc. At HEAP_TABLE + room is
+the address of the block with that room freed last, or 0. From ENTRIES on, each 16 bytes of the heap's first mapping have
+an entry of 4 bytes: for a block in use, LIVE with its room and its size (entry()), and for a freed one the block with the
+same room freed before it, or 0. The entries of blocks elsewhere (the heap grew) are in the dict `far`, and are left to
+Python.
+
+Code that has run where a block goes has to be dropped from every thread's engine, which Emulator.alloc does and the
+machine code can't. A 64-bit program's heap holds code only once the program has asked for that (HeapCreate, or
+VirtualProtect), which sets the table's second word (may_hold_code). A 32-bit program's may at any time, so its HeapAlloc
+looks at CODE_BITS, which has a bit for each page code has run in (pages.CodePages), and leaves such a page to Python."""
 
 from __future__ import annotations
 
+import ctypes
 from typing import Dict, Optional, Tuple
+
+from unicorn.unicorn_const import UC_PROT_READ
 
 SMALL = 0x1000  # the largest room, a block's size rounded up to 16, kept here
 HEAP_TABLE = 0xA0000000  # above every address a process can have, so nothing a program does can want it
 ENTRIES = HEAP_TABLE + 0x2000
 LIVE = 0x80000000
+SCRATCH = HEAP_TABLE + 0x1800  # words the 32-bit routines use, between the lists and the entries
+CODE_BITS = HEAP_TABLE - 0x100000  # pages.CodePages.bits, in a 32-bit process
 
 
 def entry(room: int, size: int) -> int:
@@ -30,12 +38,20 @@ class SmallBlocks:
 
     def __init__(self, emu, begin: int, size: int) -> None:
         self.begin, self.end = begin, begin + size
+        self.by_page = emu.arch.bits == 32
         length = ENTRIES - HEAP_TABLE + size // 4
         emu.map_memory(HEAP_TABLE, length)
         self.words = memoryview(emu.engine_set.host[HEAP_TABLE][3]).cast("I")
         self.first = (ENTRIES - HEAP_TABLE) // 4 - (begin >> 4)  # an address's entry is at first + (address >> 4)
         self.words[0] = begin
         emu.region_ends[HEAP_TABLE] = self._table_end
+        if emu.arch.bits == 32:
+            code = emu.engine_set.code_pages
+            if code.fill is None:  # not kept, without a C compiler
+                self.words[1] = 1
+            emu.map_memory(CODE_BITS, len(code.bits), UC_PROT_READ, ctypes.addressof(code.bits), code.memory)
+            # It says what the engines have translated, which a restore leaves alone, so none of it is saved.
+            emu.region_ends[CODE_BITS] = lambda: CODE_BITS
 
     def _table_end(self) -> int:
         """Past the entries of the blocks below the heap's top: those above it are 0."""
@@ -43,8 +59,10 @@ class SmallBlocks:
         return ENTRIES + ((top if self.begin <= top <= self.end else self.end) - self.begin) // 4
 
     def may_hold_code(self, begin: Optional[int] = None, end: int = 0) -> None:
-        """The program may run code in [begin, end), or in any block: if that is in the heap's first mapping, every
-        later HeapAlloc goes to Python."""
+        """A 64-bit program may run code in [begin, end), or in any block: if that is in the heap's first mapping,
+        every later HeapAlloc goes to Python."""
+        if self.by_page:
+            return  # CODE_BITS tells
         if begin is None or begin < self.end and end > self.begin:
             self.words[1] = 1
 
@@ -89,7 +107,7 @@ class SmallBlocks:
 
 
 class Sizes:
-    """The size of each block in use, by its address (Emulator.heap_sizes on a 64-bit machine): the small ones' from
+    """The size of each block in use, by its address (Emulator.heap_sizes): the small ones' from
     their table, the others' from the dict."""
 
     def __init__(self, emu) -> None:
