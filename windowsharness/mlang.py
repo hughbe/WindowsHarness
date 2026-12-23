@@ -15,9 +15,8 @@ import struct
 
 from .emu import EmuError
 from .mlang_tables import CHARSETS, CODE_PAGES, LANGUAGES, MIMECONTF_MIME_REGISTRY
-from .other import read_bstr
 from .standin import INTERFACES, StandIn, iid
-from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS
+from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS, lstrlenW
 
 S_OK, S_FALSE, E_FAIL, E_INVALIDARG = 0, 1, 0x80004005, 0x80070057
 CLASS_E_NOAGGREGATION, CLASS_E_CLASSNOTAVAILABLE = 0x80040110, 0x80040111
@@ -56,6 +55,12 @@ OTHER_INTERFACES = {
 CHARSET_LENGTH = 50
 MIMECPINFO = (64, CHARSET_LENGTH, CHARSET_LENGTH, CHARSET_LENGTH, 32, 32)
 MIMECPINFO_SIZE = 572
+
+
+def _name(emu, p: int) -> str:
+    """The name a BSTR argument gives. MLANG.DLL reads it to its NUL and never looks at the length before it, and
+    Outlook 2021 passes a string on its stack that has none."""
+    return emu.read(p, 2 * lstrlenW(emu, p)).decode("utf-16-le", "replace") if p else ""
 
 
 def _put_text(emu, p: int, text: str) -> None:
@@ -217,7 +222,7 @@ class MultiLanguage(StandIn):
         return S_OK
 
     def GetCharsetInfo(self, emu, charset, p_info):
-        found = CHARSETS[self._source(emu)].get(read_bstr(emu, charset).lower())
+        found = CHARSETS[self._source(emu)].get(_name(emu, charset).lower())
         if found is None:
             return E_FAIL
         cp, encoding, name = found
@@ -273,7 +278,7 @@ class MultiLanguage(StandIn):
         """S_FALSE when only the language, the name's first two letters, is known."""
         if not p_lcid or not name:
             return E_INVALIDARG
-        text = read_bstr(emu, name).lower()
+        text = _name(emu, name).lower()
         found = LANGUAGES.get(text, LANGUAGES.get(text[:2]))
         if found is None:
             return E_FAIL

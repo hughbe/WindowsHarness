@@ -210,3 +210,15 @@ def test_an_x64_machine_creates_it():
     assert other.CoCreateInstance(emu, clsid, 0, 1, iid, out) == 0
     assert info(GET_CODE_PAGE_INFO, 600, 1252, 0)(emu, emu.ptr(out))[0] == 0
     assert other.CoCreateInstance(emu, clsid, 1, 1, iid, out) == mlang.CLASS_E_NOAGGREGATION
+
+
+@pytest.mark.parametrize("before", [bytes(4), b"\x04\0\0\0", b"\xEE" * 4], ids=["zero", "short", "junk"])
+@pytest.mark.parametrize("slot, name", [(GET_CHARSET_INFO, "us-ascii"), (LCID_FROM_NAME, "en-gb")])
+def test_a_name_ends_at_its_nul(both, slot, name, before):
+    """The argument is a BSTR, but MLANG.DLL never reads its length, and Outlook 2021 passes a string on its stack."""
+    def call(emu, ml):
+        text = emu.alloc_bytes(before + name.encode("utf-16-le") + b"\0\0") + 4
+        out = emu.alloc_bytes(b"\xCC" * 0x80)
+        args = (out, text) if slot == LCID_FROM_NAME else (text, out)
+        return emu.vcall(ml, slot, *args) & 0xFFFFFFFF, bytes(emu.read(out, 0x80))
+    assert same(both, call)[0] == 0
