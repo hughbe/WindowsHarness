@@ -51,6 +51,7 @@ def _call(emu, function: int, *args: int) -> int:
 def emulator():
     """OUTLOOK.EXE, not started, with its MAPI logged on to a new profile with a Personal Folders file."""
     emu = messaging.emulator("2016", "OUTLOOK.EXE")
+    emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     realmapi.initialize(emu)
     if _call(emu, RUNTIME_SETUP[0], *(at(emu, table) for table in RUNTIME_SETUP[1:])):
         raise RuntimeError("the C run-time library's set-up failed")

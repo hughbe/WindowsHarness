@@ -616,19 +616,22 @@ def _leaf_routines() -> Dict[str, Callable]:
 
 def install(emu) -> None:
     """Map the handle table and give GlobalLock, GlobalUnlock, GlobalFlags and GlobalSize (and the Local calls
-    that are the same) their x86 routines, and the leaf calls theirs."""
+    that are the same) their x86 routines, and the leaf calls theirs. A 64-bit program's are leaf64.py's."""
     from . import user32  # noqa: F401  (the rectangle calls' handlers)
     from . import clock
 
     clock.set_now(emu, clock.START_US)
     emu.map_memory(HANDLE_TABLE, HANDLE_TABLE_SIZE)
     emu.region_ends[HANDLE_TABLE] = lambda: HANDLE_TABLE + 32 * (_handle_count(emu) + 1)
+    from . import leaf64, security, threads
+
+    security.make_pool(emu)
+    if emu.arch.bits == 64:
+        leaf64.install(emu)
+        return
     for name, (handler, answer) in ROUTINES.items():
         for alias in (name, "Local" + name[len("Global"):]):
             emu.add_routine(alias, handler, _routine(answer))
-    from . import security, threads
-
-    security.make_pool(emu)
     from . import codepages
 
     for name, build in {**_leaf_routines(), **security._routines(emu), **threads._routines()}.items():
@@ -1407,9 +1410,8 @@ def _get_proc_address(emu, module, name):
             emu.events.append(("GetProcAddress", system, key, 0))
             return 0
         if (system, key) not in stubs:
-            stubs[(system, key)] = emu.add_stub(
-                system, key if isinstance(key, str) else ordinal_handler_name(emu.handlers, system, key),
-                handler[0], handler[1])
+            function = key if isinstance(key, str) else ordinal_handler_name(emu.handlers, system, key)
+            stubs[(system, key)] = emu.looked_up(function, emu.add_stub(system, function, handler[0], handler[1]))
         return stubs[(system, key)]
     loaded = emu.module(module)
     if loaded:
@@ -1803,8 +1805,7 @@ def _section_buffer(emu, section):
         if section.get("path") is not None:
             data = bytes(emu.files.get(section["path"], b""))[:section["size"]]
             ctypes.memmove(buffer, data, len(data))
-        section["buffer"] = buffer
-        emu.__dict__.setdefault("_section_buffers", []).append(buffer)  # kept alive while Unicorn maps it
+        section["buffer"] = buffer  # each view keeps it alive too (map_memory), until it is unmapped
     return section["buffer"]
 
 
@@ -2757,11 +2758,15 @@ def TlsGetValue(emu, index):
 def TlsSetValue(emu, index, value):
     from .emu import TLS_MINIMUM_AVAILABLE
 
+    index &= 0xFFFFFFFF
     if index >= TLS_MINIMUM_AVAILABLE:
         emu.last_error = 87
         return 0
     emu.put_ptr(_tls_slot(emu, index), value)
     return 1
+
+
+TlsSetValue.whole_arguments = True  # the value is pointer-sized, and a 64-bit program may keep any number in it
 
 
 # Fiber local storage (Windows Vista and later): with no fibers, each thread has one, so an FLS index is a TLS slot,

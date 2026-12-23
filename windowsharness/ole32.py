@@ -208,18 +208,56 @@ class HGlobalStream(ByteStream):
         self.size = HANDLERS["GlobalSize"][0](emu, hglobal)
         self.shared = [1]  # clones share the block, and it is freed when the last of them goes
 
+    def _memory(self) -> int:
+        """Where the block is. The stream locks it and unlocks it again each time, so its lock count stays as it was."""
+        memory = HANDLERS["GlobalLock"][0](self.emu, self.hglobal)
+        HANDLERS["GlobalUnlock"][0](self.emu, self.hglobal)
+        return memory
+
+    def _resize(self, size: int) -> bool:
+        if size > HANDLERS["GlobalSize"][0](self.emu, self.hglobal):
+            return bool(HANDLERS["GlobalReAlloc"][0](self.emu, self.hglobal, size, GMEM_MOVEABLE))
+        return True
+
     def _get(self) -> bytearray:
-        if not self.size:
-            return bytearray()
-        return bytearray(self.emu.read(HANDLERS["GlobalLock"][0](self.emu, self.hglobal), self.size))
+        return bytearray(self.emu.read(self._memory(), self.size)) if self.size else bytearray()
 
     def _set(self, data: bytearray) -> None:
-        emu = self.emu
-        if len(data) > HANDLERS["GlobalSize"][0](emu, self.hglobal):
-            HANDLERS["GlobalReAlloc"][0](emu, self.hglobal, len(data), GMEM_MOVEABLE)
+        self._resize(len(data))
         if data:
-            emu.write(HANDLERS["GlobalLock"][0](emu, self.hglobal), bytes(data))
+            self.emu.write(self._memory(), bytes(data))
         self.size = len(data)
+
+    # Read and Write move only the bytes asked for: a program that writes a long stream a few bytes at a time would
+    # otherwise have all of it copied at each write.
+
+    def Read(self, emu, p_buf, count, p_read):
+        count = max(0, min(count, self.size - self.pos))
+        if count:
+            emu.write(p_buf, emu.read(self._memory() + self.pos, count))
+        self.pos += count
+        if p_read:
+            emu.put_u32(p_read, count)
+        return S_OK
+
+    def Write(self, emu, p_buf, count, p_written):
+        if not self.writable:
+            return STG_E_ACCESSDENIED
+        chunk = emu.read(p_buf, count) if count else b""
+        end = self.pos + count
+        size = max(end, self.size)
+        if not self._resize(size):
+            return E_OUTOFMEMORY
+        if size:
+            memory = self._memory()
+            if self.pos > self.size:
+                emu.write(memory + self.size, bytes(self.pos - self.size))
+            if count:
+                emu.write(memory + self.pos, chunk)
+        self.pos, self.size = end, size
+        if p_written:
+            emu.put_u32(p_written, count)
+        return S_OK
 
     def Clone(self, emu, p_out):
         other = HGlobalStream.__new__(HGlobalStream)

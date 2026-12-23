@@ -72,7 +72,7 @@ def file_item(emu, name: str, full: str, directory: bool) -> bytes:
     MS-DOS date and time, the attributes, then the long name and the 8.3 name."""
     import datetime
 
-    size = 0 if directory else len(emu.files.get(full, b""))
+    size = 0 if directory or full not in emu.files else emu.files.size(full)
     attributes = filesystem.FILE_ATTRIBUTE_DIRECTORY if directory else filesystem.attributes(emu, full)
     if attributes == 0xFFFFFFFF:  # not on the disk (a special folder not made yet): it has no attributes
         attributes = 0

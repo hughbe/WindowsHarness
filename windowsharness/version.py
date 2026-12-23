@@ -13,6 +13,7 @@ import struct
 from typing import List, Optional, Tuple
 
 from . import filesystem
+from .emu import host_file
 from .winapi import HANDLERS, api
 
 RT_VERSION = 16
@@ -24,12 +25,11 @@ def _file_bytes(emu, path: str) -> Optional[bytes]:
     folder."""
     full = filesystem.full_path(emu, path)
     if full in emu.files:
-        return bytes(emu.files[full])
+        return emu.files.contents(full)
     name = full.rsplit("\\", 1)[-1]
     library = getattr(emu, "libraries", {}).get(name)
     if library is not None and os.path.exists(library):
-        with open(library, "rb") as f:
-            return f.read()
+        return host_file(library)
     return None
 
 
@@ -37,18 +37,16 @@ def version_resource(data: bytes) -> Optional[bytes]:
     """The first RT_VERSION resource in a PE file, or None."""
     import pefile
 
+    from .emu import resource_type
+
     try:
         pe = pefile.PE(data=data, fast_load=True)
-        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
     except pefile.PEFormatError:
         return None
-    for kind in getattr(getattr(pe, "DIRECTORY_ENTRY_RESOURCE", None), "entries", []):
-        if kind.id != RT_VERSION:
-            continue
-        for name in kind.directory.entries:
-            for language in name.directory.entries:
-                entry = language.data.struct
-                return pe.get_data(entry.OffsetToData, entry.Size)
+    for name in resource_type(pe, RT_VERSION):
+        for language in name.directory.entries:
+            entry = language.data.struct
+            return pe.get_data(entry.OffsetToData, entry.Size)
     return None
 
 

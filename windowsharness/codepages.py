@@ -226,9 +226,9 @@ def installed(emu, cp: int) -> bool:
     return cp in DECODE or (cp in LEAD_BYTES and cp == ansi(emu))
 
 
-# The calls whose x86 routines (winapi._leaf_routines) answer FALSE for every byte, right only on a machine whose
-# code pages have no lead bytes
-DBCS_ROUTINES = ("IsDBCSLeadByte", "IsDBCSLeadByteEx")
+# The calls whose x86 routines (winapi._leaf_routines, leaf64.routines) take every byte for a character of its own,
+# right only on a machine whose code pages have no lead bytes
+DBCS_ROUTINES = ("IsDBCSLeadByte", "IsDBCSLeadByteEx", "CharNextA")
 
 
 def decode(data: bytes, cp: int) -> str:

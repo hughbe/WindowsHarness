@@ -105,6 +105,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, Tuple
 
 from . import binary
+from .emu import HostFile, host_file
 
 VERSIONS = ("97", "98", "2000", "2002", "2003", "2007", "2010", "2013", "2016", "2019", "2021")
 # The versions whose files are 64-bit, which run on 64-bit Windows.
@@ -1214,40 +1215,39 @@ def install_mapi(emu, version: str = "97") -> None:
     places = {"2007": OUTLOOK2007_PLACES, "2010": OUTLOOK2010_PLACES, "2013": OUTLOOK2013_PLACES,
               "2016": OUTLOOK2016_PLACES, "2019": OUTLOOK2016_PLACES, "2021": OUTLOOK2016_PLACES}.get(version, {})
     for name in MAPI_FILES[version]:
-        data = read(version, name)
         # Wherever an earlier install put the file, so no older copy is left to be loaded instead.
         for key in [key for key in emu.files if key.upper().endswith("\\" + name)]:
-            emu.files[key] = bytearray(data)
-        emu.files[places.get(name, folder) + "\\" + name] = bytearray(data)
+            emu.files[key] = HostFile(path(version, name))
+        emu.files[places.get(name, folder) + "\\" + name] = HostFile(path(version, name))
         libraries[name] = path(version, name)
     if version not in OFFICE_SHARED_FOLDERS:
-        emu.files[folder + "\\MAPISP32.EXE"] = bytearray(read(version, "MAPISP32.EXE"))
+        emu.files[folder + "\\MAPISP32.EXE"] = HostFile(path(version, "MAPISP32.EXE"))
         emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
     if version in OFFICE_SHARED_FOLDERS:
-        emu.files[OFFICE_SHARED_FOLDERS[version] + "\\MSO.DLL"] = bytearray(read(version, "MSO.DLL"))
+        emu.files[OFFICE_SHARED_FOLDERS[version] + "\\MSO.DLL"] = HostFile(path(version, "MSO.DLL"))
         libraries["MSO.DLL"] = path(version, "MSO.DLL")
         if version in ("2010", "2013"):
             for name in ("MSORES.DLL", "OFFICE.ODF", "MSOINTL.DLL"):
                 libraries[name] = path(version, name)
         if version in OFFICE_PACKAGES:
             for name, where in OFFICE_PACKAGES[version].shared.items():
-                emu.files[where] = bytearray(read(version, name))
+                emu.files[where] = HostFile(path(version, name))
                 libraries[name] = path(version, name)
     if version in MAPI_FOLDERS:
         from . import registry
 
         for name in MAPI_FILES[version][1:]:
-            emu.files[MAPI_FOLDERS[version] + "\\" + name] = bytearray(read(version, name))
+            emu.files[MAPI_FOLDERS[version] + "\\" + name] = HostFile(path(version, name))
         # MSMAPI32.DLL reads the MAPISVC.INF beside it.
-        emu.files[MAPI_FOLDERS[version] + "\\MAPISVC.INF"] = bytearray(read(version, "MAPISVC.INF"))
+        emu.files[MAPI_FOLDERS[version] + "\\MAPISVC.INF"] = HostFile(path(version, "MAPISVC.INF"))
         registry.import_registration(emu, OUTLOOK2000_KEYS, {"<mapi folder>": MAPI_FOLDERS[version]})
     if version == "2003":
         from . import msi
 
         for category, qualifier, name in OUTLOOK2003_COMPONENTS:
             msi.publish(emu, category, qualifier, OUTLOOK2003_MAPI_FOLDER + "\\" + name)
-        emu.files[OUTLOOK2003_MAPI_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
-        emu.files[OUTLOOK2003_FOLDER + "\\RTFHTML.DLL"] = bytearray(read(version, "RTFHTML.DLL"))
+        emu.files[OUTLOOK2003_MAPI_FOLDER + "\\SCANPST.EXE"] = HostFile(path(version, "SCANPST.EXE"))
+        emu.files[OUTLOOK2003_FOLDER + "\\RTFHTML.DLL"] = HostFile(path(version, "RTFHTML.DLL"))
         libraries["RTFHTML.DLL"] = path(version, "RTFHTML.DLL")
         registry.import_registration(emu, OUTLOOK2003_KEYS, {"<outlook folder>": OUTLOOK2003_FOLDER})
     if version == "2007":
@@ -1255,7 +1255,7 @@ def install_mapi(emu, version: str = "97") -> None:
 
         for category, qualifier, where in OUTLOOK2007_COMPONENTS:
             msi.publish(emu, category, qualifier, where)
-        emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
+        emu.files[OUTLOOK2007_FOLDER + "\\SCANPST.EXE"] = HostFile(path(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": OUTLOOK2007_FOLDER})
     if version in ("2010", "2013", "2016", "2019", "2021"):
         from . import msi, registry
@@ -1275,7 +1275,7 @@ def install_mapi(emu, version: str = "97") -> None:
             msi.install_product(emu, package.language_product, package.language_components, package.language_features)
             registry.import_registration(emu, package.keys, {})
         if version in SCANPST_FILES:
-            emu.files[folder + "\\SCANPST.EXE"] = bytearray(read(version, "SCANPST.EXE"))
+            emu.files[folder + "\\SCANPST.EXE"] = HostFile(path(version, "SCANPST.EXE"))
         registry.import_registration(emu, OUTLOOK2007_KEYS, {"<outlook folder>": folder})
     if version in ("2002", "2003", "2007", "2010", "2013"):
         _install_ie5(emu, version)
@@ -1291,7 +1291,7 @@ def _install_ie5(emu, version: str) -> None:
     folder = system_directory(emu).upper()
     libraries = emu.__dict__.setdefault("libraries", {})
     for name in IE5_FILES:
-        emu.files[folder + "\\" + name] = bytearray(read(version, name))
+        emu.files[folder + "\\" + name] = HostFile(path(version, name))
         libraries[name] = path(version, name)
     if not emu.module_named("MLANG.DLL") and not load_library_now(emu, "MLANG.DLL", path(version, "MLANG.DLL")):
         raise EmuError("dllmain", "MLANG.DLL's DllMain failed", 0)
@@ -1307,8 +1307,8 @@ def emulator(version: str = "97", program: str = "SCANPST.EXE"):
     `program` names another of the version's programs to hold instead."""
     from .emu import Emulator
 
-    image = scanpst_exe(version) if program == "SCANPST.EXE" else read(version, program)
-    emu = Emulator(data=image)
+    file = path(version, program)
+    emu = Emulator(data=host_file(file))
     # After the machine: making it imports these modules in the order they depend on each other.
     from . import mapisvc, registry
     from .filesystem import system_directory
@@ -1330,14 +1330,14 @@ def emulator(version: str = "97", program: str = "SCANPST.EXE"):
     emu.uncounted_over = 20_000_000
     folder = system_directory(emu).upper()
     emu.module_path = f"{folder}\\{program}".encode()
-    emu.files[f"{folder}\\{program}"] = bytearray(image)
+    emu.files[f"{folder}\\{program}"] = HostFile(file)
     registry.install_windows_keys(emu)
     if version in X64_VERSIONS:
         mlang.install(emu)
     libraries = emu.__dict__.setdefault("libraries", {})
     for name in RUNTIME[version] + SCANPST_FILES.get(version, ()):
         place = RUNTIME_FOLDERS.get(version, folder) if name in RUNTIME[version] else folder
-        emu.files[place + "\\" + name] = bytearray(read(version, name))
+        emu.files[place + "\\" + name] = HostFile(path(version, name))
         libraries[name] = path(version, name)
     if version in SETUP_TABLE:
         mapisvc.install_inf(emu, mapisvc.build_inf(read(version, SETUP_TABLE[version]).decode("cp1252")))

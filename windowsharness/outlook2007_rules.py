@@ -39,6 +39,7 @@ PROFILE = "Rules"
 def emulator():
     """OUTLOOK.EXE, not started, with its MAPI logged on to a new profile with a Personal Folders file."""
     emu = messaging.emulator("2007", "OUTLOOK.EXE")
+    emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     realmapi.initialize(emu)
     if emu.call(*RUNTIME_SETUP, budget=BUDGET):
         raise RuntimeError("the C run-time library's set-up failed")

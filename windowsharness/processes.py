@@ -33,7 +33,7 @@ from __future__ import annotations
 import struct
 from typing import Callable, Dict, Optional, Tuple
 
-from . import clock, codepages, network, system, threads, winapi
+from . import clock, codepages, leaf64, network, system, threads, winapi
 from .emu import EmuError
 from .winapi import api
 
@@ -122,7 +122,7 @@ def create(emu, path: str, command: str) -> Tuple[int, int, int, int]:
     child.machine = m
     child.process_id = pid
     child.clock_root = emu.__dict__.get("clock_root") or emu
-    for name in winapi.CLOCK_ROUTINES:  # they read the clock in their own process's memory
+    for name in {**winapi.CLOCK_ROUTINES, **leaf64.CLOCK_ROUTINES}:  # they read the clock in their own process's memory
         child.fast_routes.pop(name, None)
     child.thread_id_base = threads.MAIN_THREAD_ID + THREAD_ID_RANGE * (pid - FIRST_PROCESS_ID)
     child.files = emu.files

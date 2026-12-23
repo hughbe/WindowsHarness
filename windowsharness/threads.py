@@ -510,6 +510,10 @@ def _suspend_until(emu, me: Thread, ready: Callable[[], bool], timeout_ms: int,
         if me.deadline is not None and clock.now(emu) >= me.deadline:
             me.deadline = me.probe = None
             return False
+        if me.probe is _turn:
+            # It gave the others a turn (yield_turn) and one of them took what it had seen: its wait starts now.
+            me.deadline = _deadline(emu, timeout_ms)
+            me.probe = probe or ready
         raise Suspend()
     if ready():
         return True
@@ -520,6 +524,11 @@ def _suspend_until(emu, me: Thread, ready: Callable[[], bool], timeout_ms: int,
     raise Suspend()
 
 
+def _turn() -> bool:
+    """The probe of a thread that only gives the others a turn: it can always run again."""
+    return True
+
+
 def yield_turn(emu) -> None:
     """A thread other than the first, back in its own message loop: let the others have a turn before it takes
     the next message, as Windows' scheduler would while it works through its queue. A program that polls by
@@ -528,7 +537,7 @@ def yield_turn(emu) -> None:
     me = current(emu)
     if me.id == MAIN_THREAD_ID or emu.depth != me.base_depth or me.retried:
         return
-    me.probe = lambda: True
+    me.probe = _turn
     raise Suspend()
 
 

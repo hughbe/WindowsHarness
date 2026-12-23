@@ -32,6 +32,7 @@ import pickle
 import struct
 import threading
 import time
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -40,6 +41,8 @@ from unicorn import (
     UC_ARCH_X86,
     UC_HOOK_CODE,
     UC_HOOK_MEM_INVALID,
+    UC_HOOK_MEM_READ,
+    UC_HOOK_MEM_WRITE,
     UC_PROT_ALL,
     Uc,
     UcError,
@@ -61,6 +64,7 @@ pefile.MAX_IMPORT_SYMBOLS = 0x10000
 
 from . import arch, binary
 from .budget import Budget
+from . import pages
 
 PAGE = 0x1000
 STACK_BASE = 0x10000000
@@ -104,6 +108,10 @@ ROUTINE_SIZE = 0x10000
 # code makes Unicorn drop that page's translations.
 ROUTINE_SCRATCH = ROUTINE_BASE + ROUTINE_SIZE - 0x1000
 CLOCK_WORDS = ROUTINE_SCRATCH + 0x800  # the machine's clock (clock.py), which GetTickCount's routine reads and moves on
+# The jumps GetProcAddress gives for calls with a routine (Emulator.looked_up): 8 bytes of code each, and the pointers
+# they go through, on the routines' own page of data
+JUMPS, JUMP_LIMIT = ROUTINE_SCRATCH - 0x600, 192
+JUMP_POINTERS = ROUTINE_SCRATCH + 0xA00
 
 RT_STRING = 6
 # Where the block budget counts (Budget): everything but the stub page and the x86 routines. A call runs a stub's `ret`
@@ -118,16 +126,64 @@ STALE_CODE_LIMIT = 4096  # pages kept for an engine that isn't running before it
 
 
 _BASERELOC = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]
+_RESOURCE = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]
 _EXCEPTION = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"]
+
+
+class _PE(pefile.PE):
+    """A PE whose resources are parsed when something first asks for them: Office's libraries of icons have tens of
+    thousands, and most runs look at none."""
+
+    def __getattr__(self, name):
+        if name == "DIRECTORY_ENTRY_RESOURCE" and not self.__dict__.get("_resources_parsed"):
+            self._resources_parsed = True
+            self.parse_data_directories(directories=[_RESOURCE])
+            if name in self.__dict__:
+                return self.__dict__[name]
+        raise AttributeError(name)
 
 
 def _parse_pe(data: bytes) -> pefile.PE:
     """Parse a PE without its base relocation table, which is only needed to move the image and is most of what
-    pefile's full parse spends its time on. `_relocated_image` reads it when the image is moved."""
-    pe = pefile.PE(data=data, fast_load=True)
+    pefile's full parse spends its time on. `_relocated_image` reads it when the image is moved. Its resources wait
+    until they are asked for (_PE)."""
+    pe = _PE(data=data, fast_load=True)
     pe.parse_data_directories(directories=[i for i in range(len(pe.OPTIONAL_HEADER.DATA_DIRECTORY))
-                                           if i not in (_BASERELOC, _EXCEPTION)])
+                                           if i not in (_BASERELOC, _EXCEPTION, _RESOURCE)])
     return pe
+
+
+def resource_type(pe: pefile.PE, kind: int) -> List[SimpleNamespace]:
+    """The resources of one type (a number), read without parsing the others: what pefile's tree holds below it, an
+    entry for each name (`id`, or None for one named by a string, and `directory.entries`), and in each an entry for
+    each language (`id`, and `data.struct` with OffsetToData and Size)."""
+    if "DIRECTORY_ENTRY_RESOURCE" in pe.__dict__:
+        return [e for k in pe.DIRECTORY_ENTRY_RESOURCE.entries if k.id == kind for e in k.directory.entries]
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    if len(directories) <= _RESOURCE or not directories[_RESOURCE].VirtualAddress:
+        return []
+    root = directories[_RESOURCE].VirtualAddress
+
+    def entries(at: int) -> List[Tuple[Optional[int], int]]:
+        named, numbered = struct.unpack("<HH", pe.get_data(root + at + 12, 4))
+        table = pe.get_data(root + at + 16, 8 * (named + numbered))
+        return [(None if ident >> 31 else ident, offset) for ident, offset in struct.iter_unpack("<II", table)]
+
+    def languages(at: int) -> SimpleNamespace:
+        found = []
+        for ident, offset in entries(at):
+            rva, size = struct.unpack("<II", pe.get_data(root + offset, 8))
+            found.append(SimpleNamespace(id=ident, data=SimpleNamespace(struct=SimpleNamespace(OffsetToData=rva,
+                                                                                               Size=size))))
+        return SimpleNamespace(entries=found)
+
+    try:
+        return [SimpleNamespace(id=ident, directory=languages(offset & 0x7FFFFFFF))
+                for number, names in entries(0) if number == kind and names >> 31
+                for ident, offset in entries(names & 0x7FFFFFFF)]
+    except (struct.error, pefile.PEFormatError):  # a damaged directory, of which pefile keeps what it can
+        return [e for k in getattr(pe, "DIRECTORY_ENTRY_RESOURCE", SimpleNamespace(entries=[])).entries
+                if k.id == kind for e in k.directory.entries]
 
 
 def _relocated_image(pe: pefile.PE, base: int) -> bytes:
@@ -164,7 +220,8 @@ def _relocated_image(pe: pefile.PE, base: int) -> bytes:
 _DWORD, _QWORD = struct.Struct("<I"), struct.Struct("<Q")
 
 
-# Parsed images, shared by every emulator in this process: {(SHA-1 of the file, base or None): (pe, image, strings)}.
+# Parsed images, shared by every emulator in this process: {(the file's identity on the host's disk (host_file), or the
+# SHA-1 of its bytes; base or None): (pe, image, strings)}.
 # Parsing a DLL costs a large part of starting Outlook, and each test starts it again with the same files. The objects
 # are only read once loaded; a relocated image is kept apart from the image at its own base.
 _IMAGES: Dict[Tuple[bytes, Optional[int]], Tuple[pefile.PE, bytes, Dict[int, str]]] = {}
@@ -191,11 +248,95 @@ def export_table(pe) -> List[Tuple[int, Optional[str], int, bool]]:
             for index, rva in enumerate(addresses) if rva]
 
 
+def host_file(path: str):
+    """A file's bytes, mapped from the disk and read only as they are used: macOS can drop the pages again, where a
+    copy in this process stays for as long as the parsed image does."""
+    with open(path, "rb") as f:
+        if not os.fstat(f.fileno()).st_size:
+            return b""
+        status = os.fstat(f.fileno())
+        data = _HostBytes(f.fileno(), 0, access=mmap.ACCESS_READ)
+        data.identity = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
+        return data
+
+
+class _HostBytes(mmap.mmap):
+    """A mapped file that knows which file it is, so a parsed image is found again without hashing its bytes."""
+
+
+class HostFile:
+    """A file of the emulated disk that nothing has opened yet: where its bytes are on the host."""
+    __slots__ = ("path",)
+
+    def __init__(self, path: str):
+        self.path = path
+
+
+class Files(dict):
+    """The emulated disk: bytearrays by upper-case path. A HostFile given as a value is read the first time the file
+    is asked for, so the DLLs a program could load but doesn't open take no memory."""
+
+    def __getitem__(self, name):
+        value = dict.__getitem__(self, name)
+        if type(value) is HostFile:
+            with open(value.path, "rb") as f:
+                value = bytearray(f.read())
+            dict.__setitem__(self, name, value)
+        return value
+
+    def get(self, name, default=None):
+        return self[name] if name in self else default
+
+    def setdefault(self, name, default=None):
+        dict.setdefault(self, name, default)
+        return self[name]
+
+    def pop(self, name, *default):
+        if name in self:
+            value = self[name]
+            del self[name]
+            return value
+        return dict.pop(self, name, *default)
+
+    def values(self):
+        return [self[name] for name in self]
+
+    def items(self):
+        return [(name, self[name]) for name in self]
+
+    def copy(self):
+        return Files(self.unread())
+
+    def contents(self, name):
+        """A file's bytes to look at and not change: straight from the host for one nothing has opened."""
+        value = dict.__getitem__(self, name)
+        return host_file(value.path) if type(value) is HostFile else bytes(value)
+
+    def size(self, name) -> int:
+        value = dict.__getitem__(self, name)
+        return os.path.getsize(value.path) if type(value) is HostFile else len(value)
+
+    def unread(self) -> dict:
+        """The disk with its unread files left as HostFiles."""
+        return {name: dict.__getitem__(self, name) for name in self}
+
+    def __reduce__(self):  # a snapshot's pickle or deep copy
+        return Files, (self.unread(),)
+
+
+def _headers(data) -> Tuple[int, int]:
+    """(ImageBase, SizeOfImage) from a PE file's optional header, without parsing the rest."""
+    at = struct.unpack_from("<I", data, 0x3C)[0] + 24
+    wide = struct.unpack_from("<H", data, at)[0] == 0x20B  # PE32+
+    return struct.unpack_from("<Q" if wide else "<I", data, at + (24 if wide else 28))[0], struct.unpack_from(
+        "<I", data, at + 56)[0]
+
+
 def _image(data: bytes, base: Optional[int] = None):
     """(pe, memory-mapped image, its string table) for a file's bytes, moved to `base` if one is given."""
     import hashlib
 
-    key = (hashlib.sha1(data).digest(), base)
+    key = (getattr(data, "identity", None) or hashlib.sha1(data).digest(), base)
     found = _IMAGES.get(key)
     if found is None:
         if len(_IMAGES) >= 128:  # programs made on the fly (a test's own bytes) don't pile up
@@ -311,6 +452,39 @@ def _add_code_hook(uc: Uc, fn: Callable, begin: int, end: int) -> int:
     if status:
         raise UcError(status)
     uc._callbacks[handle.value] = pointer  # kept alive as long as the hook
+    return handle.value
+
+
+def _bad_memory_callback(uc: Uc, fn: Callable):
+    """The C function for hooks of UC_HOOK_MEM_INVALID that calls fn(uc, access, address, size, value, None) and leaves
+    the access unhandled, for _hook_bad_memory. As the binding does, an exception fn raises stops the run and is
+    raised again by emu_start."""
+    from unicorn.unicorn_py3.unicorn import HOOK_MEM_INVALID_CFUNC
+
+    def callback(_handle, access, address, size, value, _key):
+        try:
+            return bool(fn(uc, access, address, size, value, None))
+        except BaseException as exc:
+            if uc._hook_exception is None:
+                uc._hook_exception = exc
+            uc.emu_stop()
+            return False
+
+    return HOOK_MEM_INVALID_CFUNC(callback)
+
+
+def _hook_bad_memory(uc: Uc, begin: int, end: int) -> int:
+    """Call the engine's bad_memory for accesses to [begin, end] that can't be made. Returns the hook's handle."""
+    import ctypes
+
+    from unicorn.unicorn_py3.unicorn import uc_hook_h, uclib
+
+    handle = uc_hook_h()
+    status = uclib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_MEM_INVALID, uc.bad_memory, ctypes.c_void_p(0),
+                               ctypes.c_uint64(begin), ctypes.c_uint64(end))
+    if status:
+        raise UcError(status)
+    uc._callbacks[handle.value] = uc.bad_memory  # for the binding's hook_del
     return handle.value
 
 
@@ -438,6 +612,10 @@ class EngineSet:
         # {id of each engine: its handle there})
         self.hooks: Dict[int, tuple] = {}
         self.workers: List[object] = []  # idle workers (threads.py)
+        self.code_pages = pages.CodePages()
+        self.code_pages.install(first)
+        self.budgets: List[Budget] = []  # each engine's
+        self.counting = True  # whether they have their hooks (Emulator._count_blocks)
 
 
 class Suspend(Exception):
@@ -472,16 +650,16 @@ class Emulator:
         from . import winrt  # noqa: F401  (COMBASE.DLL: the Windows Runtime)
 
         if data is None:
-            with open(exe_path or binary.path("ORGCHART.EXE"), "rb") as f:
-                data = f.read()
+            data = host_file(exe_path or binary.path("ORGCHART.EXE"))
         # At its own base: get_memory_mapped_image(ImageBase=...) would apply every relocation to move it nowhere.
-        self.pe, self.image, strings = _image(data)
-        self.arch = arch.of(self.pe.FILE_HEADER.Machine)
-        self.pointer_size = self.arch.pointer
-        self.base = self.pe.OPTIONAL_HEADER.ImageBase
+        self.base = _headers(data)[0]
         if self.base > arch.LOW:
             self.base = PROGRAM_64
             self.pe, self.image, strings = _image(data, self.base)
+        else:
+            self.pe, self.image, strings = _image(data)
+        self.arch = arch.of(self.pe.FILE_HEADER.Machine)
+        self.pointer_size = self.arch.pointer
         self.is_dll = bool(self.pe.FILE_HEADER.Characteristics & 0x2000)
         image_end = self.base + _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
         overlaps = self.base < STACK_BASE + STACK_SIZE and STACK_BASE < image_end
@@ -493,6 +671,7 @@ class Emulator:
         self.engine_set = EngineSet(self.uc)
         # Added before any code is translated, so every block counts.
         self._counter = Budget(self.uc, BUDGET_RANGES)
+        self.engine_set.budgets.append(self._counter)
         self._calls = 0  # call() and resume() running, outermost first
         self._map_image()
         self.map_memory(self.stack_base, STACK_SIZE)
@@ -516,7 +695,7 @@ class Emulator:
         self.api_log: List[ApiCall] = []
         self.log_apis = True
         self.messages: List[str] = []  # text of every MessageBoxA
-        self.files: Dict[str, bytearray] = {}  # virtual file system, keyed by upper-case path
+        self.files: Dict[str, bytearray] = Files()  # virtual file system, keyed by upper-case path
         self.handles: Dict[int, List] = {}  # handle -> [path, position]
         self.last_error = 0
         self.command_line = winapi.EXE_PATH
@@ -547,6 +726,7 @@ class Emulator:
         self.writable_slots: Dict[int, bytes] = {}
         self.jump_room: Dict[int, int] = {}  # {an address in the room for a jump: its stub} (PATCHED_BY_PROGRAMS)
         self.slot_pops: Dict[int, int] = {}  # what each stub slot's RET pops (_write_slot)
+        self.jumps: List[Tuple[int, int, int]] = []  # looked_up's: where each is, its pointer, and the stub
         self.entry_stubs: Dict[str, int] = {}  # the functions that start with an instruction, by name (entry_stub)
         self.entries: set = set()  # the addresses of their instructions, which aren't stubs
         # Each import bound to a stub: [(address of its pointer, slot)] by name, for route_fast.
@@ -555,7 +735,7 @@ class Emulator:
         # routine stands in for and what builds it, by import name; the routine of each slot; and the target each
         # import's pointer was given. `fast_routines` off sends every call to its Python handler.
         self.fast_routes: Dict[str, Tuple[Callable, Callable[[int, int], bytes]]] = {}
-        self.fast_routines = self.arch.bits == 32  # the routines are 32-bit code
+        self.fast_routines = True
         self._routines: Dict[int, int] = {}
         self._routine_top = ROUTINE_BASE
         self._routed: Optional[Dict[int, int]] = None
@@ -597,6 +777,7 @@ class Emulator:
         self.runs = 0  # emulator runs started, so _on_stub can tell whether code ran inside a stub
         # A run whose budget is at least this runs uncounted (see BLOCKS_PER_STUB_CALL); None counts every run.
         self.uncounted_over: Optional[int] = None
+        self.keeps_count = False  # the block hooks were put back once, and stay (_count_blocks)
         self.stub_calls = 0
         self.stub_limit = 1 << 62  # stub_calls at which the current uncounted call has used up its budget
         self.deadline: Optional[Tuple[float, str]] = None  # set_deadline's (time.monotonic() limit, what it limits)
@@ -698,7 +879,8 @@ class Emulator:
         mem_map_ptr, mem_unmap and mem_protect change every engine's memory (map_memory and the others)."""
         _add_code_hook(uc, self._on_stub, STUB_BASE, STUB_BASE + STUB_SIZE - 1)
         uc.raw_hook_add, uc.raw_hook_del = uc.hook_add, uc.hook_del
-        uc.raw_hook_add(UC_HOOK_MEM_INVALID, self._on_bad_memory)
+        uc.bad_memory, uc.bad_memory_hooks = _bad_memory_callback(uc, self._on_bad_memory), {}
+        self._watch_bad_memory([uc])
         for args, kwargs, handles in self.engine_set.hooks.values():
             handles[id(uc)] = uc.raw_hook_add(*args, **kwargs)
         uc.hook_add, uc.hook_del = self._hook_add, self._hook_del
@@ -716,6 +898,9 @@ class Emulator:
         handle = handles[id(engines[0])]
         self.engine_set.hooks[handle] = (args, kwargs, handles)
         self.hook_callbacks[handle] = (callback, user_data)
+        if htype & (UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE):
+            for e in engines:  # the pages already written to have quick entries, whose stores call no hook
+                pages.forget(e)
         if begin <= end and end - begin <= 0x100000:
             for e in engines:
                 e.ctl_remove_cache(begin, end + 1)
@@ -746,6 +931,7 @@ class Emulator:
         for e in self.engine_set.engines:
             e.raw_mem_map_ptr(begin, size, perms, host)
         self.engine_set.host[begin] = [size, perms, host, keep]
+        self._watch_bad_memory()
 
     def _split_at(self, at: int) -> None:
         """Make `at` the start of a region, if a region has it inside: the two parts keep the same host memory."""
@@ -768,6 +954,29 @@ class Emulator:
             for e in self.engine_set.engines:
                 e.raw_mem_unmap(start, host[start][0])
             del host[start]
+        self._watch_bad_memory()
+
+    def _watch_bad_memory(self, engines: Optional[List[Uc]] = None) -> None:
+        """Keep each engine's bad-memory hooks on the addresses where an access can fail: those with no memory, and
+        those whose region doesn't allow everything. Unicorn takes a page with such a hook for one whose every store
+        must be looked at, so one hook on all of memory would make every store slow (pages.py)."""
+        wanted, at = set(), 0
+        host = self.engine_set.host
+        for start in sorted(host):
+            size, perms = host[start][:2]
+            if perms & UC_PROT_ALL == UC_PROT_ALL:
+                if start > at:
+                    wanted.add((at, start - 1))
+                at = start + size
+        wanted.add((at, (1 << 64) - 1))
+        for e in engines or self.engine_set.engines:
+            hooks = e.__dict__.get("bad_memory_hooks")
+            if hooks is None:
+                continue  # an engine being made, before its hooks
+            for span in wanted - hooks.keys():
+                hooks[span] = _hook_bad_memory(e, *span)
+            for span in hooks.keys() - wanted:
+                e.raw_hook_del(hooks.pop(span))
 
     def protect_memory(self, begin: int, size: int, perms: int) -> None:
         self._split_at(begin)
@@ -777,13 +986,16 @@ class Emulator:
             for e in self.engine_set.engines:
                 e.raw_mem_protect(start, host[start][0], perms)
             host[start][1] = perms
+        self._watch_bad_memory()
 
     def drop_code(self, begin: int, end: int) -> None:
         """Drop the translations of the code in [begin, end), which a host-side write has changed: now on the engine
         that is running, and on the process's other engines before they next run (sync_code), by page: the same
         pages are written over and over (stacks, heap blocks), and each is then dropped once."""
-        self.uc.ctl_remove_cache(begin, end)
         engines = self.engine_set.engines
+        if not self.engine_set.code_pages.any(begin, end):
+            return  # nothing has run there on any engine
+        self.uc.ctl_remove_cache(begin, end)
         if len(engines) > 1:
             first, last = begin >> 12, (end - 1) >> 12
             for e in engines:
@@ -817,13 +1029,30 @@ class Emulator:
         uc = new_engine(self.arch.mode)
         _fast_unicorn(uc)
         _engine_memory(uc)
+        self.engine_set.code_pages.install(uc)
         for start, (size, perms, host, _) in sorted(self.engine_set.host.items()):
             uc.raw_mem_map_ptr(start, size, perms, host)
-        counter = Budget(uc, BUDGET_RANGES)
+        counter = Budget(uc, BUDGET_RANGES, attached=self.engine_set.counting)
+        self.engine_set.budgets.append(counter)
         self._engine_hooks(uc)
         uc.context_restore(self.engine_set.engines[0].context_save())
         self.engine_set.engines.append(uc)
         return uc, counter
+
+    def _count_blocks(self, wanted: bool) -> bool:
+        """For an outermost call that is about to run: take the block hooks off for an uncounted run, or put them back
+        for a counted one. Once put back they stay, so an emulator that makes both kinds of call doesn't drop its
+        translations at each change; and they stay once there are workers, whose engines may hold a parked thread.
+        Returns whether blocks are counted."""
+        engines = self.engine_set
+        if wanted and not engines.counting:
+            for budget in engines.budgets:
+                budget.attach()
+            engines.counting = self.keeps_count = True
+        elif not wanted and engines.counting and not self.keeps_count and len(engines.engines) == 1:
+            engines.budgets[0].detach()
+            engines.counting = False
+        return engines.counting
 
     def run_state(self) -> tuple:
         """The attributes of the run on this host stack (RUN_STATE), to put back with set_run_state."""
@@ -946,7 +1175,10 @@ class Emulator:
                 self.writable_slots.setdefault(slot, bytes(self.uc.mem_read(slot, 4)))
 
     def _rewrite_slots(self) -> None:
-        """Write every slot's return again, after memory is restored from a snapshot taken before some existed."""
+        """Write every slot's return again, and every jump of looked_up's, after memory is restored from a snapshot
+        taken before some existed."""
+        for jump in self.jumps:
+            self._write_jump(*jump)
         page = bytearray(self.uc.read_bytes(STUB_BASE, STUB_SIZE))
         for slot, pop in self.slot_pops.items():
             at = slot - STUB_BASE
@@ -1007,10 +1239,28 @@ class Emulator:
                     routed[pointer] = target
         self._routed, self._routed_for = routed, routed_for
 
+    def looked_up(self, name: str, slot: int) -> int:
+        """The address GetProcAddress gives a 64-bit program for a function whose stub is `slot`: a jump that leads to
+        the function's routine whenever an import's pointer would (route_fast), or the stub itself for a function with
+        no routine and for one whose first bytes programs read or write over."""
+        if (self.arch.bits != 64 or name not in self.fast_routes or name in PATCHED_BY_PROGRAMS
+                or name in HOOKED_BY_PROGRAMS or len(self.jumps) >= JUMP_LIMIT):
+            return slot
+        at, cell = JUMPS + 8 * len(self.jumps), JUMP_POINTERS + 8 * len(self.jumps)
+        self.jumps.append((at, cell, slot))
+        self._write_jump(at, cell, slot)
+        self.iat.setdefault(name, []).append((cell, slot))
+        return at
+
+    def _write_jump(self, at: int, cell: int, slot: int) -> None:
+        self.uc.mem_write(cell, self.arch.pack(slot))
+        self.uc.mem_write(at, b"\xFF\x25" + struct.pack("<i", cell - (at + 6)))  # jmp [cell]
+        self.drop_code(at, at + 6)
+
     def _build_routine(self, slot: int, build: Callable[[int, int], bytes]) -> int:
         address = self._routine_top
         code = build(address, slot)
-        if address + len(code) > ROUTINE_SCRATCH:
+        if address + len(code) > JUMPS:
             raise MemoryError("no room for x86 routines")
         self.uc.mem_write(address, code)
         self.drop_code(address, address + len(code))
@@ -1066,16 +1316,18 @@ class Emulator:
 
         With `data_only` it is mapped as LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE maps one: for its resources,
         wherever there is room, with nothing linked and no code to run."""
-        with open(path, "rb") as f:
-            data = f.read()
-        pe, image, strings = _image(data)
-        size = _align(pe.OPTIONAL_HEADER.SizeOfImage)
-        base = preferred = pe.OPTIONAL_HEADER.ImageBase
-        if data_only:
-            base = self._free_base(base if base <= arch.LOW else MODULES_64, size)
-        elif base > arch.LOW:
+        data = host_file(path)
+        preferred, size = _headers(data)
+        base, size = preferred, _align(size)
+        if base > arch.LOW and not data_only:
             base = self._free_base(MODULES_64, size)
             pe, image, strings = _image(data, base)
+        else:
+            pe, image, strings = _image(data)
+        if data_only:
+            base = self._free_base(base if base <= arch.LOW else MODULES_64, size)
+        elif preferred > arch.LOW:
+            pass
         elif self._free_base(base, size) != base and not pe.FILE_HEADER.Characteristics & 0x1:
             # Its own base is taken: Windows' loader puts it elsewhere and applies its base relocations
             # (IMAGE_FILE_RELOCS_STRIPPED is not set).
@@ -1151,25 +1403,20 @@ class Emulator:
     def _load_strings(self, pe: Optional[pefile.PE] = None, image: Optional[bytes] = None) -> Dict[int, str]:
         strings: Dict[int, str] = {}
         pe = pe or self.pe
-        if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
-            return strings
         from .winapi import language_copy
 
         image = image if image is not None else self.image
-        for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:
-            if kind.id != RT_STRING:
-                continue
-            for block in kind.directory.entries:
-                for lang in (language_copy(block),):
-                    rva, size = lang.data.struct.OffsetToData, lang.data.struct.Size
-                    data = image[rva : rva + size]
-                    pos = 0
-                    for i in range(16):
-                        (n,) = struct.unpack_from("<H", data, pos)
-                        pos += 2
-                        if n:
-                            strings[(block.id - 1) * 16 + i] = data[pos : pos + 2 * n].decode("utf-16-le")
-                        pos += 2 * n
+        for block in resource_type(pe, RT_STRING):
+            lang = language_copy(block)
+            rva, size = lang.data.struct.OffsetToData, lang.data.struct.Size
+            data = image[rva : rva + size]
+            pos = 0
+            for i in range(16):
+                (n,) = struct.unpack_from("<H", data, pos)
+                pos += 2
+                if n:
+                    strings[(block.id - 1) * 16 + i] = data[pos : pos + 2 * n].decode("utf-16-le")
+                pos += 2 * n
         return strings
 
     # ----- memory helpers ------------------------------------------------
@@ -1751,6 +1998,10 @@ class Emulator:
         self.depth += 1
         limit = self.stub_limit
         uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
+        if not nested:
+            self._count_blocks(not uncounted)
+        elif self.uncounted_over is not None and not self.engine_set.counting:
+            uncounted = True  # inside an uncounted run no block is counted, so the other two guards stand in here too
         if uncounted:
             self.stub_limit = min(limit, self.stub_calls + budget // BLOCKS_PER_STUB_CALL)
         counter = self._counter
@@ -1806,6 +2057,7 @@ class Emulator:
         self.depth += 1
         limit = self.stub_limit
         uncounted = self.uncounted_over is not None and budget >= self.uncounted_over
+        self._count_blocks(not uncounted)
         if uncounted:
             self.stub_limit = min(limit, self.stub_calls + budget // BLOCKS_PER_STUB_CALL)
         counter = self._counter

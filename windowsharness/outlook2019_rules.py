@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Tuple
 
 from . import messaging, outlook2016_rules, realmapi
+from .emu import HostFile
 from .outlook2003_rules import BUDGET, EXPORT, IMPORT, OWN, _stream  # noqa: F401 - the modes, for callers
 from .outlook2016_rules import VERSIONS, at  # noqa: F401 - for callers
 from .winapi import HANDLERS, load_library_now
@@ -57,12 +58,12 @@ def _call(emu, function: int, *args: int) -> int:
 def start(version: str, addresses: Addresses):
     """`version`'s OUTLOOK.EXE, not started, with its MAPI logged on to a new profile with a Personal Folders file."""
     emu = messaging.emulator(version, "OUTLOOK.EXE")
+    emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     emu.put_u32(at(emu, addresses.in_main), 1)
     realmapi.initialize(emu)
     servicing = messaging.path(version, "OUTLOOKSERVICING.DLL")
     emu.libraries["OUTLOOKSERVICING.DLL"] = servicing
-    emu.files[messaging.OUTLOOK2016_FOLDER + "\\OUTLOOKSERVICING.DLL"] = bytearray(
-        messaging.read(version, "OUTLOOKSERVICING.DLL"))
+    emu.files[messaging.OUTLOOK2016_FOLDER + "\\OUTLOOKSERVICING.DLL"] = HostFile(servicing)
     if not load_library_now(emu, "OUTLOOKSERVICING.DLL", servicing):
         raise RuntimeError("OUTLOOKSERVICING.DLL didn't load")
     function, *tables = addresses.runtime_setup

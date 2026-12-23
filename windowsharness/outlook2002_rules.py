@@ -37,6 +37,7 @@ PROFILE = "Rules"
 def emulator(session: bool = True):
     """OUTLLIB.DLL with its MAPI ready, and logged on to a new profile unless `session` is false."""
     emu = outlook2002.emulator(profile=None)
+    emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     realmapi.initialize(emu)
     emu.call(START_MAPI, 0, budget=BUDGET)
     emu.put_u32(RESOURCES, load_library_now(emu, "OUTLLIBR.DLL", emu.libraries["OUTLLIBR.DLL"]))

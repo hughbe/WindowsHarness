@@ -56,6 +56,12 @@ def _views(emu) -> Dict[int, Tuple[int, int, Any]]:
     return views
 
 
+def _hooks(uc) -> set:
+    """The engine's hooks, without those that follow its memory map (Emulator._watch_bad_memory): restoring the map
+    puts them back."""
+    return set(uc._callbacks) - set(uc.__dict__.get("bad_memory_hooks", {}).values())
+
+
 class _Memory:
     """One emulator's memory, registers and hooks."""
 
@@ -70,7 +76,7 @@ class _Memory:
             last = emu.saved_end(begin, end)  # the heap up to its top, and so on
             data = uc.read_bytes(begin, last - begin + 1) if last >= begin else b""
             self.regions.append((begin, end, perms, data))
-        self.hooks = set(uc._callbacks)
+        self.hooks = _hooks(uc)
 
     def restore(self) -> None:
         from unicorn import UC_PROT_ALL
@@ -118,14 +124,14 @@ class _Memory:
         for begin, end, perms, data in self.regions:
             if begin in kept:
                 self.emu.zero_after(begin + len(data), kept[begin])
-        for handle in set(uc._callbacks) - self.hooks:
+        for handle in _hooks(uc) - self.hooks:
             uc.hook_del(handle)
         clock.set_now(emu, self.clock)
         uc.context_restore(self.context)
 
     def unchanged(self) -> bool:
         uc = self.emu.uc
-        if set(uc._callbacks) != self.hooks or clock.now(self.emu) != self.clock:
+        if _hooks(uc) != self.hooks or clock.now(self.emu) != self.clock:
             return False
         if [(b, e, p) for b, e, p in uc.mem_regions()] != [(b, e, p) for b, e, p, _ in self.regions]:
             return False

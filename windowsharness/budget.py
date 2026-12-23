@@ -13,18 +13,12 @@ slowly.
 from __future__ import annotations
 
 import ctypes
-import hashlib
-import os
-import subprocess
-import sys
-import tempfile
-import warnings
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from unicorn import UC_HOOK_BLOCK, UcError
 from unicorn.unicorn_py3.unicorn import HOOK_CODE_CFUNC, uclib  # unicorn 2.1.4's binding, as pyproject.toml pins
 
-from .binary import CACHE_DIR
+from . import native
 
 SOURCE = r"""
 #include <stdint.h>
@@ -39,45 +33,22 @@ class Counter(ctypes.Structure):
     _fields_ = [("used", ctypes.c_uint64), ("limit", ctypes.c_uint64), ("stop", ctypes.c_void_p)]
 
 
-_native: Optional[ctypes.c_void_p] = None
-_tried = False
-
-
-def _library_path() -> str:
-    digest = hashlib.sha256(SOURCE.encode()).hexdigest()[:12]
-    return os.path.join(CACHE_DIR, f"budget-{digest}{'.dylib' if sys.platform == 'darwin' else '.so'}")
-
-
 def native_hook() -> Optional[ctypes.c_void_p]:
-    """The C hook's address, compiling it the first time; None when it can't be built."""
-    global _native, _tried
-    if _tried:
-        return _native
-    _tried = True
-    path = _library_path()
-    try:
-        if not os.path.exists(path):
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            with tempfile.TemporaryDirectory() as tmp:
-                source = os.path.join(tmp, "budget.c")
-                with open(source, "w") as f:
-                    f.write(SOURCE)
-                built = os.path.join(tmp, os.path.basename(path))
-                subprocess.run([os.environ.get("CC", "cc"), "-O2", "-shared", "-fPIC", "-o", built, source],
-                               check=True, capture_output=True)
-                os.replace(built, path)  # whole, even when another process builds it at the same time
-        _native = ctypes.cast(ctypes.CDLL(path).budget_block, ctypes.c_void_p)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        warnings.warn(f"no C compiler for the emulator's budget hook, so runs are slower: {exc}")
-    return _native
+    """The C hook's address, or None when it can't be built."""
+    return native.function("budget", SOURCE, "budget_block")
 
 
 class Budget:
     """A block budget on one Unicorn engine: `used` counts up as blocks starting in `ranges` (inclusive (begin,
     end) pairs) run, and the run stops once it passes `limit`. Add it before any code is translated, or flush
-    the translations, so every block counts."""
+    the translations, so every block counts.
 
-    def __init__(self, uc, ranges: Sequence[Tuple[int, int]] = ((0, 0xFFFFFFFF),)) -> None:
+    The hook costs time on every block even with no limit, so a run that has none takes it off (`detach`), and one
+    that needs it puts it back (`attach`). Each drops the engine's translations, which have the hook's call in them or
+    don't, so neither may be done while the engine is running."""
+
+    def __init__(self, uc, ranges: Sequence[Tuple[int, int]] = ((0, 0xFFFFFFFF),), attached: bool = True) -> None:
+        self.uc, self.ranges = uc, ranges
         self.counter = Counter(0, 0, ctypes.cast(uclib.uc_emu_stop, ctypes.c_void_p))
         self._ref = ctypes.byref(self.counter)
         hook = native_hook()
@@ -91,12 +62,37 @@ class Budget:
 
             self._python = HOOK_CODE_CFUNC(count)  # kept, so it isn't freed while Unicorn holds it
             hook = ctypes.cast(self._python, ctypes.c_void_p)
-        for begin, end in ranges:
+        self._hook = hook
+        self._handles: List[int] = []
+        if attached:
+            self._add()
+
+    def _add(self) -> None:
+        for begin, end in self.ranges:
             handle = ctypes.c_size_t()
-            status = uclib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_BLOCK, hook, self._ref,
+            status = uclib.uc_hook_add(self.uc._uch, ctypes.byref(handle), UC_HOOK_BLOCK, self._hook, self._ref,
                                        ctypes.c_uint64(begin), ctypes.c_uint64(end))
             if status:
                 raise UcError(status)
+            self._handles.append(handle.value)
+
+    @property
+    def attached(self) -> bool:
+        return bool(self._handles)
+
+    def attach(self) -> None:
+        if not self._handles:
+            self._add()
+            self.uc.ctl_flush_tb()
+
+    def detach(self) -> None:
+        if self._handles:
+            for handle in self._handles:
+                status = uclib.uc_hook_del(self.uc._uch, ctypes.c_size_t(handle))
+                if status:
+                    raise UcError(status)
+            self._handles = []
+            self.uc.ctl_flush_tb()
 
     @property
     def used(self) -> int:

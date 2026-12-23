@@ -716,7 +716,7 @@ def GetFileInformationByHandle(emu, handle, p):
         return 0
     path = emu.handles[handle][0]
     times = _times(emu).get(path, (FILE_TIME, FILE_TIME, FILE_TIME))
-    size = len(emu.files[path])
+    size = emu.files.size(path)
     index = list(emu.files).index(path) + 1
     emu.write(p, struct.pack("<I3QIIIIII", 0x80, *times, 0x12345678, size >> 32, size & 0xFFFFFFFF, 1, 0, index))
     return 1
@@ -766,7 +766,7 @@ def _get_attributes_ex(wide):
             emu.last_error = 87  # ERROR_INVALID_PARAMETER
             return 0
         created, accessed, written = _times(emu).get(path, (FILE_TIME, FILE_TIME, FILE_TIME))
-        size = len(emu.files.get(path, b""))
+        size = emu.files.size(path) if path in emu.files else 0
         emu.write(p_data, struct.pack("<IQQQII", value, created, accessed, written, size >> 32, size & 0xFFFFFFFF))
         return 1
     return fn
@@ -796,7 +796,7 @@ def entries(emu, folder: str):
 
 def _find_data(emu, p, name: str, path: str, directory: bool, wide: bool) -> None:
     attrs = FILE_ATTRIBUTE_DIRECTORY if directory else attributes(emu, path)
-    size = 0 if directory else len(emu.files[path])
+    size = 0 if directory else emu.files.size(path)
     times = _times(emu).get(path, (FILE_TIME, FILE_TIME, FILE_TIME))
     shown = _display(emu, path).replace("/", "\\").rsplit("\\", 1)[-1] if not directory else name
     if shown.upper() != name:

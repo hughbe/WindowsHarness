@@ -43,6 +43,7 @@ PROFILE = "Rules"
 def emulator():
     """OUTLLIB.DLL with its MAPI ready, logged on to a new profile with a Personal Folders file."""
     emu = messaging.emulator("2003")
+    emu.log_apis = False  # nothing here reads the log, and thousands of files make millions of calls
     realmapi.initialize(emu)
     for name in ("MSO.DLL", "OUTLLIB.DLL", "OUTLLIBR.DLL"):
         emu.libraries[name] = messaging.path("2003", name)
