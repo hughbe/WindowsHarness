@@ -1,9 +1,10 @@
-"""Outlook 2000's own import of rules (outlook2000_rules.py), called without starting Outlook."""
+"""Outlook 2000's own functions that load and save rules (outlook2000_rules.py), called without starting Outlook."""
 import struct
 
 import pytest
 
-from windowsharness import outlook2000_rules
+from windowsharness import filesystem, outlook2000_rules
+from windowsharness.outlook2000_rules import NO, RULES_FILE, YES, OwnRules
 
 # A rules file with one rule, whose condition is "where my name is in the To box" (0xC8)
 FILE = bytes.fromhex(
@@ -40,3 +41,65 @@ def test_a_condition_that_isn_t_in_it_is_refused(emu, identifier):
 def test_no_licence_is_asked_for_and_nobody_is_registered(emu):
     assert "MsiCollectUserInfo" not in {event[0] for event in emu.events}
     assert not emu.state.get("product_users")
+
+
+@pytest.fixture(scope="module")
+def session():
+    return outlook2000_rules.session()
+
+
+@pytest.fixture
+def own(session):
+    """A function that puts `data` in Outlook's rules file (None: no file) and loads it: (the result, the rules)."""
+    emu, mapi = session
+    attributes = filesystem._attributes(emu)
+
+    def load(data, delete=NO, read_only=False):
+        emu.files.pop(RULES_FILE, None)
+        if data is not None:
+            emu.files[RULES_FILE] = bytearray(data)
+        if read_only:
+            attributes[RULES_FILE] = filesystem.FILE_ATTRIBUTE_READONLY
+        rules = OwnRules(emu, mapi, delete)
+        return rules.load(), rules
+    yield load
+    attributes.pop(RULES_FILE, None)
+    emu.files.pop(RULES_FILE, None)
+
+
+def test_own_rules_load(session, own):
+    result, rules = own(FILE)
+    assert (result, rules.count) == (1, 1)
+    assert session[0].files[RULES_FILE] == FILE
+
+
+def test_with_no_file_there_are_no_rules_and_a_save_makes_the_file(session, own):
+    result, rules = own(None)
+    assert (result, rules.count) == (1, 0)
+    assert rules.save() == 0
+    assert struct.unpack_from("<I", session[0].files[RULES_FILE])[0] == 970812
+
+
+@pytest.mark.parametrize("data", [b"", FILE[:60], FILE[:-16], with_condition(0x2FF)])
+def test_a_rules_file_that_can_t_be_read_is_deleted(session, own, data):
+    result, rules = own(data)
+    assert (result, rules.count) == (1, 0)
+    assert RULES_FILE not in session[0].files
+
+
+def test_a_read_only_one_is_kept(session, own):
+    own(FILE[:60], read_only=True)
+    assert session[0].files[RULES_FILE] == FILE[:60]
+
+
+@pytest.mark.parametrize("answer, kept", [(YES, False), (NO, True)])
+def test_a_file_of_a_newer_version_is_deleted_if_the_user_says_so(session, own, answer, kept):
+    result, rules = own(struct.pack("<I", 1000000) + FILE[4:], answer)
+    assert (result, rules.count) == ((0x80030104, 0) if kept else (1, 0))
+    assert (RULES_FILE in session[0].files) == kept
+
+
+def test_a_save_to_a_read_only_file_fails_and_leaves_it(session, own):
+    _, rules = own(FILE, read_only=True)
+    assert rules.save() & 0x800FFFFF == 0x80040102  # MAPI_E_NO_SUPPORT
+    assert session[0].files[RULES_FILE] == FILE
