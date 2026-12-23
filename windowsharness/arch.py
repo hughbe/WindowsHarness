@@ -43,6 +43,7 @@ class Arch:
     tls_slots: int
     # Offsets in the PEB
     peb_image: int
+    peb_parameters: int
     peb_heap: int
     peb_processors: int
     peb_version: int
@@ -95,7 +96,7 @@ class X86(Arch):
     sp, ip, result, frame = x86.UC_X86_REG_ESP, x86.UC_X86_REG_EIP, x86.UC_X86_REG_EAX, x86.UC_X86_REG_EBP
     teb_pages, stack_base, stack_limit, teb_self, process_id, thread_id = 1, 0x04, 0x08, 0x18, 0x20, 0x24
     tls_pointer, peb, last_error, tls_slots = 0x2C, 0x30, 0x34, 0xE10
-    peb_image, peb_heap, peb_processors, peb_version = 0x08, 0x18, 0x64, 0xA4
+    peb_image, peb_parameters, peb_heap, peb_processors, peb_version = 0x08, 0x10, 0x18, 0x64, 0xA4
 
     def place_call(self, emu, sp, stop, args, this=None):
         frame = struct.pack(f"<I{len(args)}I", stop, *[a & LOW for a in args])
@@ -118,7 +119,7 @@ class X64(Arch):
     sp, ip, result, frame = x86.UC_X86_REG_RSP, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX, x86.UC_X86_REG_RBP
     teb_pages, stack_base, stack_limit, teb_self, process_id, thread_id = 2, 0x08, 0x10, 0x30, 0x40, 0x48
     tls_pointer, peb, last_error, tls_slots = 0x58, 0x60, 0x68, 0x1480
-    peb_image, peb_heap, peb_processors, peb_version = 0x10, 0x30, 0xB8, 0x118
+    peb_image, peb_parameters, peb_heap, peb_processors, peb_version = 0x10, 0x20, 0x30, 0xB8, 0x118
     # MOV [RSP+8], RBX, a common first instruction: it saves a register in the space every caller leaves the function.
     # A three-byte NOP after it fills the eight bytes.
     entry = b"\x48\x89\x5C\x24\x08\x0F\x1F\x00"

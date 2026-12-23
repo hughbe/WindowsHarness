@@ -1028,6 +1028,7 @@ def EventRegister(emu, p_provider, callback, context, p_handle):
 
 
 const("EventUnregister", 2, 0)
+const("EventSetInformation", 4, 0)  # a provider's settings matter only to a session that listens, and none does
 const("EventEnabled", 3, 0)  # FALSE
 const("EventProviderEnabled", 5, 0)  # FALSE
 const("EventWrite", 5, 0)

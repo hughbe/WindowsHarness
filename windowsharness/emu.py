@@ -81,6 +81,7 @@ USER_SPACE_END = 0x7FFE0000  # the end of a Windows NT process's own address spa
 ALLOCATION_GRANULARITY = 0x10000  # Windows reserves address space on 64 KB boundaries
 TEB_BASE = 0x7FFD0000
 PEB_BASE = TEB_BASE + 0x2000  # the process's environment block, past the two pages of a 64-bit TEB
+PROCESS_PARAMETERS = 0xC00  # where its RTL_USER_PROCESS_PARAMETERS are in the same page, past the PEB itself
 MAIN_THREAD_ID = 0x104  # the first thread's ID, in its TEB at +0x24 as on Windows NT
 TLS_MINIMUM_AVAILABLE = 64  # thread-local storage slots in the TEB (Arch.tls_slots)
 GDT_BASE = 0x7FFC0000
@@ -1008,7 +1009,9 @@ class Emulator:
         self.uc.mem_write(TEB_BASE, bytes(teb))
         # The PEB, with the fields that programs read themselves rather than through a call: the image's base, the
         # process heap, one processor, no debugger and no global flags, and Windows NT 4.0's version, as GetVersionEx
-        # gives it until winapi.report_windows reports another.
+        # gives it until winapi.report_windows reports another. Of the process's parameters it has the flags, which
+        # the Universal C Runtime reads when a thread starts: bit 0 says that the block's pointers are addresses, and
+        # bit 31, that the process is a secure one, is clear. The names in them are empty: programs ask for those.
         from .winapi import process_heap
 
         self.map_memory(PEB_BASE, PAGE)
@@ -1016,6 +1019,8 @@ class Emulator:
         pointer(peb, a.peb_image, self.base)  # ImageBaseAddress
         pointer(peb, a.peb_heap, process_heap(self))  # ProcessHeap
         struct.pack_into("<I", peb, a.peb_processors, 1)  # NumberOfProcessors
+        pointer(peb, a.peb_parameters, PEB_BASE + PROCESS_PARAMETERS)
+        struct.pack_into("<3I", peb, PROCESS_PARAMETERS, PAGE - PROCESS_PARAMETERS, PAGE - PROCESS_PARAMETERS, 1)
         # OS version 4.0.1381, Service Pack 6, NT
         struct.pack_into("<IIHHI", peb, a.peb_version, 4, 0, 1381, 0x0600, 2)
         self.uc.mem_write(PEB_BASE, bytes(peb))

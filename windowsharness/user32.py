@@ -6327,3 +6327,13 @@ def GetPointerDevices(emu, p_count, p_devices):
 def SetCoalescableTimer(emu, window, timer, ms, proc, tolerance):
     """SetTimer, with leave to be late by `tolerance`, which this machine never is (Windows 8)."""
     return HANDLERS["SetTimer"][0](emu, window, timer, ms, proc)
+
+
+@api("SetUserObjectInformationW", 4)
+def SetUserObjectInformationW(emu, handle, index, p_info, size):
+    """TRUE for UOI_TIMERPROC_EXCEPTION_SUPPRESSION with FALSE, by which a process asks that an exception in a timer's
+    callback reach it: that is how callbacks run here in any case."""
+    UOI_TIMERPROC_EXCEPTION_SUPPRESSION = 7
+    if index == UOI_TIMERPROC_EXCEPTION_SUPPRESSION and size == 4 and not emu.u32(p_info):
+        return 1
+    raise EmuError("user32", f"SetUserObjectInformationW({handle:#x}, {index}, {size} bytes) isn't modelled", 0)
