@@ -611,3 +611,17 @@ def test_a_thread_asleep_on_a_condition_variable_goes_on_with_its_sleep(timeout_
     assert system.WaitForSingleObject(emu, thread, 1000) == 0
     assert [n for n, _ in marks] == [int(woken)] and emu.u32(lock) == 0
     assert threads._sleepers(emu, variable) == []
+
+
+def test_a_thread_whose_slice_ran_out_still_sleeps(monkeypatch):
+    """A thread whose slice runs out in its own code isn't at a stub, so the first wait it reaches afterwards is a new
+    one: its Sleep(1000) lasts a second, and doesn't return at once as a Sleep that has ended does."""
+    monkeypatch.setattr(threads, "SLICE", 1000)
+    emu = Emulator()
+    times = []
+    emu.handlers["Mark"] = (lambda e: times.append(clock.now(e)) or 0, 0)
+    count_down = b"\xB9" + struct.pack("<I", 2500) + b"\x49\x75\xFD"  # mov ecx, 2500; dec ecx; jnz
+    second = (Code(emu).call("Mark").raw(count_down).push(1000).call("Sleep").call("Mark").raw(b"\x31\xC0\xC2\x04\x00").place())
+    handle = threads.CreateThread(emu, 0, 0, second, 0, 0, 0)
+    assert system.WaitForSingleObject(emu, handle, 5000) == 0
+    assert len(times) == 2 and times[1] - times[0] >= 1_000_000

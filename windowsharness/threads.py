@@ -60,6 +60,7 @@ class Thread:
     slot: int = 0  # which of the MAX_THREADS return addresses it ends at
     base_depth: int = 0  # emu.depth while it runs at its own top level
     retried: bool = False  # resumed to look at its wait again
+    at_stub: bool = False  # stopped at a stub that waits, and not because its slice ran out
     deadline: Optional[int] = None  # when its sleep or timed wait ends (clock µs), while it waits
     probe: Optional[Callable[[], bool]] = None  # whether what it waits for is ready, without taking it
     cdecl: bool = False
@@ -409,8 +410,9 @@ def _run(emu, t: Thread, worker: Worker, caller: tuple, context) -> None:
         else:
             uc.context_restore(t.context)
             start = uc.reg_read(emu.arch.ip)
-            t.retried = True
-            emu.resumed_thread = t  # the stub it stopped at runs again; emu clears `retried` once it returns
+            if t.at_stub:
+                t.retried = True
+                emu.resumed_thread = t  # the stub it stopped at runs again; emu clears `retried` once it returns
         emu._error = None
         emu.in_stub = None
         emu.run(start, t.exit_address, SLICE)
@@ -426,6 +428,7 @@ def _run(emu, t: Thread, worker: Worker, caller: tuple, context) -> None:
                 t.state = "done"
             else:
                 t.context = uc.context_save()  # waiting at a stub, or out of its slice
+                t.at_stub = emu._yielded
                 t.state = "waiting" if emu._yielded else "ready"
     except EmuError as exc:  # a DLL's thread attach that failed
         failure = None if exc.kind == "thread-exit" else exc
