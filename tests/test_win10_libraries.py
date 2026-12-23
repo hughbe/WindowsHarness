@@ -107,6 +107,19 @@ def test_internet_explorer_s_requests_fail_too(emu):
     assert winhttp.InternetCloseHandle(emu, request) == 0 and emu.last_error == 6
 
 
+def test_office_365_s_telemetry_finds_what_it_loads_when_it_needs_it(emu):
+    """Its delay-loaded calls: LoadLibrary finds the DLL, and GetProcAddress the function."""
+    for dll, name in ((b"IPHLPAPI.DLL", b"GetAdaptersInfo"), (b"RPCRT4.dll", b"UuidCreate"),
+                      (b"WININET.dll", b"InternetOpenA"), (b"WININET.dll", b"HttpSendRequestA"),
+                      (b"ole32.dll", b"OleCreateLinkEx")):
+        module = call(emu, "LoadLibraryA", emu.alloc_bytes(dll + b"\0"))
+        assert module and call(emu, "GetProcAddress", module, emu.alloc_bytes(name + b"\0")), name
+    session = winhttp.InternetOpenW(emu, 0, 0, 0, 0, 0)
+    timeout = emu.alloc_bytes((30000).to_bytes(4, "little"))
+    assert winhttp.WinHttpSetOption(emu, session, 2, timeout, 4) == 1  # INTERNET_OPTION_CONNECT_TIMEOUT
+    assert winhttp.InternetCloseHandle(emu, session) == 1
+
+
 def test_an_asynchronous_request_fails_through_its_callback(emu):
     """In a session opened with INTERNET_FLAG_ASYNC, as Office's telemetry opens its own, on another thread."""
     told, me = [], threads.current_id(emu)
@@ -219,6 +232,7 @@ def test_a_mitigation_policy_is_kept(emu):
     assert call(emu, "GetProcessMitigationPolicy", process, 8, out, 4) == 1 and emu.u32(out) == 0
     assert call(emu, "SetProcessMitigationPolicy", 8, value, 4) == 1
     assert call(emu, "GetProcessMitigationPolicy", process, 8, out, 4) == 1 and emu.u32(out) == 1
+    assert call(emu, "SetProcessMitigationPolicy", 20, value, 4) == 0 and emu.last_error == 87  # a later Windows's
 
 
 def test_a_global_atom_is_found_by_its_name(emu):

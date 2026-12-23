@@ -1396,7 +1396,8 @@ def _get_proc_address(emu, module, name):
         if key in NOT_IN_WINDOWS_95 and is_windows95(emu):
             handler = None
         stubs = emu.__dict__.setdefault("_system_stubs", {})
-        if handler is None and key in real_exports(system):
+        if handler is None and (key in real_exports(system) or
+                                windows_version(emu)[:2] >= LATER_EXPORTS.get((system, key), (99, 0))):
             # The real DLL has it, so Windows gives its address; it is only an error if it is called.
             if (system, key) not in stubs:
                 stubs[(system, key)] = emu.import_slot(system, key)
@@ -2187,7 +2188,7 @@ def _fake_module_handle(name: str) -> int:
 # stub for any function the emulator stands in for, as the import table does.
 SYSTEM_MODULES = ("KERNEL32.DLL", "USER32.DLL", "GDI32.DLL", "ADVAPI32.DLL", "OLE32.DLL", "OLEAUT32.DLL",
                   "COMCTL32.DLL", "COMDLG32.DLL", "SHELL32.DLL", "VERSION.DLL", "WINSPOOL.DRV", "MAPI32.DLL",
-                  "MSVCRT.DLL", "MSVCRT40.DLL", "NTDLL.DLL")
+                  "MSVCRT.DLL", "MSVCRT40.DLL", "NTDLL.DLL", "RPCRT4.DLL")
 SYSTEM_MODULE_BASE = 0x00F00000
 
 
@@ -2264,6 +2265,12 @@ def system_module_handle(name: str) -> int:
 def system_module_name(handle: int) -> Optional[str]:
     index, rest = divmod(handle - SYSTEM_MODULE_BASE, 0x10000)
     return SYSTEM_MODULES[index] if not rest and 0 <= index < len(SYSTEM_MODULES) else None
+
+
+# Functions that Windows' own DLLs export only in later versions than the copies real_exports reads, and that nothing here
+# stands in for: {(module, function): (major, minor)}. A program that looks one up gets an address, and it is only an
+# error if it calls it. The versions are those on Microsoft's page for each function.
+LATER_EXPORTS: Dict[Tuple[str, str], Tuple[int, int]] = {("OLE32.DLL", "OleCreateLinkEx"): (5, 0)}
 
 
 @api("LoadLibraryA", 1)

@@ -1095,12 +1095,17 @@ HANDLERS["GetSystemPreferredUILanguages"] = (_preferred_ui_languages, 4)
 
 # PROCESS_MITIGATION_POLICY: the policies whose structure is one DWORD of flags. ProcessDEPPolicy (0) has a second field.
 _MITIGATION_POLICIES = range(1, 13)
+_LAST_MITIGATION_POLICY = 14  # ProcessSideChannelIsolationPolicy, the last that Windows 10 version 1809 has
 
 
 @api("SetProcessMitigationPolicy", 3)
 def SetProcessMitigationPolicy(emu, policy, p_value, size):
     """Keeps the flags for GetProcessMitigationPolicy, and records them. Nothing here depends on one: they turn on
-    checks that Windows makes, such as ending the process at a bad handle."""
+    checks that Windows makes, such as ending the process at a bad handle. A policy from a later Windows is an invalid
+    parameter."""
+    if policy > _LAST_MITIGATION_POLICY:
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
     if policy not in _MITIGATION_POLICIES or size != 4:
         raise NotImplementedError(f"SetProcessMitigationPolicy({policy}, {size} bytes)")
     flags = emu.u32(p_value)

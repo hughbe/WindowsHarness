@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from . import threads
+from . import network, threads
 from .kernel import _w
 from .winapi import FAKE_MODULE_FIRST_IN, FAKE_MODULES, HANDLERS, api
 
@@ -254,7 +254,12 @@ def InternetCloseHandle(emu, handle):
 
 FAKE_MODULES.setdefault("WININET.DLL", {}).update({
     "InternetGetConnectedState": (InternetGetConnectedState, 2), "InternetOpenW": (InternetOpenW, 5),
+    "InternetOpenA": (InternetOpenW, 5), "InternetSetOptionW": (WinHttpSetOption, 4),
+    "HttpSendRequestA": (HttpSendRequestW, 5),
     "InternetConnectA": (InternetConnectA, 8), "HttpOpenRequestA": (HttpOpenRequestA, 8),
     "InternetSetStatusCallbackW": (InternetSetStatusCallbackW, 2), "HttpAddRequestHeadersA": (_accept, 4),
     "HttpSendRequestW": (HttpSendRequestW, 5), "InternetCloseHandle": (InternetCloseHandle, 1), "InternetCrackUrlA": (InternetCrackUrlA, 4),
 })
+# IPHLPAPI.DLL's one function that is modelled. Office 365's telemetry loads the DLL when it needs it.
+FAKE_MODULES["IPHLPAPI.DLL"] = {"GetAdaptersInfo": (network.GetAdaptersInfo, 2)}
+FAKE_MODULE_FIRST_IN["IPHLPAPI.DLL"] = (5, 0)

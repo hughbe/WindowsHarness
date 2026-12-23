@@ -6,7 +6,7 @@ It started in [OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)
 
 - Microsoft Organization Chart 2.0's `ORGCHART.EXE` (1995);
 - Outlook 97: `OUTLOOK.EXE` itself, its Rules Wizard (`RULESWIZ.DLL`), Exchange's Inbox and Out of Office Assistants (`EMSUIX32.DLL`), and Windows Messaging's own MAPI (`MAPI32.DLL`, `MSPST32.DLL`, `CONTAB32.DLL`), talking to an Exchange server modelled in Python (`exchange`, `exstore`);
-- the MAPI and Personal Folders provider of Outlook 98 to 2024 (`messaging`), those of Outlook 2016 and later being 64-bit;
+- the MAPI and Personal Folders provider of Outlook 98 to 2024 and of Microsoft 365 (`messaging`), those of Outlook 2016 and later being 64-bit;
 - Org Plus for Windows 3.0's 16-bit `OPW.EXE` and the DLLs on its disc (`win16`).
 
 It is used by these repositories, cloned beside it:
