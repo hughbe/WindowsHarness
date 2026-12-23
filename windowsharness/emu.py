@@ -64,7 +64,7 @@ from unicorn.x86_const import (
 # pefile stops reading a file's imports after 0x2000 of them, counting each twice, which Office 2016's MSO.DLL passes.
 pefile.MAX_IMPORT_SYMBOLS = 0x10000
 
-from . import arch, binary, native, pages, smallblocks
+from . import arch, binary, images, native, pages, smallblocks
 from .budget import Budget
 
 PAGE = 0x1000
@@ -277,10 +277,10 @@ def resource_type(pe: pefile.PE, kind: int) -> List[SimpleNamespace]:
                 if k.id == kind for e in k.directory.entries]
 
 
-def _relocated_image(pe: pefile.PE, base: int) -> bytes:
+def _relocated_image(pe: pefile.PE, base: int) -> bytearray:
     """The memory-mapped image moved to `base`, by its base relocation table: blocks of a page's address, the block's
-    size, and an entry for each address to adjust, its type in the high 4 bits and its offset in the page in the low 12.
-    The parsed header and import table move with it."""
+    size, and an entry for each address to adjust, its type in the high 4 bits and its offset in the page in the low
+    12."""
     image = bytearray(pe.get_memory_mapped_image())
     delta = base - pe.OPTIONAL_HEADER.ImageBase
     directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
@@ -289,11 +289,16 @@ def _relocated_image(pe: pefile.PE, base: int) -> bytes:
         at = directories[_BASERELOC].VirtualAddress
         end = at + directories[_BASERELOC].Size
     _relocate(image, at, end, delta)
+    return image
+
+
+def _move_headers(pe: pefile.PE, base: int) -> None:
+    """Move the parsed header and import table to `base`, with the image."""
+    delta = base - pe.OPTIONAL_HEADER.ImageBase
     pe.OPTIONAL_HEADER.ImageBase = base
     for dll in pe.__dict__.get("DIRECTORY_ENTRY_IMPORT", []):  # read later, they have the new base
         for symbol in dll.imports:
             symbol.address += delta
-    return bytes(image)
 
 
 RELOCATE = """
@@ -480,16 +485,24 @@ def _headers(data) -> Tuple[int, int]:
 
 
 def _image(data: bytes, base: Optional[int] = None):
-    """(pe, memory-mapped image, its string table) for a file's bytes, moved to `base` if one is given."""
+    """(pe, memory-mapped image, its string table) for a file's bytes, moved to `base` if one is given. The image of a
+    file on the host's disk is mapped from a file of its own (images.py)."""
     import hashlib
 
-    key = (getattr(data, "identity", None) or hashlib.sha1(data).digest(), base)
+    identity = getattr(data, "identity", None)
+    key = (identity or hashlib.sha1(data).digest(), base)
     found = _IMAGES.get(key)
     if found is None:
         if len(_IMAGES) >= 128:  # programs made on the fly (a test's own bytes) don't pile up
             _IMAGES.clear()
         pe = _parse_pe(data)
-        image = pe.get_memory_mapped_image() if base is None else _relocated_image(pe, base)
+        image = images.find(identity, base) if identity else None
+        if image is None:
+            image = pe.get_memory_mapped_image() if base is None else _relocated_image(pe, base)
+            kept = images.keep(identity, base, image, _align(pe.OPTIONAL_HEADER.SizeOfImage)) if identity else None
+            image = kept or bytes(image)
+        if base is not None:
+            _move_headers(pe, base)
         found = _IMAGES[key] = (pe, image, Emulator._load_strings(None, pe, image))
     return found
 
@@ -987,9 +1000,16 @@ class Emulator:
     # ----- setup -------------------------------------------------------
 
     def _map_image(self) -> None:
-        size = _align(self.pe.OPTIONAL_HEADER.SizeOfImage)
-        self.map_memory(self.base, size)
-        self.uc.mem_write(self.base, self.image[:size])
+        self._map_program(self.base, _align(self.pe.OPTIONAL_HEADER.SizeOfImage), self.image)
+
+    def _map_program(self, base: int, size: int, image) -> None:
+        """Map a program's or DLL's image: straight from its file, if it has one (images.py), or a copy of it."""
+        mapping = None if isinstance(image, bytes) else image.private(size)
+        if mapping is not None:
+            self.map_memory(base, size, host=mapping.address, keep=mapping)
+        else:
+            self.map_memory(base, size)
+            self.uc.mem_write(base, image[:size])
 
     def _init_teb(self) -> None:
         a = self.arch
@@ -1541,8 +1561,7 @@ class Emulator:
         for begin, end, _ in self.uc.mem_regions():
             if begin < base + size and base <= end:
                 raise ValueError(f"{path} at 0x{base:08X} overlaps memory already mapped at 0x{begin:08X}")
-        self.map_memory(base, size)
-        self.uc.mem_write(base, image[:size])
+        self._map_program(base, size, image)
         if not data_only:
             self._share_sections(pe, base, image, data)
         if data_only:

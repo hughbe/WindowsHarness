@@ -73,6 +73,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `gdi32` | GDI with no screen: objects and device contexts that keep their state, and a log of every drawing call. |
 | `kernel` | KERNEL32 calls beyond the basics: initialisation files, locale and time formatting in both character sets, system information, and starting other programs (which only records what was asked: nothing else runs). |
 | `kernel16` | KERNEL for a 16-bit program (`win16`): task start-up, global and local memory, files (through OpenFile, the `_l` calls and DOS's int 21h), profiles, atoms and strings. |
+| `images` | Programs' images, moved to where they are mapped and kept in files in `.cache/images` (or wherever `WINDOWSHARNESS_IMAGES` points), so that processes share their memory. At most 2 GB. |
 | `leaf64` | The calls that 64-bit programs make most often, answered in machine code instead of Python. |
 | `listview` | COMCTL32's list view (SysListView32), as comctl32 4.7x behaves, for the report view programs of the time use. |
 | `mailserver` | An Internet mail server on the machine's network (network.py): POP3 (RFC 1939) for collecting mail, and SMTP (RFC 821) for sending it. |
