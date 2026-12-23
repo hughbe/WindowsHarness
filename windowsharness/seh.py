@@ -255,6 +255,20 @@ STATUS_BREAKPOINT = 0x80000003
 BREAKPOINT_BREAK = 0
 
 
+STATUS_FAIL_FAST_EXCEPTION = 0xC0000602
+
+
+@api("RaiseFailFastException", 3)
+def RaiseFailFastException(emu, record, context, flags):
+    """Ends the process with the exception in `record`, or STATUS_FAIL_FAST_EXCEPTION with none, without giving any
+    exception handler a chance to run. Windows 7 and later."""
+    caller = emu.ptr(emu.reg("esp"))
+    code = emu.u32(record) if record else STATUS_FAIL_FAST_EXCEPTION
+    emu.events.append(("RaiseFailFastException", code, caller))
+    emu.exit_code = code
+    raise EmuError("exception", f"fail fast exception 0x{code:08X}: Windows ended the process", caller)
+
+
 @api("DebugBreak", 0)
 def DebugBreak(emu):
     """KERNEL32's DebugBreak is an `int 3`. With no debugger attached, Windows dispatches the breakpoint exception,

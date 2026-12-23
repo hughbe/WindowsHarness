@@ -7,7 +7,7 @@ import pytest
 
 from test_win64 import image
 from windowsharness import com, directx, shlwapi, standin, user32, winapi
-from windowsharness.emu import PEB_BASE, Emulator
+from windowsharness.emu import PEB_BASE, EmuError, Emulator
 
 S_FALSE = 1
 
@@ -138,6 +138,31 @@ def test_wsprintf_reads_an_argument_from_each_pointer_sized_slot(emu):
         arguments = emu.alloc_bytes(emu.arch.pack(out, fmt, high | 0xFFFFFFFF, string, high | 0xAB))
         assert call(emu, name, arguments) == 12
         assert emu.read(out, 26).decode(decode, "replace").startswith("-1 five 00AB\0")
+
+
+def test_format_message_reads_its_arguments_and_gives_a_buffer_it_allocated(emu):
+    narrow = lambda value: emu.alloc_bytes(value.encode("cp1252") + b"\0")
+    high = 0xDEADBEEF00000000 if emu.pointer_size == 8 else 0  # what is left over in an int's slot
+    for name, string, decode in (("FormatMessageA", narrow, "cp1252"),
+                                 ("FormatMessageW", lambda value: text(emu, value), "utf-16-le")):
+        array = emu.alloc_bytes(emu.arch.pack(string("page"), high | 0xAB))
+        arguments = emu.alloc_bytes(emu.arch.pack(array))  # a pointer to a va_list
+        out = emu.alloc_bytes(b"\xFF" * 8)
+        message, expected = string("%2!04X!: %1%n100%%%0 more"), "00AB: page\r\n100%"
+        assert call(emu, name, 0x500, message, 0, 0, out, 0, arguments) == len(expected)
+        assert emu.read(emu.ptr(out), len(expected.encode(decode))).decode(decode) == expected
+        buf = emu.alloc(64)
+        assert call(emu, name, 0x2400, message, 0, 0, buf, len(expected) + 1, array) == len(expected)
+        assert emu.read(buf, len(expected.encode(decode))).decode(decode) == expected
+        assert call(emu, name, 0x2400, message, 0, 0, buf, len(expected), array) == 0 and emu.last_error == 122
+
+
+def test_a_fail_fast_exception_ends_the_process_with_the_record_s_code(emu):
+    emu.uc.reg_write(emu.arch.sp, emu.alloc(16))
+    for record, code in ((emu.alloc_bytes(struct.pack("<I", 0x80040813) + bytes(0x94)), 0x80040813), (0, 0xC0000602)):
+        with pytest.raises(EmuError, match=f"fail fast exception 0x{code:08X}"):
+            call(emu, "RaiseFailFastException", record, 0, 1)
+        assert emu.exit_code == code
 
 
 def test_strings_compare_by_code_units(emu):

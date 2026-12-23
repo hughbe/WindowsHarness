@@ -3492,44 +3492,56 @@ FORMAT_MESSAGE_FROM_STRING = 0x400
 FORMAT_MESSAGE_ARGUMENT_ARRAY = 0x2000
 
 
-@api("FormatMessageA", 7)
-def FormatMessageA(emu, flags, source, message, language, buf, size, args):
-    """Only messages given as a string (FORMAT_MESSAGE_FROM_STRING): there is no system message table.
-    Inserts are %1 to %99, each optionally with a printf format (%1!d!), taken from a va_list or, with
-    FORMAT_MESSAGE_ARGUMENT_ARRAY, an array; %0 ends the message, %% is %, %n a new line."""
-    import re
+def _format_message(wide: bool):
+    def handler(emu, flags, source, message, language, buf, size, args):
+        """Only messages given as a string (FORMAT_MESSAGE_FROM_STRING): there is no system message table.
+        Inserts are %1 to %99, each optionally with a printf format (%1!d!), taken from a va_list or, with
+        FORMAT_MESSAGE_ARGUMENT_ARRAY, an array, with a pointer-sized slot for each; one without a format is a string
+        of the function's own kind. %0 ends the message, %% is %, %n a new line."""
+        import re
 
-    emu.events.append(("FormatMessageA", (flags, message)))
-    if not flags & FORMAT_MESSAGE_FROM_STRING:
-        return 0
-    text = emu.cstr(source)
-    if args and not flags & FORMAT_MESSAGE_ARGUMENT_ARRAY:
-        args = emu.u32(args)  # a pointer to a va_list
+        from .user32 import _format, _format_wide, _wtext
 
-    def insert(m):
-        if m.group(0) == b"%%":
-            return b"%"
-        if m.group(0) == b"%n":
-            return b"\r\n"
-        if flags & FORMAT_MESSAGE_IGNORE_INSERTS or not args:
-            return m.group(0)
-        number = int(m.group(1))
-        spec = m.group(2) or b"s"
-        from .user32 import _format
-
-        return _format(emu, b"%" + spec, args + 4 * (number - 1))
-
-    out = re.sub(rb"%%|%n|%([1-9][0-9]?)(?:!([^!]*)!)?", insert, text)
-    out = out.split(b"%0", 1)[0]
-    if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER:
-        block = emu.alloc(max(len(out) + 1, size))
-        emu.write(block, out + b"\0")
-        emu.put_u32(buf, block)
-    else:
-        if len(out) + 1 > size:
+        emu.events.append(("FormatMessageA", (flags, message)))
+        if not flags & FORMAT_MESSAGE_FROM_STRING:
             return 0
-        emu.write(buf, out + b"\0")
-    return len(out)
+        text = _wtext(emu, source) if wide else emu.cstr(source).decode("latin-1")
+        if args and not flags & FORMAT_MESSAGE_ARGUMENT_ARRAY:
+            args = emu.ptr(args)  # a pointer to a va_list
+
+        def insert(m):
+            if m.group(0) == "%%":
+                return "%"
+            if m.group(0) == "%n":
+                return "\r\n"
+            if flags & FORMAT_MESSAGE_IGNORE_INSERTS or not args:
+                return m.group(0)
+            spec = "%" + (m.group(2) or "s")
+            slot = args + emu.pointer_size * (int(m.group(1)) - 1)
+            if wide:
+                return _format_wide(emu, spec, slot)
+            return _format(emu, spec.encode("latin-1"), slot).decode("latin-1")
+
+        end = re.match(r"(?:[^%]|%[^0])*", text, re.DOTALL).end()
+        out = re.sub(r"%%|%n|%([1-9][0-9]?)(?:!([^!]*)!)?", insert, text[:end])
+        data = (out + "\0").encode("utf-16-le", "surrogatepass") if wide else (out + "\0").encode("latin-1")
+        unit = 2 if wide else 1
+        length = len(data) // unit - 1
+        if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER:
+            block = emu.alloc(max(len(data), size * unit))
+            emu.write(block, data)
+            emu.put_ptr(buf, block)
+        else:
+            if length + 1 > size:
+                emu.last_error = 122  # ERROR_INSUFFICIENT_BUFFER
+                return 0
+            emu.write(buf, data)
+        return length
+    return handler
+
+
+HANDLERS["FormatMessageA"] = (_format_message(False), 7)
+HANDLERS["FormatMessageW"] = (_format_message(True), 7)
 
 
 @api("GetDateFormatA", 6)

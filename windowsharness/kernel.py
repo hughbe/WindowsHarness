@@ -846,26 +846,6 @@ HANDLERS["GetModuleHandleExA"] = (_get_module_handle_ex(False), 3)
 HANDLERS["GetModuleHandleExW"] = (_get_module_handle_ex(True), 3)
 
 
-@api("FormatMessageW", 7)
-def FormatMessageW(emu, flags, source, message, language, buf, size, args):
-    """FormatMessageA's work on the string turned to ANSI and back."""
-    if flags & 0x400 and source:
-        source = emu.alloc_bytes((_w(emu, source) or "").encode("cp1252", "replace") + b"\0")
-    out = emu.alloc(4 if flags & 0x100 else max(size, 1) * 2)
-    n = HANDLERS["FormatMessageA"][0](emu, flags, source, message, language, out, max(size, 1) * 2, args)
-    if not n:
-        return 0
-    text = emu.cstr(emu.u32(out) if flags & 0x100 else out).decode("cp1252")
-    data = text.encode("utf-16-le") + b"\0\0"
-    if flags & 0x100:  # FORMAT_MESSAGE_ALLOCATE_BUFFER
-        emu.put_u32(buf, emu.alloc_bytes(data))
-    else:
-        if len(text) + 1 > size:
-            return 0
-        emu.write(buf, data)
-    return len(text)
-
-
 @api("SetProcessWorkingSetSize", 3)
 def SetProcessWorkingSetSize(emu, process, least, most):
     """How much of the process Windows keeps in memory, which changes nothing the process sees."""
