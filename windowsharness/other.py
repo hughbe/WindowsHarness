@@ -896,6 +896,17 @@ def _revoke_initialize_spy64(emu, cookie):
     return CoRevokeInitializeSpy(emu, cookie & 0xFFFFFFFF, cookie >> 32)
 
 
+@api("CoRegisterActivationFilter", 1)
+def CoRegisterActivationFilter(emu, activation_filter):
+    """Registers the process's one IActivationFilter, which COM keeps a reference to. The harness doesn't call its method
+    when the program creates an object. Microsoft doesn't say what a second registration does, so one stops the run."""
+    if "activation_filter" in emu.state:
+        raise EmuError("unsupported", "a second CoRegisterActivationFilter", 0)
+    emu.state["activation_filter"] = activation_filter
+    emu.vcall(activation_filter, 1)  # AddRef
+    return S_OK
+
+
 @api("CoUninitialize", 0)
 def CoUninitialize(emu):
     emu.state["com_inits"] = max(0, emu.state.get("com_inits", 0) - 1)

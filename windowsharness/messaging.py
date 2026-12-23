@@ -82,6 +82,7 @@ shared code has MSO50WIN32CLIENT.DLL and MSO98WIN32CLIENT.DLL in place of MSO99L
 
 Outlook 2021's files, all 16.0.14334.21048 and 64-bit, come from a folder (OUTLOOK2021_DIR) rather than an image, and are
 laid out as Outlook 2019's are. Its OLMAPI32.DLL also loads OUTLOOKSERVICING.DLL.
+Outlook 2024's, all 16.0.17932.21222, are the same, and so are Microsoft 365's, whose Inbox Repair Tool isn't among them.
 
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
@@ -759,6 +760,17 @@ OUTLOOK2024_FILES: Dict[str, Tuple[str, str]] = {
     # Office's telemetry library: MSO20WIN32CLIENT.DLL ends the process on purpose if it can't be loaded.
     "MSOARIA.DLL": (_C2R_OFFICE + "MSOARIA.DLL",
         "c3c0a2583473fe680d2e97c065bb24ff5fe16e1696d0fb251b6a6a76b3f48a6d"),
+    "ADAL.DLL": (_C2R_COMMON + "ADAL.DLL",
+        "de345120b957de72729bd11d0b826fb69542475ce35b7597860a02c1af96f121"),
+    # The Inbox Repair Tool.
+    "SCANPST.EXE": (_C2R_OFFICE + "SCANPST.EXE",
+        "ac52fda5c7aa5dca5ccdc2130671ab67e08890b519878fc1a1ed366212d1173b"),
+    "SCNPST32.DLL": (_C2R_OFFICE + "SCNPST32.DLL",
+        "bc4f8290b316ffdae5e85b0b7637ad2c7a5631f00e8d1dff9f67af245900227b"),
+    "SCNPST64.DLL": (_C2R_OFFICE + "SCNPST64.DLL",
+        "9d47d3bd7aaeefc70c6917f88eecca21e440e3a332cb137e403984e68e55497d"),
+    "SCNPST64C.DLL": (_C2R_OFFICE + "SCNPST64C.DLL",
+        "69837966e1b44026b4b96fd588320ef324e2a87ab4c0b253739aa3a3a5680dbb"),
     # Outlook's own code and English texts, for outlook2024_rules.py.
     "OUTLOOK.EXE": (_C2R_OFFICE + "OUTLOOK.EXE",
         "8012672ee071b81bee7104b4944686a828e2fc1113f40c5f3f24531dcd416e36"),
@@ -885,15 +897,15 @@ OFFICE_PACKAGES["2021"] = replace(
     OFFICE_PACKAGES["2019"],
     shared={**OFFICE_PACKAGES["2019"].shared, "OUTLOOKSERVICING.DLL": OUTLOOK2016_FOLDER + "\\OUTLOOKSERVICING.DLL"},
     keys=OFFICE_PACKAGES["2019"].keys.replace("16.0.12026.20320", "16.0.14334.21048"))
-# Office 2024's are the same. Its ADAL.DLL isn't in OUTLOOK2024_FILES.
+# Office 2024's are the same.
 OFFICE_PACKAGES["2024"] = replace(
-    OFFICE_PACKAGES["2021"],
-    shared={name: where for name, where in OFFICE_PACKAGES["2021"].shared.items() if name != "ADAL.DLL"},
-    components={component: where for component, where in OUTLOOK2019_PRODUCT_COMPONENTS.items()
-                if not where.endswith("ADAL.DLL")},
-    keys=OFFICE_PACKAGES["2021"].keys.replace("16.0.14334.21048", "16.0.17932.21222"))
+    OFFICE_PACKAGES["2021"], keys=OFFICE_PACKAGES["2021"].keys.replace("16.0.14334.21048", "16.0.17932.21222"))
+# So are Microsoft 365's, but its ADAL.DLL isn't in OUTLOOK365_FILES.
 OFFICE_PACKAGES["365"] = replace(
     OFFICE_PACKAGES["2024"],
+    shared={name: where for name, where in OFFICE_PACKAGES["2024"].shared.items() if name != "ADAL.DLL"},
+    components={component: where for component, where in OUTLOOK2019_PRODUCT_COMPONENTS.items()
+                if not where.endswith("ADAL.DLL")},
     keys=OFFICE_PACKAGES["2024"].keys.replace("16.0.17932.21222", "16.0.20625.20142"))
 
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
@@ -1009,7 +1021,8 @@ SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DL
                  "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
                  "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
                  "2019": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
-                 "2021": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
+                 "2021": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
+                 "2024": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),
