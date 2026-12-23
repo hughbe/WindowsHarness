@@ -1057,7 +1057,7 @@ def _left(built: "Built", emu, server, personal: bool = False) -> _Left:
 
     profiles = "Windows Messaging Subsystem\\Profiles\\"
     profile = {key: dict(values) for key, values in registry.table(emu).items() if profiles in key[1]}
-    files = {name: bytes(data) for name, data in emu.files.items()
+    files = {name: bytes(emu.files[name]) for name in emu.files
              if name.startswith(USER_FILES) or personal and name == PST_FILE.upper()}
     return _Left(built.own, profile, exchange.snapshot(server), built.ended, files)
 

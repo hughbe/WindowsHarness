@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import ctypes
 import types
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import clock
 
 PAGE = 0x1000
+CHUNK = 16 * PAGE  # what a region's memory is looked through in
+ZEROS = bytes(PAGE)
 # Objects not walked: they never change once made, or aren't the program's state.
 _OPAQUE_MODULES = ("pefile", "unicorn", "ctypes", "_ctypes", "threading", "socket", "_io", "_thread")
 _ATOMIC = (int, float, complex, str, bytes, bool, type(None), range, slice, type, types.ModuleType,
@@ -32,6 +34,7 @@ class CheckpointError(TypeError):
 
 
 def _opaque(o) -> bool:
+    """Whether an object isn't walked, which is the same for every object of its type."""
     if isinstance(o, _ATOMIC):
         return True
     module = type(o).__module__ or ""
@@ -62,6 +65,44 @@ def _hooks(uc) -> set:
     return set(uc._callbacks) - set(uc.__dict__.get("bad_memory_hooks", {}).values())
 
 
+class _Region:
+    """The bytes of a region of memory as they were, without those that can be had elsewhere: pages of zeros aren't
+    kept, nor pages that are as in the image of the program or DLL mapped there. Of a started Outlook's memory that
+    leaves about one page in twenty."""
+
+    __slots__ = ("size", "image", "pages")
+
+    def __init__(self, host: int, size: int, image=None):
+        self.size, self.image = size, image
+        self.pages: Dict[int, Optional[bytes]] = {}  # by offset; None for a page as in the image
+        blank, data = bytes(CHUNK), None
+        for start in range(0, size, CHUNK):
+            data = ctypes.string_at(host + start, min(CHUNK, size - start))
+            if data == blank:
+                continue
+            for at in range(0, len(data), PAGE):
+                page = data[at:at + PAGE]
+                if page != ZEROS[:len(page)]:
+                    same = image is not None and image[start + at:start + at + PAGE] == page
+                    self.pages[start + at] = None if same else page
+
+    def changed(self, host: int) -> Iterator[Tuple[int, bytes]]:
+        """(offset, what it was) for each page that is no longer as it was."""
+        blank = bytes(CHUNK)
+        for start in range(0, self.size, CHUNK):
+            length = min(CHUNK, self.size - start)
+            offsets = range(start, start + length, PAGE)
+            data = ctypes.string_at(host + start, length)
+            if data == blank and not any(at in self.pages for at in offsets):
+                continue
+            for at in offsets:
+                size = min(PAGE, self.size - at)
+                page = self.pages.get(at, ZEROS)
+                page = self.image[at:at + size] if page is None else page[:size]
+                if data[at - start:at - start + size] != page:
+                    yield at, page
+
+
 class _Memory:
     """One emulator's memory, registers and hooks."""
 
@@ -71,11 +112,13 @@ class _Memory:
         self.views = _views(emu)
         self.context = uc.context_save()
         self.clock = clock.now(emu)  # kept outside what saved_end gives of its region
-        self.regions: List[Tuple[int, int, int, bytes]] = []
+        self.regions: List[Tuple[int, int, int, _Region]] = []
+        images = {base: module.image for base, module in emu.modules.items()}
+        images[emu.base] = emu.image
         for begin, end, perms in uc.mem_regions():
             last = emu.saved_end(begin, end)  # the heap up to its top, and so on
-            data = uc.read_bytes(begin, last - begin + 1) if last >= begin else b""
-            self.regions.append((begin, end, perms, data))
+            region = _Region(emu.engine_set.host[begin][2], max(last - begin + 1, 0), images.get(begin))
+            self.regions.append((begin, end, perms, region))
         self.hooks = _hooks(uc)
 
     def restore(self) -> None:
@@ -106,24 +149,20 @@ class _Memory:
         kept = {begin: self.emu.saved_end(begin, end) for begin, (end, _) in mapped.items()}
         for begin, end, perms, data in self.regions:
             now_at = mapped.get(begin)
+            if now_at is not None and now_at[0] != end and not in_view(begin):  # cut in two since, or mapped anew
+                emu.unmap_memory(begin, now_at[0] - begin + 1)
+                now_at = None
             if now_at is None and not in_view(begin):
                 emu.map_memory(begin, end - begin + 1, perms)
             elif (now_at is not None and now_at[1] != perms) or (in_view(begin) and now_at != (end, perms)):
                 emu.protect_memory(begin, end - begin + 1, perms)
-            if not data:
-                continue
-            current = uc.read_bytes(begin, len(data))
-            if current == data:
-                continue
             # Write back only the pages that changed, so code that didn't change keeps its translations.
-            for at in range(0, len(data), PAGE):
-                page = data[at:at + PAGE]
-                if current[at:at + PAGE] != page:
-                    uc.mem_write(begin + at, page)
-                    emu.drop_code(begin + at, begin + at + len(page))
+            for at, page in data.changed(emu.engine_set.host[begin][2]) if data.size else ():
+                uc.mem_write(begin + at, page)
+                emu.drop_code(begin + at, begin + at + len(page))
         for begin, end, perms, data in self.regions:
             if begin in kept:
-                self.emu.zero_after(begin + len(data), kept[begin])
+                self.emu.zero_after(begin + data.size, kept[begin])
         for handle in _hooks(uc) - self.hooks:
             uc.hook_del(handle)
         clock.set_now(emu, self.clock)
@@ -135,23 +174,28 @@ class _Memory:
             return False
         if [(b, e, p) for b, e, p in uc.mem_regions()] != [(b, e, p) for b, e, p, _ in self.regions]:
             return False
-        return all(not data or uc.read_bytes(begin, len(data)) == data for begin, _, _, data in self.regions)
+        host = self.emu.engine_set.host
+        return not any(True for begin, _, _, data in self.regions for _ in data.changed(host[begin][2]))
 
 
 class Checkpoint:
     """Everything reachable from `roots`, and the memory of every emulator among it, as it is now."""
 
     def __init__(self, *roots: Any):
-        from .emu import Emulator
+        from .emu import Emulator, HostCopy
 
         self.roots = roots
         self.contents: List[Tuple[str, Any, Any]] = []
         self.memories: List[_Memory] = []
         seen = set()
         stack = list(roots)
+        opaque: Dict[type, bool] = {}
         while stack:
             o = stack.pop()
-            if id(o) in seen or _opaque(o):
+            skip = opaque.get(type(o))
+            if skip is None:
+                skip = opaque[type(o)] = _opaque(o)
+            if skip or id(o) in seen:
                 continue
             seen.add(id(o))
             if isinstance(o, Emulator):
@@ -163,14 +207,16 @@ class Checkpoint:
                 self.memories.append(_Memory(o))
             if isinstance(o, dict):
                 self.contents.append(("dict", o, dict(o)))
-                stack.extend(o.keys())
-                stack.extend(o.values())
+                stack.extend(dict.keys(o))
+                stack.extend(dict.values(o))  # not a Files' own values(), which reads every file
             elif isinstance(o, list):
                 self.contents.append(("list", o, list(o)))
                 stack.extend(o)
             elif isinstance(o, set):
                 self.contents.append(("set", o, set(o)))
                 stack.extend(o)
+            elif isinstance(o, HostCopy) and _as_on_host(o):
+                self.contents.append(("host copy", o, None))  # its bytes are in the file
             elif isinstance(o, bytearray):
                 self.contents.append(("bytearray", o, bytes(o)))
             elif isinstance(o, ctypes.Array) and o._type_ is ctypes.c_char:
@@ -212,7 +258,8 @@ class Checkpoint:
                 keys = set(o) ^ set(saved)
                 if any((id(o), k) not in skip for k in keys):
                     return False
-                if any(not _same(o[k], v) and (id(o), k) not in skip for k, v in saved.items() if k in o):
+                if any(not (_same(dict.__getitem__(o, k), v) or _same_file(dict.__getitem__(o, k), v))
+                       and (id(o), k) not in skip for k, v in saved.items() if k in o):
                     return False
             elif kind == "list":
                 if len(o) != len(saved) or not all(map(_same, o, saved)):
@@ -222,6 +269,9 @@ class Checkpoint:
                     return False
             elif kind == "bytearray":
                 if o != saved:
+                    return False
+            elif kind == "host copy":
+                if not _as_on_host(o):
                     return False
             elif kind == "buffer":
                 if o.raw != saved:
@@ -239,6 +289,7 @@ class Checkpoint:
 
     def restore(self) -> None:
         from . import threads
+        from .emu import host_file
 
         for memory in self.memories:  # threads parked since, in any process: ended first, so nothing of theirs runs
             machine = memory.emu.__dict__.get("machine")
@@ -257,6 +308,9 @@ class Checkpoint:
                 o.update(saved)
             elif kind == "bytearray":
                 o[:] = saved
+            elif kind == "host copy":
+                if not _as_on_host(o):
+                    o[:] = host_file(o.path)[:]
             elif kind == "buffer":
                 if o.raw != saved:
                     ctypes.memmove(o, saved, len(saved))
@@ -265,6 +319,23 @@ class Checkpoint:
             else:
                 for name, value in saved.items():
                     object.__setattr__(o, name, value)
+
+
+def _as_on_host(copy) -> bool:
+    """Whether a file read from the host is as it is there."""
+    from .emu import host_file
+
+    try:
+        return copy == host_file(copy.path)
+    except (OSError, AttributeError):  # the file is gone, or this is a copy of a HostCopy
+        return False
+
+
+def _same_file(now, saved) -> bool:
+    """Whether a file of an emulated disk that nothing had opened at the checkpoint has only been read since."""
+    from .emu import HostCopy, HostFile
+
+    return type(saved) is HostFile and type(now) is HostCopy and now.path == saved.path and _as_on_host(now)
 
 
 def _same(a, b) -> bool:

@@ -430,6 +430,11 @@ class HostFile:
         self.path = path
 
 
+class HostCopy(bytearray):
+    """The bytes of a file of the emulated disk that were read from the host, and may have been changed since."""
+    __slots__ = ("path",)
+
+
 class Files(dict):
     """The emulated disk: bytearrays by upper-case path. A HostFile given as a value is read the first time the file
     is asked for, so the DLLs a program could load but doesn't open take no memory."""
@@ -437,8 +442,10 @@ class Files(dict):
     def __getitem__(self, name):
         value = dict.__getitem__(self, name)
         if type(value) is HostFile:
-            with open(value.path, "rb") as f:
-                value = bytearray(f.read())
+            path = value.path
+            with open(path, "rb") as f:
+                value = HostCopy(f.read())
+            value.path = path
             dict.__setitem__(self, name, value)
         return value
 

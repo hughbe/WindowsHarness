@@ -892,7 +892,7 @@ def _write(emu, handle, buf, count) -> Optional[int]:
 
 def _seek(emu, handle, offset, origin) -> int:
     path, pos = emu.handles[handle]
-    base = {0: 0, 1: pos, 2: len(emu.files[path])}[origin]
+    base = {0: 0, 1: pos, 2: emu.files.size(path)}[origin]
     emu.handles[handle][1] = max(0, base + _signed(offset))
     return emu.handles[handle][1]
 

@@ -582,7 +582,7 @@ def _capacities(emu) -> dict:
 
 
 def _used(emu, drive: str) -> int:
-    return sum(_clusters(len(data)) for path, data in emu.files.items() if path[:1] == drive) * CLUSTER
+    return sum(_clusters(emu.files.size(path)) for path in emu.files if path[:1] == drive) * CLUSTER
 
 
 def free_space(emu, drive: str = "C") -> tuple:
@@ -928,7 +928,7 @@ def _set_file_pointer(emu, handle, distance, p_new, origin):
         emu.last_error = 87
         return 0
     path, pos = emu.handles[handle]
-    new = (0, pos, len(emu.files[path]))[origin] + distance - ((distance & 1 << 63) << 1)
+    new = (0, pos, emu.files.size(path))[origin] + distance - ((distance & 1 << 63) << 1)
     if new < 0:
         emu.last_error = 131
         return 0

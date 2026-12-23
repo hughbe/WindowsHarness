@@ -18,7 +18,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import binary, clock, mapi, mapisys  # noqa: I001  (mapisys before mapisvc, as the emulator imports them)
 from . import mapisvc, registry
-from .emu import EmuError, Emulator
+from .emu import EmuError, Emulator, HostFile
 
 OFFICE = "C:\\OFFICE"
 ADDINS = OFFICE + "\\ADDINS"
@@ -173,7 +173,7 @@ def install_from_setup_tables(emu: Emulator) -> None:
     """What Outlook 97's setup, or Outlook 98's, puts on the machine for the release (Release): its files, the values
     its setup table writes, Exchange's extension, GAPI32.DLL and MAPISVC.INF."""
     outlook = release(emu)
-    emu.files[OFFICE + "\\OUTLOOK.EXE"] = bytearray(_read(installed_copy(emu, "OUTLOOK.EXE")))
+    emu.files[OFFICE + "\\OUTLOOK.EXE"] = _on_host(installed_copy(emu, "OUTLOOK.EXE"))
     install_cd_libraries(emu)
     emu.data_libraries = {"MSO7ENU.DLL": binary.path(installed_copy(emu, "MSO7ENU.DLL"))}
     from .filesystem import system_directory
@@ -181,27 +181,32 @@ def install_from_setup_tables(emu: Emulator) -> None:
     emu.type_libraries = {system_directory(emu) + "\\STDOLE2.TLB": binary.path(installed_copy(emu, "STDOLE2.TLB")),
                           OFFICE + "\\" + outlook.type_library: binary.path(installed_copy(emu, outlook.type_library))}
     for path, host in emu.type_libraries.items():  # on the disk, where setup copies them and OLEAUT32 opens them
-        emu.files[path.upper()] = bytearray(open(host, "rb").read())
+        emu.files[path.upper()] = HostFile(host)
     if "OLEAUT32.DLL" in cd_libraries(emu):
         register_automation(emu)
     for name in outlook.srg_files + outlook.office_files + ("OUTLSPEC.INI",):
-        emu.files[OFFICE + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.files[OFFICE + "\\" + name] = _on_host(installed_copy(emu, name))
     for name in outlook.addin_files:  # kept by the upper-case path, as every file is, with the CD's spelling shown
         path = (ADDINS + "\\" + name).upper()
-        emu.files[path] = bytearray(_read(installed_copy(emu, name.upper())))
+        emu.files[path] = _on_host(installed_copy(emu, name.upper()))
         emu.state.setdefault("file_spelling", {})[path] = ADDINS + "\\" + name
     for name in outlook.actors:  # the same way: MSO97.DLL finds them with FindFirstFile(...\*.act)
         path = (ACTORS + "\\" + name).upper()
-        emu.files[path] = bytearray(_read(installed_copy(emu, name.upper())))
+        emu.files[path] = _on_host(installed_copy(emu, name.upper()))
         emu.state.setdefault("file_spelling", {})[path] = ACTORS + "\\" + name
     registry.import_registration(emu, outlook.setup_registry)
     install_exchange_extension(emu)
     install_gapi(emu)
     mapisvc.install_inf(emu, mapisvc.build_inf(_read(installed_copy(emu, outlook.setup_table)).decode("cp1252")))
     for name in ("MSO97.DLL", "OUTLLIB.DLL", "DLGSETP.DLL"):  # DLGSETP.DLL: Core Files' line 5530
-        emu.files[OFFICE + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.files[OFFICE + "\\" + name] = _on_host(installed_copy(emu, name))
         # for a second Outlook (OLE's -Embedding)
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
+
+
+def _copied(files: dict) -> dict:
+    """Copies of an emulated disk's files. One that nothing has opened is still on the host only."""
+    return {path: data if isinstance(data, HostFile) else bytearray(data) for path, data in files.items()}
 
 
 def machine(emu) -> dict:
@@ -210,7 +215,7 @@ def machine(emu) -> dict:
     (start_on)."""
     import copy
 
-    return {"files": {path: bytearray(data) for path, data in emu.files.items()},
+    return {"files": _copied(emu.files.unread()),
             "registry": copy.deepcopy(registry.table(emu)),
             "file_spelling": dict(emu.state.get("file_spelling", {}))}
 
@@ -221,7 +226,7 @@ def start_on(emu, kept: dict) -> None:
     import copy
 
     emu.files.clear()
-    emu.files.update({path: bytearray(data) for path, data in kept["files"].items()})
+    emu.files.update(_copied(kept["files"]))
     emu.state["registry"] = copy.deepcopy(kept["registry"])
     emu.state["file_spelling"] = dict(kept["file_spelling"])
 
@@ -234,7 +239,7 @@ def install_exchange_client(emu) -> None:
 
     folder = system_directory(emu).upper()
     for name in ("EMSMDB32.DLL", "EMSABP32.DLL", "EMSUI32.DLL"):
-        emu.files[folder + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.files[folder + "\\" + name] = _on_host(installed_copy(emu, name))
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
 
 
@@ -286,7 +291,7 @@ def install_cd_libraries(emu: Emulator, names=None) -> None:
     libraries = cd_libraries(emu)
     for name in names or libraries:
         cached = installed_copy(emu, name)
-        emu.files[(libraries.get(name) or system_directory(emu)).upper() + "\\" + name] = bytearray(_read(cached))
+        emu.files[(libraries.get(name) or system_directory(emu)).upper() + "\\" + name] = _on_host(cached)
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(cached)
 
 
@@ -335,7 +340,7 @@ def install_exchange_extension(emu: Emulator) -> None:
     not here. On Windows 95 they are the Win95 folder's copies (installed_copy)."""
     for name in ("EMSUIX32.DLL", "WMSUI32.DLL"):
         cached = installed_copy(emu, name)
-        emu.files[SYSTEM + "\\" + name] = bytearray(_read(cached))
+        emu.files[SYSTEM + "\\" + name] = _on_host(cached)
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(cached)
 
 
@@ -345,7 +350,7 @@ def install_gapi(emu: Emulator) -> None:
     (EMSUIX32.DLL), which Outlook loads in every profile, calls it."""
     from .filesystem import system_directory
 
-    emu.files[system_directory(emu).upper() + "\\GAPI32.DLL"] = bytearray(_read(installed_copy(emu, "GAPI32.DLL")))
+    emu.files[system_directory(emu).upper() + "\\GAPI32.DLL"] = _on_host(installed_copy(emu, "GAPI32.DLL"))
     emu.__dict__.setdefault("libraries", {})["GAPI32.DLL"] = binary.path(installed_copy(emu, "GAPI32.DLL"))
 
 
@@ -361,9 +366,9 @@ def install_mapi(emu: Emulator) -> None:
 
     folder = system_directory(emu).upper()
     for name in ("MAPI32.DLL", "GAPI32.DLL", "MSPST32.DLL", "CONTAB32.DLL", "MINET32.DLL"):
-        emu.files[folder + "\\" + name] = bytearray(_read(installed_copy(emu, name)))
+        emu.files[folder + "\\" + name] = _on_host(installed_copy(emu, name))
         emu.__dict__.setdefault("libraries", {})[name] = binary.path(installed_copy(emu, name))
-    emu.files[folder + "\\MAPISP32.EXE"] = bytearray(_read(installed_copy(emu, "MAPISP32.EXE")))
+    emu.files[folder + "\\MAPISP32.EXE"] = _on_host(installed_copy(emu, "MAPISP32.EXE"))
     emu.__dict__.setdefault("programs", set()).add("MAPISP32.EXE")
 
 
@@ -377,7 +382,7 @@ def install_windows_messaging_client(emu: Emulator) -> str:
     client extensions registered under Software\\Microsoft\\Exchange\\Client\\Extensions, EMSUIX32.DLL among them.
     The run may start it (processes.py). Returns its path."""
     path = WINDOWS_MESSAGING + "\\EXCHNG32.EXE"
-    emu.files[path.upper()] = bytearray(_read("EXCHNG32.EXE"))
+    emu.files[path.upper()] = _on_host("EXCHNG32.EXE")
     emu.state.setdefault("file_spelling", {})[path.upper()] = path
     emu.__dict__.setdefault("programs", set()).add("EXCHNG32.EXE")
     registry.import_registration(emu, "REGEDIT4\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion"
@@ -414,7 +419,7 @@ def register_forms(emu) -> List[Tuple[str, int]]:
     outlook = release(emu)
     forms = outlook.forms or {name: (name, section) for name, (section, _) in binary.OUTLOOK97_FORMS.items()}
     for name, (cached, _section) in forms.items():
-        emu.files[(FORMS + "\\" + name).upper()] = bytearray(_read(cached))
+        emu.files[(FORMS + "\\" + name).upper()] = _on_host(cached)
     results = install_forms(emu, [FORMS + "\\" + name for name in outlook.registered_forms or REGISTERED_FORMS])
     for name, (_cached, section) in forms.items():
         if section in (outlook.removed_form_sections or REMOVED_FORM_SECTIONS):
@@ -439,6 +444,11 @@ def install_forms(emu, paths: List[str]) -> List[Tuple[str, int]]:
             realmapi._text(emu, path))))
     realmapi.vcall(emu, container, realmapi.UNKNOWN_RELEASE)
     return results
+
+
+def _on_host(name: str) -> HostFile:
+    """A cached file as the emulated disk holds it: its bytes are read once something opens it."""
+    return HostFile(binary.path(name))
 
 
 def _read(name: str) -> bytes:
@@ -493,7 +503,7 @@ def rules_wizard_ecf(which: int, folder: str = ADDINS) -> bytes:
 
 def install_rules_wizard(emu: Emulator, folder: str = ADDINS) -> None:
     """RULESWIZ.DLL in `folder`, which Outlook may load and run, and the ECF files that tell Outlook about it."""
-    emu.files[folder + "\\RULESWIZ.DLL"] = bytearray(_read("RULESWIZ.DLL"))
+    emu.files[folder + "\\RULESWIZ.DLL"] = _on_host("RULESWIZ.DLL")
     emu.files[ADDINS + "\\RULESWIZ.ECF"] = bytearray(rules_wizard_ecf(RULESWIZ_ECF, folder))
     emu.files[ADDINS + "\\RULESWZ2.ECF"] = bytearray(rules_wizard_ecf(RULESWZ2_ECF, folder))
     emu.__dict__.setdefault("libraries", {})["RULESWIZ.DLL"] = binary.path("RULESWIZ.DLL")
@@ -508,7 +518,7 @@ def install_custom_action(emu: Emulator, dll: str, registration: str, setup_fold
 
     system = filesystem.system_directory(emu)
     path = system + "\\" + dll
-    emu.files[path.upper()] = bytearray(_read(dll))
+    emu.files[path.upper()] = _on_host(dll)
     emu.__dict__.setdefault("libraries", {})[dll.upper()] = binary.path(dll)
     with open(binary.path(registration)) as f:
         text = f.read()

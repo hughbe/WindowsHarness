@@ -3,6 +3,9 @@ import struct
 
 import pytest
 
+from windowsharness import checkpoint
+from windowsharness.emu import Emulator, Files, HostFile
+
 
 class Slotted:
     __slots__ = ("value",)
@@ -243,3 +246,67 @@ def test_a_checkpoint_puts_the_clock_back():
     assert not saved.unchanged()
     saved.restore()
     assert clock.now(emu) == before and saved.unchanged()
+
+
+def test_a_checkpoint_s_pages_come_back_whether_kept_or_not():
+    """Pages of zeros and pages as in the program's image aren't kept (checkpoint._Region)."""
+    emu = Emulator()
+    block = emu.alloc(0x5000)
+    page = (block + 0xFFF) & ~0xFFF
+    emu.write(page, b"kept")
+    code = emu.base + 0x1000
+    was = {at: bytes(emu.read(at, 0x1000)) for at in (page, page + 0x1000, code, emu.base + 0x2000)}
+    emu.write(emu.base + 0x2000, b"not as in the file")
+    was[emu.base + 0x2000] = bytes(emu.read(emu.base + 0x2000, 0x1000))
+    saved = checkpoint.Checkpoint(emu)
+    region = next(r for begin, _, _, r in saved.memories[0].regions if begin == emu.base)
+    assert region.pages[0x1000] is None and region.pages[0x2000] is not None
+    for at in was:
+        for change in (b"changed", bytes(0x1000)):
+            emu.write(at + 0x10, change[:0x1000 - 0x10])
+            assert saved.unchanged() == (bytes(emu.read(at, 0x1000)) == was[at])
+            saved.restore()
+            assert {a: bytes(emu.read(a, 0x1000)) for a in was} == was and saved.unchanged()
+
+
+def test_a_region_cut_in_two_since_the_checkpoint_is_whole_again():
+    emu = Emulator()
+    emu.map_memory(0x66000000, 0x4000)
+    emu.write(0x66003000, b"end")
+    saved = checkpoint.Checkpoint(emu)
+    emu.unmap_memory(0x66002000, 0x1000)
+    emu.write(0x66003000, b"new")
+    saved.restore()
+    assert saved.unchanged() and bytes(emu.read(0x66002FFE, 5)) == b"\0\0end"
+
+
+def test_a_file_read_from_the_host_comes_back_from_there(tmp_path):
+    """Its bytes aren't kept in the checkpoint until the program changes them."""
+    (tmp_path / "a.txt").write_bytes(b"as on the host")
+    files = Files({"C:\\A.TXT": HostFile(str(tmp_path / "a.txt")), "C:\\B.TXT": HostFile(str(tmp_path / "a.txt"))})
+    files["C:\\A.TXT"], files["C:\\B.TXT"][:2]
+    files["C:\\B.TXT"][:2] = b"AS"
+    one, two = files["C:\\A.TXT"], files["C:\\B.TXT"]
+    saved = checkpoint.Checkpoint(files)
+    assert sorted(kind for kind, *_ in saved.contents) == ["bytearray", "dict", "host copy"]
+    assert saved.unchanged()
+    one[3:5], two[3:5] = b"IN", b"IN"
+    assert not saved.unchanged()
+    saved.restore()
+    assert saved.unchanged() and (one, two) == (b"as on the host", b"AS on the host")
+    del files["C:\\A.TXT"]
+    saved.restore()
+    assert files["C:\\A.TXT"] is one
+    unread = Files({"C:\\A.TXT": HostFile(str(tmp_path / "a.txt"))})
+    saved = checkpoint.Checkpoint(unread)
+    assert type(unread.unread()["C:\\A.TXT"]) is HostFile and saved.unchanged()  # not read for the checkpoint
+    unread["C:\\A.TXT"]
+    assert saved.unchanged()
+    unread["C:\\A.TXT"][0] = 0
+    assert not saved.unchanged()
+    saved.restore()
+    assert unread["C:\\A.TXT"] == b"as on the host"
+    import copy
+
+    again = checkpoint.Checkpoint(copy.deepcopy(one))  # which doesn't say where it is on the host
+    assert again.unchanged()
