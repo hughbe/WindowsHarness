@@ -1096,8 +1096,12 @@ def _start_from(case: Case, left: _Left, coverage: Optional[dict], server_setup:
                 setup: Optional[Callable]):
     """Outlook started on a new machine with what `left` holds, the day after the session that left it, with
     `server_setup` done to the server and `setup` to the machine first. Returns (the emulator, the coverage)."""
+    import gc
+
     from . import clock, outlook97, registry
 
+    _FRESH.clear()
+    gc.collect()  # the machine of the last such case, 100 to 200 MB whose objects refer to each other
     emu, made = current().new_world(exchange.restore(left.server) if left.server is not None else None, case.mailbox,
                                     case.windows95, case.ansi_code_page)
     _FRESH.update(emu=emu, server=made)

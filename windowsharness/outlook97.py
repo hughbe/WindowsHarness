@@ -856,7 +856,8 @@ def _start(emu: Emulator, budget: int) -> EmuError:
     try:
         emu.call(emu.base + emu.pe.OPTIONAL_HEADER.AddressOfEntryPoint, budget=budget)
     except EmuError as stopped:
-        return stopped
+        # Without its traceback, whose frames hold whatever called this, such as the emulator of an earlier session.
+        return stopped.with_traceback(None)
     return EmuError("exit", "Outlook ended", 0)
 
 
@@ -866,7 +867,8 @@ def resume(emu: Emulator, budget: int = 400_000_000) -> EmuError:
     try:
         emu.resume(budget=budget)
     except EmuError as stopped:
-        return stopped
+        # Without its traceback, whose frames hold whatever called this, such as the emulator of an earlier session.
+        return stopped.with_traceback(None)
     return EmuError("exit", "Outlook ended", 0)
 
 

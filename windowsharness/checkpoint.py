@@ -15,6 +15,7 @@ objects (cached DLL images, logged calls) aren't walked.
 from __future__ import annotations
 
 import ctypes
+import gc
 import types
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -359,8 +360,10 @@ def reuse(key, make) -> tuple:
         return tuple(make())
     entry = _REUSED.pop(key, None)
     if entry is None:
-        while len(_REUSED) >= KEEP:
-            _forget(next(iter(_REUSED)))
+        if len(_REUSED) >= KEEP:
+            while len(_REUSED) >= KEEP:
+                _forget(next(iter(_REUSED)))
+            gc.collect()  # before the new one is made: a setup's objects refer to each other
         roots = tuple(make())
         entry = _REUSED[key] = (roots, Checkpoint(*roots), {})
         from .emu import Emulator
@@ -375,8 +378,7 @@ def reuse(key, make) -> tuple:
 
 
 def _forget(key) -> None:
-    roots = _REUSED.pop(key)[0]
-    for root in roots:
+    for root in _REUSED.pop(key)[0]:
         _BY_EMULATOR.pop(id(root), None)
 
 
