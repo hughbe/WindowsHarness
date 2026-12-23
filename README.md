@@ -115,6 +115,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `rtfcomp` | Compressed RTF, as PR_RTF_COMPRESSED holds it ([MS-OXRTFCP]): a 16-byte header (the size after the first field, the raw size, the type, a CRC) and then either the RTF itself ("MELA") or LZFu tokens that copy from a 4096-byte dictionary which starts with a fixed run of RTF text. |
 | `ruleswiz` | Outlook 97's Rules Wizard (RULESWIZ.DLL, 97.04.30), run headless. |
 | `rwzparity` | Parity fuzzing: the OutlookRulesReader library against Outlook 97's own Rules Wizard. |
+| `rwzversions` | Rules files through the load and save functions of Outlook 2000 to Microsoft 365, to compare with the OutlookRulesReader library. |
 | `security` | Windows NT's security calls (ADVAPI32): access tokens, SIDs, security descriptors and ACLs, for one interactive user. |
 | `seh` | Windows structured exception handling, so a program's own exception handlers run. |
 | `seh64` | Exception handling on 64-bit Windows, from each module's unwind data. |
