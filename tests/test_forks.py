@@ -109,3 +109,29 @@ def test_the_engines_stay_while_code_runs_or_a_hook_was_added(emu):
     emu.handlers[name] = (real, count)
     emu.uc.hook_add(UC_HOOK_CODE, lambda *a: None, begin=1, end=2)
     assert not emu.renew_engines() and emu.uc is old
+
+
+def test_views_mapped_again_and_again_in_one_run_change_nothing(emu, monkeypatch):
+    """An engine that has deleted many hooks in a run is started again where the stub returns to
+    (emu.DEAD_HOOKS): the program sees the same registers and results, however often that happens."""
+    from windowsharness import winapi
+
+    section = winapi.CreateFileMappingA(emu, 0xFFFFFFFF, 0, 4, 0, 0x20000, 0)
+    slot = {name: emu.entry_stub("KERNEL32.dll", name) for name in ("MapViewOfFile", "UnmapViewOfFile")}
+    call = lambda name: b"\xb8" + struct.pack("<I", slot[name]) + b"\xff\xd0"
+    push = lambda value: b"\x68" + struct.pack("<I", value)
+    body = (push(0) * 3 + push(2) + push(section) + call("MapViewOfFile") + b"\x89\xc7"  # mov edi, eax
+            # inc dword [edi]; add ebx, [edi]; push edi; the call; add ebx, eax
+            + b"\xff\x07\x03\x1f\x57" + call("UnmapViewOfFile") + b"\x01\xc3")
+    loop = b"\x53\x56\x57\x31\xdb\xbe" + struct.pack("<I", 300) + body + b"\x4e"  # push ebx, esi, edi; xor ebx, ebx
+    loop += b"\x0f\x85" + struct.pack("<i", -(len(body) + 1 + 6)) + b"\x89\xd8\x5f\x5e\x5b\xc3"
+    emu.uncounted_over = 1_000_000
+    found = {}
+    for limit in (1 << 30, 100, 0):
+        monkeypatch.setattr(emu_module, "DEAD_HOOKS", limit)
+        view = winapi.MapViewOfFile(emu, section, 2, 0, 0, 0)
+        emu.put_u32(view, 0)
+        winapi.UnmapViewOfFile(emu, view)
+        found[limit] = emu.call(emu.alloc_bytes(loop)), emu.uc.dead_hooks
+    assert {value for value, _ in found.values()} == {sum(range(1, 301)) + 300}
+    assert found[1 << 30][1] > 100 >= found[100][1]  # the engine was started again

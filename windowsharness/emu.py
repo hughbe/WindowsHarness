@@ -131,6 +131,11 @@ BUDGET_RANGES = ((0, STUB_BASE - 1), (STUB_BASE + STUB_SIZE, ROUTINE_BASE - 1),
 # its own, and they are saved and put back each time control passes between it and the thread that let it run.
 RUN_STATE = ("uc", "_counter", "depth", "_calls", "_error", "_fault", "in_stub", "_budget", "stub_limit", "_yielded",
              "stop_leaked", "in_handler", "resumed_thread", "_watching", "watchdog_fired")
+# Unicorn frees the hooks deleted in a run only when the engine's outermost run ends, and until then looks through all of
+# them at the first store to each page: with 1000, storing takes several times as long. Each view mapped or unmapped
+# deletes hooks (Emulator._watch_bad_memory), so once an engine has this many, its outermost run is ended and started
+# again where it was, which the program can't tell.
+DEAD_HOOKS = 100
 STALE_CODE_LIMIT = 4096  # pages kept for an engine that isn't running before it drops all its translations instead
 
 
@@ -508,8 +513,10 @@ def _image(data: bytes, base: Optional[int] = None):
     return found
 
 
-# The memory each engine keeps for translated code, or None for Unicorn's own 1 GB. An engine that fills it translates
-# again from nothing, so a smaller one changes no result.
+# The memory each engine keeps for translated code, or None for Unicorn's own 1 GB. It has to be more than a run
+# translates: an engine that fills it drops everything and starts again, even in a call nested in a stub, and the code
+# that made the stub's call is then overwritten. Outlook 97 started with 4 MB crashes the host process now and then, and
+# with 2 MB fails with an access violation of its own. Its start translates 45 MB, and Outlook 2024's 51 MB.
 CODE_BUFFER: Optional[int] = None
 
 
@@ -777,6 +784,7 @@ def _engine_memory(uc: Uc) -> None:
     code other engines' host-side writes changed (Emulator.drop_code)."""
     uc.raw_mem_map_ptr, uc.raw_mem_unmap, uc.raw_mem_protect = uc.mem_map_ptr, uc.mem_unmap, uc.mem_protect
     uc.stale_code = set()
+    uc.runs_inside, uc.dead_hooks = 0, 0  # Emulator._run
 
 
 class EngineSet:
@@ -1199,6 +1207,7 @@ class Emulator:
                 hooks[span] = _hook_bad_memory(e, *span)
             for span in hooks.keys() - wanted:
                 e.raw_hook_del(hooks.pop(span))
+                e.dead_hooks += 1
 
     def protect_memory(self, begin: int, size: int, perms: int) -> None:
         self._split_at(begin)
@@ -2098,7 +2107,9 @@ class Emulator:
         if self.log_apis:
             self.api_log.append(ApiCall(name, args, ret, caller))
         uc.reg_write(self.arch.result, ret)
-        if (runs == self.runs and self._error is None and not self.call_observers
+        dead = (uc.dead_hooks > DEAD_HOOKS and uc.runs_inside == 1 and self._watching and self._error is None
+                and not self._yielded)
+        if (not dead and runs == self.runs and self._error is None and not self.call_observers
                 and self.slot_pops.get(address) == pop):
             # The slot's own RET returns to the caller. Only when no code ran inside the stub (a nested call, another
             # thread), which leaves Unicorn's registers to be put back, nothing stopped the run, and no probe watches
@@ -2106,6 +2117,9 @@ class Emulator:
             return
         uc.reg_write(self.arch.sp, esp + self.pointer_size + pop)
         uc.reg_write(self.arch.ip, caller)
+        if dead:
+            self.stop_leaked = True  # _run starts the engine again where the stub returns to
+            uc.emu_stop()
 
     def _on_bad_memory(self, uc: Uc, access: int, address: int, size: int, value: int, _user) -> bool:
         eip = uc.reg_read(self.arch.ip)
@@ -2210,7 +2224,14 @@ class Emulator:
             self._fault = None
             try:
                 if not self.interrupted:
-                    self.uc.emu_start(start, stop, count=count)
+                    uc = self.uc
+                    if not uc.runs_inside:
+                        uc.dead_hooks = 0
+                    uc.runs_inside += 1
+                    try:
+                        uc.emu_start(start, stop, count=count)
+                    finally:
+                        uc.runs_inside -= 1
             except UcError as exc:
                 if self._error is None and self._fault is None:
                     self._error = EmuError("cpu", str(exc), self.uc.reg_read(self.arch.ip))
