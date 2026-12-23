@@ -70,7 +70,7 @@ SHARED_STATE: Dict[str, Callable[[], object]] = {
     "components": set,  # what is installed on top of Windows (winapi.install_component)
 }
 # Emulator attributes every process shares: the DLLs a run lets programs load, and the programs it lets them start
-SHARED_ATTRIBUTES = ("libraries", "data_libraries", "type_libraries", "programs", "windows_directory",
+SHARED_ATTRIBUTES = ("new_memory", "libraries", "data_libraries", "type_libraries", "programs", "windows_directory",
                      "system_directory")
 
 

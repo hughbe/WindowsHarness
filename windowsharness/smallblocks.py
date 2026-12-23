@@ -10,7 +10,7 @@ Python.
 
 Code that has run where a block goes has to be dropped from every thread's engine, which Emulator.alloc does and the
 machine code can't. A 64-bit program's heap holds code only once the program has asked for that (HeapCreate, or
-VirtualProtect), which sets the table's second word (may_hold_code). A 32-bit program's may at any time, so its HeapAlloc
+VirtualProtect), which sets the table's second word (may_hold_code); Emulator.new_memory sets it too. A 32-bit program's may at any time, so its HeapAlloc
 looks at CODE_BITS, which has a bit for each page code has run in (pages.CodePages), and leaves such a page to Python."""
 
 from __future__ import annotations
@@ -65,6 +65,10 @@ class SmallBlocks:
             return  # CODE_BITS tells
         if begin is None or begin < self.end and end > self.begin:
             self.words[1] = 1
+
+    def leave_to_python(self) -> None:
+        """Every later HeapAlloc goes to Python."""
+        self.words[1] = 1
 
     def _get(self, far: Dict[int, int], address: int) -> int:
         if address & 15:

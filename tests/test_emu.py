@@ -450,6 +450,39 @@ def test_the_heap_s_routines_give_the_blocks_python_gives(emu):
             del emu.iat[name]
 
 
+def test_new_memory_fills_what_windows_leaves_undefined():
+    """Emulator.new_memory: a program's new blocks hold that byte unless the call promises zeros, and so do the bytes a
+    block grows by; without it they are zeros. The program's own calls, which machine code answers otherwise, too."""
+    from windowsharness import msvcrt, winapi
+    from windowsharness.emu import Emulator
+
+    emu = Emulator()
+    heap = winapi.GetProcessHeap(emu)
+    for name in ("HeapAlloc", "HeapFree"):
+        _imported(emu, name)
+    assert emu.read(_program_calls(emu, [("HeapAlloc", (heap, 0, 40))])[0][0], 40) == bytes(40)
+    emu.new_memory = 0xCD
+    junk = b"\xCD" * 40
+    for flags, wanted in ((0, junk), (winapi.HEAP_ZERO_MEMORY, bytes(40))):
+        block = _program_calls(emu, [("HeapAlloc", (heap, flags, 40))])[0][0]
+        assert emu.read(block, 40) == wanted
+        emu.write(block, b"a" * 40)
+        moved = winapi.HeapReAlloc(emu, heap, flags, block, 80)
+        assert emu.read(moved, 80) == b"a" * 40 + wanted
+    assert emu.read(winapi.GlobalAlloc(emu, 0, 40), 40) == junk
+    assert emu.read(winapi.GlobalAlloc(emu, winapi.GMEM_ZEROINIT, 40), 40) == bytes(40)
+    handle = winapi.GlobalAlloc(emu, winapi.GMEM_MOVEABLE | winapi.GMEM_ZEROINIT, 40)
+    assert emu.read(winapi.GlobalLock(emu, handle), 40) == bytes(40)
+    grown = winapi.GlobalReAlloc(emu, handle, 80, 0)
+    assert emu.read(winapi.GlobalLock(emu, grown), 80) == bytes(40) + junk
+    assert emu.read(msvcrt.malloc(emu, 40), 40) == junk
+    assert emu.read(msvcrt.calloc(emu, 4, 10), 40) == bytes(40)
+    assert emu.read(winapi.HANDLERS["CoTaskMemAlloc"][0](emu, 40), 40) == junk
+    assert emu.read(emu.alloc(40), 40) == bytes(40)  # the harness's own blocks are still zeroed
+    with pytest.raises(ValueError):
+        emu.new_memory = 256
+
+
 def test_a_block_where_code_has_run_is_python_s_to_give(emu):
     """Emulator.alloc drops the translations of what was there, on every engine of the process; the routine can't."""
     from windowsharness import winapi

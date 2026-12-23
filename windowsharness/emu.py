@@ -922,6 +922,10 @@ class Emulator:
         self.heap_far: Dict[int, int] = {}
         self.large_sizes: Dict[int, int] = {}
         self.small_blocks = smallblocks.SmallBlocks(self, HEAP_BASE, HEAP_SIZE)
+        # What a new block's bytes are when Windows doesn't say: zeros, or this byte (new_memory).
+        self._new_memory: Optional[int] = None
+        if os.environ.get("WINDOWSHARNESS_NEW_MEMORY"):
+            self.new_memory = int(os.environ["WINDOWSHARNESS_NEW_MEMORY"], 0)
         self.heap_sizes = smallblocks.Sizes(self)
         self.heap_top = HEAP_BASE
         self.heap_end = HEAP_BASE + HEAP_SIZE
@@ -1927,6 +1931,33 @@ class Emulator:
             self.write(addr, bytes(size))
         return addr
 
+    @property
+    def new_memory(self) -> Optional[int]:
+        """The byte that fills memory Windows gives out without saying what is in it: HeapAlloc's without
+        HEAP_ZERO_MEMORY, GlobalAlloc's without GMEM_ZEROINIT, malloc's, and the bytes a block grows by. None, the
+        default, is zeros, so runs are reproducible; but a program that reads such memory before writing it then
+        always reads zeros, which Windows doesn't promise. Running it again with a byte such as 0xCD shows whether a
+        result depends on that. Set it before the program starts, or for every emulator with the environment
+        variable WINDOWSHARNESS_NEW_MEMORY."""
+        return self._new_memory
+
+    @new_memory.setter
+    def new_memory(self, byte: Optional[int]) -> None:
+        if byte is not None and not 0 <= byte <= 0xFF:
+            raise ValueError(f"new_memory is a byte or None, not {byte!r}")
+        self._new_memory = byte
+        if byte is not None:
+            self.small_blocks.leave_to_python()  # HeapAlloc's machine code gives zeros
+
+    def alloc_new(self, size: int, zero: bool = True) -> int:
+        """alloc for a block whose contents Windows leaves undefined: filled with new_memory if that is set, up to the
+        end of its room, and otherwise as alloc gives it."""
+        if self._new_memory is None:
+            return self.alloc(size, zero)
+        addr = self.alloc(size, zero=False)
+        self.write(addr, bytes((self._new_memory,)) * self._room(addr))
+        return addr
+
     def free(self, addr: int) -> bool:
         """Give back a block alloc made, for a later alloc of the same room to reuse (HeapFree, GlobalFree, free,
         IMalloc::Free and the rest). Anything else, such as NULL, a block already freed or an address inside a
@@ -1973,17 +2004,25 @@ class Emulator:
         self.heap_sizes[addr] = size
         return True
 
-    def resize(self, addr: int, size: int) -> int:
+    def resize(self, addr: int, size: int, zero: bool = False) -> int:
         """A block alloc made, holding `size` bytes and the first of its old ones: where it is if it can stay
-        (grow_in_place), otherwise moved to a new block and the old one freed, as HeapReAlloc and realloc do.
+        (grow_in_place), otherwise moved to a new block and the old one freed, as HeapReAlloc and realloc do. The
+        added bytes are new_memory's if that is set, unless the caller asked for zeros (`zero`).
         Raises MemoryError, with the block left as it was, when the heap can't hold it."""
         old = self.heap_sizes[addr]
         if self.grow_in_place(addr, size):
+            self._fill_added(addr, old, size, zero)
             return addr
         new = self.alloc(size)
         self.copy(addr, new, min(old, size))
         self.free(addr)
+        self._fill_added(new, old, size, zero)
         return new
+
+    def _fill_added(self, addr: int, old: int, size: int, zero: bool) -> None:
+        """Fill the bytes a block has grown by, from `old` to `size`, when new_memory is set."""
+        if self._new_memory is not None and size > old:
+            self.write(addr + old, bytes((0 if zero else self._new_memory,)) * (size - old))
 
     def alloc_bytes(self, data: bytes) -> int:
         addr = self.alloc(len(data))

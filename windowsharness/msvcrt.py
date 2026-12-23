@@ -61,7 +61,7 @@ def _wstr(emu, addr: int) -> str:
 
 @crt("malloc", "??2@YAPAXI@Z")
 def malloc(emu, size):
-    return emu.alloc(size)
+    return emu.alloc_new(size)
 
 
 @crt("free", "??3@YAXPAX@Z")
@@ -733,12 +733,12 @@ def realloc(emu, block, size):
     """As Windows' CRT does: no block allocates one, size 0 frees the block and returns NULL, and otherwise the block
     is resized with HeapReAlloc, which keeps it where it is when it can (Emulator.resize)."""
     if not block:
-        return emu.alloc(size)
+        return emu.alloc_new(size)
     if not size:
         free(emu, block)
         return 0
     if block not in emu.heap_sizes:
-        new = emu.alloc(size)
+        new = emu.alloc_new(size)
         free(emu, block)
         return new
     try:

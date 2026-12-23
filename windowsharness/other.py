@@ -162,9 +162,9 @@ def _method(iface, name, nargs, result):
             emu.put_u32(args[-1], 0)
             return 0x800401E3  # MK_E_UNAVAILABLE
         if result == "alloc":
-            return emu.alloc(args[0])
+            return emu.alloc_new(args[0])
         if result == "realloc":
-            return HANDLERS["GlobalReAlloc"][0](emu, args[0], args[1], 0) if args[0] else emu.alloc(args[1])
+            return HANDLERS["GlobalReAlloc"][0](emu, args[0], args[1], 0) if args[0] else emu.alloc_new(args[1])
         if result == "size":
             return emu.heap_sizes.get(args[0], 0)
         if result == "free":
@@ -769,17 +769,17 @@ def CoFreeUnusedLibraries(emu):
 
 @api("CoTaskMemAlloc", 1)
 def CoTaskMemAlloc(emu, size):
-    return emu.alloc(size, zero=False)
+    return emu.alloc_new(size, zero=False)
 
 
 @api("CoTaskMemRealloc", 2)
 def CoTaskMemRealloc(emu, block, size):
     if not block:
-        return emu.alloc(size, zero=False)
+        return emu.alloc_new(size, zero=False)
     if not size:
         emu.free(block)  # CoTaskMemRealloc's documentation: a size of 0 frees the block and returns NULL
         return 0
-    new = emu.alloc(size, zero=False)
+    new = emu.alloc_new(size, zero=False)
     emu.copy(block, new, min(emu.heap_sizes.get(block, 0), size))
     emu.free(block)
     return new

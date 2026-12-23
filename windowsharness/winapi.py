@@ -125,11 +125,11 @@ def _live_handles(emu):
 ERROR_NOT_ENOUGH_MEMORY = 8
 
 
-def heap_block(emu, size: int) -> int:
-    """A new block, or 0 with ERROR_NOT_ENOUGH_MEMORY when the emulated heap can't hold it: Windows' allocators
+def heap_block(emu, size: int, zero: bool = False) -> int:
+    """A new block, zeroed if the caller asked for that (`zero`) and otherwise as Emulator.new_memory says, or 0 with ERROR_NOT_ENOUGH_MEMORY when the emulated heap can't hold it: Windows' allocators
     return NULL for a request they can't meet, and the program decides what that means."""
     try:
-        return emu.alloc(size)
+        return emu.alloc(size) if zero else emu.alloc_new(size)
     except MemoryError:
         emu.last_error = ERROR_NOT_ENOUGH_MEMORY
         return 0
@@ -137,13 +137,13 @@ def heap_block(emu, size: int) -> int:
 
 @api("GlobalAlloc", 2)
 def GlobalAlloc(emu, flags, size):
-    """A block of `size` bytes, zeroed so runs are reproducible. A moveable block of 0 bytes has a handle and no
+    """A block of `size` bytes, zeroed unless Emulator.new_memory says otherwise. A moveable block of 0 bytes has a handle and no
     memory: it is marked discarded, so GlobalLock gives NULL ("GlobalAlloc", Microsoft Learn; Wine's GlobalAlloc
     leaves its pointer NULL), until GlobalReAlloc gives it a size."""
     if flags & GMEM_MOVEABLE and size == 0:
         ptr = 0
     else:
-        ptr = heap_block(emu, size)
+        ptr = heap_block(emu, size, bool(flags & GMEM_ZEROINIT))
         if not ptr:
             return 0
     if not flags & GMEM_MOVEABLE:
@@ -176,12 +176,12 @@ def GlobalReAlloc(emu, handle, size, flags):
             return handle
         if ptr:
             try:
-                new = emu.resize(ptr, size)
+                new = emu.resize(ptr, size, bool(flags & GMEM_ZEROINIT))
             except MemoryError:
                 emu.last_error = ERROR_NOT_ENOUGH_MEMORY
                 return 0
         else:
-            new = heap_block(emu, size)
+            new = heap_block(emu, size, bool(flags & GMEM_ZEROINIT))
             if not new:
                 return 0
         _put(emu, handle, new, size, old_flags, locks)
@@ -191,9 +191,9 @@ def GlobalReAlloc(emu, handle, size, flags):
         emu.heap_sizes[handle] = size  # shrunk where it is, as above
         return handle
     if not (handle and old):
-        return heap_block(emu, size)
+        return heap_block(emu, size, bool(flags & GMEM_ZEROINIT))
     try:
-        return emu.resize(handle, size)  # if it moves, the old block is freed, as GlobalReAlloc's documentation says
+        return emu.resize(handle, size, bool(flags & GMEM_ZEROINIT))  # if it moves, the old block is freed, as GlobalReAlloc's documentation says
     except MemoryError:
         emu.last_error = ERROR_NOT_ENOUGH_MEMORY
         return 0
@@ -2708,8 +2708,8 @@ def system_heap(emu) -> int:
     return SYSTEM_HEAP
 
 
-def _system_heap_alloc(emu, size: int) -> int:
-    """A zeroed block of the shared heap: the first freed block with room, else the next at the top (8-byte
+def _system_heap_alloc(emu, size: int, zero: bool) -> int:
+    """A block of the shared heap, its bytes as heap_block gives them: the first freed block with room, else the next at the top (8-byte
     aligned); 0 with ERROR_NOT_ENOUGH_MEMORY when the heap is full."""
     state = _system_heap_state(emu)
     room = max(8, (size + 7) & ~7)
@@ -2723,7 +2723,7 @@ def _system_heap_alloc(emu, size: int) -> int:
         block, state["top"] = SYSTEM_HEAP + state["top"], state["top"] + room
     state["sizes"][block] = size
     state.setdefault("room", {})[block] = max(room, state.get("room", {}).get(block, 0))
-    emu.write(block, bytes(room))
+    emu.write(block, bytes((0 if zero else emu.new_memory or 0,)) * room)
     return block
 
 
@@ -2742,15 +2742,15 @@ USER_SPACE_END = 0x7FFF0000
 
 @api("HeapAlloc", 3)
 def HeapAlloc(emu, heap, flags, size):
-    """A block from the heap, always zeroed, so HEAP_ZERO_MEMORY needs nothing. A block larger than a process's
+    """A block from the heap, zeroed unless Emulator.new_memory says otherwise and HEAP_ZERO_MEMORY isn't given. A block larger than a process's
     address space fails: NULL, or the exception STATUS_NO_MEMORY with HEAP_GENERATE_EXCEPTIONS (0x4)."""
     if size >= USER_SPACE_END:
         if flags & 0x4:
             raise NotImplementedError("HeapAlloc: HEAP_GENERATE_EXCEPTIONS for a block that can't be allocated")
         return 0
     if heap == SYSTEM_HEAP and is_windows95(emu):
-        return _system_heap_alloc(emu, size)
-    return heap_block(emu, size)
+        return _system_heap_alloc(emu, size, bool(flags & HEAP_ZERO_MEMORY))
+    return heap_block(emu, size, bool(flags & HEAP_ZERO_MEMORY))
 
 
 @api("HeapFree", 3)
@@ -2780,23 +2780,29 @@ def HeapReAlloc(emu, heap, flags, block, size):
         old = state["sizes"].get(block)
         if old is None:
             return 0
-        if size <= state["room"][block]:  # it fits where it is: the bytes past the old size are zero
-            emu.write(block + min(old, size), bytes(state["room"][block] - min(old, size)))
+        added = bytes((0 if flags & HEAP_ZERO_MEMORY else emu.new_memory or 0,))  # what a block grows by
+        if size <= state["room"][block]:  # it fits where it is
+            emu.write(block + min(old, size), added * (state["room"][block] - min(old, size)))
             state["sizes"][block] = size
             return block
         if flags & HEAP_REALLOC_IN_PLACE_ONLY:
             return 0
-        moved = _system_heap_alloc(emu, size)
+        moved = _system_heap_alloc(emu, size, bool(flags & HEAP_ZERO_MEMORY))
         if moved:
             emu.write(moved, emu.read(block, old))
             _system_heap_free(emu, block)
         return moved
     if emu.heap_sizes.get(block) is None:
         return 0
+    zero = bool(flags & HEAP_ZERO_MEMORY)
     if flags & HEAP_REALLOC_IN_PLACE_ONLY:
-        return block if emu.grow_in_place(block, size) else 0
+        old = emu.heap_sizes[block]
+        if not emu.grow_in_place(block, size):
+            return 0
+        emu._fill_added(block, old, size, zero)
+        return block
     try:
-        return emu.resize(block, size)
+        return emu.resize(block, size, zero)
     except MemoryError:
         emu.last_error = ERROR_NOT_ENOUGH_MEMORY
         return 0
