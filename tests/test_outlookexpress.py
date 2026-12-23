@@ -1,5 +1,5 @@
 """Outlook's import of Outlook Express mail rules (outlookexpress.py): Outlook 2002's own, and Outlook 2002's IMPMAIL.DLL
-with the functions of Outlook 2003 and 2007 that make the rules."""
+with the functions of Outlook 2003, 2007 and 2010 that make the rules."""
 import importlib
 import os
 
@@ -7,12 +7,12 @@ import pytest
 
 from windowsharness import binary, forks, messaging, outlook2002_rules, outlookexpress, realmapi
 
-TABLES = {"2002": 0, "2003": 0x305FF821, "2007": 0x304DDF31}
+TABLES = {"2002": 0, "2003": 0x305FF821, "2007": 0x304DDF31, "2010": 0x309E5D21}
 RULES_OF_HRIMPORTRULES = 0x34AA2F5F  # where Outlook 2002 has made its list of rules: [ebp-8]
 SUBJECT, SENDER, IMPORTANCE = 8, 7, 13  # criteria of Outlook Express 5
 DELETE = [(7, 0, None)]
 NAMES = {"2002": "Outlook Express rule # 1", "2003": "Outlook Express rule # 1",
-         "2007": "Outlook Express or Windows Mail rule # 1"}
+         "2007": "Outlook Express or Windows Mail rule # 1", "2010": "Outlook Express or Windows Mail rule # 1"}
 
 
 @pytest.fixture(scope="module", params=TABLES)
@@ -71,3 +71,11 @@ def test_outlook_express_4s_rules_come_from_the_registry(outlook):
     result, _, _, data = imported(outlook, rules4=[{"Subject": "one two", "Actions": outlookexpress.DELETE}])
     assert result < 0x80000000
     assert all(text.encode("utf-16-le") in data for text in (NAMES[outlook[0]], "one two"))
+
+
+def test_each_person_in_to_is_made_a_contact(outlook):
+    """In Outlook 2010 the first thread waits here for a lock that a thread of its mail store holds."""
+    rule = {"To": '"Ann Jones" bob@example.com, carl@example.com', "Actions": outlookexpress.DELETE}
+    result, _, contacts, data = imported(outlook, rules4=[rule])
+    assert result < 0x80000000 and contacts == 3
+    assert all(text.encode("utf-16-le") in data for text in ("Ann Jones", "bob@example.com", "carl@example.com"))

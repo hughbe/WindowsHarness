@@ -592,8 +592,17 @@ def wait(emu, ready: Callable[[], bool], timeout_ms: int, what: str,
     hold the other threads run and time passes. A thread other than the first is suspended at its own top level, or
     parked inside a callback, until it is resumed; a wait of the first thread that no thread could ever end is a
     deadlock. With `park`, a thread other than the first parks even at its own top level: for a call whose stub
-    can't run again from its start once it has acted (SendMessage to another thread, user32.send_to_thread)."""
-    me = current(emu)
+    can't run again from its start once it has acted (SendMessage to another thread, user32.send_to_thread).
+
+    Once `ready()` has been True it isn't asked again: for a lock, asking takes it, and a second time would take it
+    twice."""
+    me, asked, held = current(emu), ready, []
+
+    def ready() -> bool:
+        if not held and asked():
+            held.append(True)
+        return bool(held)
+
     if me.id != MAIN_THREAD_ID:
         if emu.depth == me.base_depth and not (park and _parks(me)):
             return _suspend_until(emu, me, ready, timeout_ms, probe)

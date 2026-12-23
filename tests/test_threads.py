@@ -663,3 +663,28 @@ def test_a_thread_whose_slice_ran_out_still_sleeps(monkeypatch):
     handle = threads.CreateThread(emu, 0, 0, second, 0, 0, 0)
     assert system.WaitForSingleObject(emu, handle, 5000) == 0
     assert len(times) == 2 and times[1] - times[0] >= 1_000_000
+
+
+@pytest.mark.parametrize("enter, leave, held, taken", [
+    ("EnterCriticalSection", "LeaveCriticalSection", 8, 1),  # RecursionCount
+    ("AcquireSRWLockShared", "ReleaseSRWLockShared", 0, None)])
+def test_a_lock_the_first_thread_waited_for_is_taken_once(enter, leave, held, taken):
+    """Another thread holds the lock when the first thread asks for it, and is about to leave it. The first thread waits, takes it once, and
+    one call to leave it frees it."""
+    emu = machine()
+    lock = emu.alloc(24)
+    hold = "AcquireSRWLockExclusive" if taken is None else enter
+    if taken is not None:
+        threads.InitializeCriticalSection(emu, lock)
+    free = emu.read(lock, 24)
+    event = emu.handlers["CreateEventA"][0](emu, 0, 0, 0, 0)
+    second = (Code(emu).push(lock).call(hold).push(0xFFFFFFFF).push(event).call("WaitForSingleObject")
+              .push(lock).call(hold.replace("Acquire", "Release").replace("Enter", "Leave")).raw(b"\xC2\x04\x00").place())
+    threads.create(emu, second, 0, 0)
+    threads.run_others(emu)
+    assert emu.read(lock, 24) != free
+    emu.call(Code(emu).push(event).call("SetEvent").push(lock).call(enter).raw(b"\xC3").place())
+    if taken is not None:
+        assert emu.u32(lock + held) == taken
+    emu.call(Code(emu).push(lock).call(leave).raw(b"\xC3").place())
+    assert emu.read(lock, 24) == free
