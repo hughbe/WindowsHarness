@@ -765,6 +765,7 @@ class Redirect:
 
 @dataclass
 class ApiCall:
+    __slots__ = ("name", "args", "ret", "caller")  # a log holds many thousands
     name: str
     args: Tuple[int, ...]
     ret: int
