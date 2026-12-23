@@ -125,6 +125,8 @@ INTERFACES: Dict[str, List[Tuple[str, int]]] = {
     "IDispatch": _IUNKNOWN + [("GetTypeInfoCount", 2), ("GetTypeInfo", 4), ("GetIDsOfNames", 6), ("Invoke", 9)],
     # A deferred action message's PR_CLIENT_ACTIONS, opened with OpenProperty (EDKMDB.H).
     "IExchangeRuleAction": _IUNKNOWN + [("ActionCount", 2), ("GetAction", 4)],
+    # The later interface that Outlook 2003 and later ask for. The last method has no published name; this one is ours.
+    "IExchangeRuleAction2": _IUNKNOWN + [("ActionCount", 2), ("GetAction", 4), ("GetOriginalEntryID", 2)],
     # Exchange's rules table on a folder (PR_RULES_TABLE), from EDKMDB.H.
     "IExchangeModifyTable": _IUNKNOWN + [("GetLastError", 4), ("GetTable", 3), ("ModifyTable", 3)],
 }
@@ -273,6 +275,7 @@ INTERFACE_IIDS: Dict[str, Tuple[bytes, Optional[str]]] = {
     "IMAPIMessageSite": (_mapi_iid(0x70), "IUnknown"),
     "IExchangeModifyTable": (bytes.fromhex("b04c732dfd531b10b19d08002b3056e3"), "IUnknown"),
     "IExchangeRuleAction": (bytes.fromhex("40a8bb743ac9ce11958100aa005742f7"), "IUnknown"),
+    "IExchangeRuleAction2": (bytes.fromhex("7995b98db702624b8d02dd521694246a"), "IUnknown"),
     "IExchExtCallback": (struct.pack("<IHH", 0x00020D10, 0, 0) + bytes.fromhex("c000000000000046"), "IUnknown"),
     # A Rules Wizard custom action's object, {00020E11-0000-0000-C000-000000000046}
     "ICustomAction": (struct.pack("<IHH", 0x00020E11, 0, 0) + bytes.fromhex("c000000000000046"), "IUnknown"),
@@ -956,10 +959,11 @@ class Folder(MapiObject):
         return S_OK
 
     def _entry_list(self, emu, p_list):
-        count, p_values = struct.unpack("<II", emu.read(p_list, 8))
+        layout = emu.arch.layout("IP")
+        count, p_values = emu.unpack("IP", p_list)
         out = []
         for i in range(count):
-            size, p = struct.unpack("<II", emu.read(p_values + 8 * i, 8))
+            size, p = emu.unpack("IP", p_values + layout.size * i)
             out.append(emu.read(p, size) if size else b"")
         return out
 
