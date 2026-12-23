@@ -197,16 +197,20 @@ KNOWN_FOLDERS = {uuid.UUID(name).bytes_le: csidl for name, csidl in {
 }.items()}
 
 
+KF_FLAG_DEFAULT_PATH = 0x400
+
+
 @api("SHGetKnownFolderPath", 4)
 def SHGetKnownFolderPath(emu, p_id, flags, token, p_path):
     """SHGetFolderPath's path in memory of its own, which the caller frees with CoTaskMemFree, or NULL when it fails
-    (Windows Vista and later). KF_FLAG_CREATE and KF_FLAG_DONT_VERIFY have the values of the CSIDL flags."""
+    (Windows Vista and later). KF_FLAG_CREATE and KF_FLAG_DONT_VERIFY have the values of the CSIDL flags.
+    KF_FLAG_DEFAULT_PATH asks for the path the folder has unless it's redirected, and none is here."""
     folder = bytes(emu.read(p_id, 16))
     emu.put_ptr(p_path, 0)
-    if folder not in KNOWN_FOLDERS or flags & ~(CSIDL_FLAG_CREATE | CSIDL_FLAG_DONT_VERIFY):
+    if folder not in KNOWN_FOLDERS or flags & ~(CSIDL_FLAG_CREATE | CSIDL_FLAG_DONT_VERIFY | KF_FLAG_DEFAULT_PATH):
         raise NotImplementedError(f"SHGetKnownFolderPath({uuid.UUID(bytes_le=folder)}, {flags:#x})")
     path = HANDLERS["CoTaskMemAlloc"][0](emu, 2 * 260)
-    result = HANDLERS["SHGetFolderPathW"][0](emu, 0, KNOWN_FOLDERS[folder] | flags, token, 0, path)
+    result = HANDLERS["SHGetFolderPathW"][0](emu, 0, KNOWN_FOLDERS[folder] | flags & ~KF_FLAG_DEFAULT_PATH, token, 0, path)
     if result == S_OK:
         emu.put_ptr(p_path, path)
     else:

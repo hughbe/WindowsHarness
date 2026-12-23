@@ -98,12 +98,14 @@ THREAD_EXIT_TOP = RETURN_ADDR - 0x200  # thread k returns to THREAD_EXIT_TOP - 4
 # shared code does it to SetUnhandledExceptionFilter, so that nothing replaces its own filter.
 PATCHED_BY_PROGRAMS = {"SetUnhandledExceptionFilter"}
 # The functions a 64-bit program puts code of its own in front of, and still calls: Office 2016's MSO.DLL, and Office
-# 2019's, which adds GetTempPathW (it puts back every function, and stops, if one has no room). MSO.DLL copies the
+# 2019's, which adds GetTempPathW, and Office 2021's, which adds OleRun, OleLoad and the two that parse a display name (it
+# puts back every function, and stops, if one has no room). MSO.DLL copies the
 # instructions at the start of each, writes a jump over them, and calls the function through its copy, which goes on
 # after them. So on a 64-bit machine they start with an instruction (Arch.entry), as Windows' do, and every caller
 # gets the one address (entry_stub).
 HOOKED_BY_PROGRAMS = {"OleLoadFromStream", "SysAllocStringByteLen", "SysFreeString", "VariantChangeType",
-                      "VariantClear", "SHParseDisplayName", "GetTempPathW"}
+                      "VariantClear", "SHParseDisplayName", "GetTempPathW", "OleRun", "OleLoad", "MkParseDisplayName",
+                      "MkParseDisplayNameEx"}
 ROUTINE_BASE = 0x7F1F0000  # x86 code standing in for a few frequent calls (add_routine)
 ROUTINE_SIZE = 0x10000
 # Words the routines keep registers and results in (winapi.py), on a page of their own: writing to a page that holds

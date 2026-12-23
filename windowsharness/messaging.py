@@ -78,6 +78,9 @@ Outlook 2019's files are 64-bit too, from build 16.0.12026.20320 of Office: OLMA
 SCANPST.EXE 16.0.12026.20320 and its three DLLs 16.0.12026.20188. They're laid out as Outlook 2016's are. Office's
 shared code has MSO50WIN32CLIENT.DLL and MSO98WIN32CLIENT.DLL in place of MSO99LWIN32CLIENT.DLL.
 
+Outlook 2021's files, all 16.0.14334.21048 and 64-bit, come from a folder (OUTLOOK2021_DIR) rather than an image, and are
+laid out as Outlook 2019's are. Its OLMAPI32.DLL also loads OUTLOOKSERVICING.DLL.
+
 Office 2007 needs Windows XP with Service Pack 2, and its MSO.DLL and MAPI call functions that Windows NT 4.0 doesn't
 have, so its machine reports that Windows (winapi.report_windows). Office 2010 needs Service Pack 3, and Office
 2013 and 2016 need Windows 7 with Service Pack 1. Office 2019 and 2021 need Windows 10.
@@ -672,6 +675,20 @@ OUTLOOK2021_FILES: Dict[str, Tuple[str, str]] = {
         "7b8a6f283884e6448559dcf510b00c1a885bfb8e598ea05cd2c290c874657326"),
     "CONCRT140.DLL": (_C2R_OFFICE + "concrt140.dll",
         "3bfe7958b6c5cc0150927e6da0551829b8e3e1a3a8bb446adbf64f7f84751f74"),
+    # Office's telemetry and its sign-in library, as in Outlook 2019.
+    "MSOARIA.DLL": (_C2R_OFFICE + "MSOARIA.DLL",
+        "853e55129277cac71d5815a76b572ff1833ab18ffdac60887bfd6f5ef866c245"),
+    "ADAL.DLL": (_C2R_COMMON + "ADAL.DLL",
+        "1d246c806d9f170aac09e8aa3507553b7833ba2067b81150588444b3c93baadb"),
+    # The Inbox Repair Tool.
+    "SCANPST.EXE": (_C2R_OFFICE + "SCANPST.EXE",
+        "9d3d94b2d75fbe97a7b7741484a57265282074ddbef49dacae63d6e34ee14a35"),
+    "SCNPST32.DLL": (_C2R_OFFICE + "SCNPST32.DLL",
+        "ff8733bb8217d39acd26175ec4f2720ef3b975c8f002aaf59af6b15093462e25"),
+    "SCNPST64.DLL": (_C2R_OFFICE + "SCNPST64.DLL",
+        "c1a905b554d23a56f2f59e30fd2be84eb77b2f2a700ecc0695b9eb8a6c6d03b9"),
+    "SCNPST64C.DLL": (_C2R_OFFICE + "SCNPST64C.DLL",
+        "2c2e2b45bc42dc000d9a1030c72c8954e4ef03e8380eb05319e9fa3dc5abd42f"),
     # Outlook's own code and English texts, for outlook2021_rules.py.
     "OUTLOOK.EXE": (_C2R_OFFICE + "OUTLOOK.EXE",
         "0280dbf2799a0cc70fce22fa6637d17660e2cf857bb0d87005f60d8bd95d5769"),
@@ -721,12 +738,11 @@ OFFICE_PACKAGES["2019"] = OfficePackage(
         **{name: _O2K16_SHARED + "\\" + name for name in OUTLOOK2019_SHARED},
         **{name: OFFICE_PACKAGES["2016"].shared[name] for name in ("MSOINTL.DLL", "MSOINTL30.DLL", "OFFICE.ODF")},
         "MSOARIA.DLL": OUTLOOK2016_FOLDER + "\\MSOARIA.DLL", "ADAL.DLL": _O2K16_SHARED + "\\ADAL.DLL"})
-# Office 2021 has the same shared DLLs as Office 2019. Its MSOARIA.DLL and ADAL.DLL aren't in OUTLOOK2021_FILES.
+# Office 2021 has the same shared DLLs as Office 2019. Its OLMAPI32.DLL also loads OUTLOOKSERVICING.DLL as MAPI starts,
+# unless Outlook has already loaded it.
 OFFICE_PACKAGES["2021"] = replace(
-    OFFICE_PACKAGES["2019"], shared={name: where for name, where in OFFICE_PACKAGES["2019"].shared.items()
-                                     if name not in ("MSOARIA.DLL", "ADAL.DLL")},
-    components={component: where for component, where in OUTLOOK2019_PRODUCT_COMPONENTS.items()
-                if not where.endswith("ADAL.DLL")},
+    OFFICE_PACKAGES["2019"],
+    shared={**OFFICE_PACKAGES["2019"].shared, "OUTLOOKSERVICING.DLL": OUTLOOK2016_FOLDER + "\\OUTLOOKSERVICING.DLL"},
     keys=OFFICE_PACKAGES["2019"].keys.replace("16.0.12026.20320", "16.0.14334.21048"))
 
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
@@ -840,7 +856,8 @@ MAPI_FILES["2019"] = MAPI_FILES["2021"] = MAPI_FILES["2016"]
 SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DLL", "SCNPST64.DLL"),
                  "2010": ("SCNPST32.DLL", "SCNPST64.DLL"), "2013": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
                  "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
-                 "2019": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
+                 "2019": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
+                 "2021": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),

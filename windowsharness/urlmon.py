@@ -1,6 +1,6 @@
 """Two of Internet Explorer's libraries, for Windows 2000 and later, which come with it: URLMON.DLL's security manager,
-which says which security zone an address is in, and WININET.DLL's cookies. On Windows NT 4.0 and earlier the harness has
-no Internet Explorer, so neither library loads.
+which says which security zone an address is in, and the address of its MkParseDisplayNameEx; and WININET.DLL's cookies.
+On Windows NT 4.0 and earlier the harness has no Internet Explorer, so neither library loads.
 
 The machine keeps Windows' own zone settings, with no site added to a zone. Its methods, in vtable order, and their
 argument counts with `this`, are from the Windows SDK's urlmon.h.
@@ -67,7 +67,14 @@ def CoInternetCreateSecurityManager(emu, provider, p_out, reserved):
     return S_OK
 
 
-FAKE_MODULES["URLMON.DLL"] = {"CoInternetCreateSecurityManager": (CoInternetCreateSecurityManager, 3)}
+def MkParseDisplayNameEx(emu, bind_context, p_name, p_eaten, p_moniker):
+    """OLE32.DLL's MkParseDisplayName, for web addresses too. Office 2021's MSO.DLL writes a jump over it as it
+    starts, and stops the program if it isn't there. Nothing has called it."""
+    raise NotImplementedError(f"MkParseDisplayNameEx of {_w(emu, p_name)!r}")
+
+
+FAKE_MODULES["URLMON.DLL"] = {"CoInternetCreateSecurityManager": (CoInternetCreateSecurityManager, 3),
+                              "MkParseDisplayNameEx": (MkParseDisplayNameEx, 4)}
 FAKE_MODULE_FIRST_IN["URLMON.DLL"] = (5, 0)
 
 

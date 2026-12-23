@@ -41,7 +41,7 @@ def test_a_known_folder_is_the_shells_folder(emu):
     path = "C:\\WINDOWS\\Local Settings\\Application Data"
     if not filesystem.is_dir(emu, path.upper()):
         assert call(emu, "SHGetKnownFolderPath", folder, 0, 0, out) == 0x80070002 and emu.ptr(out) == 0
-    for flags in (0x4000, 0x8000, 0):  # not checked, made, and then there
+    for flags in (0x4000, 0x8000, 0, 0x400):  # not checked, made, then there, and its default path
         assert call(emu, "SHGetKnownFolderPath", folder, flags, 0, out) == 0
         assert wide(emu, emu.ptr(out), len(path) + 1) == path + "\0"
 
@@ -98,3 +98,9 @@ def test_a_thread_pool_timer_calls_back_when_its_time_is_up(emu):
     call(emu, "Sleep", 500)
     assert len(calls) == 4
     call(emu, "CloseThreadpoolTimer", timer)
+
+
+def test_a_display_names_parser_can_be_looked_up(emu):
+    """Office 2021's MSO.DLL stops the program if URLMON.DLL doesn't have it."""
+    library = call(emu, "LoadLibraryExA", emu.alloc_bytes(b"URLMON.DLL\0"), 0, 0x1000)
+    assert library and call(emu, "GetProcAddress", library, emu.alloc_bytes(b"MkParseDisplayNameEx\0"))
