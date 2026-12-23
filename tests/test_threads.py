@@ -613,6 +613,44 @@ def test_a_thread_asleep_on_a_condition_variable_goes_on_with_its_sleep(timeout_
     assert threads._sleepers(emu, variable) == []
 
 
+def _waiting_on(emu, address, compare, timeout_ms=0xFFFFFFFF):
+    """A thread that waits on the address, and marks what the wait gives."""
+    code = Code(emu).push(timeout_ms).push(4).push(compare).push(address).call("WaitOnAddress")
+    code.raw(b"\x50").call("Mark").raw(b"\x31\xC0\xC2\x04\x00")  # push eax; ...; xor eax, eax; ret 4
+    return threads.CreateThread(emu, 0, 0, code.place(), 0, 0, 0)
+
+
+def test_threads_wait_on_an_address_until_they_are_woken():
+    emu, marks = machine(), []
+    marking(emu, marks)
+    value, same, other = (emu.alloc_bytes(struct.pack("<I", n)) for n in (7, 7, 8))
+    _waiting_on(emu, value, other)
+    threads.Sleep(emu, 1)
+    assert [n for n, _ in marks] == [1]  # the values differ, so it doesn't wait
+    handles = [_waiting_on(emu, value, same) for _ in range(3)]
+    threads.Sleep(emu, 100)
+    emu.put_u32(value, 8)
+    threads.Sleep(emu, 100)
+    assert len(marks) == 1  # a new value doesn't wake them
+    emu.handlers["WakeByAddressSingle"][0](emu, value)
+    threads.Sleep(emu, 1)
+    assert len(marks) == 2
+    emu.handlers["WakeByAddressAll"][0](emu, value)
+    assert [system.WaitForSingleObject(emu, handle, 1000) for handle in handles] == [0, 0, 0]
+    assert [n for n, _ in marks] == [1, 1, 1, 1] and threads._sleepers(emu, value) == []
+
+
+def test_a_wait_on_an_address_times_out():
+    emu, marks = machine(), []
+    marking(emu, marks)
+    value = emu.alloc_bytes(bytes(4))
+    begun = clock.now(emu)
+    assert system.WaitForSingleObject(emu, _waiting_on(emu, value, value, 50), 1000) == 0
+    assert [n for n, _ in marks] == [0] and clock.now(emu) - begun >= 50_000
+    assert threads._sleepers(emu, value) == []
+    assert threads.WaitOnAddress(emu, value, value, 3, 0) == 0 and emu.last_error == threads.ERROR_INVALID_PARAMETER
+
+
 def test_a_thread_whose_slice_ran_out_still_sleeps(monkeypatch):
     """A thread whose slice runs out in its own code isn't at a stub, so the first wait it reaches afterwards is a new
     one: its Sleep(1000) lasts a second, and doesn't return at once as a Sleep that has ended does."""

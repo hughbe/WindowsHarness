@@ -1138,7 +1138,7 @@ def LeaveCriticalSection(emu, p):
 # also one value, 0 when made (CONDITION_VARIABLE_INIT); the threads asleep on it are kept outside it, by address.
 SRW_EXCLUSIVE, SRW_SHARED = 1, 2
 CONDITION_VARIABLE_LOCKMODE_SHARED = 1
-ERROR_TIMEOUT = 1460
+ERROR_INVALID_PARAMETER, ERROR_TIMEOUT = 87, 1460
 
 
 def _try_srw(emu, p, shared: bool) -> bool:
@@ -1177,7 +1177,8 @@ def _sleepers(emu, p) -> list:
     return emu.__dict__.setdefault("condition_sleepers", {}).setdefault(p, [])
 
 
-def _sleep_on(emu, p, timeout_ms: int, release: Callable[[], None], reacquire: Callable[[], None]) -> int:
+def _sleep_on(emu, p, timeout_ms: int, release: Callable[[], None], reacquire: Callable[[], None],
+              what: str = "condition variable") -> int:
     """Releases the lock, waits until a Wake call wakes this thread or the time runs out, and takes the lock again.
     TRUE, or FALSE with ERROR_TIMEOUT. The stub runs again when a suspended thread is resumed, and goes on with the sleep
     it had: first until it ends, then until the lock is free."""
@@ -1188,7 +1189,7 @@ def _sleep_on(emu, p, timeout_ms: int, release: Callable[[], None], reacquire: C
         release()
     ticket = me.asleep
     if not ticket["over"]:
-        woken = wait(emu, lambda: ticket["woken"], timeout_ms, f"the condition variable at 0x{p:X}")
+        woken = wait(emu, lambda: ticket["woken"], timeout_ms, f"the {what} at 0x{p:X}")
         if not woken:
             _sleepers(emu, p).remove(ticket)
         ticket["over"] = True
@@ -1230,6 +1231,23 @@ def WakeAllConditionVariable(emu, p):
 
 
 HANDLERS["InitializeConditionVariable"] = (lambda emu, p: emu.put_u32(p, 0), 1)
+
+
+# ----- waiting on an address (Windows 8 and later) ----------------------------------------------------------------------
+@api("WaitOnAddress", 4)
+def WaitOnAddress(emu, p, compare, size, timeout_ms):
+    """Sleeps while the value at the address is the one at `compare`. A thread that changes the value then wakes the
+    sleepers. TRUE when the values differ or the thread is woken; FALSE with ERROR_TIMEOUT when the time runs out."""
+    if size not in (1, 2, 4, 8):
+        emu.last_error = ERROR_INVALID_PARAMETER
+        return 0
+    if not current(emu).retried and emu.read(p, size) != emu.read(compare, size):
+        return 1
+    return _sleep_on(emu, p, timeout_ms, lambda: None, lambda: None, "value")
+
+
+HANDLERS["WakeByAddressSingle"] = (WakeConditionVariable, 1)
+HANDLERS["WakeByAddressAll"] = (WakeAllConditionVariable, 1)
 
 
 def _routines() -> dict:

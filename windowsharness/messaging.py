@@ -869,6 +869,17 @@ OUTLOOK365_FILES: Dict[str, Tuple[str, str]] = {
     # Office's telemetry library: MSO20WIN32CLIENT.DLL ends the process on purpose if it can't be loaded.
     "MSOARIA.DLL": (_C2R_OFFICE + "MSOARIA.DLL",
         "b96b7a880d1ded2d0e90ec48a38f352657f8763444facdd7d8c9a09a4e035b4b"),
+    "ADAL.DLL": ("root/vfs/ProgramFilesCommonX64/Microsoft Shared/Office16/ADAL.DLL",
+        "031ba6905a991b340186b3a32b96f04a96ff7557dff0a83cf1d75984c22a08f3"),
+    # The Inbox Repair Tool.
+    "SCANPST.EXE": (_C2R_OFFICE + "SCANPST.EXE",
+        "7b1219a0fef70125516a3ec03238532ab5a7758a52d9e23e525a9b7e90a866e6"),
+    "SCNPST32.DLL": (_C2R_OFFICE + "SCNPST32.DLL",
+        "100bdd556f0540c66caca7e94ef280ece5b6f5271179bcefb4b5a758f0790a6b"),
+    "SCNPST64.DLL": (_C2R_OFFICE + "SCNPST64.DLL",
+        "dff96f83dedeb4cbb373578083524341f6945f50933d092926303667c1bfdb5b"),
+    "SCNPST64C.DLL": (_C2R_OFFICE + "SCNPST64C.DLL",
+        "e5c6ebdbea5e07c584acac471e0a2f9ae56ec73e123eedc5a050d938fec540ef"),
     # Outlook's own code and English texts, for outlook365_rules.py.
     "OUTLOOK.EXE": (_C2R_OFFICE + "OUTLOOK.EXE",
         "172f6753509657f954a94d1cd1f09bd003067529353590ccc925bc1e134a5fad"),
@@ -936,13 +947,9 @@ OFFICE_PACKAGES["2021"] = replace(
 # Office 2024's are the same.
 OFFICE_PACKAGES["2024"] = replace(
     OFFICE_PACKAGES["2021"], keys=OFFICE_PACKAGES["2021"].keys.replace("16.0.14334.21048", "16.0.17932.21222"))
-# So are Microsoft 365's, but its ADAL.DLL isn't in OUTLOOK365_FILES.
+# So are Microsoft 365's.
 OFFICE_PACKAGES["365"] = replace(
-    OFFICE_PACKAGES["2024"],
-    shared={name: where for name, where in OFFICE_PACKAGES["2024"].shared.items() if name != "ADAL.DLL"},
-    components={component: where for component, where in OUTLOOK2019_PRODUCT_COMPONENTS.items()
-                if not where.endswith("ADAL.DLL")},
-    keys=OFFICE_PACKAGES["2024"].keys.replace("16.0.17932.21222", "16.0.20625.20142"))
+    OFFICE_PACKAGES["2024"], keys=OFFICE_PACKAGES["2024"].keys.replace("16.0.17932.21222", "16.0.20625.20142"))
 
 # Internet Explorer's files that Outlook 2002's to 2010's MAPI use. Each needs Internet Explorer 5.01 or later,
 # which the Outlook 2002 CD carries in its Office System Pack and Office 2003 and 2007 don't, so each gets Internet
@@ -1058,7 +1065,8 @@ SCANPST_FILES = {"2003": ("SCNPST32.DLL", "SCNPST64.DLL"), "2007": ("SCNPST32.DL
                  "2016": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
                  "2019": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
                  "2021": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
-                 "2024": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
+                 "2024": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL"),
+                 "365": ("SCNPST32.DLL", "SCNPST64.DLL", "SCNPST64C.DLL")}
 # The run-time libraries each version's MAPI imports, from the same CD: Outlook 97's CONTAB32.DLL imports MSVCRT40.DLL.
 RUNTIME = {"97": ("MSVCRT.DLL", "MSVCRT40.DLL"), "98": ("MSVCRT.DLL",), "2000": ("MSVCRT.DLL",), "2002": ("MSVCRT.DLL",),
            "2003": ("MSVCRT.DLL",), "2007": ("MSVCR80.DLL",), "2010": ("MSVCR90.DLL", "MSVCP90.DLL"),
