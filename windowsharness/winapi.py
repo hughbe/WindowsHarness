@@ -442,6 +442,14 @@ def _plain(code: str):
     return lambda address, slot: bytes.fromhex(code)
 
 
+def _char_next(a):
+    """CharNextA in a single-byte code page (codepages.DBCS_ROUTINES takes it away in a double-byte one): the next byte,
+    or the same place at the terminating zero."""
+    a("8b4c2404")("89c8")("85c9").jump(JE, "python")  # mov ecx, [esp+4]; mov eax, ecx; test ecx, ecx
+    a("803900").jump(JE, "return")  # cmp byte [ecx], 0
+    a("40").jump("e9", "return")  # inc eax
+
+
 def _tls_get(a):
     a("8b442404")("3d", 64).jump("0f83", "python")  # mov eax, [esp+4]; cmp eax, 64; jae
     a("64c70534000000", 0)  # mov dword fs:[0x34], 0: the last error cleared
@@ -597,6 +605,7 @@ def _leaf_routines() -> Dict[str, Callable]:
         # a single-byte ANSI code page has no lead bytes: 0 (install leaves it out for a double-byte one)
         "IsDBCSLeadByte": _plain("b800000000c20400"),
         "IsDBCSLeadByteEx": _plain("b800000000c20800"),  # nor has any code page installed on that machine
+        "CharNextA": _leaf(4, _char_next),
         "TlsGetValue": _leaf(4, _tls_get),
         "TlsSetValue": _leaf(8, _tls_set),
         "MulDiv": _leaf(12, _mul_div),

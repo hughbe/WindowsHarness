@@ -1412,7 +1412,8 @@ class Emulator:
     def route_fast(self) -> None:
         """Point each import with an x86 routine (add_routine) at the routine, or at its slot while anything observes
         the stubs, a thread other than the first exists in an emulator whose slices are counted, its handler was
-        replaced, or `fast_routines` is off. Done as each outermost call starts, and when a thread is made."""
+        replaced, or `fast_routines` is off. Done as each outermost call starts, when a thread is made, and when a
+        running program loads a DLL or looks a function up."""
         from .threads import SLICE
 
         threads = self.__dict__.get("_threads")
@@ -1451,6 +1452,8 @@ class Emulator:
         self.jumps.append((at, cell, slot))
         self._write_jump(at, cell, slot)
         self.iat.setdefault(name, []).append((cell, slot))
+        if self._calls:
+            self.route_fast()
         return at
 
     def _write_jump(self, at: int, cell: int, slot: int) -> None:
@@ -1560,6 +1563,8 @@ class Emulator:
         from . import tls
 
         tls.module_loaded(self, base, pe)  # its __declspec(thread) data, as the loader's fixup_imports sets it up
+        if self._calls:
+            self.route_fast()  # a program that is running has loaded it: its calls take the routines from the first
         return base
 
     def _share_sections(self, pe, base: int, image: bytes, data: bytes) -> None:

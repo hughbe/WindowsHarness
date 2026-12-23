@@ -290,7 +290,7 @@ LEAF_CALLS = {"GetLastError": 0, "SetLastError": 1, "IsDBCSLeadByte": 1, "TlsGet
               "CloseHandle": 1, "EnterCriticalSection": 1, "LeaveCriticalSection": 1, "GetLengthSid": 1,
               "IsBadReadPtr": 2, "IsBadWritePtr": 2, "GetCurrentThread": 0, "IsDBCSLeadByteEx": 2,
               "GetCurrentThreadId": 0, "GetTickCount": 0, "timeGetTime": 0, "GetTickCount64": 0,
-              "QueryUnbiasedInterruptTime": 1, "QueryPerformanceCounter": 1}
+              "QueryUnbiasedInterruptTime": 1, "QueryPerformanceCounter": 1, "CharNextA": 1}
 
 
 def _imported(emu, name):
@@ -376,6 +376,8 @@ def _compare_leaf_routines(emu):
                                 rng.choice([0, 1, 8, 9, 0x10000, 0xFFFFFFFF]))
                     elif name.endswith("CriticalSection"):
                         args = (sections + 24 * rng.randrange(3),)
+                    elif name == "CharNextA":
+                        args = (rects + rng.randrange(94),)
                     elif name == "CloseHandle":
                         args = (rng.choice(pool[:4] + [pool[-1], pool[0] + 2]),)
                     else:
@@ -393,6 +395,31 @@ def _compare_leaf_routines(emu):
         assert a == b, [(x, y, z) for x, y, z in zip(a, b, c) if x != y]
     assert runs[True][:2] == runs[False][:2]
     assert runs[False][2] > 0 and runs[True][2] < runs[False][2] / 4  # the routines answered most calls
+
+
+def test_the_character_routines_answer_as_the_handlers_do_for_every_byte(emu):
+    """CharNextA with each byte value at the pointer and each of a few after it, and the lead-byte calls with each byte
+    in each code page, in x86 and in Python: the same result for each."""
+    text = emu.alloc(0x208)
+    calls = [("CharNextA", (text + k,)) for k in range(0x206)]
+    calls += [("IsDBCSLeadByte", (byte,)) for byte in range(256)]
+    calls += [("IsDBCSLeadByteEx", (cp, byte)) for cp in (0, 1, 437, 932, 1252) for byte in range(256)]
+    added = [name for name in dict(calls) if name not in emu.iat]
+    for name in added:
+        _imported(emu, name)
+    try:
+        for after in (0, 1, 0x40, 0x81, 0xFF):
+            emu.write(text, b"".join(bytes([byte, after]) for byte in range(256)) + b"a\0\0\0")
+            answers = []
+            for fast in (True, False):
+                emu.fast_routines, before = fast, len(emu.api_log)
+                answers.append([_program_calls(emu, calls[at:at + 12]) for at in range(0, len(calls), 12)])
+                assert (len(emu.api_log) == before) is fast  # no call reached Python, or each did
+            assert answers[0] == answers[1]
+    finally:  # the emulator is shared with other tests
+        emu.fast_routines, emu._routed = True, None
+        for name in added:
+            del emu.iat[name]
 
 
 def test_the_performance_counter_s_routine_computes_as_the_handler_does(emu):
