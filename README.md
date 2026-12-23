@@ -6,7 +6,7 @@ It started in [OrgPlusChartReader](https://github.com/hughbe/OrgPlusChartReader)
 
 - Microsoft Organization Chart 2.0's `ORGCHART.EXE` (1995);
 - Outlook 97: `OUTLOOK.EXE` itself, its Rules Wizard (`RULESWIZ.DLL`), Exchange's Inbox and Out of Office Assistants (`EMSUIX32.DLL`), and Windows Messaging's own MAPI (`MAPI32.DLL`, `MSPST32.DLL`, `CONTAB32.DLL`), talking to an Exchange server modelled in Python (`exchange`, `exstore`);
-- the MAPI and Personal Folders provider of Outlook 98 to 2019 (`messaging`), Outlook 2016's and 2019's being 64-bit;
+- the MAPI and Personal Folders provider of Outlook 98 to 2021 (`messaging`), those of Outlook 2016 and later being 64-bit;
 - Org Plus for Windows 3.0's 16-bit `OPW.EXE` and the DLLs on its disc (`win16`).
 
 It is used by these repositories, cloned beside it:
@@ -68,10 +68,12 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `exstore` | The information store behind exchange.Emsmdb: mailboxes of folders and messages, and the remote operations (ROPs) the client sends in EcDoRpc's buffer, from Microsoft's MS-OXCROPS, MS-OXCSTOR, MS-OXCFOLD, MS-OXCTABL, MS-OXCPRPT, MS-OXCMSG and MS-OXORULE. |
 | `filesystem` | The disk a program sees: files in emu.files ({upper-case full path: bytearray}), directories, a current directory, attributes and times, as Windows' file system calls present them. |
 | `fonts` | Real font metrics for the emulated GDI. |
+| `forks` | Many pieces of work from one started emulator, each in a child process forked from it, so that starting a program is paid for once and a result depends on its own piece alone. |
 | `gdi16` | GDI for a 16-bit program (`win16`), headless. |
 | `gdi32` | GDI with no screen: objects and device contexts that keep their state, and a log of every drawing call. |
 | `kernel` | KERNEL32 calls beyond the basics: initialisation files, locale and time formatting in both character sets, system information, and starting other programs (which only records what was asked: nothing else runs). |
 | `kernel16` | KERNEL for a 16-bit program (`win16`): task start-up, global and local memory, files (through OpenFile, the `_l` calls and DOS's int 21h), profiles, atoms and strings. |
+| `leaf64` | The calls that 64-bit programs make most often, answered in machine code instead of Python. |
 | `listview` | COMCTL32's list view (SysListView32), as comctl32 4.7x behaves, for the report view programs of the time use. |
 | `mailserver` | An Internet mail server on the machine's network (network.py): POP3 (RFC 1939) for collecting mail, and SMTP (RFC 821) for sending it. |
 | `mapi` | Stand-ins for MAPI: the MAPI32 calls and the objects a MAPI client uses. |
@@ -82,6 +84,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `messaging` | Windows Messaging, MAPI and its Personal Folders provider, as each version of Outlook from 97 to 2019 installs it. |
 | `mlang` | A stand-in for MLang (MLANG.DLL), the code page library, for 64-bit machines. |
 | `msvcrt` | Python stand-ins for the Microsoft C runtime (MSVCRT.DLL) calls a program imports. |
+| `native` | Small C functions, compiled once with the system's C compiler; without a compiler, runs give the same results more slowly. |
 | `ndr` | NDR, the data representation of DCE RPC, as Windows NT 4.0's RPC run-time (RPCRT4.DLL) marshals it for the stubs MIDL generates: the interpreted ones (NdrClientCall, with an Oi procedure format string) and the inline ones, which call the run-time's helpers for each type (NdrPointerMarshall, NdrGetBuffer, NdrSendReceive and the rest). |
 | `ne` | 16-bit Windows (NE) executables read statically: their resources (dialogs, string tables), segments, entry points and relocations, disassembled with their imports named. |
 | `network` | The machine's network, and Windows Sockets 1.1 (WSOCK32.DLL) on it. |
@@ -99,6 +102,7 @@ The Outlook 97 and Rules Wizard tests are skipped when their installers aren't f
 | `other` | Stubs for the rest: common dialogs, the registry, OLE and process exit. |
 | `outlook97` | Outlook 97 as its setup leaves it, and run as Windows runs it: OUTLOOK.EXE's own start-up, which calls OUTLLIB.DLL (Outlook) and MSO97.DLL (Office's shared code). |
 | `outlrpc` | Stand-ins for OUTLRPC.DLL, Outlook's table of running MAPI objects. |
+| `pages` | Which pages a program has run code in, so that stores to the others needn't look for translated code. |
 | `processes` | Other processes on the emulated machine. |
 | `propsheet` | Property sheets and wizards (COMCTL32's PropertySheetA), driven by a script instead of a user. |
 | `realmapi` | Windows Messaging's own MAPI run in the emulator (outlook97.install_mapi): MAPI32.DLL, with the Personal Folders store MSPST32.DLL and the Outlook Address Book CONTAB32.DLL, in place of the Python stand-ins of mapi.py and mapistore.py. |
