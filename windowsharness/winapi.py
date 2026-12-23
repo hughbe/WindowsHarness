@@ -743,7 +743,7 @@ def lstrlenA(emu, s):
     if not s:
         return 0
     try:
-        return len(emu.cstr(s, limit=1 << 31))
+        return len(emu.cstr(s))
     except UcError:
         return 0
 

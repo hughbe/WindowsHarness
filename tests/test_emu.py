@@ -862,6 +862,13 @@ def test_freed_heap_blocks_are_reused_as_a_windows_heap_reuses_them(emu):
     assert emu.alloc(100) == memory
 
 
+def test_a_string_is_read_to_its_nul_however_long_it_is(emu):
+    text = b"a long body " * 10000
+    p = emu.alloc_bytes(text + b"\0after")
+    assert emu.cstr(p) == text
+    assert emu.handlers["lstrlenA"][0](emu, p) == len(text)
+
+
 def test_lstrlen_is_0_for_a_string_that_runs_into_missing_memory(emu):
     """lstrlenA and lstrlenW catch the access violation and return 0 (ReactOS's kernel32); a string whose NUL comes
     just before missing memory still has its length."""

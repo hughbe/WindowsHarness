@@ -1791,9 +1791,10 @@ class Emulator:
         self.write(addr, layout.pack(*values))
         return layout.size
 
-    def cstr(self, addr: int, limit: int = 0x10000) -> bytes:
+    def cstr(self, addr: int) -> bytes:
+        """The bytes at the address up to a NUL, however many there are."""
         out = bytearray()
-        while len(out) < limit:
+        while True:
             at = addr + len(out)
             # Not past the page's end: a string whose NUL comes just before unmapped memory is still read.
             chunk = self.uc.read_bytes(at, min(64, 0x1000 - (at & 0xFFF)))
@@ -1803,8 +1804,6 @@ class Emulator:
                 self.read(addr, len(out) + 1)  # so stub_readers see the bytes it used, NUL included
                 return bytes(out)
             out += chunk
-        self.read(addr, len(out))
-        return bytes(out)
 
     def copy(self, src: int, dst: int, size: int) -> None:
         """Copy memory on behalf of a stub, so probes can follow the bytes."""
