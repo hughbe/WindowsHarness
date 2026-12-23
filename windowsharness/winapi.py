@@ -1752,18 +1752,18 @@ def VirtualQuery(emu, addr, p, size):
     page = addr & ~0xFFF
     if region is None:
         images = [emu.base] + list(emu.modules)
-        for begin, end, _ in emu.uc.mem_regions():
+        for begin, end, _ in emu.regions():
             if begin <= addr <= end:
                 kind, prot = (MEM_IMAGE, 0x40) if begin in images else (MEM_PRIVATE, PAGE_READWRITE)
                 return emu.put("PPIP3I", p, page, begin, prot, end + 1 - page, MEM_COMMIT, prot, kind)
         return emu.put("PPIP3I", p, page, 0, 0, 0x10000 - (addr & 0xFFFF), MEM_FREE, PAGE_NOACCESS, 0)
-    committed = page in region[2]
-    protect = region[2].get(page, 0)
+    protection, last = region[2].get, region[0] + region[1]
+    protect = protection(page)  # None for a page that is only reserved
     end = page
-    while end < region[0] + region[1] and (end in region[2]) == committed and region[2].get(end, 0) == protect:
+    while end < last and protection(end) == protect:
         end += 0x1000
-    return emu.put("PPIP3I", p, page, region[0], region[4], end - page, MEM_COMMIT if committed else MEM_RESERVE, protect,
-                   region[3])
+    return emu.put("PPIP3I", p, page, region[0], region[4], end - page, MEM_RESERVE if protect is None else MEM_COMMIT,
+                   protect or 0, region[3])
 
 
 const("VirtualLock", 2, 1)
@@ -1880,6 +1880,9 @@ class SectionPages(MutableMapping):
 
     def __getitem__(self, page):
         return self.by_offset[page - self.origin]
+
+    def get(self, page, default=None):
+        return self.by_offset.get(page - self.origin, default)  # Mapping's own takes three times as long
 
     def __setitem__(self, page, protect):
         self.by_offset[page - self.origin] = protect

@@ -686,3 +686,33 @@ def test_an_engine_that_fills_its_code_buffer_goes_on_with_an_empty_one(monkeypa
         at = emu.alloc_bytes(code)
         results.append([emu.call(at) for _ in range(3)])
     assert results == [[sum(range(6000))] * 3] * 2
+
+
+def test_the_regions_an_emulator_keeps_are_unicorn_s():
+    """Emulator.regions() answers from the harness's own record, however regions are mapped, cut and joined."""
+    emu = Emulator()
+    same = lambda: sorted(emu.regions()) == sorted(emu.uc.mem_regions())
+    assert same()
+    emu.uc.mem_map(0x66000000, 0x10000)
+    emu.uc.mem_protect(0x66003000, 0x2000, 1)
+    assert same()
+    emu.uc.mem_unmap(0x66004000, 0x3000)
+    assert same() and emu.renew_engines() and same()
+
+
+def test_virtualquery_measures_the_pages_of_a_view_that_are_alike():
+    """A view of a SEC_RESERVE section: reserved pages, then two committed ones, then reserved ones again."""
+    emu = Emulator()
+    section = winapi.CreateFileMappingA(emu, 0xFFFFFFFF, 0, winapi.SEC_RESERVE | winapi.PAGE_READWRITE, 0, 0x10000, 0)
+    view = winapi.MapViewOfFile(emu, section, 2, 0, 0, 0)
+    winapi.VirtualAlloc(emu, view + 0x3000, 0x2000, winapi.MEM_COMMIT, 2)
+    out = emu.alloc(28)
+    found = []
+    for at in (0, 0x1234, 0x3000, 0x4FFF, 0x5000):
+        assert winapi.VirtualQuery(emu, view + at, out, 28) == 28
+        base, allocation, _, size, state, protect, kind = struct.unpack("<7I", emu.read(out, 28))
+        assert (allocation, kind) == (view, winapi.MEM_MAPPED)
+        found.append((base - view, size, state, protect))
+    assert found == [(0, 0x3000, winapi.MEM_RESERVE, 0), (0x1000, 0x2000, winapi.MEM_RESERVE, 0),
+                     (0x3000, 0x2000, winapi.MEM_COMMIT, 2), (0x4000, 0x1000, winapi.MEM_COMMIT, 2),
+                     (0x5000, 0xB000, winapi.MEM_RESERVE, 0)]

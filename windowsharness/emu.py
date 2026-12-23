@@ -36,7 +36,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import ordlookup
 import pefile
@@ -1153,9 +1153,15 @@ class Emulator:
         self.engine_set.host[begin] = [size, perms, host, keep]
         self._watch_bad_memory()
 
+    def regions(self) -> Iterator[Tuple[int, int, int]]:
+        """The mapped regions as uc.mem_regions() gives them (first address, last address, permissions), in no order.
+        Nothing is asked of Unicorn, which takes nine times as long."""
+        for begin, (size, perms, _, _) in self.engine_set.host.items():
+            yield begin, begin + size - 1, perms
+
     def note_good(self, address: int) -> None:
         """Let IsBadReadPtr's routine know the mapped region an address is in, in place of the one noted longest ago."""
-        for begin, end, _ in self.uc.mem_regions():
+        for begin, end, _ in self.regions():
             if begin <= address <= end:
                 self.good_ranges[:] = [(begin, end + 1), *self.good_ranges[:GOOD_COUNT - 1]]
                 self.uc.mem_write(GOOD_RANGES, b"".join(struct.pack("<2I", *r) for r in self.good_ranges))
@@ -1561,7 +1567,7 @@ class Emulator:
         """`preferred` if [preferred, preferred + size) is unmapped, else the next free 64 KB boundary above it."""
         base = preferred
         while True:
-            clash = next((end for begin, end, _ in self.uc.mem_regions() if begin < base + size and base <= end), None)
+            clash = next((end for begin, end, _ in self.regions() if begin < base + size and base <= end), None)
             if clash is None:
                 return base
             base = (clash + 0x10000) & ~0xFFFF
