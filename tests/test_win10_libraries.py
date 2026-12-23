@@ -7,7 +7,7 @@ import pytest
 
 from test_win7_libraries import text
 from test_win64 import image
-from windowsharness import directx, standin, threads, urlmon, winapi, winhttp, winrt
+from windowsharness import crypt, directx, standin, threads, urlmon, winapi, winhttp, winrt
 from windowsharness.emu import Emulator
 
 
@@ -336,6 +336,14 @@ def test_random_bytes_are_the_same_in_every_run(emu):
     assert fill(emu, buf, 40) == 1 and emu.read(buf, 40) != first[:40]
     emu.state.pop("random_blocks")
     assert fill(emu, buf, 40) == 1 and emu.read(buf, 40) == first[:40]
+
+
+def test_random_bytes_from_the_systems_generator(emu):
+    fill, buf = crypt.FAKE_MODULES["BCRYPT.DLL"]["BCryptGenRandom"][0], emu.alloc(48)
+    assert fill(emu, 0, buf, 40, crypt.BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0
+    assert emu.read(buf + 40, 8) == bytes(8) and len(set(emu.read(buf, 40))) > 20
+    assert fill(emu, 0, buf, 40, 0) == crypt.STATUS_INVALID_HANDLE
+    assert fill(emu, 0, 0, 40, crypt.BCRYPT_USE_SYSTEM_PREFERRED_RNG) == crypt.STATUS_INVALID_PARAMETER
 
 
 def test_a_process_becomes_dpi_aware(emu):

@@ -12,7 +12,9 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 
 from . import mapi, realmapi
+from .emu import EmuError
 from .mapi import ACTION_NAMES, RESTRICTION_NAMES
+from .outlook2002_rules import BUDGET
 from .realmapi import read_counted
 
 PT_UNICODE, PT_MV_UNICODE, PT_SRESTRICTION, PT_ACTIONS = 0x001F, 0x101F, 0x00FD, 0x00FE
@@ -31,6 +33,16 @@ FUNCTIONS = {
     "2010": (0x3015C4D8, 0x5C, False), "2013": (0x57154C, 0x5C, False), "2016": (0x14019F7D0, 0x80, False),
     "2019": (0x1402B3F38, 0x88, False), "2021": (0x1402D2378, 0x88, False), "2024": (0x1403D9B4C, 0x88, False),
     "365": (0x14016145C, 0x88, False)}
+
+# Each version's function that puts Outlook's own session object around a MAPI session. Rules ask the object they are given
+# for the Deleted Items folder and for the names of folders. A constructor is given a new object's size in bytes; the later
+# versions' functions make the object themselves. Outlook's start also keeps an object like this in a global. That global is
+# left empty here, as is everything else that only a started Outlook has.
+SESSIONS = {
+    "2002": (0x3493465E, 0x1D8), "2003": (0x30491401, 0x1BC), "2007": (0x300382DD, 0x370),
+    "2010": (0x30055E61, 0), "2013": (0x4481BD, 0), "2016": (0x140145DF4, 0),
+    "2019": (0x14020B848, 0), "2021": (0x140181FF4, 0),
+    "2024": (0x1404C0BC8, 0), "365": (0x1403F9C9C, 0)}
 
 
 # ----- the structures ------------------------------------------------------------------------------------------
@@ -292,12 +304,29 @@ class RulesTable(mapi.MapiObject):
         return 0
 
 
+def session(box, version: str) -> int:
+    """Outlook's own session object around the Mailbox's MAPI session: the address of its IMAPISession."""
+    emu, (function, size) = box.emu, SESSIONS[version]
+    own = 1  # not the session that Outlook's start made
+    if size:
+        made = emu.alloc_bytes(bytes(size))
+        box._call(function, made, *((box.session,) if version in ("2002", "2003") else (box.session, own)))
+    else:
+        p_made = emu.alloc_bytes(bytes(8))
+        error = emu.call(box._at(function), p_made, box.session, own, budget=BUDGET) & 0xFFFFFFFF
+        made = emu.ptr(p_made)
+        if error or not made:
+            raise EmuError(f"Outlook's session object: 0x{error:08X}")
+    return made + (0x68 if emu.pointer_size == 8 else {"2010": 0x44, "2013": 0x40}.get(version, 4))
+
+
 class Server:
     """A Mailbox (outlook*_run) whose folder has the server's rules."""
 
     def __init__(self, box, version: str):
         self.box, self.emu, self.table = box, box.emu, RulesTable(box.emu)
         self.function, self.state, self.by_address = FUNCTIONS[version]
+        self.session = session(box, version)
         self.kind = version in ("2019", "2021", "2024", "365")
         self.emu.watch(self.emu.ptr(self.emu.ptr(box.folder) + FOLDER_OPEN_PROPERTY * self.emu.pointer_size), self._open)
 
@@ -318,11 +347,11 @@ class Server:
         if self.kind:
             emu.put_u32(rules.address + STORE_KIND, EXCHANGE_STORE)
         if self.by_address:
-            arguments = box.session, emu.alloc_bytes(flags.to_bytes(4, "little")), box.folder, 0
+            arguments = self.session, emu.alloc_bytes(flags.to_bytes(4, "little")), box.folder, 0
             if self.state == 0x50:  # Outlook 2002 has no fourth argument
                 arguments = arguments[:3]
         else:
-            arguments = box.session, flags, 0, box.folder, 0
+            arguments = self.session, flags, 0, box.folder, 0
         return box._call(self.function, rules.address, *arguments)
 
     def upload(self, rules) -> int:

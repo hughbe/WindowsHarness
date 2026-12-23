@@ -160,12 +160,31 @@ def CryptDestroyHash(emu, handle):
 def SystemFunction036(emu, buf, count):
     """RtlGenRandom, which the C library's rand_s calls: bytes that look random and are the same in every run, as
     CoCreateGuid's GUIDs are. Windows XP and later."""
-    count &= 0xFFFFFFFF
+    _fill_random(emu, buf, count & 0xFFFFFFFF)
+    return 1
+
+
+def _fill_random(emu, buf: int, count: int) -> None:
     blocks = emu.state.get("random_blocks", 0)
     data = b"".join(hashlib.sha256(b"HARNESS%d" % n).digest() for n in range(blocks, blocks + (count + 31) // 32))
     emu.state["random_blocks"] = blocks + (count + 31) // 32
     emu.write(buf, data[:count])
-    return 1
+
+
+# BCRYPT.DLL. Outlook 2021 and later load it when they first need random bytes.
+BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
+STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER = 0xC0000008, 0xC000000D
+
+
+def BCryptGenRandom(emu, algorithm, buf, count, flags):
+    """Random bytes as SystemFunction036 makes them, from the system's generator. An algorithm handle comes from
+    BCryptOpenAlgorithmProvider, which isn't here, so none is valid."""
+    if algorithm or not flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG:
+        return STATUS_INVALID_HANDLE
+    if not buf:
+        return STATUS_INVALID_PARAMETER
+    _fill_random(emu, buf, count & 0xFFFFFFFF)
+    return 0
 
 
 # CRYPT32.DLL. Outlook 2019 and later load it when they first need it.
@@ -208,3 +227,5 @@ def CryptBinaryToStringW(emu, data, size, flags, out, p_count):
 
 FAKE_MODULES["CRYPT32.DLL"] = {"CryptBinaryToStringW": (CryptBinaryToStringW, 5)}
 FAKE_MODULE_FIRST_IN["CRYPT32.DLL"] = (5, 1)  # the function is in Windows XP and later
+FAKE_MODULES["BCRYPT.DLL"] = {"BCryptGenRandom": (BCryptGenRandom, 4)}
+FAKE_MODULE_FIRST_IN["BCRYPT.DLL"] = (6, 0)
