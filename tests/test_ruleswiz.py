@@ -13,7 +13,10 @@ from windowsharness import binary
 
 RULES_REPO = os.path.join(os.path.dirname(binary.REPO_DIR), "OutlookRulesReader")
 RESOURCES = os.path.join(RULES_REPO, "Tests", "OutlookRulesReaderTests", "Resources")
-SAMPLES = sorted(glob.glob(os.path.join(RESOURCES, "**", "Outlook97_*.rwz"), recursive=True))
+# Not Outlook97Corpus: Outlook made those files in the harness itself, and they include its own copies, which aren't
+# exports, and rules on folders of a message store, which the session here doesn't have.
+SAMPLES = sorted(path for path in glob.glob(os.path.join(RESOURCES, "**", "Outlook97_*.rwz"), recursive=True)
+                 if "Outlook97Corpus" not in path)
 
 pytestmark = pytest.mark.skipif(not SAMPLES or not os.path.exists(binary.RULESWIZ_INSTALLER),
                                 reason="needs the OutlookRulesReader repository next to this one")
