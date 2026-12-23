@@ -88,10 +88,12 @@ def path(file: str) -> Optional[str]:
     return binary.path("OL2000/" + file) if file in binary.OUTLOOK2000_FILES else None
 
 
-def install(emu: Emulator, chosen: bool = True) -> None:
+def install(emu: Emulator, chosen: bool = True,
+            registered_to: Optional[Tuple[str, str, str]] = REGISTERED_TO) -> None:
     """What Outlook 2000's setup puts on the machine, and with `chosen` what the Startup wizard leaves when the user
-    chooses Corporate or Workgroup in it (STARTUP_WIZARD), so that Outlook starts without it."""
-    components = install_cached(emu, package(), features()[0], path, features()[1], REGISTERED_TO)
+    chooses Corporate or Workgroup in it (STARTUP_WIZARD), so that Outlook starts without it. With
+    `registered_to` None the package has no registered user, as when no product key was given."""
+    components = install_cached(emu, package(), features()[0], path, features()[1], registered_to)
     _custom_actions(emu)
     registry.import_registration(emu, OUTLOOK_EXPRESS)
     _mlang(emu)
