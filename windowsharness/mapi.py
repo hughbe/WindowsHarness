@@ -782,6 +782,11 @@ def matches(row: Dict[int, object], restriction) -> bool:
     if kind == "BITMASK":
         _, rel, tag, mask = restriction
         return bool(row.get(tag, 0) & mask) == (rel == 1)  # BMR_EQZ 0, BMR_NEZ 1
+    if kind == "SIZE" and restriction[1] <= 5:
+        _, relop, tag, size = restriction
+        have = row.get(tag)
+        if have is None or isinstance(have, (str, bytes)):  # the size of a value of another type isn't modelled
+            return have is not None and matches({tag: len(have)}, ("PROPERTY", relop, tag, size))
     return _unsupported(restriction)
 
 

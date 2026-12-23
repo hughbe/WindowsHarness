@@ -187,6 +187,9 @@ OUTLOOK2003_FILES: Dict[str, Tuple[str, str, str]] = {
                     "11c8ffe09024a51b6cdf05be33216dba6ab140bc19ced9dddeddc2174c3ad908"),
     "CONTAB32.DLL": (_O2K3_OUTLOOK, "CONTAB32.DLL_1033",
                      "4a908ec5d3ea88dfc3bec1977219deb2fd1e4f0e4626cb8719040120f41b6a96"),
+    # The Exchange store provider, which calls OUTLLIB.DLL in Cached Exchange Mode.
+    "EMSMDB32.DLL": (_O2K3_OUTLOOK, "EMSMDB32.DLL_0005_1033",
+                     "ecc6134b784dd56d37760cfa74dd25530ee0309abbd92f806bbf5933e00e6857"),
     "SCANPST.EXE": (_O2K3_OUTLOOK, "SCANPST.EXE_0002_1033",
                     "67195face7a655833e4ab335a6a55928167da23015f82c0b3a9f392d1e426a69"),
     "SCNPST32.DLL": (_O2K3_OUTLOOK, "SCNPST32.DLL_1033",

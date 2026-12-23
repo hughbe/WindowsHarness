@@ -7,7 +7,8 @@ import struct
 import pytest
 from unicorn import x86_const
 
-from windowsharness import deferredactions, forks, mapi, outlook2002_run, realmapi, registry, rulemessages, serverrules
+from windowsharness import (deferredactions, forks, mapi, messaging, outlook2002_run, realmapi, registry, rulemessages,
+                            rulesmessage, serverrules, winapi)
 from windowsharness.rulesmessage import RulesMessage
 
 OWN, IMPORT = 0, 2
@@ -95,6 +96,38 @@ def test_an_older_file_that_ends_early(storage, cut, elements):
         return error, rules.count, len(storage.streams()), found
     written = not cut or storage.version == "2007"
     assert alone(work) == (0 if written else 1, 2, 1 if written else 0, elements)
+
+
+@pytest.mark.parametrize("held, count", [
+    ((3, 3), 0), ((3, 0), 0), ((1, 0), 0), ((1, 3, (0, 16)), 0), ((1, 3, (140, 300)), 1), ((1, 1), 2)])
+def test_an_older_file_that_another_program_has_open(storage, held, count):
+    """Outlook reads what it can, and says nothing. Outlook 2002 and 2003 read the file again once it is free. Outlook 2007
+    saves at once, its own rule if it has no other, so it never reads the file again."""
+    only(storage, "2002", "2003", "2007")
+
+    def work():
+        storage.put_old_file(OLD)
+        storage.hold_old_file(*held)
+        first = storage.load()[1].count, len(storage.streams())
+        storage.let_go()
+        return first, storage.load()[1].count, bytes(storage.emu.files[rulesmessage.RULES_FILE]) == OLD
+    if storage.version == "2007":
+        assert alone(work) == ((count or 1, 1), count or 1, True)
+    else:
+        assert alone(work) == ((count, 1 if count == 2 else 0), 2, True)
+
+
+def test_without_its_own_rule_outlook_2007_reads_the_file_again(storage):
+    only(storage, "2007")
+
+    def work():
+        storage.accept_categories(1)
+        storage.put_old_file(OLD)
+        storage.hold_old_file(3, 3)
+        first = storage.load()[1].count, len(storage.streams())
+        storage.let_go()
+        return first, storage.load()[1].count
+    assert alone(work) == ((0, 0), 2)
 
 
 def test_which_of_two_messages_is_used(storage):
@@ -218,3 +251,55 @@ def test_the_computers_id_for_the_exchange_provider(storage):
     first, second, short = alone(work)
     assert first == second and first[0] == 0 and len(first[1].rstrip(b"\0")) == 32
     assert short == (0x80070057, bytes(34))
+
+
+# EMSMDB32.DLL's functions for Cached Exchange Mode, from its base: what keeps this computer's rows of the Deferred Action
+# Folder's table (stdcall: the MAPI session, the table), what the table calls when it changes, the two that call Outlook if
+# rows are waiting (stdcall, with 4 arguments and with none), and where it keeps that they are.
+KEEP_OURS, CHANGED, TELL_OUTLOOK, WAITING = 0x94E72, 0x903E2, ((0x920D3, 4), (0x71B2D, 0)), 0xA5DC8
+TRIGGER, JOB, QUEUE = 0x30623A77, 0x306239C0, 0x306FF504
+
+
+def exchange_provider(emu) -> int:
+    return winapi.load_library_now(emu, "EMSMDB32.DLL", messaging.path("2003", "EMSMDB32.DLL"))
+
+
+def test_the_exchange_provider_keeps_this_computers_waiting_messages(storage):
+    """By the rule's provider: its plain name, or its name with this computer's ID. A name with another ID is as long, and the
+    provider keeps only shorter ones."""
+    only(storage, "2003")
+
+    def work():
+        emu, box = storage.emu, storage.box
+        base, text = exchange_provider(emu), emu.alloc_bytes(bytes(48))
+        assert box._call(0x30600CF3, 0, storage.session, text, 33) == 0
+        ours = emu.read(text, 32).decode()
+        names = ["RuleOrganizer"] + [
+            name + end for name in ("RuleOrganizer2", "MSFT:TDX OOF Rules", "MSFT:TDX Rules", "Other")
+            for end in ("", ours, "F" * 32)]
+        table = serverrules._Rows(emu, [{deferredactions.PR_RULE_PROVIDER: name} for name in names])
+        error = box._call(base + KEEP_OURS, 0, storage.session, table.address)
+        return error, [row[deferredactions.PR_RULE_PROVIDER].replace(ours, "+ID") for row in table.rows]
+    assert alone(work) == (0, ["RuleOrganizer", "RuleOrganizer2", "RuleOrganizer2+ID", "MSFT:TDX OOF Rules",
+                               "MSFT:TDX OOF Rules+ID", "MSFT:TDX Rules", "MSFT:TDX Rules+ID"])
+
+
+@pytest.mark.parametrize("event, waiting", [(3, 1), (9, 1), (4, 0), (5, 0)])
+def test_the_exchange_provider_calls_outlook_when_messages_wait(storage, event, waiting):
+    """A row added (3) or a table to be read again (9) says that messages wait. Outlook queues a job for its main thread, which
+    here runs in place, up to Outlook's own session, which only a started Outlook has."""
+    only(storage, "2003")
+
+    def work():
+        emu, box, calls = storage.emu, storage.box, []
+        base = exchange_provider(emu)
+        # push [esp+8]; call [esp+8]; mov eax, 1; ret 20
+        emu.put_u32(QUEUE, emu.native("test.queue", bytes.fromhex("ff742408ff542408b801000000c21400")))
+        emu.watch(TRIGGER, lambda emu: calls.append(emu.u32(emu.u32(emu.reg("esp") + 4))))
+        emu.watch(JOB, lambda emu: calls.append("job"))
+        box._call(base + CHANGED, 0, 1, 1, emu.alloc_bytes(struct.pack("<IIII", 0x100, 0, event, 0) + bytes(48)))
+        flag = emu.u32(base + WAITING)
+        for function, arguments in TELL_OUTLOOK:
+            box._call(base + function, 0, *(0,) * arguments)
+        return flag, calls
+    assert alone(work) == (waiting, [1, "job", 1, "job"] if waiting else [])

@@ -15,7 +15,7 @@ it first, as it is when Outlook starts.
 """
 from __future__ import annotations
 
-from typing import Tuple
+from typing import List, Tuple
 
 from . import forks, ole32, outlook2002, realmapi
 from .winapi import HANDLERS, load_library_now
@@ -29,6 +29,9 @@ EMPTY_STRING = 0x345F7ACB  # thiscall
 NEW_COLLECTION, FREE_COLLECTION, COLLECTION_SIZE = 0x3463EA33, 0x3463F069, 0x58  # thiscall
 LOAD = 0x34AB9841  # thiscall (unused, IStream *, mode)
 SAVE = 0x34AB9CC9  # thiscall (IStream *, version, mode)
+UPGRADE = 0x34ABA443  # thiscall (version): raises the rules to a version
+INDEXED_STAMP = 0x34AB9648  # thiscall (): the stamp at the index in WRITER_VERSION
+RULES, RULE_SIZE, RULE_VERSION = 0x04, 0x80, 0x58  # where a collection has its rules, a rule's size, and its version word
 RULE_COUNT, STREAM_VERSION, WRITER_VERSION = 0x08, 0x3C, 0x40  # fields of a collection
 BUDGET = 200_000_000
 PROFILE = "Rules"
@@ -81,6 +84,19 @@ class Rules:
         data = bytes(stream._get())
         stream.Release(self.emu)
         return result, data
+
+    def upgrade(self, version: int = 1000000) -> None:
+        """What "Upgrade Now" does to the rules."""
+        self.emu.call(UPGRADE, version, this=self.address, budget=BUDGET)
+
+    def rule_versions(self) -> List[int]:
+        """Each rule's version word: a stamp, and in the top byte its index in Outlook's table of stamps."""
+        first = self.emu.u32(self.address + RULES)
+        return [self.emu.u32(first + RULE_SIZE * i + RULE_VERSION) for i in range(self.count)]
+
+    def default_export(self) -> int:
+        """The version that Export Rules' first file type writes."""
+        return self.emu.call(INDEXED_STAMP, this=self.address, budget=BUDGET)
 
     def free(self) -> None:
         self.emu.call(FREE_COLLECTION, this=self.address, budget=BUDGET)

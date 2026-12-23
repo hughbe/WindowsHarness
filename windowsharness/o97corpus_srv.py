@@ -170,7 +170,8 @@ def _tagged(tag: int, value) -> bytes:
 def res(spec) -> bytes:
     """A restriction in the ROP format (MS-OXCDATA 2.12, 2-byte counts in a standard rule): ("AND"/"OR", [...]),
     ("NOT", r), ("CONTENT", fuzzy, tag, value), ("PROPERTY", relop, tag, value), ("SUBRESTRICTION", tag, r),
-    ("COMMENT", r or None, [(tag, value)...])."""
+    ("COMMENT", r or None, [(tag, value)...]), ("COMPARE", relop, tag, other tag), ("SIZE", relop, tag, size),
+    ("EXIST", tag)."""
     kind = spec[0]
     if kind in ("AND", "OR"):
         return struct.pack("<BH", 0 if kind == "AND" else 1, len(spec[1])) + b"".join(map(res, spec[1]))
@@ -186,6 +187,12 @@ def res(spec) -> bytes:
         inner, values = spec[1], spec[2]
         return (struct.pack("<BB", 10, len(values)) + b"".join(_tagged(t, v) for t, v in values)
                 + (b"\x01" + res(inner) if inner is not None else b"\x00"))
+    if kind == "COMPARE":
+        return struct.pack("<BBII", 5, *spec[1:])
+    if kind == "SIZE":
+        return struct.pack("<BBII", 7, *spec[1:])
+    if kind == "EXIST":
+        return struct.pack("<BI", 8, spec[1])
     raise ValueError(kind)
 
 
@@ -400,9 +407,22 @@ def _read_back_cases() -> List[Case]:
 
 
 def _convert_cases() -> List[Case]:
+    from .o97corpus_ui import no_messages
+
     fifty = [f"word{i}" for i in range(51)]
     alpha = converted("alpha")
+    left_out = {"Compare": ("COMPARE", 4, 0x0C1A001E, 0x0042001E), "Size": ("SIZE", 2, PR_SUBJECT, 10),
+                "Exist": ("EXIST", PR_SUBJECT)}
     return [
+        Case("Convert_LeftOut", "Options", "six Inbox Assistant rules with a RES_COMPAREPROPS (the sender is the one "
+             "it was sent for), a RES_SIZE (of the subject) or a RES_EXIST (the subject), each alone and beside a test "
+             "of the subject: Yes converts them all with no message and without those tests, so the first three have "
+             "no condition", [], start=_convert_start(),
+             expect=[{"name": name, "enabled": True, "event": "received", "elements": ["0x012D"]} for name in left_out]
+             + [{**alpha, "name": f"{name} and subject"} for name in left_out],
+             server_setup=assistant(*[ia_row(name, test) for name, test in left_out.items()], *[
+                 ia_row(f"{name} and subject", ("AND", [subject_has("alpha"), test])) for name, test in left_out.items()]),
+             check=no_messages, corpus=False),
         Case("Convert_Fifty", "Options", "51 Inbox Assistant rules on the server, converted (Yes): more than one "
              "batch of the rules table's rows", [], start=_convert_start(), expect=[converted(w) for w in fifty],
              server_setup=assistant(*[plain(w) for w in fifty])),

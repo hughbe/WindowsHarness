@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 from typing import Dict, List, Tuple
 
-from . import clock, realmapi, registry, serverrules
+from . import clock, filesystem, realmapi, registry, serverrules, winapi
 
 CLASS, SUBJECT = "IPM.RuleOrganizer", "Outlook Rules Organizer"
 PR_MESSAGE_CLASS, PR_SUBJECT, PR_RW_RULES_STREAM = 0x001A001E, 0x0037001E, 0x68020102
@@ -22,6 +22,7 @@ LOAD = {"2002": 0x3463EA84, "2003": 0x300C3C57, "2007": 0x309EBC50, "2010": 0x30
 SAVE_2002 = 0x34AB9B51  # thiscall (session, flags, Inbox)
 STRINGS_2007 = 0x300065E5  # chooses the string functions for the system's code page, for the path of an old rules file
 RULES_FILE = "C:\\WINDOWS\\APPLICATION DATA\\MICROSOFT\\OUTLOOK\\RULES.RWZ"  # the older versions', for this profile
+OTHER_PROGRAM = 0xBEEF  # the process id of the program that holds the file
 PREFERENCES = "Software\\Microsoft\\Office\\%s\\Outlook\\Preferences"
 OFFICE = {"2007": "12.0", "2010": "14.0"}
 
@@ -76,6 +77,18 @@ class RulesMessage:
     def put_old_file(self, data: bytes) -> None:
         """Put an older version's rules file where Outlook looks for it."""
         self.emu.files[RULES_FILE] = bytearray(data)
+
+    def hold_old_file(self, access: int, share: int, locked=None) -> None:
+        """Another program opens the older version's rules file, and locks the bytes `locked` (from, to) of it. `access` and
+        `share` are winapi.SHARE_* bits."""
+        path = filesystem.full_path(self.emu, RULES_FILE).upper()
+        winapi.file_opens(self.emu).setdefault(path, []).append((OTHER_PROGRAM, 0, access, share))
+        if locked:
+            winapi.file_locks(self.emu).setdefault(path, []).append((OTHER_PROGRAM, 0, *locked))
+
+    def let_go(self) -> None:
+        """The other program closes the file."""
+        winapi.release_locks(self.emu, OTHER_PROGRAM)
 
     def accept_categories(self, value: int) -> None:
         """Set AcceptCategories, which turns the "Clear categories on mail" rule off (Outlook 2007 and 2010)."""
