@@ -42,6 +42,8 @@ def emulator():
     name = emu.alloc_bytes(outlook2002_rules.PROFILE.encode() + b"\0")
     emu.put_u32(PROFILE_NAME, emu.call(COPY_STRING, name, budget=BUDGET))
     mailaccounts.add(emu, outlook2002_rules.PROFILE)
+    # "reply using a specific template" asks COM for Outlook.Application, which would start Outlook as a server.
+    emu.programs.discard("OUTLOOK.EXE")
     return emu
 
 

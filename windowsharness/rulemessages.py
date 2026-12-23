@@ -62,6 +62,9 @@ MESSAGES: Dict[str, dict] = {
     # A message with everything an action can clear: categories and a flag.
     "Busy": {PR_FLAG_STATUS: 2, "named": [(PS_PUBLIC_STRINGS, KEYWORDS, 0x101E, ["Home", "Work"]),
                                           (PSETID_COMMON, FLAG_REQUEST, 0x001E, "Follow up")]},
+    # An Office document's properties, which Outlook posts in a folder with the document.
+    "Document": {"named": [(PS_PUBLIC_STRINGS, "Author", 0x001E, "Kim Ellis"), (PS_PUBLIC_STRINGS, "Count", 0x0003, 5)]},
+    "DocumentAuthorOnly": {"named": [(PS_PUBLIC_STRINGS, "Author", 0x001E, "Kim Ellis")]},
     "NetFolders": {PR_SUBJECT: "#NET FOLDERS# update"},
     "Junk": {PR_JUNK: 1},
     "Adult": {PR_JUNK: 2},

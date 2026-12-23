@@ -817,11 +817,15 @@ HANDLERS["ShellExecuteW"] = (_shell_execute(True), 6)
 
 def _shell_execute_ex(wide: bool):
     def handler(emu, p):
-        """SHELLEXECUTEINFO, whose layout is the same for both, with ANSI or Unicode strings."""
-        size, mask, hwnd, verb, file, params, folder, show = struct.unpack("<8I", emu.read(p, 32))
+        """SHELLEXECUTEINFO, whose layout is the same for both, with ANSI or Unicode strings. A 64-bit program's has
+        8-byte handles and pointers."""
+        wider = emu.pointer_size == 8
+        layout, instance = ("<2I5QI", 56) if wider else ("<8I", 32)
+        size, mask, hwnd, verb, file, params, folder, show = struct.unpack(
+            layout, emu.read(p, struct.calcsize(layout)))
         text = (lambda q: filesystem._text(emu, q, wide) if q else "")
         result = shell_execute(emu, text(verb) or "open", text(file), text(params), text(folder), show)
-        emu.put_u32(p + 32, result)  # hInstApp
+        emu.put_ptr(p + instance, result)  # hInstApp
         if result <= 32:
             emu.last_error = 2
             return 0

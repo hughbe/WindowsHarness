@@ -3766,11 +3766,15 @@ def _sounds(emu) -> list:
     return emu.state.setdefault("sounds_played", [])
 
 
-def _sound(emu, sound, flags):
+def _sound(emu, sound, flags, wide=False):
     if not sound or sound < 0x10000:
         return sound or None
     if flags & SND_MEMORY:  # a RIFF wave in memory: its chunk's size is in its header
         return bytes(emu.read(sound, 8 + emu.u32(sound + 4)))
+    if wide:
+        from . import filesystem
+
+        return filesystem._text(emu, sound, True)
     return emu.cstr(sound).decode("cp1252")
 
 
@@ -3779,13 +3783,24 @@ def _snd_play_sound(emu, sound, flags):
     return 1
 
 
+def _snd_play_sound_w(emu, sound, flags):
+    _sounds(emu).append((_sound(emu, sound, flags, True), flags))
+    return 1
+
+
 def _play_sound(emu, sound, module, flags):
     _sounds(emu).append((_sound(emu, sound, flags), flags))
     return 1
 
 
+def _play_sound_w(emu, sound, module, flags):
+    _sounds(emu).append((_sound(emu, sound, flags, True), flags))
+    return 1
+
+
 FAKE_MODULES["WINMM.DLL"] = {"sndPlaySoundA": (_snd_play_sound, 2), "PlaySoundA": (_play_sound, 3),
                              "sndPlaySound": (_snd_play_sound, 2), "PlaySound": (_play_sound, 3),
+                             "sndPlaySoundW": (_snd_play_sound_w, 2), "PlaySoundW": (_play_sound_w, 3),
                              "mmsystemGetVersion": (lambda emu: emu.state.get("winmm_version", 0x030A), 0), "waveOutGetNumDevs": (lambda emu: 1, 0)}
 
 

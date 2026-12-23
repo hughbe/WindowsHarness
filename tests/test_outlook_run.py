@@ -1,18 +1,19 @@
 """Outlook's own functions that run rules on a message, in every version from 2002 (outlook2002_run.py and so on).
 
-The rules are in the format of Outlook 2002, which every later version imports. All but PRINT and REDIRECT
-mark the message as read.
+The rules are in the format of Outlook 2002, which every later version imports. The rules with a condition mark the
+message as read.
 """
 import importlib
 
 import pytest
 
-from windowsharness import realmapi, rulemessages
+from windowsharness import clock, realmapi, rulemessages
 from windowsharness.emu import EmuError
 from windowsharness.outlook2002_run import ARRIVED, IN_FOLDER, SENT
 
 IMPORT = 2
 VERSIONS = ("2002", "2003", "2007", "2010", "2013", "2016", "2019", "2021", "2024", "365")
+REFUSES = tuple(f"outlook{version}_run" for version in ("2019", "2021", "2024", "365"))
 # To me.
 TO_ME = bytes.fromhex(
     "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
@@ -48,6 +49,46 @@ PRINT = bytes.fromhex(
     "0f00055000720069006e0074000100000000000000000000000000000000000000400000000300ffff00000c00435275"
     "6c65456c656d656e74900100000100000000000000010000000180640000000100000000000000010000000180480100"
     "00000000000000000002000000000000000000000000000000")
+
+# With the document property Author, which contains "Kim", and Count, which is 5.
+DOCUMENT = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f000442006f00740068000100000000000000000000000000000000000000d50000000400ffff00000c004352756c65"
+    "456c656d656e74900100000100000000000000010000000180640000000100000000000000010000000180df00000001"
+    "000000000000000002000641007500740068006f0072001f00008f00000000034b0069006d0000000000000000000000"
+    "0000000000000100000000000000020000000000000000000000000000000543006f0075006e0074000300008f000000"
+    "000000000000000000000500000000000000010000000000000002000000000000000000000000000000000000000180"
+    "4c010000000000000000000002000000000000000000000000000000")
+# Play C:\ding.wav; start C:\none.exe; reply with C:\reply.oft; forward to Bob as an attachment.
+SOUND = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f000553006f0075006e00640001000000000000000000000000000000000000005b0000000300ffff00000c00435275"
+    "6c65456c656d656e74900100000100000000000000010000000180640000000100000000000000010000000180360100"
+    "0001000000000000000b43003a005c00640069006e0067002e0077006100760000000000020000000000000000000000"
+    "00000000")
+START = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f00055300740061007200740001000000000000000000000000000000000000005b0000000300ffff00000c00435275"
+    "6c65456c656d656e74900100000100000000000000010000000180640000000100000000000000010000000180490100"
+    "0001000000000000000b43003a005c006e006f006e0065002e0065007800650000000000020000000000000000000000"
+    "00000000")
+REPLY = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f00055200650070006c00790001000000000000000000000000000000000000005d0000000300ffff00000c00435275"
+    "6c65456c656d656e749001000001000000000000000100000001806400000001000000000000000100000001802f0100"
+    "0001000000000000000c43003a005c007200650070006c0079002e006f00660074000000000002000000000000000000"
+    "000000000000")
+ATTACH = bytes.fromhex(
+    "40420f000000140300000000000000000000000000000000000000000000000001000000010000000000000001004042"
+    "0f001346006f0072007700610072006400410073004100740074006100630068006d0065006e00740001000000000000"
+    "00000000000000000000000000540100000300ffff00000c004352756c65456c656d656e749001000001000000000000"
+    "000100000001806400000001000000000000000100000001804701000001000000000000000100000000000000080000"
+    "00f80000000300150c0000000001000000000000000300fe0f0000000006000000000000000201ff0f00000000310000"
+    "00800000001f00013000000000b1000000000000001f00023000000000b9000000000000001f00033000000000c30000"
+    "000000000002010b300000000015000000e30000000300003900000000000000000000000000000000812b1fa4bea310"
+    "199d6e00dd010f540200000000426f6200534d545000626f62406578616d706c652e636f6d0042006f00620000005300"
+    "4d0054005000000062006f00620040006500780061006d0070006c0065002e0063006f006d000000534d54503a424f42"
+    "404558414d504c452e434f4d0001000000000000000000000002000000000000000000000000000000")
 
 
 @pytest.fixture(scope="module", params=VERSIONS)
@@ -86,6 +127,46 @@ def test_a_rule_for_sent_messages_runs_on_them_and_from_run_rules_now(outlook):
 def test_an_action_that_fails_adds_a_line_to_rules_in_error(outlook):
     [(window, rule, text)] = run(outlook, REDIRECT, "Plain")[1]
     assert (window, rule) == ("Rules in Error", "Redirect") and text.endswith(("Run Rules Now.", "current mode."))
+
+
+def test_document_properties_are_named_properties_and_all_must_match(outlook):
+    """An Office document property is a named property in PS_PUBLIC_STRINGS."""
+    assert run(outlook, DOCUMENT, "Document") == (True, [])
+    assert run(outlook, DOCUMENT, "DocumentAuthorOnly") == (False, [])
+
+
+def test_a_sound_is_played_and_not_again_within_10_seconds(outlook):
+    """From Outlook 2010 on, the 10 seconds start even when the file wasn't there."""
+    emu = outlook[1].emu
+    assert "doesn't exist" in run(outlook, SOUND, "Plain")[1][0][2]
+    emu.files["C:\\DING.WAV"] = bytearray(b"RIFF\x04\0\0\0WAVE")
+    played, seen = emu.state.setdefault("sounds_played", []), []
+    for wait in (0, 11, 0):
+        clock.set_now(emu, clock.now(emu) + wait * 1_000_000)
+        assert run(outlook, SOUND, "Plain")[1] == []
+        seen.append(len(played))
+    early = outlook[0].__name__.endswith(("2002_run", "2003_run", "2007_run"))
+    assert seen == ([1, 2, 2] if early else [0, 1, 1]) and played[0][0] == "C:\\ding.wav"
+
+
+def test_a_program_is_started(outlook):
+    """Outlook 2019 and later refuse the action, unless a registry value allows it."""
+    emu = outlook[1].emu
+    emu.files["C:\\NONE.EXE"] = bytearray(b"MZ")
+    lines = run(outlook, START, "Plain")[1]
+    if outlook[0].__name__.endswith(REFUSES):
+        assert lines[0][2] == "This action is not available in the current mode."
+    else:
+        assert lines == [] and ("ShellExecute", "open", "C:\\none.exe", "", "", 1) in emu.events
+
+
+@pytest.mark.parametrize("action", [REPLY, ATTACH], ids=["reply", "attach"])
+def test_an_action_that_needs_a_running_outlook_fails_and_starts_no_program(outlook, action):
+    emu = outlook[1].emu
+    before = len(emu.events)
+    [(window, _, _)] = run(outlook, action, "Plain")[1]
+    assert window == "Rules in Error"
+    assert not [e for e in emu.events[before:] if e[0] in ("CreateProcess", "StartProgram")]
 
 
 def test_an_action_that_needs_office_stops_before_office_starts(outlook):

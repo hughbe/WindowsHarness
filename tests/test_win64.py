@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from windowsharness import directx, threads, user32, winapi
+from windowsharness import directx, shell32, threads, user32, winapi
 from windowsharness.arch import X64
 from windowsharness.emu import MODULES_64, PEB_BASE, PROGRAM_64, TEB_BASE, Emulator
 
@@ -524,3 +524,23 @@ def test_what_is_above_a_32_bit_parameter_is_ignored(emu):
     event = ask(emu, "CreateEventW", 0, 1, 1, 0)
     assert ask(emu, "WaitForMultipleObjectsEx", 1, emu.alloc_bytes(struct.pack("<Q", event)), 0, 0,
                0x3A3A3A3A00000000) == 0
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_shell_execute_ex_reads_the_program_s_own_layout(bits):
+    """SHELLEXECUTEINFO's handles and pointers are 8 bytes in a 64-bit program."""
+    emu = Emulator(data=image(0x140000000, dll=False)) if bits == 64 else Emulator()
+    emu.files["C:\\RUN.EXE"] = bytearray(b"MZ")
+    text = emu.alloc_bytes("C:\\RUN.EXE\0".encode("utf-16-le"))
+    layout, instance = ("<2I5QI", 56) if bits == 64 else ("<8I", 32)
+    info = emu.alloc(112)
+    emu.write(info, struct.pack(layout, 112, 0, 0, 0, text, 0, 0, 5))
+    assert shell32.HANDLERS["ShellExecuteExW"][0](emu, info) == 1
+    assert ("ShellExecute", "open", "C:\\RUN.EXE", "", "", 5) in emu.events and emu.ptr(info + instance) == 33
+
+
+def test_play_sound_takes_unicode_names():
+    emu = Emulator(data=image(0x140000000, dll=False))
+    text = emu.alloc_bytes("C:\\Ding.wav\0".encode("utf-16-le"))
+    assert winapi.FAKE_MODULES["WINMM.DLL"]["PlaySoundW"][0](emu, text, 0, 0x20001) == 1
+    assert emu.state["sounds_played"] == [("C:\\Ding.wav", 0x20001)]
