@@ -475,11 +475,14 @@ def run_others(emu, ready: Optional[Callable[[], bool]] = None, other_processes:
     for _ in range(64):  # passes
         progress = False
         for t in list(_state(emu)["threads"].values()):
+            if not _runnable(t, me):  # asked first: a program can have hundreds of threads that have ended
+                continue
             if ready is not None and ready():
                 return ran
-            if _runnable(t, me):
-                run_thread(emu, t)
-                ran = progress = True
+            run_thread(emu, t)
+            ran = progress = True
+        if ready is not None and ready():
+            return ran
         if other_processes and processes.run_others(emu, ready):
             ran = progress = True
         if not progress or (ready is not None and ready()):
