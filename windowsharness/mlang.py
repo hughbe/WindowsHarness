@@ -14,7 +14,7 @@ from __future__ import annotations
 import struct
 
 from .emu import EmuError
-from .mlang_tables import CHARSETS, CODE_PAGES, LANGUAGES, MIMECONTF_MIME_REGISTRY
+from .mlang_tables import CHARSETS, CODE_PAGES, ENUMERATED, LANGUAGES, MIMECONTF_MIME_REGISTRY
 from .standin import INTERFACES, StandIn, iid
 from .winapi import FAKE_MODULE_INSTALLED_WITH, FAKE_MODULES, HANDLERS, lstrlenW
 
@@ -29,6 +29,8 @@ MIMECONTF_MIME_IE4 = 0x10000000
 INTERFACES.update({
     "IClassFactory": (iid("{00000001-0000-0000-C000-000000000046}"), "IUnknown", [
         ("CreateInstance", 4), ("LockServer", 2)]),
+    "IEnumCodePage": (iid("{275C23E3-3747-11D0-9FEA-00AA003F8646}"), "IUnknown", [
+        ("Clone", 2), ("Next", 4), ("Reset", 1), ("Skip", 2)]),
     "IMultiLanguage2": (iid("{DCCFC164-2B38-11D2-B7EC-00C04F8F5D9A}"), "IUnknown", [
         ("GetNumberOfCodePageInfo", 2), ("GetCodePageInfo", 4), ("GetFamilyCodePage", 3), ("EnumCodePages", 4),
         ("GetCharsetInfo", 3), ("IsConvertible", 3), ("ConvertString", 8), ("ConvertStringToUnicode", 7),
@@ -69,10 +71,10 @@ def _put_text(emu, p: int, text: str) -> None:
     emu.write(p, (text + "\0").encode("utf-16-le"))
 
 
-# The code pages with more than one byte to a character, and Unicode itself. MLANG.DLL converts some of these by
+# The code pages with more than one byte to a character, those that detect a text's code page, and Unicode itself. MLANG.DLL converts some of these by
 # itself; the others need code page tables that the emulated Windows doesn't have.
-NOT_CONVERTED = {932, 936, 949, 950, 1200, 1201, 1361, 10001, 10002, 10003, 10008, 20000, 20002, 51932, 51936, 51949,
-                 52936, 65000, *range(50000, 51000), *range(57002, 57012)}
+NOT_CONVERTED = {932, 936, 949, 950, 1200, 1201, 1361, 10001, 10002, 10003, 10008, 20000, 20002, 51251, 51253, 51256,
+                 51932, 51936, 51949, 52936, 65000, *range(50000, 51000), *range(57002, 57012)}
 # ISO 8859-1 and 8859-9 text is read as the Windows code page that has their characters and more.
 READ_AS = {28591: 1252, 28599: 1254}
 
@@ -180,6 +182,45 @@ def _convert(emu, function: str, cp: int, data: bytes, count: int, unit: int, *r
     return bytes(emu.read(out, unit * size)), size
 
 
+def _put_code_page(emu, source: int, cp: int, p_info: int) -> None:
+    """The MIMECPINFO of a code page that this source's table has."""
+    flags, family, *texts, gdi = CODE_PAGES[source][cp]
+    from_registry = source == MIMECONTF_MIME_REGISTRY
+    if not from_registry:
+        emu.write(p_info, bytes(MIMECPINFO_SIZE))
+    emu.write(p_info, struct.pack("<3I", flags, cp, family))
+    at = p_info + 12
+    for text, room in zip(texts, MIMECPINFO):
+        if room == CHARSET_LENGTH and from_registry:
+            emu.write(at, bytes(2 * room))
+        _put_text(emu, at, text)
+        at += 2 * room
+    emu.write(at, bytes([gdi]))
+
+
+class CodePageEnumerator(StandIn):
+    """Clone and Skip aren't modelled."""
+    interface = "IEnumCodePage"
+
+    def __init__(self, emu, code_pages):
+        super().__init__(emu)
+        self.code_pages, self.next = code_pages, 0
+
+    def Next(self, emu, count, p_infos, p_fetched):
+        """S_FALSE only when there are none left to give, so S_OK for fewer than were asked for."""
+        given = self.code_pages[self.next:self.next + count]
+        for index, cp in enumerate(given):
+            _put_code_page(emu, MIMECONTF_MIME_REGISTRY, cp, p_infos + MIMECPINFO_SIZE * index)
+        self.next += len(given)
+        if p_fetched:
+            emu.put_u32(p_fetched, len(given))
+        return S_OK if given else S_FALSE
+
+    def Reset(self, emu):
+        self.next = 0
+        return S_OK
+
+
 class MultiLanguage(StandIn):
     interface = "IMultiLanguage2"
 
@@ -202,23 +243,23 @@ class MultiLanguage(StandIn):
         emu.state["mime_source"] = source
         return S_OK
 
+    def GetNumberOfCodePageInfo(self, emu, p_count):
+        emu.put_u32(p_count, len(CODE_PAGES[self._source(emu)]))
+        return S_OK
+
     def GetCodePageInfo(self, emu, cp, language, p_info):
         """The names are in English whichever language is asked for, as the DLL is the English one."""
-        found = CODE_PAGES[self._source(emu)].get(cp)
-        if found is None:
+        if cp not in CODE_PAGES[self._source(emu)]:
             return E_FAIL
-        flags, family, *texts, gdi = found
-        from_registry = self._source(emu) == MIMECONTF_MIME_REGISTRY
-        if not from_registry:
-            emu.write(p_info, bytes(MIMECPINFO_SIZE))
-        emu.write(p_info, struct.pack("<3I", flags, cp, family))
-        at = p_info + 12
-        for text, room in zip(texts, MIMECPINFO):
-            if room == CHARSET_LENGTH and from_registry:
-                emu.write(at, bytes(2 * room))
-            _put_text(emu, at, text)
-            at += 2 * room
-        emu.write(at, bytes([gdi]))
+        _put_code_page(emu, self._source(emu), cp, p_info)
+        return S_OK
+
+    def EnumCodePages(self, emu, flags, language, p_out):
+        """The code pages whose flags have every one of these. The language changes nothing, as in GetCodePageInfo."""
+        if self._source(emu) != MIMECONTF_MIME_REGISTRY:
+            raise EmuError("unsupported", "MLang's EnumCodePages from its own tables isn't modelled", 0)
+        table = CODE_PAGES[MIMECONTF_MIME_REGISTRY]
+        emu.put_ptr(p_out, CodePageEnumerator(emu, [cp for cp in ENUMERATED if table[cp][0] & flags == flags]).address)
         return S_OK
 
     def GetCharsetInfo(self, emu, charset, p_info):

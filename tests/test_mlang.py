@@ -12,8 +12,8 @@ from test_win64 import image
 from windowsharness.emu import EmuError, Emulator
 from windowsharness.mlang_tables import CHARSETS, CODE_PAGES, LANGUAGES, MIMECONTF_MIME_REGISTRY
 
-GET_CODE_PAGE_INFO, GET_CHARSET_INFO, IS_CONVERTIBLE, TO_UNICODE, FROM_UNICODE, LCID_FROM_NAME, IN_STREAM, \
-    SET_MIME_SOURCE = 4, 7, 8, 10, 11, 14, 18, 26
+NUMBER_OF_CODE_PAGES, GET_CODE_PAGE_INFO, ENUM_CODE_PAGES, GET_CHARSET_INFO, IS_CONVERTIBLE, TO_UNICODE, FROM_UNICODE, LCID_FROM_NAME, IN_STREAM, \
+    SET_MIME_SOURCE = 3, 4, 6, 7, 8, 10, 11, 14, 18, 26
 IID = mlang.INTERFACES["IMultiLanguage2"][0]
 
 
@@ -52,16 +52,20 @@ def source(both, request):
     same(both, set_source(MIMECONTF_MIME_REGISTRY))
 
 
+def without_leftovers(data):
+    """A MIMECPINFO's numbers and texts, and what follows it. From its own tables, and when it enumerates code pages,
+    MLANG.DLL leaves whatever was there after a text's NUL, so those bytes aren't compared."""
+    texts, at = [], 12
+    for room in mlang.MIMECPINFO:
+        texts.append(data[at:at + 2 * room].decode("utf-16-le", "replace").split("\0")[0])
+        at += 2 * room
+    return data[:12], texts, data[at], data[mlang.MIMECPINFO_SIZE:]
+
+
 def code_page_info(cp):
-    """The MIMECPINFO's numbers and texts, and what follows it. From its own tables, MLANG.DLL leaves whatever was on
-    its stack after a text's NUL, so those bytes aren't compared."""
     def call(emu, ml):
         hr, data = info(GET_CODE_PAGE_INFO, 600, cp, 0)(emu, ml)
-        texts, at = [], 12
-        for room in mlang.MIMECPINFO:
-            texts.append(data[at:at + 2 * room].decode("utf-16-le", "replace").split("\0")[0])
-            at += 2 * room
-        return hr, data[:12], texts, data[at], data[mlang.MIMECPINFO_SIZE:]
+        return hr, without_leftovers(data)
     return call
 
 
@@ -70,6 +74,35 @@ def test_code_page_info(both, source):
         same(both, code_page_info(cp) if source != MIMECONTF_MIME_REGISTRY else info(GET_CODE_PAGE_INFO, 600, cp, 0))
     german = info(GET_CODE_PAGE_INFO, 600, 1252, 0x407)
     assert german(*both[:2])[0] == german(both[0], both[2])[0] == 0
+
+
+def test_number_of_code_pages(both, source):
+    same(both, info(NUMBER_OF_CODE_PAGES, 8))
+
+
+def test_enumerated_code_pages(both):
+    """Every code page for one flag at a time and several together, a few at a time, until none are left."""
+    def call(flags, language, count):
+        def give(emu, ml):
+            p_enum, p_fetched = emu.alloc(4), emu.alloc(4)
+            hr, given = emu.vcall(ml, ENUM_CODE_PAGES, flags, language, p_enum) & 0xFFFFFFFF, []
+            enumerator = emu.u32(p_enum)
+            for reset in (False, True):
+                while not given or given[-1][0] == 0:
+                    infos = emu.alloc_bytes(b"\0" * mlang.MIMECPINFO_SIZE * count)
+                    result = emu.vcall(enumerator, 4, count, infos, p_fetched) & 0xFFFFFFFF
+                    data, size = bytes(emu.read(infos, mlang.MIMECPINFO_SIZE * count)), mlang.MIMECPINFO_SIZE
+                    given.append((result, emu.u32(p_fetched),
+                                  [without_leftovers(data[at:at + size]) for at in range(0, len(data), size)]))
+                if not reset:
+                    given.append((emu.vcall(enumerator, 5) & 0xFFFFFFFF, None, None))
+            return hr, given
+        return give
+
+    for flags in [0, 0x3, 0x20001, 0x20003, 0x10000001, 0x707, *(1 << bit for bit in range(32))]:
+        same(both, call(flags, 0x400, 50))
+    for count in (1, 13, 39, 40):
+        same(both, call(0x20001, 0x409, count))
 
 
 def test_charset_info(both, source):

@@ -204,6 +204,12 @@ CODE_PAGES = {
             "GulimChe", "Gulim", 1),
         50950: (0x20060008, 950, "Chinese Traditional (Auto-Select)", "_autodetect_cht", "_autodetect_cht",
             "_autodetect_cht", "MingLiu", "New MingLiu", 1),
+        51251: (0x20060008, 1251, "Cyrillic (Auto-Select)", "windows-1251", "_auto_detect_cyrillic",
+            "_auto_detect_cyrillic", "Courier New", "Arial", 1),
+        51253: (0x20060008, 1253, "Greek (Auto-Select)", "windows-1253", "_auto_detect_greek", "_auto_detect_greek",
+            "Courier New", "Arial", 1),
+        51256: (0x20060008, 1256, "Arabic (Auto-Select)", "windows-1256", "_autodetect_arabic", "_autodetect_arabic",
+            "Simplified Arabic Fixed", "Simplified Arabic", 1),
         51932: (0x3006070f, 932, "Japanese (EUC)", "euc-jp", "euc-jp", "euc-jp", "MS Gothic", "MS PGothic", 1),
         51936: (0x20060408, 936, "Chinese Simplified (EUC)", "EUC-CN", "EUC-CN", "EUC-CN", "Simsun", "Simsun", 1),
         51949: (0x20060509, 949, "Korean (EUC)", "euc-kr", "euc-kr", "euc-kr", "GulimChe", "Gulim", 1),
@@ -288,6 +294,18 @@ CODE_PAGES = {
         65001: (0x20303, 1200, "Unicode (UTF-8)", "utf-8", "utf-8", "utf-8", "Courier New", "Arial", 1),
     },
 }
+
+# The registry's code pages in the order EnumCodePages gives them.
+ENUMERATED = (
+    708, 51256, 720, 28596, 10004, 1256, 50001, 775, 28594, 1257, 852, 28592, 10029, 1250, 50936, 51936, 936, 52936,
+    10008, 50950, 950, 20000, 20002, 10002, 51251, 866, 28595, 20866, 21866, 10007, 1251, 28603, 29001, 20106,
+    51253, 737, 28597, 10006, 1253, 869, 862, 38598, 28598, 10005, 1255, 20420, 20880, 21025, 20277, 1142, 20278,
+    1143, 20297, 1147, 20273, 1141, 20423, 875, 20424, 20871, 1149, 500, 1148, 20280, 1144, 50930, 50939, 50931,
+    20290, 50933, 20833, 870, 50935, 20284, 1145, 20838, 50937, 20905, 1026, 20285, 1146, 37, 1140, 861, 10079,
+    57006, 57003, 57002, 57010, 57008, 57009, 57007, 57011, 57004, 57005, 50932, 51932, 50220, 50221, 50222, 10001,
+    932, 949, 50949, 51949, 50225, 1361, 10003, 28593, 28605, 20108, 437, 20107, 874, 857, 28599, 10081, 1254, 1200,
+    1201, 65000, 65001, 20127, 50000, 1258, 850, 20105, 28591, 10000, 1252,
+)
 
 # For each source, charset name in lower case: (code page, Internet encoding, the name as MLang writes it).
 CHARSETS = {
